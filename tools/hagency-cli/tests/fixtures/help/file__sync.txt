@@ -1,0 +1,24 @@
+Usage: hgc file sync [OPTIONS] [REMOTE]
+
+  Copy files both ways over SFTP without deleting them. A file present on one
+  side is copied to the other. For shared files, the newer version wins and an
+  exact timestamp tie favors the local file.
+
+Arguments:
+  REMOTE  Use [user@]host:path in place of .vscode/sftp.json and --profile
+
+Options:
+  -r, --root <str>        Project/config root, or local root for a temporary
+                          endpoint
+  -p, --profile <str>     Select NAME, CONFIG: (base config), or CONFIG:PROFILE
+  -P, --port <int range>  SSH port (temporary endpoint only)  [1<=x<=65535]
+  -i, --identity <str>    SSH private key file (temporary endpoint only)
+  --exclude <str>         Gitignore-style pattern; repeatable (temporary
+                          endpoint only)
+  --skip-create           Do not copy source-only paths (temporary endpoint
+                          only)
+  --ignore-existing       Do not replace existing paths (temporary endpoint
+                          only)
+  --dry-run               Connect and compare both sides without writing or
+                          deleting files
+  --help                  Show this message and exit.

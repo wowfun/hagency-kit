@@ -13,6 +13,11 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 
+from hagency_cli.kernel.capabilities import (
+    SERVICE_TOOL_INSTALLERS,
+    ToolInstallerRegistry,
+)
+from hagency_cli.kernel.services import active_services
 from hagency_cli.workspace.config import read_toml, render_toml, write_toml
 from hagency_cli.workspace.discovery import workspace_config_path
 from hagency_cli.workspace.errors import WorkspaceError, fail
@@ -26,6 +31,13 @@ VERSION_TOKEN = re.compile(
     r"(?<![A-Za-z0-9])v?(\d+(?:\.\d+)+(?:-?(?:alpha|beta|rc|a|b)\.?\d+)?)",
     re.IGNORECASE,
 )
+
+
+def _declarable_methods() -> frozenset[str]:
+    installers = active_services().get(SERVICE_TOOL_INSTALLERS)
+    if not isinstance(installers, ToolInstallerRegistry):
+        fail("no tool installers registered")
+    return installers.declarable_methods()
 
 
 def system_methods() -> tuple[str, ...]:
@@ -129,7 +141,7 @@ def effective_tools(registry: dict, profile: dict) -> dict[str, Tool]:
             ):
                 fail(f"tool {name}: {key} must be an array of strings")
         methods = tuple(entry.get("install", system_methods()))
-        if not methods or set(methods) - METHODS:
+        if not methods or set(methods) - _declarable_methods():
             fail(f"tool {name}: invalid installation methods {methods}")
         extras = frozenset()
         if "uv" in methods:

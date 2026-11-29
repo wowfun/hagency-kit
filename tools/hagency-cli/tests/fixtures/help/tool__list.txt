@@ -1,0 +1,16 @@
+Usage: hgc tool list [OPTIONS] [name]
+
+  List tools and run each selected tool's version command on PATH (up to 60
+  seconds each).
+
+Arguments:
+  name
+
+Options:
+  --profile <str>   Use the effective profile catalog
+  -r, --root <str>  Workspace root. By default, search the current directory and
+                    its parents, then the editable checkout.
+  --strict          Exit 1 if any tool is unavailable or fails its version
+                    requirement
+  --no-probe        Show configuration only (incompatible with --strict)
+  --help            Show this message and exit.

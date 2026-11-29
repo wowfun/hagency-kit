@@ -1,0 +1,32 @@
+Usage: hgc file clean [OPTIONS] [PATH...]
+
+  Permanently remove files selected by cleanup rules. An interactive run asks
+  for selection and confirmation. A non-interactive run previews unless --yes is
+  supplied. --dry-run always previews.
+
+  Agent cleanup requires Linux/WSL. On Windows, select project or path rules
+  explicitly with --rule. Choose either --agent or --rule.
+
+    hgc file clean -r empty_directories ./ --dry-run
+
+Arguments:
+  PATH...  Directories limiting rule entries, or supplying entries for rootless
+           rules
+
+Options:
+  -r, --rule <str>            Rule ID (command prefix optional); repeat or add
+                              auto for automatic rules
+  -y, --yes                   Select every eligible candidate and skip both
+                              deletion prompts
+  --scan-timeout <int range>  Shared paths scan budget in seconds; 0 means
+                              unlimited (Agent sources keep 60 seconds)
+                              [default: 0; x>=0]
+  --agent <str>               Agent to inspect: codex, claude or copilot; repeat
+                              to select several
+  -R, --recursive             Remove the depth limit for referenced purge rules
+  --include-unverified        Include referenced purge artifacts with unverified
+                              project context or purpose
+  --config <path>             Explicit cleanup TOML; otherwise use Hagency
+                              repository rules
+  --dry-run                   Preview selected removals without changing files
+  --help                      Show this message and exit.

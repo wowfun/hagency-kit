@@ -1,0 +1,23 @@
+Usage: hgc source add [OPTIONS] {source}
+
+  Register a local directory or Git repository. Relative source paths resolve
+  from the workspace root. With --sync, a failed checkout leaves the source
+  registered. A dry run previews registration and sync without fetching.
+
+    hgc source add my-skills --path ./shared/skills
+    hgc source add https://github.com/owner/repo.git --sync
+
+Arguments:
+  source  Source name, or Git URL to infer the name from  [required]
+
+Options:
+  --name <str>         Override inferred source name when source is a Git URL
+  --url <str>          Git remote URL
+  --path <str>         Explicit local or checkout path
+  --ref <str>          Git branch, tag, or ref
+  --remote-name <str>  Git remote name
+  --sync               Sync the added source after writing the config
+  -r, --root <str>     Workspace root. By default, search the current directory
+                       and its parents, then the editable checkout.
+  --dry-run            Preview without writing
+  --help               Show this message and exit.

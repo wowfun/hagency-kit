@@ -1,0 +1,8 @@
+Usage: hgc profile list [OPTIONS]
+
+  List profiles, their descriptions and selected sources.
+
+Options:
+  -r, --root <str>  Workspace root. By default, search the current directory and
+                    its parents, then the editable checkout.
+  --help            Show this message and exit.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -17,9 +18,36 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from hagency_cli.kernel.capabilities import (
+    SERVICE_MODEL_PROXY_RUNTIME,
+    CapabilityUnavailableError,
+    ModelProxyRuntimeSlot,
+    missing_extra_hint,
+)
+from hagency_cli.kernel.services import active_services
 from hagency_cli.paths import user_state_dir
 
 from .config import load_proxy_config, validate_loopback_host
+
+DEFAULT_WORKER_MODULE = "hagency_cli.model_proxy.worker"
+MODEL_PROXY_EXTRA_HINT = missing_extra_hint("model proxy", "model-proxy")
+
+
+def model_proxy_dependencies_available() -> bool:
+    try:
+        return importlib.util.find_spec("aiohttp") is not None
+    except ModuleNotFoundError:
+        return False
+
+
+def _resolve_worker_module() -> str:
+    slot = active_services().get(SERVICE_MODEL_PROXY_RUNTIME)
+    if not isinstance(slot, ModelProxyRuntimeSlot):
+        raise ModelProxyServiceError(MODEL_PROXY_EXTRA_HINT)
+    try:
+        return slot.require_worker_module()
+    except CapabilityUnavailableError as exc:
+        raise ModelProxyServiceError(str(exc)) from exc
 
 START_TIMEOUT_SECONDS = 10.0
 STOP_TIMEOUT_SECONDS = 10.0
@@ -317,7 +345,12 @@ def _control_lock(paths: ServicePaths) -> Iterator[None]:
 
 
 def _worker_command(
-    config_path: Path, host: str, port: int, *, debug: bool = False
+    config_path: Path,
+    host: str,
+    port: int,
+    *,
+    debug: bool = False,
+    worker_module: str = DEFAULT_WORKER_MODULE,
 ) -> list[str]:
     if getattr(sys, "frozen", False):
         python_exe = shutil.which("python") or shutil.which("python3")
@@ -338,7 +371,7 @@ def _worker_command(
     return [
         python_exe,
         "-m",
-        "hagency_cli.model_proxy.worker",
+        worker_module,
         "--config",
         str(config_path.resolve()),
         "--host",
@@ -427,6 +460,7 @@ def _start_model_proxy_locked(
     port: int,
     start_timeout_seconds: float,
     debug: bool = False,
+    worker_module: str = DEFAULT_WORKER_MODULE,
 ) -> tuple[ServiceState, ServicePaths]:
     current = _read_state(paths.state)
     if (
@@ -446,7 +480,13 @@ def _start_model_proxy_locked(
     log_handle = os.fdopen(log_descriptor, "ab", buffering=0)
     try:
         process = _spawn_worker(
-            _worker_command(config_path, host, port, debug=debug),
+            _worker_command(
+                config_path,
+                host,
+                port,
+                debug=debug,
+                worker_module=worker_module,
+            ),
             log_handle,
             environ=_worker_environment(startup_nonce),
         )
@@ -492,6 +532,7 @@ def start_model_proxy(
 ) -> tuple[ServiceState, ServicePaths]:
     config_path = config_path.resolve()
     validate_loopback_host(host)
+    worker_module = _resolve_worker_module()
     _validate_start_config(config_path)
     paths = service_paths(config_path)
     with _control_lock(paths):
@@ -502,6 +543,7 @@ def start_model_proxy(
             port=port,
             start_timeout_seconds=start_timeout_seconds,
             debug=debug,
+            worker_module=worker_module,
         )
 
 
@@ -558,6 +600,7 @@ def restart_model_proxy(
 ) -> tuple[ServiceState, ServicePaths]:
     config_path = config_path.resolve()
     validate_loopback_host(host)
+    worker_module = _resolve_worker_module()
     _validate_start_config(config_path)
     paths = service_paths(config_path)
     with _control_lock(paths):
@@ -571,6 +614,7 @@ def restart_model_proxy(
             port=port,
             start_timeout_seconds=START_TIMEOUT_SECONDS,
             debug=debug,
+            worker_module=worker_module,
         )
 
 

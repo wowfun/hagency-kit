@@ -21,6 +21,11 @@ from hagency_cli.files.cleanup.models import (
     _unsafe_text,
     rule_command,
 )
+from hagency_cli.kernel.capabilities import (
+    SERVICE_CLEANUP_RULES,
+    CleanupRulePackRegistry,
+)
+from hagency_cli.kernel.services import active_services
 from hagency_cli.paths import expand_path
 from hagency_cli.workspace.discovery import (
     _find_workspace_root,
@@ -199,12 +204,25 @@ def _rule(row: dict, origin: Path, previous: CleanupRule | None = None) -> Clean
         ) from exc
 
 
+def _active_rule_packs() -> tuple[tuple[str, Path], ...]:
+    registry = active_services().get(SERVICE_CLEANUP_RULES)
+    if not isinstance(registry, CleanupRulePackRegistry):
+        raise CleanupConfigError("no cleanup rule packs registered")
+    packs = registry.packs()
+    if not packs:
+        raise CleanupConfigError("no cleanup rule packs registered")
+    return packs
+
+
 def load_rules(value: Path | None = None, *, cwd: Path | None = None) -> RulesSnapshot:
-    defaults, signature = _read(DEFAULTS_PATH)
-    rules = {
-        row["id"]: _rule(row, DEFAULTS_PATH) for row in _rows(defaults, DEFAULTS_PATH)
-    }
-    files = [(DEFAULTS_PATH, signature)]
+    packs = _active_rule_packs()
+    rules: dict[str, CleanupRule] = {}
+    files: list[tuple[Path, ConfigSignature | None]] = []
+    for _pack_id, pack_path in packs:
+        pack_data, pack_signature = _read(pack_path)
+        files.append((pack_path, pack_signature))
+        for row in _rows(pack_data, pack_path):
+            rules[row["id"]] = _rule(row, pack_path, rules.get(row["id"]))
     selected = config_path(value, cwd or Path.cwd())
     if selected is not None:
         data, signature = _read(selected, optional=value is None)

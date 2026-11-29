@@ -1,0 +1,16 @@
+Usage: hgc ln [OPTIONS] {TARGET} [DEST]
+
+  Create a link with -s. DEST defaults to the current directory. A directory
+  destination receives a link named after TARGET. Relative targets resolve from
+  the link's parent directory. Windows uses junctions for directories and
+  requires the target to exist.
+
+    hgc ln -s ../assets ./public
+
+Arguments:
+  TARGET  File or directory the link points to  [required]
+  [DEST]  Link name or existing directory  [default: .]
+
+Options:
+  -s, --symbolic  Create a symbolic link
+  --help          Show this message and exit.

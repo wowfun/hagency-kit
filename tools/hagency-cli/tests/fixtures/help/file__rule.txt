@@ -1,0 +1,13 @@
+Usage: hgc file rule [OPTIONS] [rule_id]
+
+  List effective cleanup rules, including disabled rules.
+
+  Supply a full rule ID to inspect its settings.
+
+Arguments:
+  rule_id  Full rule ID to inspect (no shorthand)
+
+Options:
+  --command <str>  Filter rules by clean or purge
+  --config <path>  Explicit cleanup TOML
+  --help           Show this message and exit.

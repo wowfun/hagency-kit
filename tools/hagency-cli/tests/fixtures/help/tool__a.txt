@@ -1,0 +1,23 @@
+Usage: hgc tool a [OPTIONS] {name}
+
+  Register a tool or edit its supplied fields. Profiles inherit other fields
+  from the workspace declaration.
+
+    hgc tool add playwright -i pnpm -i npm
+
+Arguments:
+  name  [required]
+
+Options:
+  --profile <str>                Use the effective profile catalog
+  -r, --root <str>               Workspace root. By default, search the current
+                                 directory and its parents, then the editable
+                                 checkout.
+  --dry-run                      Preview without writing
+  --version <str>                Exact version, comparison range or *
+  -i, --install, --method <str>  Installer in preference order (repeatable)
+  --package <str>                Package name, optionally with uv extras
+  --command <str>                Executable name
+  --version-arg <str>            Version probe argument (repeatable)
+  --install-arg <str>            Saved installer argument (repeatable)
+  --help                         Show this message and exit.

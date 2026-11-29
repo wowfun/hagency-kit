@@ -76,7 +76,12 @@ def profile_show_command(*, name: str, root_value: str | None) -> None:
     print(text.rstrip())
 
 
-@aliased_command(profile_app, "profile", "list", short_help="List profiles and their sources.")
+@aliased_command(
+    profile_app,
+    "list",
+    aliases=("ls",),
+    short_help="List profiles and their sources.",
+)
 @command_errors
 def profile_list_cli(
     root: WorkspaceRootOption = None,
@@ -85,7 +90,9 @@ def profile_list_cli(
     profile_list_command(root_value=root)
 
 
-@aliased_command(profile_app, "profile", "add", short_help="Add a profile.")
+@aliased_command(
+    profile_app, "add", aliases=("a",), short_help="Add a profile."
+)
 @command_errors
 def profile_add_cli(
     name: Annotated[str, typer.Argument(help="Profile name under profiles/")],
@@ -145,7 +152,12 @@ def profile_add_cli(
     )
 
 
-@aliased_command(profile_app, "profile", "update", short_help="Edit a description or skill selection.")
+@aliased_command(
+    profile_app,
+    "update",
+    aliases=("u",),
+    short_help="Edit a description or skill selection.",
+)
 @command_errors
 def profile_update_cli(
     name: Annotated[
@@ -225,7 +237,9 @@ def profile_update_cli(
     )
 
 
-@aliased_command(profile_app, "profile", "remove", short_help="Remove a profile.")
+@aliased_command(
+    profile_app, "remove", aliases=("rm",), short_help="Remove a profile."
+)
 @command_errors
 def profile_remove_cli(
     name: Annotated[
@@ -261,8 +275,8 @@ def profile_show_cli(
 
 @aliased_command(
     profile_app,
-    "profile",
     "apply",
+    aliases=("install", "i"),
     short_help="Install profile skills and optional tools.",
 )
 @command_errors

@@ -1,0 +1,13 @@
+Usage: hgc service model-proxy start [OPTIONS]
+
+  Start a background proxy and report its PID, address and log after binding.
+  Use the same config path to stop or restart this worker.
+
+Options:
+  -r, --root <str>    Workspace root. By default, search the current directory
+                      and its parents, then the editable checkout.
+  --config <str>      Proxy config file (mutually exclusive with --root)
+  --host <str>        Loopback IP address to listen on  [default: 127.0.0.1]
+  --port <int range>  TCP port to listen on  [default: 8765; 1<=x<=65535]
+  --debug             Log full request and response bodies per provider
+  --help              Show this message and exit.

@@ -1,0 +1,31 @@
+Usage: hgc file push [OPTIONS] [REMOTE]
+
+  Upload project files over SFTP. Local files win conflicts. Destination-only
+  files are kept unless deletion is enabled in the config or with --delete.
+
+    hgc file push dev@server:/srv/project -r ./project --dry-run
+
+Arguments:
+  REMOTE  Use [user@]host:path in place of .vscode/sftp.json and --profile
+
+Options:
+  -r, --root <str>        Project/config root, or local root for a temporary
+                          endpoint
+  -p, --profile <str>     Select NAME, CONFIG: (base config), or CONFIG:PROFILE
+  -P, --port <int range>  SSH port (temporary endpoint only)  [1<=x<=65535]
+  -i, --identity <str>    SSH private key file (temporary endpoint only)
+  --exclude <str>         Gitignore-style pattern; repeatable (temporary
+                          endpoint only)
+  --delete                Delete destination-only paths (temporary endpoint
+                          only)
+  --skip-create           Do not copy source-only paths (temporary endpoint
+                          only)
+  --ignore-existing       Do not replace existing paths (temporary endpoint
+                          only)
+  -u, --update            Do not replace newer destination paths (temporary
+                          endpoint only)
+  --git-changed           Only upload paths changed in the local Git working
+                          tree
+  --dry-run               Connect and compare both sides without writing or
+                          deleting files
+  --help                  Show this message and exit.

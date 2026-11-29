@@ -24,7 +24,22 @@ from hagency_cli.files.sync.selection import (
     git_changed_paths,
     scan_local,
 )
-from hagency_cli.files.sync.sftp import SFTPRemote
+from hagency_cli.kernel.capabilities import (
+    SERVICE_SYNC_TRANSPORTS,
+    CapabilityUnavailableError,
+    SyncTransportRegistry,
+)
+from hagency_cli.kernel.services import active_services
+
+
+def _resolve_sftp_transport() -> RemoteFactory:
+    transports = active_services().get(SERVICE_SYNC_TRANSPORTS)
+    if not isinstance(transports, SyncTransportRegistry):
+        raise FileSyncConfigError("sync transport 'sftp' is not available")
+    try:
+        return transports.resolve("sftp")
+    except CapabilityUnavailableError as exc:
+        raise FileSyncConfigError(str(exc)) from exc
 
 
 def sync_workspace_files(
@@ -43,7 +58,7 @@ def sync_workspace_files(
     git_changed: bool = False,
     dry_run: bool = False,
     progress: Progress | None = None,
-    remote_factory: RemoteFactory = SFTPRemote,
+    remote_factory: RemoteFactory | None = None,
 ) -> SyncReport:
     emit = progress or (lambda _message: None)
     if git_changed and direction is not SyncDirection.LOCAL_TO_REMOTE:
@@ -68,7 +83,6 @@ def sync_workspace_files(
                 "require a remote endpoint (REMOTE). In config mode, set the "
                 "corresponding fields in .vscode/sftp.json instead."
             )
-        config = load_sftp_config(workspace_root, profile)
     else:
         if profile is not None:
             raise FileSyncUsageError(
@@ -78,6 +92,11 @@ def sync_workspace_files(
             raise FileSyncUsageError(
                 "--delete and --update are not supported for bidirectional sync"
             )
+    if remote_factory is None:
+        remote_factory = _resolve_sftp_transport()
+    if remote_endpoint is None:
+        config = load_sftp_config(workspace_root, profile)
+    else:
         config = build_temporary_sftp_config(
             workspace_root,
             remote_endpoint,

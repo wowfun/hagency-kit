@@ -12,6 +12,14 @@ from pathlib import Path
 
 from packaging.utils import canonicalize_name
 
+from hagency_cli.kernel.capabilities import (
+    SERVICE_TOOL_INSTALLERS,
+    ToolChangeRequest,
+    ToolInstallerBackend,
+    ToolInstallerKind,
+    ToolInstallerRegistry,
+)
+from hagency_cli.kernel.services import active_services
 from hagency_cli.paths import expand_path
 from hagency_cli.workspace import ffmpeg_portable, tool_native, tool_packages
 from hagency_cli.workspace.errors import WorkspaceError, fail
@@ -47,14 +55,147 @@ class Target:
         return str(self.root or self.entry or "manager global directory")
 
 
-def owned(tool: Tool, method: str, root: Path | None) -> Path | None:
-    if method in LANGUAGE_METHODS:
-        entry = tool_packages.owned_entry(tool, method, root)
-    else:
-        entry = tool_native.owned_entry(tool, method)
+def _bounded_entry(entry: Path | None, root: Path | None) -> Path | None:
     return (
-        entry if entry and (not root or entry.absolute().is_relative_to(root)) else None
+        entry
+        if entry and (not root or entry.absolute().is_relative_to(root))
+        else None
     )
+
+
+def _owned_by_backend(
+    backend: ToolInstallerBackend, tool: Tool, root: Path | None
+) -> Path | None:
+    if backend.owned_entry is None:
+        return None
+    return _bounded_entry(backend.owned_entry(tool, root), root)
+
+
+def _verify_portable_recorded(
+    tool: Tool,
+    root: Path | None,
+    entry: Path,
+    checksum: str | None,
+    action: str,
+) -> None:
+    if (
+        not root
+        or entry != ffmpeg_portable.destination(root)
+        or not ffmpeg_portable.supports(tool)
+    ):
+        fail(
+            f"portable installation no longer matches the declaration; use hgc tool uninstall {tool.name} --forget"
+        )
+    if action != "uninstall":
+        ffmpeg_portable.verify_destination(entry, checksum)
+
+
+def build_default_tool_installers() -> ToolInstallerRegistry:
+    registry = ToolInstallerRegistry()
+    for method in sorted(LANGUAGE_METHODS):
+        registry.register(
+            ToolInstallerBackend(
+                name=method,
+                kind=ToolInstallerKind.LANGUAGE,
+                is_available=lambda m=method: bool(shutil.which(m)),
+                owned_entry=lambda tool, root, m=method: tool_packages.owned_entry(
+                    tool, m, root
+                ),
+                apply_change=lambda req, m=method: _apply_language_change(
+                    req, m
+                ),
+                supports_custom_root=True,
+                has_extras=tool_packages.uv_has_extras if method == "uv" else None,
+            )
+        )
+    for method in sorted(METHODS - LANGUAGE_METHODS):
+        executable = "apt-get" if method == "apt" else method
+        registry.register(
+            ToolInstallerBackend(
+                name=method,
+                kind=ToolInstallerKind.NATIVE,
+                is_available=lambda exe=executable: bool(shutil.which(exe)),
+                owned_entry=lambda tool, _root, m=method: tool_native.owned_entry(
+                    tool, m
+                ),
+                compatible_version=lambda tool, m=method: tool_native.compatible(
+                    tool, m
+                ),
+                apply_change=lambda req, m=method: _apply_native_change(req, m),
+                supports_custom_root=(method == "winget"),
+                reuses_matching_version=(method in {"winget", "brew"}),
+            )
+        )
+    registry.register(
+        ToolInstallerBackend(
+            name="portable",
+            kind=ToolInstallerKind.PORTABLE,
+            is_available=lambda: True,
+            supports_tool=ffmpeg_portable.supports,
+            apply_change=_apply_portable_change,
+            verify_recorded=_verify_portable_recorded,
+        )
+    )
+    return registry
+
+
+def _apply_language_change(
+    req: ToolChangeRequest, method: str
+) -> tuple[Path | None, str | None]:
+    tool_packages.change_package(
+        req.tool,
+        method,
+        req.root,
+        req.action,
+        req.args,
+        req.detected_version,
+        progress=req.progress,
+    )
+    return _bounded_entry(
+        tool_packages.owned_entry(req.tool, method, req.root), req.root
+    ), None
+
+
+def _apply_native_change(
+    req: ToolChangeRequest, method: str
+) -> tuple[Path | None, str | None]:
+    tool_native.change_native(
+        req.tool,
+        method,
+        req.root,
+        req.action,
+        req.resolved_version,
+        req.args,
+        installed=bool(req.entry),
+        progress=req.progress,
+    )
+    return _bounded_entry(tool_native.owned_entry(req.tool, method), req.root), None
+
+
+def _apply_portable_change(
+    req: ToolChangeRequest,
+) -> tuple[Path | None, str | None]:
+    if req.args:
+        fail("the portable FFmpeg downloader has no package-manager arguments")
+    path = ffmpeg_portable.destination(req.root)
+    checksum = ffmpeg_portable.change_portable(
+        req.tool, path, req.checksum, req.action == "uninstall"
+    )
+    return path if path.is_file() else None, checksum
+
+
+def _active_installers() -> ToolInstallerRegistry:
+    installers = active_services().get(SERVICE_TOOL_INSTALLERS)
+    if not isinstance(installers, ToolInstallerRegistry):
+        fail("no tool installers registered")
+    return installers
+
+
+def owned(tool: Tool, method: str, root: Path | None) -> Path | None:
+    backend = _active_installers().get(method)
+    if backend is None:
+        return None
+    return _owned_by_backend(backend, tool, root)
 
 
 def same_entry(left: Path | None, right: Path | None) -> bool:
@@ -110,7 +251,13 @@ def forget_installation(
 def portable_target(
     tool: Tool, root: Path | None, dry_run: bool, reason: str
 ) -> Target:
-    if not ffmpeg_portable.supports(tool):
+    portable = _active_installers().get("portable")
+    supports = (
+        portable.supports_tool(tool)
+        if portable is not None and portable.supports_tool is not None
+        else False
+    )
+    if not supports:
         fail(reason)
     if root is None:
         root = windows_root(dry_run) if os.name == "nt" else Path.home() / ".local"
@@ -118,7 +265,8 @@ def portable_target(
 
 
 def recorded_target(tool: Tool, receipt: Receipt, action: str) -> Target:
-    if receipt.method not in METHODS | {"portable"}:
+    backend = _active_installers().get(receipt.method)
+    if backend is None:
         fail(
             f"unknown recorded installer {receipt.method!r}; use hgc tool uninstall {tool.name} --forget"
         )
@@ -128,20 +276,12 @@ def recorded_target(tool: Tool, receipt: Receipt, action: str) -> Target:
             f"use hgc tool uninstall {tool.name} --forget to discard the old receipt"
         )
     root = Path(receipt.root) if receipt.root else None
-    if receipt.method == "portable":
+    if backend.kind is ToolInstallerKind.PORTABLE:
         entry = Path(receipt.path)
-        if (
-            not root
-            or entry != ffmpeg_portable.destination(root)
-            or not ffmpeg_portable.supports(tool)
-        ):
-            fail(
-                f"portable installation no longer matches the declaration; use hgc tool uninstall {tool.name} --forget"
-            )
-        if action != "uninstall":
-            ffmpeg_portable.verify_destination(entry, receipt.checksum)
+        if backend.verify_recorded is not None:
+            backend.verify_recorded(tool, root, entry, receipt.checksum, action)
     else:
-        entry = owned(tool, receipt.method, root)
+        entry = _owned_by_backend(backend, tool, root)
         if not entry and Path(receipt.path).exists():
             fail(
                 f"{tool.name}: no installation owned by {receipt.method} at {receipt.path}; "
@@ -167,38 +307,40 @@ def resolve_target(
     if receipt:
         return recorded_target(tool, receipt, action)
 
-    methods = [m for m in tool.methods if shutil.which("apt-get" if m == "apt" else m)]
+    installers = _active_installers()
+    backends = installers.available_backends(tool.methods)
 
     @cache
-    def discover(method, root):
-        return owned(tool, method, root)
+    def discover(backend: ToolInstallerBackend, root: Path | None) -> Path | None:
+        return _owned_by_backend(backend, tool, root)
 
     if active and not explicit:
-        for method in methods:
-            entry = discover(method, None)
+        for backend in backends:
+            entry = discover(backend, None)
             if same_entry(entry, active):
-                return Target(method, None, entry)
+                return Target(backend.name, None, entry)
     root = explicit
     if root is None and action == "install" and os.name == "nt":
         root = windows_root(dry_run)
-    if not methods:
+    if not backends:
         return portable_target(
             tool,
             root,
             dry_run,
             f"{tool.name}: no available installer among {', '.join(tool.methods)}",
         )
-    method = methods[0]
-    if method in LANGUAGE_METHODS:
-        entry = discover(method, root) if root else None
+    backend = backends[0]
+    method = backend.name
+    if backend.kind is ToolInstallerKind.LANGUAGE:
+        entry = discover(backend, root) if root else None
     else:
-        native = discover(method, None)
+        native = discover(backend, None)
         entry = (
             native
             if native and (not root or native.absolute().is_relative_to(root))
             else None
         )
-        if root and not entry and (method != "winget" or native):
+        if root and not entry and (not backend.supports_custom_root or native):
             return portable_target(
                 tool, root, dry_run, f"{method} cannot install {tool.package} in {root}"
             )
@@ -269,31 +411,22 @@ def execute_change(
     receipt: Receipt | None,
     progress: Progress | None,
 ) -> tuple[Path | None, str | None]:
-    method = target.method
-    if method == "portable":
-        if args:
-            fail("the portable FFmpeg downloader has no package-manager arguments")
-        path = ffmpeg_portable.destination(target.root)
-        checksum = ffmpeg_portable.change_portable(
-            tool, path, receipt.checksum if receipt else None, action == "uninstall"
-        )
-        return path if path.is_file() else None, checksum
-    if method in LANGUAGE_METHODS:
-        tool_packages.change_package(
-            tool, method, target.root, action, args, status.version, progress=progress
-        )
-    else:
-        tool_native.change_native(
-            tool,
-            method,
-            target.root,
-            action,
-            version,
-            args,
-            installed=bool(target.entry),
+    backend = _active_installers().get(target.method)
+    if backend is None:
+        fail(f"unknown tool installer: {target.method}")
+    return backend.apply_change(
+        ToolChangeRequest(
+            tool=tool,
+            root=target.root,
+            entry=target.entry,
+            action=action,
+            args=args,
+            resolved_version=version,
+            detected_version=status.version,
+            checksum=receipt.checksum if receipt else None,
             progress=progress,
         )
-    return owned(tool, method, target.root), None
+    )
 
 
 def manage_tool(
@@ -371,6 +504,7 @@ def _apply(
             if current and same_entry(current.path, entry)
             else probe(tool, entry)
         )
+    backend = _active_installers().get(target.method)
     if (
         action == "install"
         and status.status == "available"
@@ -378,7 +512,9 @@ def _apply(
         and (
             not tool.extras
             or (
-                target.method == "uv" and tool_packages.uv_has_extras(tool, target.root)
+                backend is not None
+                and backend.has_extras is not None
+                and backend.has_extras(tool, target.root)
             )
         )
     ):
@@ -391,16 +527,21 @@ def _apply(
     if (
         not dry_run
         and action != "uninstall"
-        and target.method not in LANGUAGE_METHODS | {"portable"}
+        and backend is not None
+        and backend.kind is ToolInstallerKind.NATIVE
     ):
-        version = tool_native.compatible(tool, target.method)
+        version = (
+            backend.compatible_version(tool)
+            if backend.compatible_version is not None
+            else None
+        )
         if version is None:
             reason = f"{target.method}: no compatible {tool.package} version for {tool.version or '*'}"
             if receipt or action == "upgrade":
                 fail(reason)
             target = portable_target(tool, target.root, dry_run, reason)
         elif (
-            target.method in {"winget", "brew"}
+            backend.reuses_matching_version
             and not args
             and status.version == upstream_version(version)
         ):

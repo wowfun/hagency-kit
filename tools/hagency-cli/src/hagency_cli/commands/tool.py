@@ -50,7 +50,10 @@ Extra = Annotated[list[str] | None, typer.Argument(help="Installer arguments aft
 
 
 @aliased_command(
-    tool_app, "tool", "list", short_help="List tools and their status on PATH."
+    tool_app,
+    "list",
+    aliases=("ls",),
+    short_help="List tools and their status on PATH.",
 )
 @command_errors
 def tool_list(
@@ -104,7 +107,9 @@ def tool_list(
         raise typer.Exit(1)
 
 
-@aliased_command(tool_app, "tool", "add", short_help="Register or edit a tool.")
+@aliased_command(
+    tool_app, "add", aliases=("a",), short_help="Register or edit a tool."
+)
 @command_errors
 def tool_add(
     name: str,
@@ -158,7 +163,9 @@ def tool_add(
     )
 
 
-@aliased_command(tool_app, "tool", "remove", short_help="Remove a tool declaration.")
+@aliased_command(
+    tool_app, "remove", aliases=("rm",), short_help="Remove a tool declaration."
+)
 @command_errors
 def tool_remove(
     name: Name, profile: Profile = None, root: WorkspaceRootOption = None, dry_run: DryRun = False
@@ -180,7 +187,10 @@ def _change(action, name, profile, root, install_dir, dry_run, extra=()):
 
 
 @aliased_command(
-    tool_app, "tool", "install", short_help="Ensure a compatible tool is installed."
+    tool_app,
+    "install",
+    aliases=("i",),
+    short_help="Ensure a compatible tool is installed.",
 )
 @command_errors
 def tool_install(
@@ -200,7 +210,12 @@ def tool_install(
     _change("install", name, profile, root, install_dir, dry_run, extra)
 
 
-@aliased_command(tool_app, "tool", "upgrade", short_help="Upgrade an installed tool.")
+@aliased_command(
+    tool_app,
+    "upgrade",
+    aliases=("update", "u"),
+    short_help="Upgrade an installed tool.",
+)
 @command_errors
 def tool_upgrade(
     name: Name,

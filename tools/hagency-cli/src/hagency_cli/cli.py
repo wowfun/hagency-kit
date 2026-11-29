@@ -4,40 +4,21 @@ import os
 import sys
 from collections.abc import Sequence
 
-from hagency_cli.commands.file import file_app
-from hagency_cli.commands.ln import ln_cli
-from hagency_cli.commands.profile import profile_app
-from hagency_cli.commands.service import service_app
-from hagency_cli.commands.shared import CommandGroup, make_app
-from hagency_cli.commands.skill import skill_app
-from hagency_cli.commands.source import source_app
-from hagency_cli.commands.tool import tool_app
-from hagency_cli.commands.workspace import init_cli
+from hagency_cli.app import build_registry, create_app
+from hagency_cli.commands.shared import CommandGroup
+from hagency_cli.kernel.services import bind_active_services
 
-app = make_app(
-    help_text=(
-        "Manage Hagency workspaces and local services.\n\n\b\n"
-        "Guides: https://github.com/wowfun/hagency-kit/tree/main/tools/hagency-cli/docs"
-    ),
-    add_completion=True,
-)
-app.command("init", short_help="Initialize a Hagency workspace.")(init_cli)
-app.command("ln", short_help="Create a link to a file or directory.")(ln_cli)
-app.add_typer(source_app, name="source")
-app.add_typer(source_app, name="s", short_help="Alias for source.")
-app.add_typer(skill_app, name="skill")
-app.add_typer(tool_app, name="tool")
-app.add_typer(profile_app, name="profile")
-app.add_typer(profile_app, name="p", short_help="Alias for profile.")
-app.add_typer(file_app, name="file")
-app.add_typer(service_app, name="service")
+registry = build_registry()
+bind_active_services(registry.services)
+app = create_app(registry)
 
 
 def normalize_legacy_multi_value_options(args: Sequence[str]) -> list[str]:
     if (
         len(args) < 2
-        or args[0] not in {"profile", "p"}
-        or CommandGroup.aliases_for("profile").get(args[1], args[1]) not in {"add", "update"}
+        or args[0] not in CommandGroup.command_names(None, "profile")
+        or CommandGroup.aliases_for("profile").get(args[1], args[1])
+        not in {"add", "update"}
     ):
         return list(args)
     normalized: list[str] = []

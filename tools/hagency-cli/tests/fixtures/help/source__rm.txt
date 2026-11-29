@@ -1,0 +1,14 @@
+Usage: hgc source rm [OPTIONS] {name}
+
+  Unregister a source and keep its checkout and installed skills. With --force,
+  any profiles using the source retain their references.
+
+Arguments:
+  name  Source name  [required]
+
+Options:
+  --force           Remove even if profiles reference the source
+  -r, --root <str>  Workspace root. By default, search the current directory and
+                    its parents, then the editable checkout.
+  --dry-run         Preview without writing
+  --help            Show this message and exit.

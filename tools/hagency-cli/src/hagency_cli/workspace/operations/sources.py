@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 
+from hagency_cli.kernel.capabilities import SERVICE_SOURCES, SourcesService
+from hagency_cli.kernel.services import active_services
 from hagency_cli.workspace.config import render_toml, write_toml
 from hagency_cli.workspace.context import (
     load_registry,
@@ -15,11 +18,6 @@ from hagency_cli.workspace.errors import (
     format_called_process_error,
 )
 from hagency_cli.workspace.events import Progress, emit_event
-from hagency_cli.workspace.profiles import (
-    find_profile_source_references,
-    profile_source_names,
-    read_profile_config,
-)
 from hagency_cli.workspace.sources import (
     Source,
     SourceCannotFastForwardError,
@@ -36,6 +34,13 @@ from hagency_cli.workspace.sources import (
     select_sources,
     sync_source,
 )
+
+
+def _require_sources_service() -> SourcesService:
+    service = active_services().get(SERVICE_SOURCES)
+    if not isinstance(service, SourcesService):
+        fail("source support is not enabled")
+    return service
 
 
 def parse_source_slice(value: str, total: int) -> list[int]:
@@ -149,8 +154,11 @@ def sync_selected_sources(
 
     selected_names = list(names)
     if profile_name:
-        profile = read_profile_config(root, profile_name)
-        selected_names.extend(profile_source_names(profile))
+        selected_names.extend(
+            _require_sources_service().resolve_profile_sources(
+                root, profile_name
+            )
+        )
 
     selected = (
         select_sources(sources, selected_names)
@@ -260,7 +268,7 @@ def remove_source(
     registry = load_registry(root)
     resolve_sources(registry, repo_root=root, checkout_override=None)
 
-    references = find_profile_source_references(root, name)
+    references = _require_sources_service().find_references(root, name)
     if references and not force:
         refs = ", ".join(str(path.relative_to(root)) for path in references)
         fail(

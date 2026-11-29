@@ -1,0 +1,17 @@
+Usage: hgc file apply [OPTIONS] {bundle}
+
+  Verify the entire offline bundle before writing to the destination. Bundle
+  files win conflicts by default. With --delete, a full snapshot removes extra
+  paths and a patch removes only paths marked for deletion.
+
+Arguments:
+  bundle  Path to a sync ZIP created by hgc file pack  [required]
+
+Options:
+  -r, --root <str>   Destination root
+  --delete           Apply authorized destination deletions
+  --skip-create      Do not create paths missing at destination
+  --ignore-existing  Do not replace existing paths
+  -u, --update       Do not replace newer destination paths
+  --dry-run          Build and print the plan without writing files
+  --help             Show this message and exit.

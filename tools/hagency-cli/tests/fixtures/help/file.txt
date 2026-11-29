@@ -1,0 +1,17 @@
+Usage: hgc file [OPTIONS] COMMAND [ARGS]...
+
+  Transfer project files and clean up local artifacts.
+
+Options:
+  --help  Show this message and exit.
+
+Commands:
+  push   Upload project files over SFTP.
+  pull   Download project files over SFTP.
+  sync   Synchronize local and remote project files over SFTP.
+  init   Initialize .vscode/sftp.json in a project directory.
+  pack   Create a portable offline sync ZIP from local files.
+  apply  Verify and apply a portable offline sync ZIP.
+  rule   List cleanup rules or inspect a full rule ID.
+  purge  Find and remove rebuildable project artifacts.
+  clean  Remove obsolete Agent versions and configured cache files.

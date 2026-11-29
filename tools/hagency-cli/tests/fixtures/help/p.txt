@@ -1,0 +1,14 @@
+Usage: hgc p [OPTIONS] COMMAND [ARGS]...
+
+  Manage and apply workspace profiles.
+
+Options:
+  --help  Show this message and exit.
+
+Commands:
+  list, ls           List profiles and their sources.
+  add, a             Add a profile.
+  update, u          Edit a description or skill selection.
+  remove, rm         Remove a profile.
+  show               Print the saved profile TOML.
+  apply, install, i  Install profile skills and optional tools.

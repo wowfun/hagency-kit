@@ -1,0 +1,18 @@
+Usage: hgc tool i [OPTIONS] {name} [extra]...
+
+  Reuse a compatible installation or install the newest compatible release. Pass
+  extra installer arguments after --.
+
+    hgc tool install markitdown --install-dir ./tools -- --offline
+
+Arguments:
+  name      Tool catalog name  [required]
+  extra...  Installer arguments after --
+
+Options:
+  --profile <str>      Use the effective profile catalog
+  -r, --root <str>     Workspace root. By default, search the current directory
+                       and its parents, then the editable checkout.
+  --install-dir <str>  Exact installation root
+  --dry-run            Preview without writing
+  --help               Show this message and exit.

@@ -1,0 +1,11 @@
+Usage: hgc service model-proxy [OPTIONS] COMMAND [ARGS]...
+
+  Run the local model proxy.
+
+Options:
+  --help  Show this message and exit.
+
+Commands:
+  start    Start the model proxy in the background.
+  stop     Stop the background model proxy.
+  restart  Restart the background model proxy.

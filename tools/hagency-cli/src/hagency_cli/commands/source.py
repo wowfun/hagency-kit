@@ -93,7 +93,9 @@ def source_show_command(
         print(f"remote.ref: {raw_remote.get('ref', remote.ref)}")
 
 
-@aliased_command(source_app, "source", "list", short_help="List configured sources.")
+@aliased_command(
+    source_app, "list", aliases=("ls",), short_help="List configured sources."
+)
 @command_errors
 def source_list_cli(
     root: WorkspaceRootOption = None,
@@ -131,8 +133,9 @@ def source_show_cli(
 
 
 @aliased_command(
-    source_app, "source",
+    source_app,
     "add",
+    aliases=("a",),
     short_help="Register a local or remote source.",
 )
 @command_errors
@@ -193,7 +196,12 @@ def source_add_cli(
     )
 
 
-@aliased_command(source_app, "source", "remove", short_help="Remove a source from the workspace config.")
+@aliased_command(
+    source_app,
+    "remove",
+    aliases=("rm",),
+    short_help="Remove a source from the workspace config.",
+)
 @command_errors
 def source_remove_cli(
     name: Annotated[

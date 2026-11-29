@@ -17,7 +17,7 @@ from typer.main import get_command
 
 from hagency_cli import cli
 from hagency_cli.commands import file as file_commands
-from hagency_cli.commands.shared import CommandGroup
+from hagency_cli.commands.shared import CommandGroup, get_command_set
 from hagency_cli.files.sync.models import SyncDirection
 from hagency_cli.workspace.discovery import init_workspace
 from hagency_cli.workspace.errors import WorkspaceError
@@ -68,7 +68,7 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual(error.exception.stderr, "diagnostic\n")
 
     def test_business_packages_do_not_depend_on_terminal_or_commands(self):
-        for package in ("workspace", "files"):
+        for package in ("kernel", "workspace", "files"):
             for path in (PACKAGE / package).rglob("*.py"):
                 with self.subTest(path=path.relative_to(PACKAGE)):
                     tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -84,20 +84,49 @@ class ArchitectureTests(unittest.TestCase):
                                     ast.unparse(node.func),
                                     {"sys.exit", "rich.print", "typer.echo"},
                                 )
+                    forbidden_prefixes = (
+                        "typer",
+                        "questionary",
+                        "rich",
+                        "importlib",
+                        "hagency_cli.commands",
+                        "hagency_cli.cli",
+                        "hagency_cli.app",
+                        "hagency_cli.builtin",
+                        *(
+                            (
+                                "hagency_cli.workspace",
+                                "hagency_cli.files",
+                                "hagency_cli.model_proxy",
+                            )
+                            if package == "kernel"
+                            else ()
+                        ),
+                    )
                     for name in imports:
                         self.assertFalse(
-                            name.startswith(
-                                (
-                                    "typer",
-                                    "questionary",
-                                    "rich",
-                                    "importlib",
-                                    "hagency_cli.commands",
-                                    "hagency_cli.cli",
-                                )
-                            ),
+                            name.startswith(forbidden_prefixes),
                             name,
                         )
+
+    def test_builtin_plugins_do_not_import_each_other(self):
+        for path in (PACKAGE / "builtin").glob("*.py"):
+            if path.name == "__init__.py":
+                continue
+            with self.subTest(plugin=path.name):
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+                imports = imported_modules(path, tree)
+                for name in imports:
+                    self.assertFalse(
+                        name.startswith(
+                            (
+                                "hagency_cli.builtin",
+                                "hagency_cli.app",
+                                "hagency_cli.cli",
+                            )
+                        ),
+                        (path.name, name),
+                    )
 
     def test_workspace_dependencies_flow_from_profiles_to_skills_to_sources(self):
         for name, forbidden in (
@@ -115,6 +144,29 @@ class ArchitectureTests(unittest.TestCase):
                     ),
                     (name, imports),
                 )
+        for rel_path in (
+            Path("workspace/operations/sources.py"),
+            Path("workspace/operations/skills.py"),
+            Path("commands/source.py"),
+            Path("commands/skill.py"),
+        ):
+            target = PACKAGE / rel_path
+            imports = imported_modules(
+                target, ast.parse(target.read_text(encoding="utf-8"))
+            )
+            self.assertFalse(
+                any(
+                    module.startswith(
+                        (
+                            "hagency_cli.workspace.profiles",
+                            "hagency_cli.workspace.operations.profiles",
+                            "hagency_cli.commands.profile",
+                        )
+                    )
+                    for module in imports
+                ),
+                (rel_path, imports),
+            )
 
     def test_business_import_graph_has_no_cycles(self):
         class RuntimeImports(ast.NodeTransformer):
@@ -126,7 +178,7 @@ class ArchitectureTests(unittest.TestCase):
         graph = {}
         for path in [
             p
-            for package in ("workspace", "files")
+            for package in ("kernel", "workspace", "files")
             for p in (PACKAGE / package).rglob("*.py")
         ]:
             parts = path.relative_to(PACKAGE.parent).with_suffix("").parts
@@ -444,9 +496,9 @@ class CommandTreeTests(unittest.TestCase):
                 inspect_app(item.typer_instance, item.name)
 
         inspect_app(cli.app)
-        expected_aliases = set(CommandGroup.aliases.items())
-        for aliases in CommandGroup.group_aliases.values():
-            expected_aliases.update(aliases.items())
+        expected_aliases = get_command_set().all_alias_pairs()
+        self.assertIn(("s", "source"), expected_aliases)
+        self.assertIn(("p", "profile"), expected_aliases)
         self.assertEqual(found_aliases, expected_aliases)
 
     def test_alias_help_matches_full_names_and_lists_aliases_together(self):

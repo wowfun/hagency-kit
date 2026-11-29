@@ -1,0 +1,9 @@
+Usage: hgc service [OPTIONS] COMMAND [ARGS]...
+
+  Manage local background services.
+
+Options:
+  --help  Show this message and exit.
+
+Commands:
+  model-proxy  Run the local model proxy.

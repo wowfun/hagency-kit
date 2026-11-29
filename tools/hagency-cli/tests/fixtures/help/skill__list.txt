@@ -1,0 +1,13 @@
+Usage: hgc skill list [OPTIONS]
+
+  List locally discoverable skills, one SOURCE:selector per line. Pass a
+  reference to hgc skill add. Source and profile filters can be combined. Use
+  hgc source sync to obtain a missing checkout.
+
+Options:
+  -s, --source <str>    Source name or workspace (repeatable)
+  -p, --profile <str>   Limit to skills selected by a profile
+  -r, --root <str>      Workspace root. By default, search the current directory
+                        and its parents, then the editable checkout.
+  --checkout-dir <str>  Checkout base for sources without an explicit path
+  --help                Show this message and exit.

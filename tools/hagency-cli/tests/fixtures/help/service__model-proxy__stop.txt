@@ -1,0 +1,11 @@
+Usage: hgc service model-proxy stop [OPTIONS]
+
+  Stop the worker for the config path and state directory used at startup.
+
+  An already stopped worker counts as success.
+
+Options:
+  -r, --root <str>  Workspace root. By default, search the current directory and
+                    its parents, then the editable checkout.
+  --config <str>    Proxy config file (mutually exclusive with --root)
+  --help            Show this message and exit.

@@ -3,7 +3,6 @@ from __future__ import annotations
 import inspect
 import io
 import os
-import shlex
 import sys
 from functools import wraps
 from typing import get_type_hints
@@ -12,17 +11,31 @@ import typer
 
 # Typer 0.27 vendors Click and raises this exception even without a top-level click package.
 from typer._click.exceptions import ClickException
+from typer._click.globals import get_current_context
 from typer.core import TyperGroup
 
-from hagency_cli.workspace.errors import (
-    SkillNameConflictError,
-    SkillReferenceError,
-    SkillSymlinkError,
-    SourceBatchError,
-    SourceNotReadyError,
-    WorkspaceError,
-)
+from hagency_cli.kernel.capabilities import SERVICE_ERRORS
+from hagency_cli.kernel.contributions import SERVICE_COMMANDS, CommandSet
+from hagency_cli.kernel.errors import ErrorRenderContext, ErrorRendererRegistry
+from hagency_cli.kernel.services import active_services
+from hagency_cli.workspace.errors import WorkspaceError
 from hagency_cli.workspace.events import OperationEvent, Severity
+
+_EMPTY_COMMANDS = CommandSet()
+
+
+def get_command_set() -> CommandSet:
+    commands = active_services().get(SERVICE_COMMANDS)
+    return commands if isinstance(commands, CommandSet) else _EMPTY_COMMANDS
+
+
+def render_command_error(
+    error: Exception, context: ErrorRenderContext | None = None
+) -> str:
+    renderers = active_services().get(SERVICE_ERRORS)
+    if isinstance(renderers, ErrorRendererRegistry):
+        return renderers.render(error, context)
+    return str(error)
 
 
 def diagnostic(message: str, severity: Severity) -> None:
@@ -47,16 +60,40 @@ def render_event(event: OperationEvent) -> None:
         print(event.message, file=sys.stderr if event.stderr else sys.stdout)
 
 
-def command_errors(function):
-    @wraps(function)
+def _active_command_path() -> tuple[str, ...]:
+    ctx = get_current_context(silent=True)
+    raw: list[str] = []
+    while ctx is not None and ctx.parent is not None:
+        if ctx.info_name:
+            raw.append(ctx.info_name)
+        ctx = ctx.parent
+    raw.reverse()
+    canonical: list[str] = []
+    group: str | None = None
+    for index, name in enumerate(raw):
+        resolved = (
+            CommandGroup.aliases_for(group).get(name, name)
+            if index <= 1
+            else name
+        )
+        canonical.append(resolved)
+        group = resolved
+    return tuple(canonical)
+
+
+def command_errors(fn):
+    @wraps(fn)
     def invoke(*args, **kwargs):
         try:
-            return function(*args, **kwargs)
+            return fn(*args, **kwargs)
         except WorkspaceError as exc:
-            values = inspect.signature(function).bind(*args, **kwargs).arguments
-            die(render_workspace_error(exc, function.__name__, values))
+            values = inspect.signature(fn).bind(*args, **kwargs).arguments
+            context = ErrorRenderContext(
+                command_path=_active_command_path(), params=values
+            )
+            die(render_command_error(exc, context))
 
-    invoke.__annotations__ = get_type_hints(function, include_extras=True)
+    invoke.__annotations__ = get_type_hints(fn, include_extras=True)
     return invoke
 
 
@@ -69,40 +106,15 @@ def require_at_most_one(options: dict[str, object]) -> None:
 
 
 class CommandGroup(TyperGroup):
-    """Group existing command aliases in help without hiding them from completion."""
-
-    aliases = {
-        "s": "source",
-        "p": "profile",
-        "ls": "list",
-        "a": "add",
-        "i": "install",
-        "rm": "remove",
-        "update": "upgrade",
-        "u": "upgrade",
-    }
-    group_aliases = {
-        "profile": {"u": "update", "install": "apply", "i": "apply"},
-        "skill": {"install": "add", "i": "add"},
-    }
+    """Group registered command aliases in help without hiding them from completion."""
 
     @classmethod
     def aliases_for(cls, group: str | None) -> dict[str, str]:
-        canonical = cls.aliases.get(group, group)
-        scoped = cls.group_aliases.get(canonical, {})
-        # A scoped target is canonical in this group (e.g. profile update).
-        return {
-            **{key: value for key, value in cls.aliases.items()
-               if key not in scoped and key not in scoped.values()},
-            **scoped,
-        }
+        return get_command_set().aliases_for(group)
 
     @classmethod
-    def command_names(cls, group: str, name: str) -> tuple[str, ...]:
-        return (
-            name,
-            *(alias for alias, target in cls.aliases_for(group).items() if target == name),
-        )
+    def command_names(cls, group: str | None, name: str) -> tuple[str, ...]:
+        return get_command_set().command_names(group, name)
 
     def main(self, *args, standalone_mode=True, **kwargs):
         # Let Typer format usage and hints, styling only the diagnostic itself.
@@ -137,9 +149,10 @@ class CommandGroup(TyperGroup):
             if (command := self.get_command(ctx, name)) is not None
             and not command.hidden
         }
+        group_key = None if ctx.parent is None else ctx.info_name
         aliases = {
             alias: name
-            for alias, name in self.aliases_for(ctx.info_name).items()
+            for alias, name in self.aliases_for(group_key).items()
             if alias in commands and name in commands
         }
         rows = []
@@ -162,7 +175,7 @@ class CommandGroup(TyperGroup):
 
 
 def make_app(*, help_text: str, add_completion: bool) -> typer.Typer:
-    return typer.Typer(
+    app = typer.Typer(
         cls=CommandGroup,
         help=help_text,
         add_completion=add_completion,
@@ -171,11 +184,27 @@ def make_app(*, help_text: str, add_completion: bool) -> typer.Typer:
         pretty_exceptions_enable=False,
         no_args_is_help=False,
     )
+    setattr(app, "_hgc_subcommand_aliases", [])
+    return app
 
 
-def aliased_command(app: typer.Typer, group: str, name: str, *, short_help: str):
+def subcommand_aliases_of(app: typer.Typer) -> tuple[tuple[str, str], ...]:
+    return tuple(getattr(app, "_hgc_subcommand_aliases", ()))
+
+
+def aliased_command(
+    app: typer.Typer,
+    name: str,
+    *,
+    aliases: tuple[str, ...] = (),
+    short_help: str,
+):
+    recorded: list[tuple[str, str]] = getattr(app, "_hgc_subcommand_aliases")
+    for alias in aliases:
+        recorded.append((alias, name))
+
     def register(callback):
-        for command in CommandGroup.command_names(group, name):
+        for command in (name, *aliases):
             app.command(
                 command,
                 short_help=short_help if command == name else f"Alias for {name}.",
@@ -183,43 +212,3 @@ def aliased_command(app: typer.Typer, group: str, name: str, *, short_help: str)
         return callback
 
     return register
-
-
-def render_workspace_error(error: WorkspaceError, command: str, values: dict) -> str:
-    if isinstance(error, SkillNameConflictError):
-        hint = (
-            "use an exact --skill selector"
-            if command == "skill_add_cli"
-            else "narrow the profile's include selector"
-        )
-        return f"{error}; rerun in an interactive terminal to choose one or {hint}"
-    if isinstance(error, SkillSymlinkError) and error.windows:
-        hint = "; on Windows, rerun PowerShell or Git Bash as Administrator"
-        if command == "profile_apply_cli":
-            hint += ", use --link-mode junction, or use -cp"
-        return str(error) + hint
-    if isinstance(error, SkillReferenceError):
-        if command == "skill_add_cli":
-            prefix = ["hgc", "skill", "add"]
-        else:
-            action = "add" if command == "profile_add_cli" else "update"
-            option = "-RS" if values.get("remove_skill") == error.reference else "-AS"
-            prefix = ["hgc", "profile", action, values["name"], option]
-        return (
-            error.message
-            + "\n"
-            + "\n".join("  " + shlex.join([*prefix, ref]) for ref in error.references)
-        )
-    if isinstance(error, SourceNotReadyError):
-        return (
-            str(error)
-            + "; run: "
-            + shlex.join(["hgc", "source", "sync", *error.sources])
-        )
-    if isinstance(error, SourceBatchError) and error.reanchor:
-        return (
-            str(error)
-            + "\nTip: if these checkouts are disposable and local-only commits may be discarded, run:\n  "
-            + shlex.join(["hgc", "source", "sync", *error.reanchor, "--reanchor"])
-        )
-    return str(error)

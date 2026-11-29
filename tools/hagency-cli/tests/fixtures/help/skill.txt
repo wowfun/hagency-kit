@@ -1,0 +1,10 @@
+Usage: hgc skill [OPTIONS] COMMAND [ARGS]...
+
+  Discover and install skills from local and Git sources.
+
+Options:
+  --help  Show this message and exit.
+
+Commands:
+  add, a, install, i  Install skills from a source or reference.
+  list, ls            List local skill references.

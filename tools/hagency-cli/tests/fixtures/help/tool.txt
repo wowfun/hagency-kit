@@ -1,0 +1,14 @@
+Usage: hgc tool [OPTIONS] COMMAND [ARGS]...
+
+  Manage workspace and profile tools.
+
+Options:
+  --help  Show this message and exit.
+
+Commands:
+  list, ls            List tools and their status on PATH.
+  add, a              Register or edit a tool.
+  remove, rm          Remove a tool declaration.
+  install, i          Ensure a compatible tool is installed.
+  upgrade, update, u  Upgrade an installed tool.
+  uninstall           Uninstall a tool and retain its declaration.

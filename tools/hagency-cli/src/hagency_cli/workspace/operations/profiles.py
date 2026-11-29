@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from hagency_cli.kernel.capabilities import SERVICE_TOOLS, ToolsService
+from hagency_cli.kernel.services import active_services
 from hagency_cli.workspace.config import render_toml
 from hagency_cli.workspace.context import load_sources, workspace_root_arg
 from hagency_cli.workspace.discovery import resolve_workspace_root
@@ -31,6 +33,13 @@ from hagency_cli.workspace.skills import (
 )
 
 
+def _require_tools_service() -> ToolsService:
+    service = active_services().get(SERVICE_TOOLS)
+    if not isinstance(service, ToolsService):
+        fail("tool support is not enabled")
+    return service
+
+
 def apply_profile_to_directory(
     *,
     name: str,
@@ -58,12 +67,16 @@ def apply_profile_to_directory(
         cwd,
     )
     emit_event(progress, f"Skills destination: {skills_dir}")
+    tools_service: ToolsService | None = None
+    tools: dict[str, object] = {}
     if with_tools:
         from hagency_cli.workspace.context import load_registry
-        from hagency_cli.workspace.operations.tools import manage_tool
-        from hagency_cli.workspace.tool_catalog import effective_tools
 
-        tools = effective_tools(load_registry(root), profile)
+        registry_data = load_registry(root)
+        tools_service = _require_tools_service()
+        tools = tools_service.effective_tools_for_profile(
+            registry_data, profile
+        )
     links = apply_profile(
         profile,
         sources,
@@ -76,19 +89,19 @@ def apply_profile_to_directory(
         conflict_ui=conflict_ui,
         progress=progress,
     )
-    if with_tools:
+    if with_tools and tools_service is not None:
         failures = []
         for tool in tools.values():
             try:
-                manage_tool(
+                tools_service.install_tool(
                     tool,
-                    "install",
                     install_dir=install_dir,
                     dry_run=dry_run,
                     progress=progress,
                 )
             except WorkspaceError as exc:
-                failures.append(f"{tool.name}: {exc}")
+                tool_name = getattr(tool, "name", "<tool>")
+                failures.append(f"{tool_name}: {exc}")
         if failures:
             fail("profile tool installation failed:\n" + "\n".join(failures))
     return links

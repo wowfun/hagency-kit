@@ -20,10 +20,13 @@ from hagency_cli.commands.shared import (
     render_event,
     require_at_most_one,
 )
+from hagency_cli.kernel.capabilities import SERVICE_SKILLS, SkillsService
+from hagency_cli.kernel.services import active_services
 from hagency_cli.workspace.catalog import discover_catalog
 from hagency_cli.workspace.context import load_sources, workspace_root_arg
+from hagency_cli.workspace.errors import fail
 from hagency_cli.workspace.operations.skills import add_skills
-from hagency_cli.workspace.profiles import read_profile_config
+
 
 skill_app = make_app(
     help_text="Discover and install skills from local and Git sources.",
@@ -41,7 +44,12 @@ def skill_list_command(
     root = workspace_root_arg(root_value)
     sources = load_sources(root, checkout_dir)
 
-    profile = read_profile_config(root, profile_name) if profile_name else None
+    profile = None
+    if profile_name:
+        service = active_services().get(SERVICE_SKILLS)
+        if not isinstance(service, SkillsService):
+            fail("profile support is not enabled")
+        profile = service.load_profile(root, profile_name)
     entries = discover_catalog(
         root,
         sources,
@@ -55,8 +63,8 @@ def skill_list_command(
 
 @aliased_command(
     skill_app,
-    "skill",
     "add",
+    aliases=("a", "install", "i"),
     short_help="Install skills from a source or reference.",
 )
 @command_errors
@@ -164,7 +172,12 @@ def skill_add_cli(
     )
 
 
-@aliased_command(skill_app, "skill", "list", short_help="List local skill references.")
+@aliased_command(
+    skill_app,
+    "list",
+    aliases=("ls",),
+    short_help="List local skill references.",
+)
 @command_errors
 def skill_list_cli(
     sources: Annotated[

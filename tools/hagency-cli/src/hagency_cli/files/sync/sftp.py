@@ -26,17 +26,31 @@ from hagency_cli.files.sync.models import (
     SyncAction,
 )
 from hagency_cli.files.sync.selection import IgnoreMatcher, _scan_path_selection
+from hagency_cli.kernel.capabilities import missing_extra_hint
+
+
+SFTP_EXTRA_HINT = missing_extra_hint("SFTP sync", "sftp")
+
+
+def _require_paramiko():
+    try:
+        import paramiko
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").split(".", 1)[0] == "paramiko":
+            raise FileSyncConfigError(SFTP_EXTRA_HINT) from exc
+        raise
+    return paramiko
 
 
 def _connect_agent(path: str, timeout: float):
     """Select a connection-local agent without changing SSH_AUTH_SOCK."""
-    from paramiko import Agent
+    paramiko = _require_paramiko()
     from paramiko.agent import AgentSSH
 
     if sys.platform == "win32":
         # Paramiko uses native Pageant/OpenSSH discovery on Windows and has
         # always ignored SSH_AUTH_SOCK there. Preserve that platform behavior.
-        return Agent()
+        return paramiko.Agent()
 
     class SocketAgent(AgentSSH):
         def close(self):
@@ -75,7 +89,7 @@ class SFTPRemote:
     def __enter__(self) -> Self:
         self._confirmed_directories.clear()
         try:
-            import paramiko
+            paramiko = _require_paramiko()
 
             host = self.config.host
             port = self.config.port

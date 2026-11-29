@@ -1,0 +1,28 @@
+Usage: hgc file purge [OPTIONS] [PATH...]
+
+  Permanently delete rebuildable artifacts. Scan explicit paths, saved paths, or
+  automatic project roots, in that order. Git-tracked data is protected.
+
+  An interactive run asks for selection and confirmation. A non-interactive run
+  previews unless --yes is supplied. --dry-run always previews. Use --paths on
+  its own to edit saved scan roots.
+
+Arguments:
+  PATH...  Optional directories to scan instead of configured roots
+
+Options:
+  -r, --rule <str>            Rule ID (command prefix optional); repeat or add
+                              auto for automatic rules
+  -y, --yes                   Select every eligible candidate and skip both
+                              deletion prompts
+  --scan-timeout <int range>  Shared generic scan budget in seconds; 0 or
+                              omitted means unlimited  [x>=0]
+  --dry-run                   Preview selected removals without changing files
+  -R, --recursive             Discover candidates without the default depth
+                              limit of 6
+  --include-unverified        Include rule-matched artifacts with unverified
+                              project context or purpose
+  --config <path>             Explicit cleanup TOML; otherwise use Hagency
+                              repository rules
+  --paths                     Edit the configured purge scan directories
+  --help                      Show this message and exit.

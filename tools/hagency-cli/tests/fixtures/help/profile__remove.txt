@@ -1,0 +1,13 @@
+Usage: hgc profile remove [OPTIONS] {name}
+
+  Delete the entire profile directory. Installed skills and source checkouts are
+  retained.
+
+Arguments:
+  name  Profile name under profiles/  [required]
+
+Options:
+  -r, --root <str>  Workspace root. By default, search the current directory and
+                    its parents, then the editable checkout.
+  --dry-run         Preview without writing
+  --help            Show this message and exit.

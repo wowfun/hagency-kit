@@ -1,59 +1,75 @@
 # Development
 
-[CLI guide](../README.md) | [Local model proxy](model-proxy.md) | [Cleanup rules](cleanup-rules.md)
+[CLI guide](../README.md) | [Architecture](architecture.md) | [Configuration](configuration.md)
 
-The CLI is organized around workspace content, project files, and the model proxy. It uses domain concepts to assign ownership, with operation functions composing the work. It does not require repositories, an event bus, or a dependency injection container.
+## Module ownership
 
-| Package | Ownership |
+| Package / Module | Ownership |
 | --- | --- |
-| `cli.py` | Command tree, entrypoint, narrowly scoped legacy argument normalization |
-| `commands` | Typer options, completion, terminal output, Questionary adapters, exit codes |
-| `workspace/discovery.py` | Hagency root discovery and initialization |
-| `workspace/config.py` | Hagency TOML encoding and persistence |
-| `workspace/sources.py` | Source definitions, checkout resolution, Git synchronization |
-| `workspace/skills.py` | Skill discovery, selectors, conflict resolution, symlink/copy/junction installation |
-| `workspace/profiles.py` | Profile definitions, selection, application, source reference checks |
-| `workspace/source_inputs.py` | Read-only classification and source reuse decisions for shortcut installation |
+| `kernel/` | Manifests, API version negotiation, `Services`, `PluginRegistry`, `CommandSet`, capability registries, and `ErrorRendererRegistry` |
+| `app.py` | Root Typer assembly and `hagency_cli.plugins` entry-point discovery |
+| `builtin/` | Isolated builtin command/capability plugins, default workspace capability services, and first-party Python extra plugins (`sftp`, `model_proxy`) |
+| `cli.py` | Process entrypoint, `active_services()` binding, completion shell detection override, and legacy `profile add/update` option normalization |
+| `commands/` | Typer option declarations, shell completion, terminal diagnostics, Questionary UIs, and exit codes |
+| `workspace/discovery.py` | Hagency workspace root discovery and `init` |
+| `workspace/config.py` | Workspace and profile TOML encoding and atomic persistence |
+| `workspace/sources.py` | Source definitions, checkout resolution, and Git synchronization |
+| `workspace/skills.py` | Skill discovery, selector resolution, conflict handling, and symlink/junction/copy installation |
+| `workspace/profiles.py` | Profile schema validation, selection inspection, application, and source reference checks |
+| `workspace/source_inputs.py` | Read-only input classification and source reuse rules for `skill add` |
 | `workspace/catalog.py` | Discoverable skill queries shared by commands and completion |
-| `workspace/tool_catalog.py` | Effective tool declarations, editing, version checks and PATH probes |
-| `workspace/tool_packages.py`, `tool_native.py`, `ffmpeg_portable.py` | Package installation and package-owned command discovery |
-| `workspace/operations` | Source, profile, skill and tool workflows |
-| `files/sync` | Configuration, selection/scanning, planning, content comparison, SFTP and offline bundles |
-| `files/purge` | Purge scan-root discovery and the saved paths editor |
-| `files/cleanup` | Rule loading/matching, project and Agent inspection, frozen plans, statistics, revalidation and deletion |
-| `model_proxy` | Existing protocol, provider, hook, daemon and worker contracts |
-| `paths.py` | Shared path expansion and platform normalization |
+| `workspace/tool_catalog.py` | Effective tool declarations, TOML editing, version matching, and `PATH` probes |
+| `workspace/tool_packages.py`, `tool_native.py`, `ffmpeg_portable.py` | Language package managers, system package managers, portable FFmpeg downloads, and executable ownership checks |
+| `workspace/tool_state.py` | SQLite installation receipts, cross-process locks, and Windows user `PATH` publishing |
+| `workspace/operations/` | Composed workflows for sources, skills, profiles, and tools |
+| `files/links.py` | Cross-platform `ln -s` link and Windows directory junction creation |
+| `files/sync/` | SFTP config parsing, local/remote scanning, diff planning, CRLF-aware content comparison, SFTP transport, and offline ZIP bundles |
+| `files/purge/` | Purge scan-root resolution and the `--paths` editor workflow |
+| `files/cleanup/` | Cleanup rule loading, expression DSL, project/Agent inspection, frozen plans, revalidation, and descriptor-safe deletion |
+| `model_proxy/` | OpenAI Responses/Chat protocol conversion, provider adapters, hooks, daemon lifecycle, debug tracing, and aiohttp worker |
+| `paths.py` | XDG config/state directory resolution and cross-platform path expansion |
 
-Dependencies flow from command adapters to operations and business modules. Profiles use skill discovery and installation; skills use source definitions. The source module does not read profiles: the source removal operation asks the profile module for references before removing a source. File sync and cleanup remain independent. Cleanup reuses Hagency workspace location but does not parse its source/profile schema.
+File sync (`files/sync`) and cleanup (`files/purge`, `files/cleanup`) remain independent subsystems with no shared runtime coupling. See [Architecture](architecture.md) for plugin reconciliation, service dependency rules, and capability failure behavior.
 
-Workspace operations return results or reports and raise `WorkspaceError` subclasses. They emit optional `OperationEvent` callbacks rather than printing. Command adapters render progress and contextual retry commands. File operations retain their reports, error types, and progress callbacks. `RemoteFileSystem`, `CleanupUI`, and `SkillConflictUI` remain focused interfaces; shortcut multiselect extends the skill interaction contract with `SkillSelectionUI`.
+## Lazy-import and API conventions
 
-Questionary imports happen when interactive adapters are used. SFTP imports Paramiko when connecting. The CLI can load lightweight proxy daemon/configuration code; ordinary commands and help do not import the HTTP server. The worker remains `hagency_cli.model_proxy.worker`, with unchanged hook contracts and service state locations. Python consumers import the owning modules directly. Importing `hagency_cli.model_proxy.server` loads the HTTP implementation. Hook-facing types such as `AuthPatch` and `HeaderPatch` are exported from `hagency_cli.model_proxy`.
+- **Deferred heavy imports**: Questionary is imported only when interactive prompts open. Paramiko is imported only when `SFTPRemote` connects (tested with Paramiko 3.5.1 and 4.0.0). `model_proxy.server` (`aiohttp` / `multidict`) is imported only by `hagency_cli.model_proxy.worker` or direct Python callers of the server module.
+- **Public hook surface**: Hook-facing dataclasses and exceptions (`AuthPatch`, `HeaderPatch`, `HookInit`, `HookContext`, `HookReject`, `ModelProxyConfigError`, etc.) are re-exported from `hagency_cli.model_proxy` without importing `aiohttp`.
+- **Focused UI protocols**: Domain operations interact with terminal prompts solely through narrow interfaces (`CleanupUI`, `SkillConflictUI`, `SkillSelectionUI`) and optional `OperationEvent` progress callbacks.
 
-## Maintaining help
+## Maintaining command help
 
-Give the root and each command group one sentence of purpose. The generated command table handles navigation and groups aliases on one row. Use leaf command docstrings for decisions that affect the outcome, such as write destinations, deletion scope, or network access during a dry run. Put option meanings on the options themselves. Keep examples for syntax or combinations that need illustration, using Click's `\b` marker to preserve line breaks. Put detailed rules and workflows in the topic guides.
+- Keep `--help` usable from an empty directory without a workspace, network access, or optional extras.
+- Give the root app and each command group a one-sentence summary; `CommandGroup` renders the command table and groups aliases on a single row (`source, s`, `apply, install, i`).
+- Use leaf command docstrings to state outcome-affecting boundaries: write destinations, deletion scope, or whether `--dry-run` accesses the network.
+- Keep flag explanations on `typer.Option(..., help=...)` and use Click's `\b` marker for short command examples.
+- Update the matching guide under `docs/` and regenerate the plain-text help snapshots (`tests/fixtures/help/*.txt`) whenever command help changes:
 
-Root help links to the online guides so wheel users can find them. Aliases share their canonical callback and help. Registration, profile argument normalization, and selector completion use the same alias map. When changing a command, update its help and the matching [user guide](../README.md#documentation) together. Keep help usable from an empty directory without loading interactive, SFTP, or HTTP implementations.
+```sh
+HGC_UPDATE_HELP_SNAPSHOTS=1 uv run --frozen python -m unittest tests.test_kernel.CommandAssemblyTests.test_command_tree_help_matches_snapshots
+```
 
-## Filesystem and transport implementation
+## Filesystem and transport invariants
 
-Explicit SFTP agents belong to individual connections; connecting does not modify `SSH_AUTH_SOCK`. Unix agent sockets use the connection timeout. Native Windows retains Paramiko's Pageant/OpenSSH discovery. The adapter's small integration with Paramiko's existing agent authentication is tested with Paramiko 3.5.1 and 4.0.0, including signing through a temporary local OpenSSH agent. Online sync preserves symlink targets, including absolute and dangling links, without scanning through them. Offline bundles continue to skip symlinks.
-
-Cleanup's descriptor-based directory removal claims a unique temporary name for the emptied artifact, checks its identity while retaining the open descriptor, and removes that name. This preserves directories concurrently recreated at the original path. If the final identity check or removal fails, the report identifies the quarantine path where remaining contents are retained.
+- **Connection-local SSH agents**: Explicit SFTP agent sockets are bound per connection without mutating `SSH_AUTH_SOCK`. Unix sockets honor the connection timeout; native Windows uses Paramiko's Pageant/OpenSSH discovery.
+- **Symlink handling**: Online SFTP sync preserves symlink targets (including absolute and dangling links) without traversing through them. Offline sync bundles skip symlinks with a warning and record them in the bundle manifest.
+- **Race-safe artifact removal**: Cleanup claims a unique temporary quarantine name for an emptied directory, verifies descriptor identity while keeping the descriptor open, and unlinks that temporary name so directories concurrently recreated at the original path are never removed. Any incomplete removal reports its `.hagency-cleanup-*` quarantine path.
 
 ## Validation
 
-From the [`tools/hagency-cli` directory](../):
+Run from `tools/hagency-cli` (the `dev` dependency group installs all extras):
 
 ```sh
 uv run --frozen python -m unittest discover -s tests
+uv lock --check
 uv build --out-dir /tmp/hagency-cli-dist
 git diff --check
 ```
 
-Run the suite on native Windows and Linux/WSL. Windows installation tests exercise directory junctions. Tests that require Linux Agent inventory, POSIX-only system calls or the privilege to create file symlinks report the missing capability as a skip.
+The automated suite covers architectural import boundaries and cold `--help` isolation, plugin reconciliation and extra isolation, workspace discovery/sources/skills/profiles/tools lifecycle, cross-platform `ln -s`, SFTP planning/transfers/agents and offline ZIP bundles, cleanup rule DSL/scanning/cascades/revalidation, XDG path handling, and model-proxy protocol conversion, hooks, daemon control, and JSONL debug tracing.
 
-The suite includes command and alias help, CLI `main()` parsing and command removal, dependency and lazy-import boundaries, workspace discovery, local Git acquisition/update behavior, selection/cancellation, dry runs, installation modes, SFTP credential/Git protection, bundle validation before writes, cleanup configuration discovery, rule matching, Agent version retention/occupancy, frozen-plan revalidation, and proxy lifecycle coverage. Mocks target the module that owns each dependency.
+### Platform and release checks
 
-Release validation also installs the wheel in an isolated environment outside a Hagency workspace and tests an isolated editable installation. Native filesystem behavior is established only for the host platform; mocked Windows/macOS branches do not establish native execution, and local/fake transports do not establish live SFTP or upstream provider behavior.
+- Execute the test suite on both native Windows and Linux/WSL. Windows tests cover directory junctions and user `PATH` management; tests requiring Linux Agent `/proc` inventory, POSIX-only syscalls, or elevated Windows file-symlink privileges skip with an explicit reason when unavailable.
+- Unit tests mock dependencies on the module that owns them. Mocked platform branches or local fake transports do not substitute for native OS or live server validation.
+- Before release, verify both an editable checkout install and an isolated base-wheel install (`uv pip install dist/*.whl` without extras) outside any Hagency workspace.

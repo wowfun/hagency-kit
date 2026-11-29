@@ -1,54 +1,43 @@
-# Directories and configuration
+# Configuration and directories
 
-[CLI guide](../README.md)
+[CLI guide](../README.md) | [Sources](workspace/sources.md) | [Skills](workspace/skills.md) | [Profiles](workspace/profiles.md) | [Tools](workspace/tools.md)
 
 ## User persistence directories
 
-Windows, macOS, Linux, and WSL use the same XDG directory rules. The application
-subdirectory is always lowercase `hagency`:
+Windows, macOS, Linux, and WSL follow identical XDG directory rules. An XDG variable names the base directory, and Hagency appends the lowercase `hagency` subdirectory itself:
 
-| Content | Location | Default when the XDG variable is unset or empty |
+| Content | Path | Default when XDG variable is unset, empty, or relative |
 | --- | --- | --- |
-| Saved purge path list | `$XDG_CONFIG_HOME/hagency/space-purge-paths` | `~/.config/hagency/space-purge-paths` |
-| Tool installation records | `$XDG_STATE_HOME/hagency/tools/installs.sqlite3` | `~/.local/state/hagency/tools/installs.sqlite3` |
-| Model proxy state, lock, service log, and debug logs | `$XDG_STATE_HOME/hagency/model-proxy/<config-hash>/` | `~/.local/state/hagency/model-proxy/<config-hash>/` |
+| Saved purge scan roots | `$XDG_CONFIG_HOME/hagency/space-purge-paths` | `~/.config/hagency/space-purge-paths` |
+| Tool installation receipts | `$XDG_STATE_HOME/hagency/tools/installs.sqlite3` | `~/.local/state/hagency/tools/installs.sqlite3` |
+| Model proxy state, lock, service log, and debug traces | `$XDG_STATE_HOME/hagency/model-proxy/<config-hash>/` | `~/.local/state/hagency/model-proxy/<config-hash>/` |
 
-XDG variables must contain absolute paths for the current platform. Relative
-values, including literal `~/...`, are ignored in favor of the defaults; shell
-expressions are not expanded. On native Windows, use drive-qualified paths such
-as `D:/xdg/state` or absolute UNC paths. An XDG variable names the base directory,
-and Hagency appends `hagency` itself. Directories are created only when writing.
+Resolution and legacy-state rules:
 
-Legacy AppData/Application Support locations and `HAGENCY_STATE_HOME` are no
-longer used. Old contents are neither read nor migrated nor deleted. Stop an
-existing worker with the previous version before switching its state location.
+- XDG environment variables must hold platform-valid absolute paths (drive-qualified such as `D:/xdg/state` or UNC paths on Windows; `/...` on POSIX).
+- Relative values, `~/...`, and unexpanded shell expressions (`$HOME/...`) are ignored in favor of the default path.
+- Directories are created lazily only when writing state or configuration.
+- Legacy `AppData` / `Application Support` locations and `HAGENCY_STATE_HOME` are no longer used. Old contents are neither read nor migrated nor deleted; stop any existing model-proxy worker with the previous version before switching its state location.
 
-Workspace configuration, profiles, source checkouts, and skill installation
-destinations follow the project and destination rules below. Workspace and profile
-tool declarations and platform installation paths are described in the [tool guide](tools.md).
+## Workspace root discovery
 
-## Workspace discovery
+Workspace commands (`source`, `skill`, `tool`, `profile`, and `service model-proxy` without `--config`) locate the Hagency root in this order:
 
-Workspace commands resolve their Hagency root in this order:
+1. Explicit `-r` / `--root PATH`, which must contain `hagency-config.toml`.
+2. The invocation directory and its ancestors, selecting the nearest `hagency-config.toml`.
+3. For editable installations only, the Hagency Kit checkout root if `hagency-config.toml` exists there.
 
-1. Explicit `-r/--root`, which must contain `hagency-config.toml`.
-2. The invocation directory and its ancestors, using the nearest `hagency-config.toml`.
-3. The Hagency Kit source checkout supplying an editable installation, if its root config exists.
+Wheel installations have no installation-directory fallback and require `--root` when run outside a workspace.
 
-The editable fallback checks only that checkout's root. An ordinary wheel has no installation-directory fallback. `hgc init` always initializes its explicit `--root` or the invocation directory, creates that directory if necessary, and never uses workspace discovery:
+### Commands that do not use workspace discovery
 
-```sh
-hgc init --root ./kit --dry-run
-hgc init --root ./kit
-```
+- **`hgc init`**: Always initializes its explicit `--root` or the invocation directory, creating the directory if needed. Overwriting an existing `hagency-config.toml` requires `--force` and replaces the entire file; `--dry-run` prints the planned TOML without writing.
+- **`hgc ln`**: Operates directly on `TARGET` and `DEST` relative to the invocation directory.
+- **`hgc file init/push/pull/sync/pack/apply`**: Operate on the invocation directory or project `--root` directly without requiring `hagency-config.toml`.
+- **`hgc file purge` / `clean` / `rule`**: Resolve [cleanup rules](files/cleanup-rules.md) (`--config` or nearest workspace `hagency-cleanup.toml`) independently from [purge scan roots](files/purge.md).
+- **`hgc service model-proxy start|stop|restart --config PATH`**: Operates directly on the given proxy config file without a workspace.
 
-Initialization writes checkout and depth defaults. An existing config requires `--force`, which replaces it rather than merging. `--dry-run` prints the proposed configuration without writing.
-
-File sync and bundle commands use the invocation directory or their project `--root` directly. They need no Hagency workspace. Purge uses its own [scan roots](purge.md). Purge and clean discover [cleanup rules](cleanup-rules.md) independently from those roots. The model proxy accepts an explicit `--config` without a workspace; otherwise its config is resolved under the Hagency root.
-
-## Workspace and profile configuration
-
-The source registry is `hagency-config.toml`. A minimal example with a local and a remote source:
+## Workspace configuration (`hagency-config.toml`)
 
 ```toml
 [defaults]
@@ -58,6 +47,13 @@ depth = 1
 remote_name = "origin"
 remote_ref = "main"
 
+[tool.playwright]
+install = ["pnpm", "npm"]
+
+[tool.markitdown]
+install = ["uv"]
+package = "markitdown[pdf,docx,pptx]"
+
 [source.local-skills]
 path = "./skills"
 
@@ -66,11 +62,17 @@ url = "https://github.com/owner/repo.git"
 ref = "main"
 ```
 
-`[source.NAME].path` is an explicit local or checkout path; relative values resolve against the Hagency root. Without an explicit path, remote checkouts use `<checkout_dir>/<source-name>`. `--checkout-dir` overrides the checkout base, then native Windows uses `checkout_dir_windows` when present, then `checkout_dir` applies. WSL uses `checkout_dir`. Native Windows normalizes Git Bash paths such as `/d/Projects/references` to `D:/Projects/references`. There is no separate Windows CLI flag.
+### `[defaults]` and `[source.<name>]`
 
-`remote_name` and `remote_ref` default to `origin` and `main`; per-source `remote.name` and `remote.ref` override them. `depth` is the default shallow sync depth, and `source sync --depth` overrides it. `hgc init` writes depth 1; omitting depth from an existing config leaves it unset. The built-in `workspace` skill source represents the Hagency root and does not need a registry entry.
+- **Built-in `workspace` source**: Represents the Hagency root itself and needs no `[source]` entry.
+- **Checkout paths**: `[source.<name>].path` sets an explicit local or checkout directory (relative paths resolve from the Hagency root). When omitted on a remote source, the checkout path is `<base>/<source-name>`, choosing `<base>` in order: CLI `--checkout-dir` -> `checkout_dir_windows` (native Windows only) -> `checkout_dir` (WSL and POSIX). There is no separate Windows CLI flag (`--checkout-dir` overrides both on the command line). Native Windows normalizes Git Bash paths such as `/d/Projects/references` to `D:/Projects/references`.
+- **Git defaults**: `remote_name` defaults to `"origin"` and `remote_ref` defaults to `"main"`; per-source `remote.name` and `remote.ref` override them. `depth` sets the default shallow clone/fetch depth (`hgc init` writes `depth = 1`, while omitting `depth` from an existing config leaves it unset unless `source sync --depth` is passed).
 
-Profiles live in `profiles/NAME/config.toml`. For example:
+### `[tool.<name>]`
+
+Declares workspace-wide tools inherited by all profiles; see [Tools](workspace/tools.md) for fields and platform installers.
+
+## Profile configuration (`profiles/<name>/config.toml`)
 
 ```toml
 name = "review"
@@ -78,19 +80,25 @@ description = "Review changes"
 
 [skill.workspace]
 include = ["skills/analyze-diff"]
+exclude = []
+
+[tool.ffmpeg]
+version = ">=7,<10"
 ```
 
-Each `[skill.SOURCE]` selects a source. Optional `include` and `exclude` lists contain source-relative skill or subtree selectors, which must stay within the source. Without includes, all discovered skills in the source are selected before exclusions. In the `SOURCE:selector` lines printed by `hgc skill ls`, use the part after the colon for an include or exclude. Edit profiles through [profile commands](profiles.md).
+- Each `[skill.<source>]` table selects a registered source or `workspace`.
+- `include` and `exclude` hold source-relative skill or subtree selectors (the part after `:` in `hgc skill ls` output) and must remain inside the source root. Omitting `include` selects all active skills in that source prior to `exclude`.
+- Optional `[tool.<name>]` tables override workspace tool fields or set `enabled = false` to exclude an inherited tool from the profile.
 
-## Installation destinations
+## Skill installation destinations
 
-Destinations are independent of source discovery. Relative destinations resolve against the invocation directory and `~` expands to the current user's home.
+Skill installation destinations (`skill add` and `profile apply`) resolve from the **invocation directory**, independent of `--root`:
 
-| Option | Destination |
+| Option | Resolved destination |
 | --- | --- |
-| `-p/--path PATH` | The exact skills container, with only each skill name appended |
-| `-d/--dir DIR` | `DIR/.agents/skills` |
-| `skill add --global` | `~/.agents/skills` |
-| `skill add` / `profile apply` without destination options | `./.agents/skills` |
+| *(omitted)* | `./.agents/skills` |
+| `-d` / `--dir DIR` | `DIR/.agents/skills` |
+| `-p` / `--path PATH` | `PATH` (exact container; each skill is linked directly inside `PATH`) |
+| `--global` (`skill add` only) | `~/.agents/skills` |
 
-`skill add` accepts at most one destination option; `profile apply` accepts at most one of `--path` or `--dir`. Both default to the invocation directory's `.agents/skills` when destination options are omitted. `--root` and `--checkout-dir` locate profiles and sources rather than choosing an installation target. A newly registered remote source persists the resolved `skill add --checkout-dir` override; existing sources use it for that invocation only.
+`-p/--path`, `-d/--dir`, and `--global` are mutually exclusive. Note that running `profile apply` from `$HOME` without destination flags resolves `./.agents/skills` to `~/.agents/skills`; pass `--dir` or `--path` explicitly in scripts.

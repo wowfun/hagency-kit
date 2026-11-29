@@ -1,31 +1,47 @@
 # Troubleshooting
 
-[CLI guide](../README.md)
+[CLI guide](../README.md) | [Configuration](configuration.md) | [Architecture](architecture.md)
 
-| Symptom | Next step |
+## Common symptoms
+
+| Symptom | Cause and resolution |
 | --- | --- |
-| `not a hagency workspace` | Run `hgc init` for a new workspace, or pass `--root` for an existing one. Wheel installs have no editable-checkout fallback. |
-| Skills missing from discovery | Check `source list` paths and run `source sync` for the relevant sources; discovery never fetches content. |
-| Ambiguous skill/source selection | Use `SOURCE:selector`, `--source-name`, or narrower `--skill`/profile include selectors. Non-TTY installation needs explicit selection when multiple skills exist. |
-| Destination differs from expectation | `--path` is the final container; `--dir` appends `.agents/skills`. Both resolve from the invocation directory independently of `--root`. |
-| Existing destination refused | Inspect the destination; independent directories are protected. Choose another destination for a separate copy. |
-| Sync cannot fast-forward | Inspect local commits. Use `--reanchor` only for a disposable, clean checkout whose local-only commits can be discarded. |
-| SFTP profile selection is ambiguous | Use `--profile CONFIG:PROFILE` or `CONFIG:` for the base config. Temporary endpoints cannot accompany `--profile`. |
-| Online sync misses a same-size edit | The mtime/size filter can miss edits within one second. `--git-changed` narrows paths but does not force comparison. |
-| SFTP host key or authentication fails | Establish trust in known-hosts and check SSH config/agent credentials. Preload encrypted keys; a Windows `RemoteCommand wsl` alias does not provide WSL SFTP. |
-| Purge previews without deleting | By default, non-TTY runs preview and TTY runs require selection and confirmation. Use `--yes/-y` to delete all eligible candidates automatically after scanning. `--dry-run` always prevents deletion. |
-| Proxy fails to start or reload | Check the printed log, config, environment, hooks, and port. Use the same config path and repeat custom listener options when restarting. |
+| `requires optional extra 'sftp'` or `'model-proxy'` | Base installations omit `paramiko` and `aiohttp`/`multidict`, and running `uv tool install` with a single extra replaces previously installed extras in that tool environment. Install `[all]` (`uv tool install -e 'tools/hagency-cli[all]'` from the Hagency Kit checkout, or `'hagency-cli[all]'` from a package index/wheel) so both extras remain active. |
+| `not a hagency workspace` | Run `hgc init` to create `hagency-config.toml`, or pass `-r / --root` pointing to an existing workspace. Non-editable wheel installs have no checkout fallback. |
+| Skills missing from `skill list` | Verify paths in `hgc source list` and fetch missing checkouts with `hgc source sync`. Discovery never fetches remote repositories, and skips `archive` / `archived` / `deprecated` segments unless an exact selector is given. |
+| Ambiguous skill or source reference | Qualify as `SOURCE:selector`, pass `--source-name`, or narrow `--skill` / profile `include` selectors. Non-TTY `skill add` on a multi-skill source requires `--skill` or `--all`. |
+| Skill destination differs from expectation | `--path` names the exact target container; `--dir` appends `.agents/skills`. Both resolve relative to the current working directory, not `--root`. |
+| Refused to overwrite existing skill path | Independent (non-link) directories are never overwritten. Choose a different `--dir`/`--path` or remove the directory manually. |
+| Windows symlink privilege error (`winerror 1314`) | Directory links default to junctions on Windows, but file links (`hgc ln -s`) or explicit `--link-mode symlink` require Windows Developer Mode or an elevated shell. For profiles, use default junction mode or `-cp`. |
+| `source sync` cannot fast-forward | Inspect local commits in the checkout. Pass `--reanchor` only when the checkout is clean, disposable, and local-only commits should be discarded. |
+| SFTP profile is ambiguous | Specify `--profile NAME`, `--profile CONFIG:PROFILE` for nested profiles, or `--profile CONFIG:` for a base config without its `defaultProfile`. Temporary `REMOTE` endpoints cannot be combined with `--profile`. |
+| SFTP sync misses an edit | Modification-time comparison uses whole seconds plus file size, so same-size edits within the same second are not detected (`--git-changed` filters candidate paths without forcing content hashing). |
+| SFTP authentication or host-key failure | Ensure the server key is in `known_hosts`, load encrypted keys into `ssh-agent` / Pageant, and note that a Windows OpenSSH `RemoteCommand wsl` alias still exposes the Windows SFTP subsystem rather than WSL. |
+| `purge` or `clean` previews without deleting | Non-TTY runs preview unless `--yes` (`-y`) is passed; TTY runs require interactive selection and confirmation. `--dry-run` always suppresses deletion even with `--yes`. |
+| `clean` fails with `unsupported_platform` on Windows | Builtin automatic `clean` rules include Linux/WSL Agent sources. On Windows, select generic or project rules explicitly with `--rule` / `-r` (for example, `hgc file clean -r empty_directories ./`). |
+| `model-proxy` fails to start or restart | Inspect the reported `service.log`, verify loopback `--host`, port availability, `.env` variables, and `<config-dir>/hooks/*.py`. Pass the same resolved config path and custom `--host`/`--port` flags on `restart`. |
 
-## Dry runs and failures
+## Dry-run behavior by command family
 
-Dry-run semantics depend on the operation:
-
-| Command family | Preview behavior |
+| Command family | `--dry-run` behavior |
 | --- | --- |
-| Workspace/source/profile config edits | Print proposed changes without writing; source previews do not fetch. |
-| `skill add` / `profile apply` | Preview without target writes or network access; conflicts never prompt. Missing checkouts can make a skill-install preview provisional. |
-| Online `file push/pull/sync` | Connect and read both sides, including content comparisons, without writes/deletes. A clean Git-filtered upload skips connection. |
-| `file pack/apply` | Read, hash, or verify local data without creating the ZIP or changing the destination. |
-| `file purge`, `file clean` | Previews only. TTY selection opens unless `--yes` is supplied; `--yes --dry-run` previews all candidates without prompts. |
+| `init`, `source add/remove`, `profile add/update/remove`, `tool add/remove` | Validate inputs and print planned TOML or file actions without writing to disk. `source add --sync --dry-run` and `source sync --dry-run` perform no network fetches. |
+| `skill add`, `profile apply` | Perform no target writes or network fetches; conflicts are listed without prompting. Missing checkouts mark the preview as unverified. With `--with-tools`, tool actions are previewed after skills. |
+| `tool install/upgrade/uninstall` | Resolve target manager, installation root, and ownership, then print planned package-manager commands (or `--forget` receipt removal) without executing them. |
+| `file init` | Print the target `.vscode/sftp.json` path and template without creating files. |
+| `file push/pull/sync` | Require the `sftp` extra; connect to the remote server, scan both trees, and perform CRLF/byte comparisons on candidate overwrites without writing or deleting files (clean `--git-changed` uploads return before connecting). |
+| `file pack/apply` | `pack` scans and hashes selected local files without writing the ZIP; `apply` verifies the entire archive, manifest, and SHA-256 digests without modifying the destination. |
+| `file purge`, `file clean` | Scan and present candidates without deleting. Without `--yes`, TTY runs still open the selection UI while skipping the destructive confirmation prompt; `--yes --dry-run` previews all eligible candidates non-interactively. |
 
-The model-proxy lifecycle and `file purge --paths` have no dry-run mode. Invalid CLI syntax or option combinations generally exit with status 2; operation failures generally use status 1. A failed batch may have completed earlier work: source sync continues other sources, skill acquisition retains registration/checkouts, and purge or file transfers can leave partial results. Inspect the progress report before retrying.
+`hgc ln`, `file rule`, `file purge --paths`, and `service model-proxy start/stop/restart` do not have a `--dry-run` mode.
+
+## Exit codes and partial execution
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Command succeeded (including clean no-ops and interactive cleanup cancellation). |
+| `1` | Configuration, environment, validation, missing optional extra, scan-timeout, or runtime operation failure (also `tool list --strict` when any tool is missing or mismatches its version). |
+| `2` | CLI usage or option validation error (mutually exclusive flags, missing required arguments, invalid rule/agent selection). |
+| `130` | Interrupted by `Ctrl+C` (`SIGINT`) during cleanup scanning or prompts; cleanup never enters deletion after interruption. |
+
+Batch operations are not transactional across independent items: `source sync` continues syncing remaining sources after a failure, `skill add` retains newly registered sources/checkouts if a later step fails, `profile apply --with-tools` attempts every tool and reports all failures together, and `file` sync or cleanup may complete earlier paths before an I/O error. Check stderr and progress output before retrying.

@@ -1,17 +1,31 @@
 [project]
 name = "hagency-cli"
 version = "0.1.0"
-description = "CLI helpers for Hagency workspaces, skills, profiles, online and offline file sync, project cleanup, and local model proxying."
+description = "CLI helpers for Hagency workspaces, skills, profiles, tools, offline sync bundles, project cleanup, and optional SFTP sync and local model proxying."
 requires-python = ">=3.11"
 dependencies = [
-    "aiohttp>=3.12,<4",
-    "multidict>=6,<7",
     "packaging>=24",
-    "paramiko>=3.5,<5",
     "pathspec>=0.12,<1",
     "python-dotenv>=1.1,<2",
     "questionary>=2.1,<3",
     "typer>=0.27.1,<0.28",
+]
+
+[project.optional-dependencies]
+sftp = [
+    "paramiko>=3.5,<5",
+]
+model-proxy = [
+    "aiohttp>=3.12,<4",
+    "multidict>=6,<7",
+]
+all = [
+    "hagency-cli[model-proxy,sftp]",
+]
+
+[dependency-groups]
+dev = [
+    "hagency-cli[all]",
 ]
 
 [project.scripts]
@@ -20,3 +34,6 @@ hgc = "hagency_cli.cli:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.uv]
+required-version = ">=0.9"

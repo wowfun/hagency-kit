@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 
 [[package]]
@@ -503,27 +503,48 @@ name = "hagency-cli"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "aiohttp" },
-    { name = "multidict" },
     { name = "packaging" },
-    { name = "paramiko" },
     { name = "pathspec" },
     { name = "python-dotenv" },
     { name = "questionary" },
     { name = "typer" },
 ]
 
+[package.optional-dependencies]
+all = [
+    { name = "aiohttp" },
+    { name = "multidict" },
+    { name = "paramiko" },
+]
+model-proxy = [
+    { name = "aiohttp" },
+    { name = "multidict" },
+]
+sftp = [
+    { name = "paramiko" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "hagency-cli", extra = ["all"] },
+]
+
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", specifier = ">=3.12,<4" },
-    { name = "multidict", specifier = ">=6,<7" },
+    { name = "aiohttp", marker = "extra == 'model-proxy'", specifier = ">=3.12,<4" },
+    { name = "hagency-cli", extras = ["model-proxy", "sftp"], marker = "extra == 'all'" },
+    { name = "multidict", marker = "extra == 'model-proxy'", specifier = ">=6,<7" },
     { name = "packaging", specifier = ">=24" },
-    { name = "paramiko", specifier = ">=3.5,<5" },
+    { name = "paramiko", marker = "extra == 'sftp'", specifier = ">=3.5,<5" },
     { name = "pathspec", specifier = ">=0.12,<1" },
     { name = "python-dotenv", specifier = ">=1.1,<2" },
     { name = "questionary", specifier = ">=2.1,<3" },
     { name = "typer", specifier = ">=0.27.1,<0.28" },
 ]
+provides-extras = ["sftp", "model-proxy", "all"]
+
+[package.metadata.requires-dev]
+dev = [{ name = "hagency-cli", extras = ["all"] }]
 
 [[package]]
 name = "idna"

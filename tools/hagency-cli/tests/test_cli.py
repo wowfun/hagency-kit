@@ -274,8 +274,26 @@ class CliTests(unittest.TestCase):
             project = tomllib.load(handle)["project"]
 
         self.assertEqual(project["scripts"], {"hgc": "hagency_cli.cli:main"})
-        self.assertIn("multidict>=6,<7", project["dependencies"])
         self.assertIn("questionary>=2.1,<3", project["dependencies"])
+        for optional_pkg in ("paramiko", "aiohttp", "multidict"):
+            self.assertFalse(
+                any(dep.startswith(optional_pkg) for dep in project["dependencies"]),
+                optional_pkg,
+            )
+        extras = project["optional-dependencies"]
+        self.assertLessEqual({"sftp", "model-proxy", "all"}, set(extras))
+        self.assertTrue(
+            any(dep.startswith("paramiko") for dep in extras["sftp"])
+        )
+        self.assertTrue(
+            any(dep.startswith("aiohttp") for dep in extras["model-proxy"])
+        )
+        self.assertTrue(
+            any(dep.startswith("multidict") for dep in extras["model-proxy"])
+        )
+        all_spec = " ".join(extras["all"])
+        self.assertIn("sftp", all_spec)
+        self.assertIn("model-proxy", all_spec)
 
     def test_help_and_usage_errors_are_plain_text_with_completion_enabled(self) -> None:
         stdout, stderr = self.run_cli("--help", color=True)

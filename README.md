@@ -2,37 +2,61 @@
 
 Language: English | [简体中文](README.zh-CN.md)
 
-Practical agent skills for reviewing, diagnosing, and operating AI-assisted engineering work.
+Reusable Agent skills, workflow profiles, prompt snippets, and the `hgc` CLI for AI-assisted software engineering and content workflows.
 
-## Hagency CLI
+## Repository layout
 
-`hgc` manages skill sources, installation, profiles, project file sync, artifact cleanup, and a local model proxy. From the repository root:
+| Path | Purpose |
+| --- | --- |
+| [`skills/`](skills/) | Agent-agnostic `SKILL.md` packages (`analyze-diff`, `diagnose-ai-workflow`, `log-analyzer`; retired skills live under `skills/deprecated/`). |
+| [`profiles/`](profiles/) | Scene-specific skill and tool bundle definitions (`dev`, `content`). |
+| [`snippets/`](snippets/) & [`agents/`](agents/) | Reusable prompt fragments (`dev`, `content`, `skill`) and specialized agent specs. |
+| [`hagency-config.toml`](hagency-config.toml) | Workspace checkout defaults, shared tool declarations (`playwright`, `ffmpeg`, `markitdown`), and external Git skill sources. |
+| [`hagency-cleanup.toml`](hagency-cleanup.toml) | Repository cleanup policy (`clean.project_default`) for `hgc file clean`. |
+| [`tools/hagency-cli/`](tools/hagency-cli/README.md) | Python CLI (`hgc`) for workspace management, file sync, artifact cleanup, and local model proxying. |
+
+## Quick start (`hgc`)
+
+Requires Python 3.11+. Install `hgc` from the repository root (`[all]` includes optional SFTP sync and local model-proxy dependencies; omit `[all]` for a lightweight base install):
 
 ```sh
-uv tool install -e tools/hagency-cli
+uv tool install -e 'tools/hagency-cli[all]'
 hgc --help
-hgc skill list --source workspace
-hgc tool ls
+
+# List and install workspace skills into ./.agents/skills (or pass --dir / --global)
+hgc skill ls --source workspace
 hgc skill add workspace:skills/analyze-diff --dry-run
 hgc skill add workspace:skills/analyze-diff
+
+# Check declared CLI tools and apply a profile together with its tools
+hgc tool ls
+hgc source sync --profile dev
+hgc profile apply dev --dir /path/to/project --with-tools
 ```
 
-Skill installation defaults to the invocation directory's `.agents/skills`; use `--dir /path/to/project` for another project or `--global` for `~/.agents/skills`. Workspace discovery checks `--root`, current-directory ancestors, then the editable-installed Hagency Kit checkout. Wheel installations require `--root` outside a workspace.
+- **Workspace discovery**: Resolves `-r/--root`, then nearest ancestor with `hagency-config.toml`, then this checkout when installed with `-e`. Non-editable wheel installs require `--root` outside a workspace.
+- **Shell completion**: Run `hgc --install-completion` or `hgc --show-completion bash`.
+- **Full CLI reference**: See the [Hagency CLI guide](tools/hagency-cli/README.md#documentation) and [Architecture](tools/hagency-cli/docs/architecture.md).
 
-`hgc skill ls` prints one reference per line, ready to pass to `hgc skill add`. Use `--help` on any command for usage and options, or `hgc --install-completion` for shell completion. See the [CLI guides](tools/hagency-cli/README.md#documentation) for configuration and workflows.
+## Workspace skills (`skills/`)
 
-`hgc tool ls --profile dev` runs each selected tool's version command. Use `--no-probe` to view the configuration alone, or `--strict` to exit with status 1 if a tool is unavailable or fails its version requirement. Use `hgc profile i dev -T` to install the profile's tools alongside its skills. [Tool guide](tools/hagency-cli/docs/tools.md)
+Active skills under `skills/` are agent-agnostic and ready to link via `hgc skill add workspace:skills/<name>`:
 
-## Skills
-
-| Skill | When | What it does |
+| Skill | When to use | What it produces |
 | --- | --- | --- |
-| [`analyze-diff`](skills/analyze-diff/SKILL.md) | Explaining git diffs, commit ranges, branch comparisons, or pasted changesets | Turns raw change evidence into release-oriented summaries, feature change lists, risk notes, testing gaps, and draft release notes. |
-| [`diagnose-ai-workflow`](skills/diagnose-ai-workflow/SKILL.md) | Auditing prompts, agent workflows, toolchains, multi-agent systems, or production readiness | Scores workflow health across prompts, context, tools, architecture, safety, reliability, and system performance using available evidence. |
-| [`log-analyzer`](skills/log-analyzer/SKILL.md) | Investigating application, server, JSON, CI, or rotated gzip logs | Samples and analyzes logs to explain failures, error spikes, slow requests, traffic patterns, and incident signals while keeping evidence bounded and redacted. |
+| [`analyze-diff`](skills/analyze-diff/SKILL.md) | Reviewing git diffs, commit ranges, branch comparisons, or pasted changesets | Release-oriented summaries, categorized change lists, risk notes, testing gaps, and draft release notes. |
+| [`diagnose-ai-workflow`](skills/diagnose-ai-workflow/SKILL.md) | Auditing prompts, agent workflows, toolchains, multi-agent setups, or production readiness | Evidence-backed health scores and remediation steps across prompts, context, tools, architecture, safety, and reliability. |
+| [`log-analyzer`](skills/log-analyzer/SKILL.md) | Investigating application, server, JSON, CI, or rotated `.gz` logs | Bounded, redacted log sampling that explains error spikes, failure chains, slow requests, and incident timelines. |
 
-## Profiles
+Skills archived under `skills/deprecated/` are skipped during normal discovery, completion, and wildcard selection, and are only installed when referenced by exact path.
 
-A profile is a lightweight bundle definition for an agent workflow scene.
+## Profiles and tools (`profiles/` & `hagency-config.toml`)
 
-A profile lists the source names and skill selectors it enables in `profiles/<name>/config.toml`. After applying a profile, selected skills are materialized in the requested skills container; `-d/--dir` uses the workspace's `.agents/skills` container.
+Each profile under `profiles/<name>/config.toml` curates skill selectors from `workspace` and external sources declared in [`hagency-config.toml`](hagency-config.toml), and inherits the workspace tool catalog (`playwright`, `ffmpeg`, `markitdown`):
+
+| Profile | Config | Focus |
+| --- | --- | --- |
+| `dev` | [`profiles/dev/config.toml`](profiles/dev/config.toml) | Refactoring, systematic debugging, TDD, prototyping, codebase design, frontend design, and technical writing. |
+| `content` | [`profiles/content/config.toml`](profiles/content/config.toml) | Slide decks, architecture diagrams, concept explainers (`eli5`), writing, and product video workflows. |
+
+Sync a profile's external sources first (`hgc source sync --profile <name>`), then materialize its skills into a project's `.agents/skills` directory (`hgc profile apply <name> -d /path/to/project`, adding `-T` to ensure effective tools; see [Profiles](tools/hagency-cli/docs/workspace/profiles.md) and [Tools](tools/hagency-cli/docs/workspace/tools.md)).

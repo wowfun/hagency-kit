@@ -2,37 +2,61 @@
 
 语言：简体中文 | [English](README.md)
 
-实用 Agent 技能，用于审阅、诊断和维护 AI 辅助工程工作。
+面向 AI 辅助软件工程与内容创作的可复用 Agent 技能、场景化 Profile、提示词片段与 `hgc` 命令行工具集。
 
-## Hagency CLI
+## 仓库目录结构
 
-`hgc` 用于管理 skill source、安装、profile、项目文件同步、构建产物清理和本地模型代理。在仓库根目录安装：
+| 路径 | 说明 |
+| --- | --- |
+| [`skills/`](skills/) | 与具体宿主无关的 `SKILL.md` 技能包（`analyze-diff`、`diagnose-ai-workflow`、`log-analyzer`；归档技能位于 `skills/deprecated/`）。 |
+| [`profiles/`](profiles/) | 按工作流场景组织的技能与工具组合配置（`dev`、`content`）。 |
+| [`snippets/`](snippets/) 与 [`agents/`](agents/) | 可复用的提示词片段（`dev`、`content`、`skill`）与专用 Agent 定义。 |
+| [`hagency-config.toml`](hagency-config.toml) | 工作区默认检出参数、共享工具声明（`playwright`、`ffmpeg`、`markitdown`）及外部 Git 技能源注册表。 |
+| [`hagency-cleanup.toml`](hagency-cleanup.toml) | 仓库级清理规则策略（`clean.project_default`），供 `hgc file clean` 调用。 |
+| [`tools/hagency-cli/`](tools/hagency-cli/README.md) | `hgc` 命令行工具，覆盖工作区管理、在线/离线文件同步、产物与 Agent 清理及本地模型代理。 |
+
+## 快速开始（`hgc`）
+
+要求 Python 3.11+。在仓库根目录安装（`[all]` 包含 SFTP 同步与本地模型代理可选依赖；仅需基础功能可省略 `[all]`）：
 
 ```sh
-uv tool install -e tools/hagency-cli
+uv tool install -e 'tools/hagency-cli[all]'
 hgc --help
-hgc skill list --source workspace
-hgc tool ls
+
+# 查看并安装内置技能（默认安装到当前目录 ./.agents/skills，也可用 --dir 或 --global）
+hgc skill ls --source workspace
 hgc skill add workspace:skills/analyze-diff --dry-run
 hgc skill add workspace:skills/analyze-diff
+
+# 检查工具状态，并将指定 profile 的技能与工具一并应用到目标项目
+hgc tool ls
+hgc source sync --profile dev
+hgc profile apply dev --dir /path/to/project --with-tools
 ```
 
-Skill 默认安装到调用目录的 `.agents/skills`；使用 `--dir /path/to/project` 指定其他项目，或用 `--global` 安装到 `~/.agents/skills`。Workspace 按 `--root`、当前目录及其父目录、editable 安装所用的 Hagency Kit 源码仓库顺序查找。Wheel 安装在 workspace 外运行时需要指定 `--root`。
+- **工作区定位顺序**：显式 `-r/--root` -> 当前目录向上查找最近的 `hagency-config.toml` -> `-e` 编辑态安装对应的本仓库根目录（非编辑态 wheel 在工作区外运行须传 `--root`）。
+- **命令行补全**：运行 `hgc --install-completion` 或 `hgc --show-completion bash`。
+- **完整英文参考手册**：见 [Hagency CLI 文档导航](tools/hagency-cli/README.md#documentation) 与 [架构设计](tools/hagency-cli/docs/architecture.md)。
 
-`hgc skill ls` 每行输出一个技能引用，可直接传给 `hgc skill add`。在任意命令后加 `--help` 可查看用法和选项，用 `hgc --install-completion` 安装 shell 补全。配置和操作流程见 [CLI 指南（英文）](tools/hagency-cli/README.md#documentation)。
+## 内置技能（`skills/`）
 
-`hgc tool ls --profile dev` 运行该 profile 中各工具的版本命令，版本要求未满足时显示配置的范围。只查看配置时加 `--no-probe`。脚本可用 `--strict` 检查可用性，任一工具不可用或版本要求未满足时退出码为 1。用 `hgc profile i dev -T` 可在应用技能时一并安装工具。[工具命令与配置](tools/hagency-cli/docs/tools.md)
+`skills/` 下的活跃技能不绑定特定客户端，可直接通过 `hgc skill add workspace:skills/<name>` 链接安装：
 
-## Skills
-
-| Skill | 适用场景 | 作用 |
+| 技能 | 适用场景 | 输出内容 |
 | --- | --- | --- |
-| [`analyze-diff`](skills/analyze-diff/SKILL.md) | 解释 git diff、提交范围、分支对比或粘贴的变更集 | 把原始变更证据整理成面向发布的摘要、功能变更列表、风险说明、测试缺口和发布说明草稿。 |
-| [`diagnose-ai-workflow`](skills/diagnose-ai-workflow/SKILL.md) | 审计 prompt、Agent 工作流、工具链、多 Agent 系统或生产就绪度 | 基于现有证据，从 prompt、上下文、工具、架构、安全、可靠性和系统性能等维度评估工作流健康度。 |
-| [`log-analyzer`](skills/log-analyzer/SKILL.md) | 调查应用、服务器、JSON、CI 或轮转 gzip 日志 | 通过采样和分析日志解释故障、错误峰值、慢请求、流量模式和事故信号，同时控制证据范围并做脱敏处理。 |
+| [`analyze-diff`](skills/analyze-diff/SKILL.md) | 审阅 git diff、提交区间、分支对比或粘贴的变更集 | 面向发布的变更摘要、分类功能清单、风险点、测试缺口与发布说明草稿。 |
+| [`diagnose-ai-workflow`](skills/diagnose-ai-workflow/SKILL.md) | 审计 prompt、Agent 工作流、工具链、多 Agent 协作或生产就绪度 | 基于证据评估 prompt、上下文、工具、架构、安全性与可靠性健康度并给出改进方案。 |
+| [`log-analyzer`](skills/log-analyzer/SKILL.md) | 排查应用、服务端、JSON、CI 或 `.gz` 轮转日志 | 在受限窗口与敏感信息脱敏前提下采样分析错误峰值、故障链路、慢请求与事件时间线。 |
 
-## Profiles
+位于 `skills/deprecated/` 下的归档技能在常规发现、补全与通配选择中会自动跳过，仅在显式指定完整路径时才可安装。
 
-Profile 是用于 Agent 工作流场景的轻量级捆绑定义。
+## 场景 Profile 与工具目录（`profiles/` & `hagency-config.toml`）
 
-Profile 在 `profiles/<name>/config.toml` 中声明要启用的 source 名和 skill selector。应用 profile 后，选中的 skills 会被物化到指定的 skills 容器；`-d/--dir` 使用 workspace 下的 `.agents/skills` 容器。
+`profiles/<name>/config.toml` 从 `workspace` 及 [`hagency-config.toml`](hagency-config.toml) 注册的外部 Git 源中挑选技能选择器，并自动继承工作区工具目录（`playwright`、`ffmpeg`、`markitdown`）：
+
+| Profile | 配置文件 | 场景定位 |
+| --- | --- | --- |
+| `dev` | [`profiles/dev/config.toml`](profiles/dev/config.toml) | 代码重构、系统化调试、TDD、原型验证、架构设计、前端界面设计与技术写作。 |
+| `content` | [`profiles/content/config.toml`](profiles/content/config.toml) | 演示文稿、架构图生成、通俗讲解（`eli5`）、内容写作与产品视频制作流程。 |
+
+使用前先同步外部源（`hgc source sync --profile <name>`），再将技能物化到目标项目的 `.agents/skills` 容器（`hgc profile apply <name> -d /path/to/project`，加 `-T` 一并安装所需工具；详见 [Profiles 指南](tools/hagency-cli/docs/workspace/profiles.md) 与 [Tools 指南](tools/hagency-cli/docs/workspace/tools.md)）。

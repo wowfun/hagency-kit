@@ -36,17 +36,23 @@ class SseDecoder:
     def __init__(self, *, max_event_bytes: int = 8 * 1024 * 1024) -> None:
         self._buffer = bytearray()
         self._max_event_bytes = max_event_bytes
+        self._search_from = 0
 
     def feed(self, chunk: bytes) -> list[SseEvent]:
         self._buffer.extend(chunk)
         events: list[SseEvent] = []
-        while match := _SEPARATOR.search(self._buffer):
+        consumed = 0
+        while match := _SEPARATOR.search(self._buffer, self._search_from):
             end = match.end()
-            if end > self._max_event_bytes:
+            if end - consumed > self._max_event_bytes:
                 raise ValueError("SSE event exceeds size limit")
-            raw = bytes(self._buffer[:end])
-            del self._buffer[:end]
-            events.append(parse_event(raw))
+            events.append(parse_event(bytes(self._buffer[consumed:end])))
+            consumed = end
+            self._search_from = end
+        if consumed:
+            del self._buffer[:consumed]
+        # A delimiter can begin in the final three bytes of the pending frame.
+        self._search_from = max(0, len(self._buffer) - 3)
         if len(self._buffer) > self._max_event_bytes:
             raise ValueError("SSE event exceeds size limit")
         return events
@@ -58,6 +64,7 @@ class SseDecoder:
             raise ValueError("SSE event exceeds size limit")
         raw = bytes(self._buffer)
         self._buffer.clear()
+        self._search_from = 0
         return [parse_event(raw)]
 
 

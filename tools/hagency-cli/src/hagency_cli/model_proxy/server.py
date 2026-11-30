@@ -22,14 +22,19 @@ from .conversion import (
     ConversionWarnings,
     ResponsesToChatStream,
     UpstreamConversionError,
-    convert_request,
+    convert_request_object,
     convert_response,
     normalized_error,
+    parse_request_object,
 )
 from .debug import (
+    AUTH_QUERY_KEY,
     LOGS_KEY,
+    SERVICE_LOG_KEY,
     DebugLogs,
     RequestTrace,
+    ServiceLog,
+    access_middleware,
     debug_middleware,
     request_trace,
     response_prepared,
@@ -163,10 +168,13 @@ async def _upstream_chunks(
 
 
 def _trace_auth(request: web.Request, patch: AuthPatch) -> None:
+    names = {name.lower() for name, _ in patch.query.set}
+    if names:
+        request[AUTH_QUERY_KEY] = names
     trace = request_trace(request)
     if trace is not None:
         trace.secret_headers.update(name.lower() for name, _ in patch.headers.set)
-        trace.secret_query.update(name.lower() for name, _ in patch.query.set)
+        trace.secret_query.update(names)
 
 
 async def _trace_upstream(
@@ -354,16 +362,8 @@ def _stream_requested(body: bytes) -> bool:
     return isinstance(value, dict) and value.get("stream") is True
 
 
-def _include_usage(body: bytes) -> bool:
-    try:
-        value = json.loads(body)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return False
-    options = value.get("stream_options") if isinstance(value, dict) else None
-    return isinstance(options, dict) and options.get("include_usage") is True
-
-
-def _log_warnings(
+async def _log_warnings(
+    request: web.Request,
     warnings: ConversionWarnings,
     *,
     request_id: str,
@@ -372,21 +372,24 @@ def _log_warnings(
     target_protocol: str,
 ) -> None:
     for entry in warnings.entries:
-        LOGGER.warning(
-            json.dumps(
-                {
-                    "event": "model_proxy_conversion_warning",
-                    "request_id": request_id,
-                    "provider": provider,
-                    "direction": f"{source_protocol}->{target_protocol}",
-                    "json_pointer": entry.pointer,
-                    "action": entry.action,
-                    "reason": entry.reason,
-                },
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
+        message = json.dumps(
+            {
+                "event": "model_proxy_conversion_warning",
+                "request_id": request_id,
+                "provider": provider,
+                "direction": f"{source_protocol}->{target_protocol}",
+                "json_pointer": entry.pointer,
+                "action": entry.action,
+                "reason": entry.reason,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
         )
+        sink = request.app.get(SERVICE_LOG_KEY)
+        if sink is None:
+            LOGGER.warning(message)
+        else:
+            await sink.emit(logging.WARNING, message)
 
 
 async def _call_hook(runtime: HookRuntime, method: Any, *args: object) -> Any:
@@ -507,8 +510,6 @@ async def _stream_response(
     status: int,
     headers: CIMultiDict[str],
     iterator: AsyncIterator[bytes] | None,
-    downstream_protocol: str,
-    converted: bool,
     failure_event_factory: Callable[[], bytes | None] | None = None,
 ) -> web.StreamResponse:
     response = web.StreamResponse(status=status, headers=headers)
@@ -553,10 +554,9 @@ async def _stream_response(
             await finish(False, _stream_failure_reason(exc))
             upstream.close()
             response.force_close()
-            try:
-                await response.write_eof()
-            except ConnectionError:
-                pass
+            transport = request.transport
+            if transport is not None:
+                transport.abort()
         return response
 
     stream = iterator.__aiter__()
@@ -592,11 +592,7 @@ async def _stream_response(
         aiohttp.ServerTimeoutError,
         aiohttp.ClientConnectionError,
     ) as exc:
-        if (
-            converted
-            and downstream_protocol == PROTOCOL_RESPONSES
-            and failure_event_factory is not None
-        ):
+        if failure_event_factory is not None:
             failed = failure_event_factory()
             try:
                 if failed:
@@ -606,10 +602,9 @@ async def _stream_response(
                 pass
         else:
             response.force_close()
-            try:
-                await response.write_eof()
-            except ConnectionError:
-                pass
+            transport = request.transport
+            if transport is not None:
+                transport.abort()
         upstream.close()
         await finish(False, _stream_failure_reason(exc))
     except _DownstreamDisconnected:
@@ -617,6 +612,162 @@ async def _stream_response(
         response.force_close()
         await finish(False, "client_disconnected")
     return response
+
+
+async def _process_response_patch(
+    upstream: aiohttp.ClientResponse,
+    hook_runtime: HookRuntime | None,
+    context: HookContext,
+    provider: ProviderConfig,
+    *,
+    is_sse: bool,
+    body: bytes | None,
+) -> tuple[ResponsePatch | None, int]:
+    response_patch = None
+    if hook_runtime is not None and hook_runtime.process_response is not None:
+        provider_response = ProviderResponse(
+            status=upstream.status,
+            headers=_header_view(upstream.headers),
+            protocol=provider.protocol,
+            is_sse=is_sse,
+            body=body,
+        )
+        try:
+            response_patch = await _call_hook(
+                hook_runtime,
+                hook_runtime.process_response,
+                context,
+                provider_response,
+            )
+        except HookReject as exc:
+            raise ProxyHttpError(exc.status, exc.code, exc.public_message) from exc
+        if response_patch is not None and not isinstance(response_patch, ResponsePatch):
+            raise ProxyHttpError(
+                502,
+                "provider_hook_error",
+                "process_response returned an invalid patch",
+            )
+
+    status = (
+        response_patch.status
+        if response_patch is not None and response_patch.status is not None
+        else upstream.status
+    )
+    if (
+        isinstance(status, bool)
+        or not isinstance(status, int)
+        or not 100 <= status <= 599
+    ):
+        raise ProxyHttpError(
+            502,
+            "provider_hook_error",
+            "process_response returned an invalid status",
+        )
+    return response_patch, status
+
+
+def _upstream_timeout(provider: ProviderConfig) -> aiohttp.ClientTimeout:
+    return aiohttp.ClientTimeout(
+        total=None,
+        connect=provider.connect_timeout_seconds,
+        sock_connect=provider.connect_timeout_seconds,
+        sock_read=provider.idle_timeout_seconds,
+    )
+
+
+async def _prepare_upstream(
+    request: web.Request,
+    provider: ProviderConfig,
+    context: HookContext,
+    hook_runtime: HookRuntime | None,
+    relative_path: str,
+    upstream_body: bytes | None,
+    *,
+    converted: bool = False,
+) -> tuple[str, CIMultiDict[str], bytes | None]:
+    headers = _request_headers(request, provider)
+    query = parse_qsl(request.query_string, keep_blank_values=True)
+    initial_url = _url(provider.base_url, relative_path, query)
+    if hook_runtime is not None and hook_runtime.prepare_request is not None:
+        hook_request = ProviderRequest(
+            method=request.method,
+            url=initial_url,
+            headers=_header_view(headers),
+            body=upstream_body or b"",
+            protocol=provider.protocol,
+        )
+        try:
+            patch = await _call_hook(
+                hook_runtime, hook_runtime.prepare_request, context, hook_request
+            )
+        except HookReject as exc:
+            raise ProxyHttpError(exc.status, exc.code, exc.public_message) from exc
+        if patch is not None:
+            if not isinstance(patch, RequestPatch):
+                raise ProxyHttpError(
+                    502,
+                    "provider_hook_error",
+                    "prepare_request returned an invalid patch",
+                )
+            if patch.json_body is not None:
+                if upstream_body is None:
+                    raise ProxyHttpError(
+                        502,
+                        "provider_hook_error",
+                        "prepare_request cannot add a body to a models request",
+                    )
+                if not isinstance(patch.json_body, dict):
+                    raise ProxyHttpError(
+                        502,
+                        "provider_hook_error",
+                        "prepare_request returned an invalid JSON body",
+                    )
+                upstream_body = _json_bytes(patch.json_body)
+                _remove_request_body_integrity_headers(headers)
+                headers["Content-Type"] = "application/json"
+            _apply_header_patch(headers, patch.headers)
+            query = _apply_query_patch(query, patch.query)
+
+    for name, value in provider.headers:
+        headers[name] = value
+    if converted:
+        _remove_request_body_integrity_headers(headers)
+        headers["Content-Type"] = "application/json"
+        headers["Accept-Encoding"] = "identity"
+    for name, value in provider.query:
+        query = [(key, item) for key, item in query if key != name]
+        query.append((name, value))
+    final_url = _url(provider.base_url, relative_path, query)
+    parsed_url = urlsplit(final_url)
+    headers["Host"] = parsed_url.netloc
+    if upstream_body is not None:
+        headers["Content-Length"] = str(len(upstream_body))
+
+    if hook_runtime is not None and hook_runtime.authenticate is not None:
+        final_request = FinalRequest(
+            method=request.method,
+            url=final_url,
+            headers=_header_view(headers),
+            body=upstream_body or b"",
+            protocol=provider.protocol,
+        )
+        try:
+            auth_patch = await _call_hook(
+                hook_runtime, hook_runtime.authenticate, context, final_request
+            )
+        except HookReject as exc:
+            raise ProxyHttpError(exc.status, exc.code, exc.public_message) from exc
+        if auth_patch is not None:
+            if not isinstance(auth_patch, AuthPatch):
+                raise ProxyHttpError(
+                    502, "provider_hook_error", "authenticate returned an invalid patch"
+                )
+            _apply_header_patch(headers, auth_patch.headers, auth=True)
+            query = _apply_query_patch(query, auth_patch.query)
+            _trace_auth(request, auth_patch)
+            final_url = _url(provider.base_url, relative_path, query)
+
+    return final_url, headers, upstream_body
 
 
 async def _proxy_request(
@@ -652,13 +803,8 @@ async def _proxy_request(
             413, "request_too_large", "request body exceeds 64 MiB"
         ) from exc
     hook_runtime = request.app[HOOKS_KEY][provider_name]
-    inspect_body = not native or hook_runtime is not None
-    stream = _stream_requested(body) if inspect_body else False
-    include_usage = (
-        _include_usage(body)
-        if downstream_protocol == PROTOCOL_CHAT and not native
-        else False
-    )
+    stream = _stream_requested(body) if native and hook_runtime is not None else False
+    include_usage = False
     upstream_body = body
     if not native:
         content_encoding = request.headers.get("Content-Encoding", "identity").lower()
@@ -670,20 +816,25 @@ async def _proxy_request(
                 param="Content-Encoding",
             )
         try:
-            upstream_body = convert_request(
-                body, downstream_protocol, provider.protocol, warnings
+            document = parse_request_object(body)
+            stream = document.get("stream") is True
+            options = document.get("stream_options")
+            include_usage = (
+                downstream_protocol == PROTOCOL_CHAT
+                and isinstance(options, dict)
+                and options.get("include_usage") is True
+            )
+            upstream_body = convert_request_object(
+                document, downstream_protocol, provider.protocol, warnings
             )
         except ConversionError as exc:
             raise ProxyHttpError(
                 400, "unsupported_conversion", str(exc), param=exc.param
             ) from exc
 
-    headers = _request_headers(request, provider)
-    query = parse_qsl(request.query_string, keep_blank_values=True)
     relative_path = provider.adapter.operation_path(
         provider.protocol, tail if native else ""
     )
-    initial_url = _url(provider.base_url, relative_path, query)
     context = HookContext(
         request_id=request_id,
         provider=provider_name,
@@ -691,84 +842,17 @@ async def _proxy_request(
         upstream_protocol=provider.protocol,
         stream=stream,
     )
-    if hook_runtime is not None and hook_runtime.prepare_request is not None:
-        hook_request = ProviderRequest(
-            method=request.method,
-            url=initial_url,
-            headers=_header_view(headers),
-            body=upstream_body,
-            protocol=provider.protocol,
-        )
-        try:
-            patch = await _call_hook(
-                hook_runtime, hook_runtime.prepare_request, context, hook_request
-            )
-        except HookReject as exc:
-            raise ProxyHttpError(exc.status, exc.code, exc.public_message) from exc
-        if patch is not None:
-            if not isinstance(patch, RequestPatch):
-                raise ProxyHttpError(
-                    502,
-                    "provider_hook_error",
-                    "prepare_request returned an invalid patch",
-                )
-            if patch.json_body is not None:
-                if not isinstance(patch.json_body, dict):
-                    raise ProxyHttpError(
-                        502,
-                        "provider_hook_error",
-                        "prepare_request returned an invalid JSON body",
-                    )
-                upstream_body = _json_bytes(patch.json_body)
-                _remove_request_body_integrity_headers(headers)
-                headers["Content-Type"] = "application/json"
-            _apply_header_patch(headers, patch.headers)
-            query = _apply_query_patch(query, patch.query)
-
-    for name, value in provider.headers:
-        headers[name] = value
-    if not native:
-        _remove_request_body_integrity_headers(headers)
-        headers["Content-Type"] = "application/json"
-        headers["Accept-Encoding"] = "identity"
-    for name, value in provider.query:
-        query = [(key, item) for key, item in query if key != name]
-        query.append((name, value))
-    final_url = _url(provider.base_url, relative_path, query)
-    parsed_url = urlsplit(final_url)
-    headers["Host"] = parsed_url.netloc
-    headers["Content-Length"] = str(len(upstream_body))
-
-    if hook_runtime is not None and hook_runtime.authenticate is not None:
-        final_request = FinalRequest(
-            method=request.method,
-            url=final_url,
-            headers=_header_view(headers),
-            body=upstream_body,
-            protocol=provider.protocol,
-        )
-        try:
-            auth_patch = await _call_hook(
-                hook_runtime, hook_runtime.authenticate, context, final_request
-            )
-        except HookReject as exc:
-            raise ProxyHttpError(exc.status, exc.code, exc.public_message) from exc
-        if auth_patch is not None:
-            if not isinstance(auth_patch, AuthPatch):
-                raise ProxyHttpError(
-                    502, "provider_hook_error", "authenticate returned an invalid patch"
-                )
-            _apply_header_patch(headers, auth_patch.headers, auth=True)
-            query = _apply_query_patch(query, auth_patch.query)
-            _trace_auth(request, auth_patch)
-            final_url = _url(provider.base_url, relative_path, query)
-
-    timeout = aiohttp.ClientTimeout(
-        total=None,
-        connect=provider.connect_timeout_seconds,
-        sock_connect=provider.connect_timeout_seconds,
-        sock_read=provider.idle_timeout_seconds,
+    final_url, headers, upstream_body = await _prepare_upstream(
+        request,
+        provider,
+        context,
+        hook_runtime,
+        relative_path,
+        upstream_body,
+        converted=not native,
     )
+
+    timeout = _upstream_timeout(provider)
     session = request.app[SESSION_KEY]
     trace = request_trace(request)
     if trace is not None:
@@ -790,53 +874,18 @@ async def _proxy_request(
                 .lower()
                 .startswith("text/event-stream")
             )
-            response_patch: ResponsePatch | None = None
             buffered_body: bytes | None = None
             if hook_runtime is not None and hook_runtime.process_response is not None:
                 if not is_sse:
                     buffered_body = await _read_buffered_response(upstream, trace)
-                provider_response = ProviderResponse(
-                    status=upstream.status,
-                    headers=_header_view(upstream.headers),
-                    protocol=provider.protocol,
-                    is_sse=is_sse,
-                    body=buffered_body,
-                )
-                try:
-                    response_patch = await _call_hook(
-                        hook_runtime,
-                        hook_runtime.process_response,
-                        context,
-                        provider_response,
-                    )
-                except HookReject as exc:
-                    raise ProxyHttpError(
-                        exc.status, exc.code, exc.public_message
-                    ) from exc
-                if response_patch is not None and not isinstance(
-                    response_patch, ResponsePatch
-                ):
-                    raise ProxyHttpError(
-                        502,
-                        "provider_hook_error",
-                        "process_response returned an invalid patch",
-                    )
-
-            status = (
-                response_patch.status
-                if response_patch is not None and response_patch.status is not None
-                else upstream.status
+            response_patch, status = await _process_response_patch(
+                upstream,
+                hook_runtime,
+                context,
+                provider,
+                is_sse=is_sse,
+                body=buffered_body,
             )
-            if (
-                isinstance(status, bool)
-                or not isinstance(status, int)
-                or not 100 <= status <= 599
-            ):
-                raise ProxyHttpError(
-                    502,
-                    "provider_hook_error",
-                    "process_response returned an invalid status",
-                )
             body_changed = (
                 bool(response_patch and response_patch.json_body is not None)
                 or bool(response_patch and response_patch.sse_mapper is not None)
@@ -883,7 +932,8 @@ async def _proxy_request(
                         )
                     response_body = _json_bytes(response_patch.json_body)
                 response_headers["Content-Type"] = "application/json"
-                _log_warnings(
+                await _log_warnings(
+                    request,
                     warnings,
                     request_id=request_id,
                     provider=provider_name,
@@ -940,11 +990,10 @@ async def _proxy_request(
                     status=status,
                     headers=response_headers,
                     iterator=iterator,
-                    downstream_protocol=downstream_protocol,
-                    converted=not native,
                     failure_event_factory=failure_event,
                 )
-                _log_warnings(
+                await _log_warnings(
+                    request,
                     warnings,
                     request_id=request_id,
                     provider=provider_name,
@@ -964,8 +1013,6 @@ async def _proxy_request(
                     status=status,
                     headers=response_headers,
                     iterator=None,
-                    downstream_protocol=downstream_protocol,
-                    converted=False,
                 )
             response_body = (
                 buffered_body
@@ -987,22 +1034,17 @@ async def _proxy_request(
                     )
                 response_body = _json_bytes(response_patch.json_body)
             if not native:
-                if 200 <= status < 300:
-                    try:
-                        response_body = convert_response(
-                            response_body,
-                            provider.protocol,
-                            downstream_protocol,
-                            warnings,
-                        )
-                    except UpstreamConversionError as exc:
-                        raise ProxyHttpError(
-                            502, "invalid_upstream_response", str(exc)
-                        ) from exc
-                else:
-                    response_body = normalized_error(response_body, status)
+                try:
+                    response_body = convert_response(
+                        response_body, provider.protocol, downstream_protocol, warnings
+                    )
+                except UpstreamConversionError as exc:
+                    raise ProxyHttpError(
+                        502, "invalid_upstream_response", str(exc)
+                    ) from exc
                 response_headers["Content-Type"] = "application/json"
-            _log_warnings(
+            await _log_warnings(
+                request,
                 warnings,
                 request_id=request_id,
                 provider=provider_name,
@@ -1090,8 +1132,6 @@ async def _models_request(request: web.Request) -> web.StreamResponse:
             "this provider does not expose a models endpoint",
         )
 
-    headers = _request_headers(request, provider)
-    query = parse_qsl(request.query_string, keep_blank_values=True)
     context = HookContext(
         request_id=request_id,
         provider=provider_name,
@@ -1099,78 +1139,11 @@ async def _models_request(request: web.Request) -> web.StreamResponse:
         upstream_protocol=provider.protocol,
         stream=False,
     )
-    initial_url = _url(provider.base_url, models_path, query)
-    if hook_runtime is not None and hook_runtime.prepare_request is not None:
-        hook_request = ProviderRequest(
-            method="GET",
-            url=initial_url,
-            headers=_header_view(headers),
-            body=b"",
-            protocol=provider.protocol,
-        )
-        try:
-            patch = await _call_hook(
-                hook_runtime, hook_runtime.prepare_request, context, hook_request
-            )
-        except HookReject as exc:
-            raise ProxyHttpError(exc.status, exc.code, exc.public_message) from exc
-        if patch is not None:
-            if not isinstance(patch, RequestPatch):
-                raise ProxyHttpError(
-                    502,
-                    "provider_hook_error",
-                    "prepare_request returned an invalid patch",
-                )
-            if patch.json_body is not None:
-                raise ProxyHttpError(
-                    502,
-                    "provider_hook_error",
-                    "prepare_request cannot add a body to a models request",
-                )
-            _apply_header_patch(headers, patch.headers)
-            query = _apply_query_patch(query, patch.query)
-
-    for name, value in provider.headers:
-        headers[name] = value
-    for name, value in provider.query:
-        query = [(key, item) for key, item in query if key != name]
-        query.append((name, value))
-    final_url = _url(provider.base_url, models_path, query)
-    parsed_url = urlsplit(final_url)
-    headers["Host"] = parsed_url.netloc
-
-    if hook_runtime is not None and hook_runtime.authenticate is not None:
-        final_request = FinalRequest(
-            method="GET",
-            url=final_url,
-            headers=_header_view(headers),
-            body=b"",
-            protocol=provider.protocol,
-        )
-        try:
-            auth_patch = await _call_hook(
-                hook_runtime, hook_runtime.authenticate, context, final_request
-            )
-        except HookReject as exc:
-            raise ProxyHttpError(exc.status, exc.code, exc.public_message) from exc
-        if auth_patch is not None:
-            if not isinstance(auth_patch, AuthPatch):
-                raise ProxyHttpError(
-                    502,
-                    "provider_hook_error",
-                    "authenticate returned an invalid patch",
-                )
-            _apply_header_patch(headers, auth_patch.headers, auth=True)
-            query = _apply_query_patch(query, auth_patch.query)
-            _trace_auth(request, auth_patch)
-            final_url = _url(provider.base_url, models_path, query)
-
-    timeout = aiohttp.ClientTimeout(
-        total=None,
-        connect=provider.connect_timeout_seconds,
-        sock_connect=provider.connect_timeout_seconds,
-        sock_read=provider.idle_timeout_seconds,
+    final_url, headers, _ = await _prepare_upstream(
+        request, provider, context, hook_runtime, models_path, None
     )
+
+    timeout = _upstream_timeout(provider)
     session = request.app[SESSION_KEY]
     trace = request_trace(request)
     if trace is not None:
@@ -1185,50 +1158,9 @@ async def _models_request(request: web.Request) -> web.StreamResponse:
         ) as upstream:
             await _trace_upstream(request, upstream)
             body = await _read_buffered_response(upstream, trace)
-            response_patch: ResponsePatch | None = None
-            if hook_runtime is not None and hook_runtime.process_response is not None:
-                provider_response = ProviderResponse(
-                    status=upstream.status,
-                    headers=_header_view(upstream.headers),
-                    protocol=provider.protocol,
-                    is_sse=False,
-                    body=body,
-                )
-                try:
-                    response_patch = await _call_hook(
-                        hook_runtime,
-                        hook_runtime.process_response,
-                        context,
-                        provider_response,
-                    )
-                except HookReject as exc:
-                    raise ProxyHttpError(
-                        exc.status, exc.code, exc.public_message
-                    ) from exc
-                if response_patch is not None and not isinstance(
-                    response_patch, ResponsePatch
-                ):
-                    raise ProxyHttpError(
-                        502,
-                        "provider_hook_error",
-                        "process_response returned an invalid patch",
-                    )
-
-            status = (
-                response_patch.status
-                if response_patch is not None and response_patch.status is not None
-                else upstream.status
+            response_patch, status = await _process_response_patch(
+                upstream, hook_runtime, context, provider, is_sse=False, body=body
             )
-            if (
-                isinstance(status, bool)
-                or not isinstance(status, int)
-                or not 100 <= status <= 599
-            ):
-                raise ProxyHttpError(
-                    502,
-                    "provider_hook_error",
-                    "process_response returned an invalid status",
-                )
             body_changed = bool(
                 response_patch is not None and response_patch.json_body is not None
             )
@@ -1319,6 +1251,7 @@ async def _route(request: web.Request, *, protocol: str) -> web.StreamResponse:
 
 async def _start_session(app: web.Application) -> None:
     app[SESSION_KEY] = aiohttp.ClientSession(
+        cookie_jar=aiohttp.DummyCookieJar(),
         auto_decompress=False,
         trust_env=False,
         trace_configs=[trace_config()] if LOGS_KEY in app else [],
@@ -1326,11 +1259,16 @@ async def _start_session(app: web.Application) -> None:
 
 
 async def _close_session(app: web.Application) -> None:
-    await app[SESSION_KEY].close()
+    session = app.get(SESSION_KEY)
+    if session is not None:
+        await session.close()
 
 
 def create_model_proxy_app(
-    config: ProxyConfig, *, debug_directory: Path | None = None
+    config: ProxyConfig,
+    *,
+    debug_directory: Path | None = None,
+    service_log: ServiceLog | None = None,
 ) -> web.Application:
     hooks = {
         name: load_hook(provider, config.path, config.env, LOGGER)
@@ -1341,8 +1279,17 @@ def create_model_proxy_app(
         if debug_directory is not None
         else None
     )
+    middlewares = []
+    if logs is not None:
+        middlewares.append(
+            debug_middleware(logs, config.default_provider, config.providers)
+        )
+    if service_log is not None:
+        middlewares.append(
+            access_middleware(service_log, config.providers, config.default_provider)
+        )
     app = web.Application(
-        middlewares=[debug_middleware(logs, config.default_provider)] if logs else [],
+        middlewares=middlewares,
         client_max_size=MAX_REQUEST_BYTES,
         handler_args={"auto_decompress": False},
     )
@@ -1354,6 +1301,13 @@ def create_model_proxy_app(
             await logs.close()
 
         app.on_cleanup.append(close_logs)
+    if service_log is not None:
+        app[SERVICE_LOG_KEY] = service_log
+
+        async def close_service_log(_app: web.Application) -> None:
+            await service_log.close()
+
+        app.on_cleanup.append(close_service_log)
     app[CONFIG_KEY] = config
     app[HOOKS_KEY] = hooks
     app.on_startup.append(_start_session)

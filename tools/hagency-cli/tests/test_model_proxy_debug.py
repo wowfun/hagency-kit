@@ -164,13 +164,26 @@ class DebugLogTests(unittest.IsolatedAsyncioTestCase):
                             status=200,
                             headers=CIMultiDict(),
                             iterator=iterator,
-                            downstream_protocol=proxy_tests.PROTOCOL_RESPONSES,
-                            converted=iterator is not None,
                         )
                     upstream.close.assert_called_once()
                     self.assertEqual(trace.reason, "client_disconnected")
             finally:
                 await logs.close()
+
+    async def test_service_log_rotates_while_worker_logger_remains_open(self):
+        from hagency_cli.model_proxy.debug import ServiceLog
+
+        with tempfile.TemporaryDirectory() as directory:
+            log_file = Path(directory) / "service.log"
+            log = ServiceLog(log_file, max_bytes=200, backups=2)
+            try:
+                for i in range(12):
+                    await log.emit(20, f"record {i:02d} " + "x" * 90)
+            finally:
+                await log.close()
+            self.assertIn("record 11", log_file.read_text(encoding="utf-8"))
+            self.assertTrue(log_file.with_name("service.log.2").is_file())
+            self.assertFalse(log_file.with_name("service.log.3").exists())
 
     async def test_slow_storage_does_not_block_loop_and_queue_applies_backpressure(
         self,
@@ -671,7 +684,9 @@ class DebugIntegrationTests(proxy_tests.ModelProxyIntegrationTests):
                             f"hagency_cli.model_proxy.server.{target}",
                             side_effect=unexpected_failure,
                         ),
-                        self.assertLogs("hagency.model_proxy", level="ERROR") as captured,
+                        self.assertLogs(
+                            "hagency.model_proxy", level="ERROR"
+                        ) as captured,
                     ):
                         response = await client.get(path)
                         self.assertEqual(response.status, 500)
@@ -681,7 +696,8 @@ class DebugIntegrationTests(proxy_tests.ModelProxyIntegrationTests):
                         (message,) = captured.output
                         self.assertIn("error=KeyError", message)
                         self.assertRegex(
-                            message, r"test_model_proxy_debug\.py:\d+:unexpected_failure"
+                            message,
+                            r"test_model_proxy_debug\.py:\d+:unexpected_failure",
                         )
                         self.assertNotIn("private-message", message)
 
@@ -791,7 +807,7 @@ class Hook:
 
         try:
             with self.assertRaises(asyncio.CancelledError):
-                await debug_middleware(logs, "corp")(request, cancelled_handler)
+                await debug_middleware(logs, "corp", {})(request, cancelled_handler)
             await logs.flush()
             events = records(directory)
             self.assertEqual(body(events, "upstream_response"), b"partial")

@@ -11,7 +11,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -21,6 +21,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import aiohttp
 from aiohttp import web
 from aiohttp.web_urldispatcher import SystemRoute
+
+from .config import ProviderConfig
 
 LOGGER = logging.getLogger("hagency.model_proxy")
 # RequestKey was introduced after the minimum supported aiohttp version.
@@ -332,13 +334,20 @@ def trace_config() -> aiohttp.TraceConfig:
     return config
 
 
-def debug_middleware(logs: DebugLogs, default_provider: str):
+def debug_middleware(
+    logs: DebugLogs, default_provider: str, providers: Mapping[str, ProviderConfig]
+):
     @web.middleware
     async def trace_request(request: web.Request, handler):
         provider = None
         if not isinstance(request.match_info.route, SystemRoute):
             provider = request.match_info.get("provider") or default_provider
         trace = RequestTrace(logs, provider)
+        config: ProviderConfig | None = providers.get(provider)
+        if config is not None:
+            trace.secret_headers.update(config.sensitive_headers)
+            trace.secret_headers.update(config.forward_credential_headers)
+            trace.secret_query.update(config.sensitive_query)
         request[TRACE_KEY] = trace
         try:
             await trace.begin(
@@ -386,15 +395,108 @@ async def response_prepared(request: web.Request, response: web.StreamResponse) 
         await trace.headers("client_response", response.headers.items())
 
 
+def _access_record(
+    request: web.Request, response: web.StreamResponse, elapsed: float
+) -> str:
+    trace = request_trace(request)
+    redacted = redact_url(request.path_qs, trace.secret_query if trace else ())
+    return (
+        f"{request.method} {redacted} status={response.status} elapsed={elapsed:.3f}s"
+    )
+
+
 class SafeAccessLogger(web.AbstractAccessLogger):
     def log(
         self, request: web.Request, response: web.StreamResponse, elapsed: float
     ) -> None:
-        trace = request_trace(request)
-        self.logger.info(
-            "%s %s status=%s elapsed=%.3fs",
-            request.method,
-            redact_url(request.path_qs, trace.secret_query if trace else ()),
-            response.status,
-            elapsed,
+        self.logger.info(_access_record(request, response, elapsed))
+
+
+class _ServiceLogHandler(_TraceHandler):
+    def handleError(self, record: logging.LogRecord) -> None:
+        # This handler can also be installed on LOGGER. Avoid recursive logging.
+        self.failed = True
+        with contextlib.suppress(OSError, UnicodeError):
+            self.close()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if not self.failed:
+            super().emit(record)
+
+
+class ServiceLog:
+    """A bounded writer for ordinary request diagnostics."""
+
+    def __init__(self, path: Path, max_bytes: int, backups: int) -> None:
+        self.handler = _ServiceLogHandler(
+            path, maxBytes=max_bytes, backupCount=backups, encoding="utf-8"
         )
+        self.handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+        )
+        self._queue: asyncio.Queue[logging.LogRecord | None] = asyncio.Queue(
+            maxsize=128
+        )
+        self._writer: asyncio.Task[None] | None = None
+
+    async def emit(self, level: int, message: str) -> None:
+        if self.handler.failed:
+            return
+        if self._writer is None:
+            self._writer = asyncio.create_task(self._run())
+        await self._queue.put(
+            logging.LogRecord("hagency.model_proxy", level, "", 0, message, (), None)
+        )
+
+    def _write(self, batch: list[logging.LogRecord]) -> None:
+        for record in batch:
+            if not self.handler.failed:
+                self.handler.handle(record)
+
+    async def _run(self) -> None:
+        stopping = False
+        while not stopping:
+            batch = []
+            item = await self._queue.get()
+            while item is not None:
+                batch.append(item)
+                if len(batch) == 32 or self._queue.empty():
+                    break
+                item = self._queue.get_nowait()
+            stopping = item is None
+            if batch:
+                await asyncio.to_thread(self._write, batch)
+
+    async def close(self) -> None:
+        if self._writer is not None:
+            await self._queue.put(None)
+            await self._writer
+            self._writer = None
+        await asyncio.to_thread(self.handler.close)
+
+
+SERVICE_LOG_KEY = web.AppKey("model_proxy_service_log", ServiceLog)
+AUTH_QUERY_KEY = getattr(web, "RequestKey", web.AppKey)("model_proxy_auth_query", set)
+
+
+def access_middleware(
+    log: ServiceLog, providers: Mapping[str, ProviderConfig], default_provider: str
+):
+    @web.middleware
+    async def log_request(request: web.Request, handler):
+        started = time.monotonic()
+        response = await handler(request)
+        trace = request_trace(request)
+        provider = providers.get(request.match_info.get("provider") or default_provider)
+        secrets = set(provider.sensitive_query) if provider else set()
+        secrets.update(request.get(AUTH_QUERY_KEY, ()))
+        if trace is not None:
+            secrets.update(trace.secret_query)
+        redacted = redact_url(request.path_qs, secrets)
+        await log.emit(
+            logging.INFO,
+            f"{request.method} {redacted} status={response.status} elapsed={time.monotonic() - started:.3f}s",
+        )
+        return response
+
+    return log_request

@@ -89,6 +89,50 @@ class ModelProxyDaemonTests(unittest.TestCase):
             ):
                 daemon.stop_model_proxy(self.config)
 
+    def test_stop_timeout_and_unknown_identity_retain_state(self) -> None:
+        state_home = self.root / "state"
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(state_home)}):
+            paths = daemon.service_paths(self.config)
+            paths.directory.mkdir(parents=True)
+            daemon.write_service_state(
+                paths.state,
+                daemon.ServiceState(
+                    pid=12345,
+                    config=self.config,
+                    host="127.0.0.1",
+                    port=8765,
+                    started_at=1,
+                    process_identity="fixture:original",
+                    startup_nonce="fixture",
+                ),
+            )
+            with (
+                mock.patch.object(daemon, "_pid_alive", return_value=True),
+                mock.patch.object(daemon, "process_identity", return_value=None),
+                mock.patch.object(daemon.os, "kill") as kill,
+                self.assertRaisesRegex(
+                    daemon.ModelProxyServiceError, "could not verify"
+                ),
+            ):
+                daemon.stop_model_proxy(self.config)
+            kill.assert_not_called()
+            self.assertTrue(paths.state.is_file())
+
+            with (
+                mock.patch.object(daemon, "_pid_alive", return_value=True),
+                mock.patch.object(
+                    daemon, "process_identity", return_value="fixture:original"
+                ),
+                mock.patch.object(daemon.os, "kill") as kill,
+                mock.patch.object(
+                    daemon.time, "monotonic", side_effect=[0.0, 1.0, 1.0, 4.0]
+                ),
+                self.assertRaisesRegex(daemon.ModelProxyServiceError, "did not stop"),
+            ):
+                daemon.stop_model_proxy(self.config, stop_timeout_seconds=0.0)
+            self.assertEqual(kill.call_count, 2)
+            self.assertTrue(paths.state.is_file())
+
     def test_service_log_rotates_at_the_size_limit(self) -> None:
         paths = daemon.service_paths(
             self.config,

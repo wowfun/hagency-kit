@@ -49,6 +49,7 @@ def _resolve_worker_module() -> str:
     except CapabilityUnavailableError as exc:
         raise ModelProxyServiceError(str(exc)) from exc
 
+
 START_TIMEOUT_SECONDS = 10.0
 STOP_TIMEOUT_SECONDS = 10.0
 LOG_ROTATION_BYTES = 10 * 1024 * 1024
@@ -452,6 +453,50 @@ def _rotate_service_log(
         ) from exc
 
 
+def _open_startup_capture(path: Path) -> int:
+    if os.name != "nt":
+        return os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    create_file.restype = wintypes.HANDLE
+    generic_write = 0x40000000
+    share_read_write_delete = 0x07
+    create_always = 2
+    file_attribute_normal = 0x80
+    # A Python launcher can inherit the redirected handle until the worker
+    # exits. Allow verified startup to remove the pathname in that interval.
+    handle = create_file(
+        str(path),
+        generic_write,
+        share_read_write_delete,
+        None,
+        create_always,
+        file_attribute_normal,
+        None,
+    )
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+    except OSError:
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle(handle)
+        raise
+
+
 def _start_model_proxy_locked(
     config_path: Path,
     paths: ServicePaths,
@@ -463,20 +508,32 @@ def _start_model_proxy_locked(
     worker_module: str = DEFAULT_WORKER_MODULE,
 ) -> tuple[ServiceState, ServicePaths]:
     current = _read_state(paths.state)
-    if (
-        current is not None
-        and _pid_alive(current.pid)
-        and process_identity(current.pid) == current.process_identity
-    ):
-        raise ModelProxyServiceError(
-            f"model proxy is already running with pid {current.pid}"
-        )
+    if current is not None and _pid_alive(current.pid):
+        identity = process_identity(current.pid)
+        if identity is None:
+            raise ModelProxyServiceError(
+                f"could not verify the live worker; retained {paths.state}"
+            )
+        if identity == current.process_identity:
+            raise ModelProxyServiceError(
+                f"model proxy is already running with pid {current.pid}"
+            )
     paths.state.unlink(missing_ok=True)
-    _rotate_service_log(paths.log)
+    if worker_module != DEFAULT_WORKER_MODULE:
+        _rotate_service_log(paths.log)
     startup_nonce = secrets.token_hex(16)
-    log_descriptor = os.open(paths.log, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+    output = (
+        paths.directory / "startup.log"
+        if worker_module == DEFAULT_WORKER_MODULE
+        else paths.log
+    )
+    log_descriptor = (
+        _open_startup_capture(output)
+        if output != paths.log
+        else os.open(output, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+    )
     with contextlib.suppress(OSError):
-        paths.log.chmod(0o600)
+        output.chmod(0o600)
     log_handle = os.fdopen(log_descriptor, "ab", buffering=0)
     try:
         process = _spawn_worker(
@@ -490,6 +547,7 @@ def _start_model_proxy_locked(
             log_handle,
             environ=_worker_environment(startup_nonce),
         )
+        log_handle.close()
         _LOCAL_PROCESSES[process.pid] = process
         deadline = time.monotonic() + start_timeout_seconds
         while time.monotonic() < deadline:
@@ -503,12 +561,15 @@ def _start_model_proxy_locked(
                 and _pid_alive(state.pid)
                 and process_identity(state.pid) == state.process_identity
             ):
+                if output != paths.log:
+                    with contextlib.suppress(OSError):
+                        output.unlink()
                 return state, paths
             return_code = process.poll()
             if return_code is not None:
                 _LOCAL_PROCESSES.pop(process.pid, None)
                 raise ModelProxyServiceError(
-                    f"model proxy failed to start (exit {return_code}); see {paths.log}"
+                    f"model proxy failed to start (exit {return_code}); see {output} or {paths.log}"
                 )
             time.sleep(0.05)
         process.terminate()
@@ -516,7 +577,7 @@ def _start_model_proxy_locked(
             process.wait(timeout=2)
         _LOCAL_PROCESSES.pop(process.pid, None)
         raise ModelProxyServiceError(
-            f"model proxy did not become ready; see {paths.log}"
+            f"model proxy did not become ready; see {output} or {paths.log}"
         )
     finally:
         log_handle.close()
@@ -558,10 +619,18 @@ def _stop_model_proxy_locked(
         return False, paths
     if state.config.resolve() != config_path:
         raise ModelProxyServiceError("model proxy state belongs to another config")
-    if (
-        not _pid_alive(state.pid)
-        or process_identity(state.pid) != state.process_identity
-    ):
+
+    def matching_process() -> bool:
+        if not _pid_alive(state.pid):
+            return False
+        identity = process_identity(state.pid)
+        if identity is None:
+            raise ModelProxyServiceError(
+                f"could not verify the live worker; retained {paths.state}"
+            )
+        return identity == state.process_identity
+
+    if not matching_process():
         paths.state.unlink(missing_ok=True)
         return False, paths
     try:
@@ -569,17 +638,22 @@ def _stop_model_proxy_locked(
     except ProcessLookupError:
         paths.state.unlink(missing_ok=True)
         return False, paths
+
     deadline = time.monotonic() + stop_timeout_seconds
-    while time.monotonic() < deadline and _pid_alive(state.pid):
+    while time.monotonic() < deadline and matching_process():
         time.sleep(0.05)
-    if _pid_alive(state.pid):
-        if os.name == "nt":
-            os.kill(state.pid, signal.SIGTERM)
-        else:
-            os.kill(state.pid, signal.SIGKILL)
+    if matching_process():
+        try:
+            os.kill(state.pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         deadline = time.monotonic() + 2
-        while time.monotonic() < deadline and _pid_alive(state.pid):
+        while time.monotonic() < deadline and matching_process():
             time.sleep(0.05)
+    if matching_process():
+        raise ModelProxyServiceError(
+            f"model proxy did not stop; retained control state at {paths.state}"
+        )
     paths.state.unlink(missing_ok=True)
     return True, paths
 

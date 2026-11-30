@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -653,7 +654,21 @@ def convert_request(
     target_protocol: str,
     warnings: ConversionWarnings,
 ) -> bytes:
-    source = _object(body, "request body")
+    return convert_request_object(
+        parse_request_object(body), source_protocol, target_protocol, warnings
+    )
+
+
+def parse_request_object(body: bytes) -> dict[str, Any]:
+    return _object(body, "request body")
+
+
+def convert_request_object(
+    source: dict[str, Any],
+    source_protocol: str,
+    target_protocol: str,
+    warnings: ConversionWarnings,
+) -> bytes:
     if source_protocol == PROTOCOL_CHAT and target_protocol == PROTOCOL_RESPONSES:
         return _dump(chat_request_to_responses(source, warnings))
     if source_protocol == PROTOCOL_RESPONSES and target_protocol == PROTOCOL_CHAT:
@@ -997,8 +1012,8 @@ class ChatToResponsesStream:
         self.message_open = False
         self.message_output_index: int | None = None
         self.text_open = False
-        self.text = ""
-        self.refusal = ""
+        self.text: list[str] = []
+        self.refusal: list[str] = []
         self.tools: dict[int, dict[str, Any]] = {}
         self.next_output_index = 0
 
@@ -1091,13 +1106,14 @@ class ChatToResponsesStream:
                     event_type,
                     item_id=item["id"],
                     output_index=state["output_index"],
-                    delta=state["arguments"],
+                    delta="".join(state["arguments"]),
                 )
             )
-            state["emitted_arguments"] = len(state["arguments"])
         return result
 
-    def feed(self, event: SseEvent) -> list[SseEvent]:
+    def feed(self, event: SseEvent) -> Iterable[SseEvent]:
+        if self.terminal:
+            return []
         if event.data == b"[DONE]":
             return self.finish()
         if not event.data:
@@ -1148,7 +1164,7 @@ class ChatToResponsesStream:
                         part=part,
                     )
                 )
-            self.text += content
+            self.text.append(content)
             result.append(
                 self._event(
                     "response.output_text.delta",
@@ -1162,7 +1178,7 @@ class ChatToResponsesStream:
         if isinstance(refusal, str) and refusal:
             result.extend(self._open_message())
             assert self.message_output_index is not None
-            self.refusal += refusal
+            self.refusal.append(refusal)
             result.append(
                 self._event(
                     "response.refusal.delta",
@@ -1191,8 +1207,7 @@ class ChatToResponsesStream:
                     "id": None,
                     "kind": kind,
                     "name": "",
-                    "arguments": "",
-                    "emitted_arguments": 0,
+                    "arguments": [],
                     "opened": False,
                     "output_index": None,
                 },
@@ -1206,11 +1221,10 @@ class ChatToResponsesStream:
                     state["name"] += nested["name"]
                 arguments = nested.get("arguments", nested.get("input"))
                 if isinstance(arguments, str):
-                    state["arguments"] += arguments
+                    state["arguments"].append(arguments)
             if not state["opened"] and arguments:
                 result.extend(self._open_tool(state))
             elif state["opened"] and isinstance(arguments, str) and arguments:
-                state["emitted_arguments"] += len(arguments)
                 event_type = (
                     "response.function_call_arguments.delta"
                     if state["kind"] == "function"
@@ -1228,118 +1242,26 @@ class ChatToResponsesStream:
             self.finish_reason = choice["finish_reason"]
         return result
 
-    def finish(self) -> list[SseEvent]:
+    def finish(self) -> Iterable[SseEvent]:
         if self.terminal:
-            return []
+            return
         if not self.started or self.finish_reason is None:
             raise UpstreamConversionError(
                 "Chat stream ended without a terminal finish_reason"
             )
-        result: list[SseEvent] = []
-        indexed_output: list[tuple[int, dict[str, Any]]] = []
-        if self.message_open:
-            assert self.message_output_index is not None
-            content: list[dict[str, Any]] = []
-            content_index = 0
-            if self.text_open:
-                result.append(
-                    self._event(
-                        "response.output_text.done",
-                        item_id=self.message_id,
-                        output_index=self.message_output_index,
-                        content_index=content_index,
-                        text=self.text,
-                    )
-                )
-                part = {"type": "output_text", "text": self.text, "annotations": []}
-                result.append(
-                    self._event(
-                        "response.content_part.done",
-                        item_id=self.message_id,
-                        output_index=self.message_output_index,
-                        content_index=content_index,
-                        part=part,
-                    )
-                )
-                content.append(part)
-                content_index += 1
-            if self.refusal:
-                result.append(
-                    self._event(
-                        "response.refusal.done",
-                        item_id=self.message_id,
-                        output_index=self.message_output_index,
-                        content_index=content_index,
-                        refusal=self.refusal,
-                    )
-                )
-                part = {"type": "refusal", "refusal": self.refusal}
-                result.append(
-                    self._event(
-                        "response.content_part.done",
-                        item_id=self.message_id,
-                        output_index=self.message_output_index,
-                        content_index=content_index,
-                        part=part,
-                    )
-                )
-                content.append(part)
-            message = {
-                "id": self.message_id,
-                "type": "message",
-                "status": "completed",
-                "role": "assistant",
-                "content": content,
-            }
-            result.append(
-                self._event(
-                    "response.output_item.done",
-                    output_index=self.message_output_index,
-                    item=message,
-                )
+        if any(
+            not state["opened"] and (not state["id"] or not state["name"])
+            for state in self.tools.values()
+        ):
+            raise UpstreamConversionError(
+                "Chat stream ended with an incomplete tool call"
             )
-            indexed_output.append((self.message_output_index, message))
-        for index in sorted(self.tools):
-            state = self.tools[index]
-            if not state.get("opened"):
-                result.extend(self._open_tool(state))
-            if not state.get("opened"):
-                raise UpstreamConversionError(
-                    "Chat stream ended with an incomplete tool call"
-                )
-            value_key = "arguments" if state["kind"] == "function" else "input"
-            item = {
-                **state["item"],
-                "status": "completed",
-                value_key: state["arguments"],
-            }
-            done_type = (
-                "response.function_call_arguments.done"
-                if state["kind"] == "function"
-                else "response.custom_tool_call_input.done"
-            )
-            result.append(
-                self._event(
-                    done_type,
-                    item_id=item["id"],
-                    output_index=state["output_index"],
-                    **{value_key: state["arguments"]},
-                )
-            )
-            result.append(
-                self._event(
-                    "response.output_item.done",
-                    output_index=state["output_index"],
-                    item=item,
-                )
-            )
-            indexed_output.append((state["output_index"], item))
-        if not indexed_output:
+        if not self.message_open and not self.tools:
             raise UpstreamConversionError("Chat stream contains no mappable output")
+        incomplete = None
         if self.finish_reason in {"stop", "tool_calls", "function_call"}:
             status = "completed"
             terminal_type = "response.completed"
-            incomplete = None
         elif self.finish_reason in {"length", "content_filter"}:
             status = "incomplete"
             terminal_type = "response.incomplete"
@@ -1350,20 +1272,78 @@ class ChatToResponsesStream:
             }
         else:
             raise UpstreamConversionError("Chat stream has an unknown finish_reason")
+
+        indexed_output: list[tuple[int, dict[str, Any]]] = []
+        if self.message_open:
+            assert self.message_output_index is not None
+            content: list[dict[str, Any]] = []
+            for kind, fragments in (
+                ("output_text", self.text),
+                ("refusal", self.refusal),
+            ):
+                if not fragments:
+                    continue
+                joined = "".join(fragments)
+                key = "text" if kind == "output_text" else "refusal"
+                fields = {
+                    "item_id": self.message_id,
+                    "output_index": self.message_output_index,
+                    "content_index": len(content),
+                }
+                yield self._event(f"response.{kind}.done", **fields, **{key: joined})
+                part = {"type": kind, key: joined}
+                if kind == "output_text":
+                    part["annotations"] = []
+                yield self._event("response.content_part.done", **fields, part=part)
+                content.append(part)
+            message = {
+                "id": self.message_id,
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "content": content,
+            }
+            yield self._event(
+                "response.output_item.done",
+                output_index=self.message_output_index,
+                item=message,
+            )
+            indexed_output.append((self.message_output_index, message))
+        for index in sorted(self.tools):
+            state = self.tools[index]
+            if not state["opened"]:
+                yield from self._open_tool(state)
+            function = state["kind"] == "function"
+            key = "arguments" if function else "input"
+            arguments = "".join(state["arguments"])
+            item = {**state["item"], "status": "completed", key: arguments}
+            yield self._event(
+                "response.function_call_arguments.done"
+                if function
+                else "response.custom_tool_call_input.done",
+                item_id=item["id"],
+                output_index=state["output_index"],
+                **{key: arguments},
+            )
+            yield self._event(
+                "response.output_item.done",
+                output_index=state["output_index"],
+                item=item,
+            )
+            indexed_output.append((state["output_index"], item))
         response = _response_shell(
             self.response_id, self.model, self.created_at, status
         )
         response["output"] = [
-            item for _index, item in sorted(indexed_output, key=lambda pair: pair[0])
+            item for _, item in sorted(indexed_output, key=lambda pair: pair[0])
         ]
         usage = _usage_chat_to_responses(self.usage, self.warnings)
         if usage is not None:
             response["usage"] = usage
         if incomplete is not None:
             response["incomplete_details"] = incomplete
-        result.append(self._event(terminal_type, response=response))
         self.terminal = True
-        return result
+        yield self._event(terminal_type, response=response)
 
 
 class ResponsesToChatStream:
@@ -1407,6 +1387,8 @@ class ResponsesToChatStream:
         return [self._chunk({"role": "assistant", "content": ""})]
 
     def feed(self, event: SseEvent) -> list[SseEvent]:
+        if self.terminal:
+            return []
         if not event.data:
             return []
         try:

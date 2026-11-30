@@ -636,6 +636,29 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(events[0].event, "custom")
         self.assertEqual(encode_event(events[0]), raw)
 
+    def test_fragmented_sse_scans_only_new_input_and_delimiter_overlap(self):
+        from hagency_cli.model_proxy import sse
+
+        decoder = SseDecoder()
+        scanned = 0
+        original = sse._SEPARATOR
+
+        class CountingSeparator:
+            def search(self, data, start=0):
+                nonlocal scanned
+                scanned += len(data) - start
+                return original.search(data, start)
+
+            def sub(self, *args, **kwargs):
+                return original.sub(*args, **kwargs)
+
+        with mock.patch.object(sse, "_SEPARATOR", CountingSeparator()):
+            for _ in range(1024):
+                self.assertEqual(decoder.feed(b"x" * 128), [])
+            frames = decoder.feed(b"\r\n\r\n")
+        self.assertEqual(len(frames), 1)
+        self.assertLess(scanned, 140_000)
+
     def test_stream_state_machines_emit_single_terminal_and_usage(self) -> None:
         chat = ChatToResponsesStream(ConversionWarnings())
         output = []

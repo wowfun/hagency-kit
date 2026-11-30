@@ -66,6 +66,8 @@ class ProviderConfig:
     hook_timeout_seconds: float = 10.0
     connect_timeout_seconds: float = 10.0
     idle_timeout_seconds: float = 300.0
+    sensitive_headers: frozenset[str] = frozenset()
+    sensitive_query: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -137,7 +139,12 @@ def _value_source(raw: Any, path: str) -> ValueSource:
 
 
 def _resolved_pairs(
-    raw: Any, path: str, environ: Mapping[str, str], *, headers: bool
+    raw: Any,
+    path: str,
+    environ: Mapping[str, str],
+    *,
+    headers: bool,
+    sensitive: set[str],
 ) -> tuple[tuple[str, str], ...]:
     if raw is None:
         return ()
@@ -160,7 +167,10 @@ def _resolved_pairs(
         }:
             _fail(f"{path}.{key}", "cannot configure a transport-managed header")
         value_path = f"{path}.{key}"
-        resolved = _value_source(value, value_path).resolve(environ)
+        source = _value_source(value, value_path)
+        if source.env is not None:
+            sensitive.add(name.lower())
+        resolved = source.resolve(environ)
         pairs.append((name, _safe_value(resolved, value_path)))
     return tuple(pairs)
 
@@ -297,11 +307,14 @@ def load_proxy_config(
         except ProviderAdapterError as exc:
             _fail(f"{provider_path}.base_url", str(exc))
 
+        sensitive_headers: set[str] = set()
+        sensitive_query: set[str] = set()
         headers = _resolved_pairs(
             mapping.get("headers"),
             f"{provider_path}.headers",
             resolved_environ,
             headers=True,
+            sensitive=sensitive_headers,
         )
         api_key_raw = mapping.get("api_key")
         if api_key_raw is not None:
@@ -322,6 +335,7 @@ def load_proxy_config(
                     f"{provider_path}.headers",
                     f"must not redefine api_key header: {sorted(conflicts)[0]}",
                 )
+            sensitive_headers.update(name.lower() for name, _ in api_key_headers)
             headers = api_key_headers + headers
         hook = mapping.get("hook")
         if hook is not None and (not isinstance(hook, str) or not hook):
@@ -339,7 +353,10 @@ def load_proxy_config(
                 f"{provider_path}.query",
                 resolved_environ,
                 headers=False,
+                sensitive=sensitive_query,
             ),
+            sensitive_headers=frozenset(sensitive_headers),
+            sensitive_query=frozenset(sensitive_query),
             forward_credential_headers=_forward_headers(
                 mapping.get("forward_credential_headers"),
                 f"{provider_path}.forward_credential_headers",

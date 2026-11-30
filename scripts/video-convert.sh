@@ -121,72 +121,82 @@ can_stream_copy() {
   return 1
 }
 
-# --- Conversion function ---
-convert_one() {
-  local idx="$1"
-  local src="$2"
-  local base
-  base="$(basename "${src%.$INPUT_FMT}")"
-  local dst="$OUTPUT_DIR/${base}.$OUTPUT_FMT"
+# Resolve output names before starting workers.
+destinations=()
+for src in "${files[@]}"; do
+  filename="${src##*/}"
+  dst="$OUTPUT_DIR/${filename%.*}.$OUTPUT_FMT"
+  destinations+=("$dst")
+done
+# Bash's escaped representation keeps filenames with newlines on one sort record.
+duplicate=$(printf '%q\n' "${destinations[@]}" | LC_ALL=C sort | uniq -d)
+[[ -z "$duplicate" ]] || die "Multiple inputs would write $duplicate"
+[[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || die "Parallel job count must be a positive integer"
 
-  if [[ -f "$dst" && "$FORCE" != true ]]; then
-    echo "[$idx/$total] SKIP: $base.$OUTPUT_FMT already exists"
-    return 0
+convert_one() (
+  local idx="$1" src="$2" dst="$3"
+  local staged palette muxer
+  local -a codec no_target_directory
+  if [[ -e "$dst" || -L "$dst" ]]; then
+    if [[ "$FORCE" != true ]]; then
+      echo "[$idx/$total] SKIP: $dst already exists"
+      exit 0
+    fi
+    [[ ! "$src" -ef "$dst" ]] || die "Input and output are the same file: $src"
+    [[ ! -d "$dst" ]] || die "Output is a directory: $dst"
   fi
 
-  local rc=0
+  staged=$(mktemp "$OUTPUT_DIR/.hgc-video.XXXXXX")
+  palette=""
+  trap 'rm -f -- "$staged"; if [[ -n "$palette" ]]; then rm -f -- "$palette"; fi' EXIT
+  case "$OUTPUT_FMT" in
+    webm) muxer=webm; codec=(-c:v libvpx-vp9 -crf "$CRF" -b:v 0 -c:a libopus) ;;
+    mkv) muxer=matroska; codec=(-c:v libx264 -crf "$CRF" -c:a aac -b:a 128k) ;;
+    mp4) muxer=mp4; codec=(-c:v libx264 -crf "$CRF" -c:a aac -b:a 128k) ;;
+    gif) muxer=gif ;;
+  esac
+
   if [[ "$OUTPUT_FMT" == "gif" ]]; then
-    # Two-pass gif generation for better quality
-    local palette="/tmp/vc_palette_${idx}_${BASHPID}.png"
-    ffmpeg -y -i "$src" -vf "fps=15,palettegen" "$palette" 2>/dev/null
-    ffmpeg -y -i "$src" -i "$palette" -lavfi "fps=15 [x]; [x][1:v] paletteuse" "$dst" 2>/dev/null || rc=$?
-    rm -f "$palette"
-  elif [[ "$QUALITY" == "high" ]] && can_stream_copy "$INPUT_FMT" "$OUTPUT_FMT"; then
-    # Compatible containers + high quality → stream copy (lossless)
-    ffmpeg -y -i "$src" -c copy "$dst" 2>/dev/null || rc=$?
+    palette=$(mktemp "$OUTPUT_DIR/.hgc-palette.XXXXXX")
+    ffmpeg -nostdin -loglevel error -y -i "$src" -vf "fps=15,palettegen" -frames:v 1 -c:v png -f image2 "$palette" &&
+      ffmpeg -nostdin -loglevel error -y -i "$src" -c:v png -f image2 -i "$palette" \
+        -lavfi "fps=15 [x]; [x][1:v] paletteuse" -f gif "$staged" ||
+      die "[$idx/$total] conversion failed: $src"
   else
-    ffmpeg -y -i "$src" -c:v libx264 -crf "$CRF" -c:a aac -b:a 128k "$dst" 2>/dev/null || rc=$?
+    if [[ "$QUALITY" == "high" ]] && can_stream_copy "$INPUT_FMT" "$OUTPUT_FMT"; then
+      codec=(-c copy)
+    fi
+    ffmpeg -nostdin -loglevel error -y -i "$src" "${codec[@]}" -f "$muxer" "$staged" ||
+      die "[$idx/$total] conversion failed: $src"
   fi
 
-  if [[ $rc -eq 0 ]]; then
-    echo "[$idx/$total] DONE: $base.$OUTPUT_FMT"
+  [[ ! -d "$dst" ]] || die "Output is a directory: $dst"
+  if [[ "$OSTYPE" == linux* ]]; then
+    no_target_directory=(-T)
   else
-    echo "[$idx/$total] FAIL: $base.$OUTPUT_FMT" >&2
+    no_target_directory=()
   fi
-  return $rc
-}
-export -f convert_one
-export INPUT_FMT OUTPUT_FMT OUTPUT_DIR FORCE QUALITY CRF
+  if [[ "$FORCE" == true ]]; then
+    mv -f "${no_target_directory[@]}" -- "$staged" "$dst" || die "Could not publish $dst"
+  else
+    ln "${no_target_directory[@]}" -- "$staged" "$dst" || die "Could not publish $dst"
+  fi
+  echo "[$idx/$total] DONE: $dst"
+)
 
-# --- Run with progress ---
 total=${#files[@]}
-export total
-
-# Write indexed file list to temp file (handles spaces in filenames)
-tmpfile=$(mktemp)
-trap 'rm -f "$tmpfile"' EXIT
-for i in "${!files[@]}"; do
-  printf '%d\t%s\n' "$((i + 1))" "${files[$i]}" >> "$tmpfile"
-done
-
-# Run conversions with parallel jobs
-active=0
 pids=()
-while IFS=$'\t' read -r idx src; do
-  convert_one "$idx" "$src" &
+failed=0
+for i in "${!files[@]}"; do
+  convert_one "$((i + 1))" "${files[$i]}" "${destinations[$i]}" &
   pids+=($!)
-  active=$((active + 1))
-  if [[ $active -ge $JOBS ]]; then
-    wait "${pids[0]}" || true
+  if [[ ${#pids[@]} -ge $JOBS ]]; then
+    wait "${pids[0]}" || failed=1
     pids=("${pids[@]:1}")
-    active=$((active - 1))
   fi
-done < "$tmpfile"
-
-# Wait for remaining jobs
-for pid in "${pids[@]}"; do
-  wait "$pid" || true
 done
-
-echo ""
-echo "Done. Processed $total file(s)."
+for pid in "${pids[@]}"; do
+  wait "$pid" || failed=1
+done
+echo "Processed $total file(s)."
+exit "$failed"

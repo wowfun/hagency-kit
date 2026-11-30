@@ -666,7 +666,7 @@ class SkillAddTests(unittest.TestCase):
         candidates = (
             operations.SkillLinkCandidate("one", "source", self.base / "one"),
         )
-        with mock.patch.object(skill_ui.questionary, "checkbox") as checkbox:
+        with mock.patch("questionary.checkbox") as checkbox:
             checkbox.return_value.unsafe_ask.return_value = [candidates[0].target]
             selected = skill_ui.QuestionarySkillConflictUI().choose_skills(candidates)
         self.assertEqual(selected, (candidates[0].target,))

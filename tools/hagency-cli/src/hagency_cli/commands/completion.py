@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import os
-import shlex
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable
 
@@ -11,13 +10,22 @@ import typer
 
 from hagency_cli.commands.shared import CommandGroup
 from hagency_cli.paths import expand_path
-from hagency_cli.workspace.catalog import SkillCatalogEntry, discover_catalog
+from hagency_cli.workspace.catalog import (
+    SkillCatalogEntry,
+    catalog_entry,
+    discover_catalog,
+)
 from hagency_cli.workspace.config import read_toml
 from hagency_cli.workspace.discovery import (
     resolve_workspace_root,
     workspace_config_path,
 )
-from hagency_cli.workspace.skills import is_archived_location
+from hagency_cli.workspace.skills import (
+    SkillScan,
+    is_archived_location,
+    skill_skip_roots,
+    workspace_source,
+)
 from hagency_cli.workspace.source_inputs import (
     classify_skill_input,
     is_explicit_path,
@@ -30,22 +38,34 @@ from hagency_cli.workspace.sources import Source, resolve_sources
 class CompletionCatalog:
     root: Path
     sources: dict[str, Source]
-    profiles: tuple[str, ...]
     skills: tuple[SkillCatalogEntry, ...]
 
 
+def _completion_words() -> list[str]:
+    from typer._click.shell_completion import split_arg_string
+
+    raw = os.environ.get("COMP_WORDS") or os.environ.get("_TYPER_COMPLETE_ARGS", "")
+    words = split_arg_string(raw)
+    if "COMP_CWORD" in os.environ:
+        try:
+            words = words[: int(os.environ["COMP_CWORD"])]
+        except ValueError:
+            pass
+    return words
+
+
 def _raw_option_value(*names: str) -> str | None:
-    raw_words = os.environ.get("COMP_WORDS")
-    if not raw_words:
-        return None
-    try:
-        words = shlex.split(raw_words)
-    except ValueError:
-        words = raw_words.split()
+    words = _completion_words()
     value = None
-    for index, word in enumerate(words[:-1]):
-        if word in names:
-            value = words[index + 1]
+    for index, word in enumerate(words):
+        if word == "--":
+            break
+        option, separator, inline = word.partition("=")
+        if option in names:
+            if separator:
+                value = inline
+            elif index + 1 < len(words):
+                value = words[index + 1]
     return value
 
 
@@ -63,17 +83,12 @@ def _quiet_catalog(ctx: typer.Context) -> CompletionCatalog | None:
         root = resolve_workspace_root(root_value, Path.cwd())
         registry = read_toml(workspace_config_path(root))
         sources = resolve_sources(
-            registry, repo_root=root, checkout_override=checkout_dir
+            registry, repo_root=root, checkout_override=checkout_dir, invalid={}
         )
-        profiles = _profile_names(root)
-        skills = _skill_candidates(root, sources)
+        return CompletionCatalog(root, sources, ())
     except Exception:
-        # Completion is best-effort and must stay silent for malformed or
-        # inaccessible workspace data.
+        # Completion is best-effort and must stay silent.
         return None
-    return CompletionCatalog(
-        root=root, sources=sources, profiles=profiles, skills=skills
-    )
 
 
 def _profile_names(root: Path) -> tuple[str, ...]:
@@ -90,9 +105,52 @@ def _profile_names(root: Path) -> tuple[str, ...]:
 
 
 def _skill_candidates(
-    root: Path, sources: dict[str, Source]
+    root: Path,
+    sources: dict[str, Source],
+    names: set[str] | None = None,
+    *,
+    scope: Path | None = None,
 ) -> tuple[SkillCatalogEntry, ...]:
-    return discover_catalog(root, sources)
+    if names is None:
+        names = {"workspace", *sources}
+    result = []
+    for name in sorted(names & {"workspace", *sources}):
+        try:
+            if scope is None:
+                result.extend(discover_catalog(root, sources, source_filters=[name]))
+                continue
+            source = workspace_source(root) if name == "workspace" else sources[name]
+            base = source.path.resolve()
+            narrowed = (
+                scope.resolve() if scope.is_absolute() else (base / scope).resolve()
+            )
+            if narrowed.is_relative_to(base):
+                scan = SkillScan(source, skill_skip_roots(name, sources))
+                result.extend(
+                    catalog_entry(name, source, path.name, path)
+                    for path in scan.paths_under(narrowed)
+                )
+            elif base.is_relative_to(narrowed):
+                result.extend(discover_catalog(root, sources, source_filters=[name]))
+        except (OSError, RuntimeError):
+            continue
+    return tuple(result)
+
+
+def _reference_completion(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
+    catalog = _quiet_catalog(ctx)
+    if catalog is None:
+        return []
+    name, separator, selector = incomplete.partition(":")
+    names = {name} if separator and name in {"workspace", *catalog.sources} else None
+    if separator and names is None:
+        return []
+    scope = Path(selector.rpartition("/")[0]) if names and "/" in selector else None
+    catalog = replace(
+        catalog,
+        skills=_skill_candidates(catalog.root, catalog.sources, names, scope=scope),
+    )
+    return _items(_reference_values(catalog, include_sources=True), incomplete)
 
 
 def _used_values(ctx: typer.Context) -> set[str]:
@@ -164,7 +222,9 @@ def complete_tool(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
     from hagency_cli.workspace.tool_catalog import catalog
 
     try:
-        root = resolve_workspace_root(_context_value(ctx, "root", "--root", "-r"), Path.cwd())
+        root = resolve_workspace_root(
+            _context_value(ctx, "root", "--root", "-r"), Path.cwd()
+        )
         tools = catalog(root, _context_value(ctx, "profile", "--profile"))
     except Exception:
         return []
@@ -185,28 +245,26 @@ def complete_source_or_workspace(
 
 
 def complete_profile(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
-    catalog = _quiet_catalog(ctx)
-    if catalog is None:
+    try:
+        root = resolve_workspace_root(
+            _context_value(ctx, "root", "--root", "-r"), Path.cwd()
+        )
+        profiles = _profile_names(root)
+    except Exception:
         return []
-    return _items(((name, "profile") for name in catalog.profiles), incomplete)
+    return _items(((name, "profile") for name in profiles), incomplete)
 
 
 def complete_skill_add(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
     if is_explicit_path(incomplete):
         return _complete_path(incomplete, directories_only=True, skills_only=True)
-    catalog = _quiet_catalog(ctx)
-    if catalog is None:
-        return []
-    return _items(_reference_values(catalog, include_sources=True), incomplete)
+    return _reference_completion(ctx, incomplete)
 
 
 def complete_skill_reference(
     ctx: typer.Context, incomplete: str
 ) -> list[tuple[str, str]]:
-    catalog = _quiet_catalog(ctx)
-    if catalog is None:
-        return []
-    return _items(_reference_values(catalog, include_sources=True), incomplete)
+    return _reference_completion(ctx, incomplete)
 
 
 def complete_profile_remove_reference(
@@ -222,28 +280,36 @@ def complete_profile_remove_reference(
     except Exception:
         return []
     return _items(
-        _reference_values(catalog, source_names=source_names, include_sources=True),
+        _reference_values(
+            replace(
+                catalog,
+                skills=_skill_candidates(catalog.root, catalog.sources, source_names),
+            ),
+            source_names=source_names,
+            include_sources=True,
+        ),
         incomplete,
     )
 
 
 def _raw_profile_name() -> str | None:
-    raw_words = os.environ.get("COMP_WORDS")
-    if not raw_words:
-        return None
-    try:
-        words = shlex.split(raw_words)
-    except ValueError:
-        words = raw_words.split()
-    for group in ("profile", "p"):
-        for command in ("update", "u"):
-            try:
-                index = words.index(group)
-            except ValueError:
-                continue
-            if len(words) > index + 2 and words[index + 1] == command:
-                return words[index + 2]
-    return None
+    return _raw_positional(
+        "profile",
+        "update",
+        {
+            "--root",
+            "-r",
+            "--description",
+            "-AS",
+            "--add-skill",
+            "-RS",
+            "--remove-skill",
+            "-i",
+            "--include",
+            "-e",
+            "--exclude",
+        },
+    )
 
 
 def complete_selector(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
@@ -255,7 +321,17 @@ def complete_selector(ctx: typer.Context, incomplete: str) -> list[tuple[str, st
         return []
     source_name = _reference_source(catalog, reference)
     if source_name is None:
-        return []
+        catalog = replace(
+            catalog, skills=_skill_candidates(catalog.root, catalog.sources)
+        )
+        source_name = _reference_source(catalog, reference)
+        if source_name is None:
+            return []
+    else:
+        catalog = replace(
+            catalog,
+            skills=_skill_candidates(catalog.root, catalog.sources, {source_name}),
+        )
     values = [("*", "all skills")]
     values.extend(
         (skill.selector, f"skill {skill.name}")
@@ -330,10 +406,20 @@ def complete_install_selector(
     try:
         parsed = classify_skill_input(reference, catalog.sources)
         if parsed.kind == "source":
-            skills = [s for s in catalog.skills if s.source_name == parsed.value]
+            skills = _skill_candidates(catalog.root, catalog.sources, {parsed.value})
         elif parsed.kind == "path":
             path = expand_path(parsed.value, Path.cwd()).resolve()
-            skills = [s for s in catalog.skills if s.path.is_relative_to(path)]
+            relevant = {
+                name
+                for name, root in (
+                    ("workspace", catalog.root),
+                    *((n, s.path) for n, s in catalog.sources.items()),
+                )
+                if path.is_relative_to(root) or root.is_relative_to(path)
+            }
+            skills = _skill_candidates(
+                catalog.root, catalog.sources, relevant, scope=path
+            )
         elif parsed.kind == "url":
             names = {
                 s.name
@@ -341,7 +427,7 @@ def complete_install_selector(
                 if s.remote
                 and remote_identity(s.remote.url) == remote_identity(parsed.value)
             }
-            skills = [s for s in catalog.skills if s.source_name in names]
+            skills = _skill_candidates(catalog.root, catalog.sources, names)
         else:
             return []
     except Exception:
@@ -352,30 +438,38 @@ def complete_install_selector(
 
 
 def _raw_skill_input() -> str | None:
-    """Click may leave positional arguments unset during option completion."""
-    try:
-        words = shlex.split(os.environ.get("COMP_WORDS", ""))
-        start = words.index("skill")
-    except ValueError:
-        return None
-    if start + 1 >= len(words) or words[start + 1] not in CommandGroup.command_names(
-        "skill", "add"
-    ):
-        return None
-    value_options = {
-        "--root",
-        "-r",
-        "--path",
-        "-p",
-        "--dir",
-        "-d",
-        "--checkout-dir",
-        "--skill",
-        "-s",
-        "--source-name",
-        "--ref",
-    }
-    index = start + 2
+    return _raw_positional(
+        "skill",
+        "add",
+        {
+            "--root",
+            "-r",
+            "--path",
+            "-p",
+            "--dir",
+            "-d",
+            "--checkout-dir",
+            "--skill",
+            "-s",
+            "--source-name",
+            "--ref",
+        },
+    )
+
+
+def _raw_positional(group: str, command: str, value_options: set[str]) -> str | None:
+    """Typer can leave the positional unset during option completion."""
+    words = _completion_words()
+    group_names = CommandGroup.command_names(None, group)
+    commands = CommandGroup.command_names(group, command)
+    index = next(
+        (
+            i + 2
+            for i, (g, c) in enumerate(zip(words, words[1:]))
+            if g in group_names and c in commands
+        ),
+        len(words),
+    )
     while index < len(words):
         word = words[index]
         if word == "--":

@@ -33,9 +33,9 @@ import hagency_cli.workspace.operations.sources as workspace_operations_sources_
 import hagency_cli.workspace.skills as workspace_skills_module
 import hagency_cli.workspace.sources as workspace_sources_module
 from hagency_cli import cli
-from tests.support import directory_link
 from hagency_cli.commands.shared import CommandGroup, render_event
 from hagency_cli.workspace.errors import WorkspaceError
+from tests.support import directory_link
 
 
 class CliTests(unittest.TestCase):
@@ -561,10 +561,27 @@ class CliTests(unittest.TestCase):
         self.assertIn("--paths", values)
 
         values, _stderr = self.complete_bash("hgc source ", 2)
-        self.assertEqual(values, ["list", "ls", "show", "add", "a", "remove", "rm", "sync"])
+        self.assertEqual(
+            values, ["list", "ls", "show", "add", "a", "remove", "rm", "sync"]
+        )
         values, _stderr = self.complete_bash("hgc tool ", 2)
-        self.assertEqual(set(values), {"list", "ls", "add", "a", "remove", "rm",
-                                      "install", "i", "upgrade", "update", "u", "uninstall"})
+        self.assertEqual(
+            set(values),
+            {
+                "list",
+                "ls",
+                "add",
+                "a",
+                "remove",
+                "rm",
+                "install",
+                "i",
+                "upgrade",
+                "update",
+                "u",
+                "uninstall",
+            },
+        )
         values, _stderr = self.complete_bash("hgc tool ls --", 3)
         self.assertIn("--strict", values)
 
@@ -822,7 +839,9 @@ class CliTests(unittest.TestCase):
     def test_bash_completion_includes_workspace_catalog_values(self) -> None:
         self.run_cli("tool", "add", "demo", "--profile", "content")
         for verb in ("ls", "list"):
-            values, _stderr = self.complete_bash(f"hgc tool {verb} --profile content de", 5)
+            values, _stderr = self.complete_bash(
+                f"hgc tool {verb} --profile content de", 5
+            )
             self.assertEqual(values, ["demo"])
 
         values, _stderr = self.complete_bash("hgc source show ", 3)
@@ -1167,7 +1186,10 @@ class CliTests(unittest.TestCase):
             )
 
         with mock.patch.object(paths_module.os, "name", "posix"):
-            self.assertEqual(paths_module.normalize_windows_shell_path("/c/Users/me/project"), "/c/Users/me/project")
+            self.assertEqual(
+                paths_module.normalize_windows_shell_path("/c/Users/me/project"),
+                "/c/Users/me/project",
+            )
 
     def test_checkout_directory_selection_uses_platform_specific_default(self) -> None:
         defaults = {
@@ -3235,9 +3257,7 @@ class CliTests(unittest.TestCase):
                 "is_interactive",
                 return_value=True,
             ),
-            mock.patch.object(
-                commands_skill_ui_module.questionary, "select", return_value=prompt
-            ) as select,
+            mock.patch("questionary.select", return_value=prompt) as select,
         ):
             stdout, _stderr = self.run_cli(
                 "profile", "apply", "-d", str(self.root / "target"), "content"
@@ -3370,9 +3390,7 @@ class CliTests(unittest.TestCase):
                 "is_interactive",
                 return_value=True,
             ),
-            mock.patch.object(
-                commands_skill_ui_module.questionary, "select", return_value=prompt
-            ) as select,
+            mock.patch("questionary.select", return_value=prompt) as select,
         ):
             self.run_cli("profile", "apply", "-d", str(self.root / "target"), "content")
 
@@ -3406,9 +3424,7 @@ class CliTests(unittest.TestCase):
                 "is_interactive",
                 return_value=True,
             ),
-            mock.patch.object(
-                commands_skill_ui_module.questionary, "select", return_value=prompt
-            ),
+            mock.patch("questionary.select", return_value=prompt),
         ):
             _stdout, stderr = self.run_cli(
                 "profile",
@@ -3445,9 +3461,7 @@ class CliTests(unittest.TestCase):
                 "is_interactive",
                 return_value=True,
             ),
-            mock.patch.object(
-                commands_skill_ui_module.questionary, "select", return_value=prompt
-            ),
+            mock.patch("questionary.select", return_value=prompt),
         ):
             _stdout, stderr = self.run_cli(
                 "profile",

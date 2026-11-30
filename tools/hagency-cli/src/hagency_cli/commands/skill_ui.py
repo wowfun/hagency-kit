@@ -3,8 +3,6 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-import questionary
-
 from hagency_cli.workspace.skills import SkillLinkCandidate
 
 
@@ -17,6 +15,8 @@ class QuestionarySkillConflictUI:
     def select(
         self, name: str, candidates: tuple[SkillLinkCandidate, ...]
     ) -> Path | None:
+        import questionary
+
         try:
             prompt = questionary.select(
                 f"Choose the source for skill {name!r}",
@@ -35,6 +35,8 @@ class QuestionarySkillConflictUI:
     def choose_skills(
         self, candidates: tuple[SkillLinkCandidate, ...]
     ) -> tuple[Path, ...] | None:
+        import questionary
+
         try:
             result = questionary.checkbox(
                 "Choose skills to install",

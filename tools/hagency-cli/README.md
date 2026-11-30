@@ -63,7 +63,7 @@ hgc profile apply dev --dir ./my-project --with-tools
 # Create cross-platform links (PowerShell junctions for directories on Windows, symlinks elsewhere)
 hgc ln -s ../assets ./public
 
-# Install or inspect shell completion (performs no network access or writes)
+# Install shell completion or print its setup script
 hgc --install-completion
 hgc --show-completion bash
 ```

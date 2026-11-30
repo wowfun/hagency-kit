@@ -187,6 +187,21 @@ class ReviewFollowupTests(unittest.TestCase):
                     [item.value for item in items], ["proxy.toml", "profiles" + os.sep]
                 )
 
+    def test_name_completion_never_loads_the_skill_catalog(self):
+        ctx = mock.Mock(params={"root": str(self.root)})
+        (self.root / "hagency-config.toml").write_text(
+            '[source.local]\npath = "local"\n', encoding="utf-8"
+        )
+        profile = self.root / "profiles" / "default"
+        profile.mkdir(parents=True)
+        (profile / "config.toml").touch()
+        with mock.patch.object(completion, "discover_catalog") as load_skills:
+            self.assertEqual(completion.complete_source(ctx, ""), [("local", "source")])
+            self.assertEqual(
+                completion.complete_profile(ctx, ""), [("default", "profile")]
+            )
+        load_skills.assert_not_called()
+
     def test_completion_option_at_end_does_not_index_past_words(self):
         for words in ("", "--root", "hgc skill add --root", "hgc --root '"):
             with (

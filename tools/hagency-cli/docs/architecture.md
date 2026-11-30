@@ -72,12 +72,12 @@ Every plugin exposes a frozen `PluginManifest` and implements `apply(ctx: Plugin
 | `off` | Registered with `enabled=False`, or awaiting evaluation during `reconcile()`. |
 | `pending` | Enabled, but one or more `requires` services were unavailable when reconciliation stabilized. Retried automatically if `reconcile()` is called again after new providers register. |
 | `active` | `apply()` succeeded and all declared `provides` services are live in `Services`. |
-| `failed` | Broken entry-point import, incompatible `api`, unhandled exception in `apply()`, or incomplete/undeclared `provides`. Partial services registered before the failure are withdrawn; other plugins remain unaffected. |
-| `disposed` | Deactivated by `dispose_all()`, which runs optional `dispose()` hooks in reverse activation order, isolates hook errors, and withdraws provided services. |
+| `failed` | Broken entry-point import, incompatible `api`, unhandled exception in `apply()`, or incomplete/undeclared `provides`. Host registrations made before the failure are unwound, including commands, renderers, and capabilities. Other plugins remain available. |
+| `disposed` | Deactivated by `dispose_all()`, which runs optional `dispose()` hooks in reverse activation order, isolates hook errors, and unwinds host registrations in reverse order. |
 
 ### Runtime service lookup (`active_services`)
 
-`build_registry()` and `create_app()` are pure: neither mutates module globals. `cli.py` binds the reconciled `Services` container at startup via `bind_active_services(registry.services)`, while `hagency_cli/__init__.py` registers a lazy default builder (`build_registry().services`) so standalone Python callers, isolated unit tests, and the detached `hagency_cli.model_proxy.worker` subprocess share the exact same default capabilities without per-consumer `None` fallbacks. Tests swap containers temporarily with `use_services(services)`, and `dispose_all()` / `services.withdraw()` immediately unregisters capabilities on the active map.
+`build_registry()` and `create_app()` are pure: neither mutates module globals. The root command scopes the reconciled `Services` container to parsing and invocation, while `hagency_cli/__init__.py` registers a lazy default builder (`build_registry().services`) so standalone Python callers, isolated unit tests, and the detached `hagency_cli.model_proxy.worker` subprocess share the exact same default capabilities without per-consumer `None` fallbacks. Tests swap containers temporarily with `use_services(services)`, and `dispose_all()` / `services.withdraw()` immediately unregisters capabilities on the active map.
 
 ## Service graph and builtin plugins
 

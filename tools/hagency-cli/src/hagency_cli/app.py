@@ -27,12 +27,8 @@ ROOT_HELP = (
 class _ExternalPluginWrapper:
     def __init__(self, plugin: Plugin) -> None:
         self._plugin = plugin
-        self.manifest = (
-            plugin.manifest
-            if plugin.manifest.origin is PluginOrigin.EXTERNAL
-            else replace(
-                plugin.manifest, origin=PluginOrigin.EXTERNAL, essential=False
-            )
+        self.manifest = replace(
+            plugin.manifest, origin=PluginOrigin.EXTERNAL, essential=False
         )
 
     def apply(self, ctx: PluginContext) -> None:
@@ -46,12 +42,15 @@ class _ExternalPluginWrapper:
 
 class _BrokenEntryPointPlugin:
     def __init__(self, ep_name: str, error: Exception) -> None:
-        safe_name = "".join(ch if not ch.isspace() else "_" for ch in ep_name) or "unknown"
+        safe_name = (
+            "".join(ch if not ch.isspace() else "_" for ch in ep_name) or "unknown"
+        )
         self.manifest = PluginManifest(
             id=f"hgc.external.{safe_name}",
             origin=PluginOrigin.EXTERNAL,
             essential=False,
         )
+        self.entry_point = ep_name
         self._error = error
 
     def apply(self, _ctx: PluginContext) -> None:
@@ -63,12 +62,18 @@ def discover_external_plugins() -> tuple[Plugin, ...]:
     for ep in entry_points(group=PLUGIN_ENTRY_POINT_GROUP):
         try:
             loaded = ep.load()
-            candidate = loaded() if callable(loaded) and not isinstance(loaded, Plugin) else loaded
+            if isinstance(loaded, type) or (
+                callable(loaded) and not isinstance(loaded, Plugin)
+            ):
+                loaded = loaded()
+            candidate = loaded
             if not isinstance(candidate, Plugin):
                 raise TypeError(
                     f"entry point {ep.name!r} did not return a Plugin instance"
                 )
-            discovered.append(_ExternalPluginWrapper(candidate))
+            wrapped = _ExternalPluginWrapper(candidate)
+            wrapped.entry_point = ep.name
+            discovered.append(wrapped)
         except Exception as exc:
             discovered.append(_BrokenEntryPointPlugin(ep.name, exc))
     return tuple(discovered)
@@ -82,30 +87,32 @@ def build_registry(
     registry = PluginRegistry()
     registry.services.provide(SERVICE_COMMANDS, CommandSet())
     registry.services.provide(SERVICE_ERRORS, ErrorRendererRegistry())
-    selected: Sequence[Plugin] = (
-        (*BUILTIN_PLUGINS, *discover_external_plugins())
-        if plugins is None and include_external
-        else (BUILTIN_PLUGINS if plugins is None else plugins)
-    )
-    for plugin in selected:
+    for plugin in BUILTIN_PLUGINS if plugins is None else plugins:
         registry.register(plugin)
+    if plugins is None and include_external:
+        for plugin in discover_external_plugins():
+            try:
+                registry.register(plugin)
+            except (AttributeError, TypeError, ValueError) as exc:
+                failed = _BrokenEntryPointPlugin(
+                    getattr(plugin, "entry_point", "unknown"), exc
+                )
+                registry.register_failure(failed, exc)
     registry.reconcile()
     return registry
 
 
 def create_app(registry: PluginRegistry | None = None) -> typer.Typer:
     active_registry = registry if registry is not None else build_registry()
-    commands = cast(
-        CommandSet, active_registry.services.require(SERVICE_COMMANDS)
+    commands = cast(CommandSet, active_registry.services.require(SERVICE_COMMANDS))
+    app = make_app(
+        help_text=ROOT_HELP, add_completion=True, services=active_registry.services
     )
-    app = make_app(help_text=ROOT_HELP, add_completion=True)
     for item in commands:
         if isinstance(item.target, typer.Typer):
             app.add_typer(item.target, name=item.name, short_help=item.short_help)
             for alias in item.aliases:
-                app.add_typer(
-                    item.target, name=alias, short_help=item.alias_help
-                )
+                app.add_typer(item.target, name=alias, short_help=item.alias_help)
         else:
             callback = cast(Callable[..., Any], item.target)
             app.command(item.name, short_help=item.short_help)(callback)

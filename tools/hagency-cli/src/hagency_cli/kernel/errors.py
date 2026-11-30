@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
+from hagency_cli.kernel.registration import append_registration
+
 
 @dataclass(frozen=True)
 class ErrorRenderContext:
@@ -21,10 +23,8 @@ class ErrorRendererRegistry:
     def __init__(self) -> None:
         self._renderers: list[tuple[type[Exception], ErrorRenderer]] = []
 
-    def register(
-        self, exc_type: type[Exception], renderer: ErrorRenderer
-    ) -> None:
-        self._renderers.append((exc_type, renderer))
+    def register(self, exc_type: type[Exception], renderer: ErrorRenderer) -> None:
+        append_registration(self._renderers, (exc_type, renderer))
 
     def render(
         self,

@@ -419,12 +419,35 @@ class CommandTreeTests(unittest.TestCase):
         command = get_command(cli.app)
         self.assertEqual(
             set(command.commands),
-            {"init", "ln", "source", "s", "skill", "tool", "profile", "p", "file", "service"},
+            {
+                "init",
+                "ln",
+                "source",
+                "s",
+                "skill",
+                "tool",
+                "profile",
+                "p",
+                "file",
+                "service",
+            },
         )
         expected = {
             "source": {"list", "ls", "show", "add", "a", "remove", "rm", "sync"},
-            "tool": {"list", "ls", "add", "a", "remove", "rm", "install", "i",
-                     "upgrade", "update", "u", "uninstall"},
+            "tool": {
+                "list",
+                "ls",
+                "add",
+                "a",
+                "remove",
+                "rm",
+                "install",
+                "i",
+                "upgrade",
+                "update",
+                "u",
+                "uninstall",
+            },
             "skill": {"list", "ls", "add", "install", "a", "i"},
             "profile": {
                 "list",
@@ -464,7 +487,7 @@ class CommandTreeTests(unittest.TestCase):
         self.assertEqual(set(command.commands["p"].commands), expected["profile"])
 
     def test_help_alias_map_matches_registered_callbacks_and_groups(self):
-        found_aliases = set()
+        found_aliases = {}
         visited = set()
 
         def inspect_app(app, group=None):
@@ -484,9 +507,8 @@ class CommandTreeTests(unittest.TestCase):
                 self.assertEqual(len(canonical_names), 1, names)
                 canonical = canonical_names.pop()
                 self.assertIn(canonical, targets)
-                found_aliases.update(
-                    (name, canonical) for name in names if name != canonical
-                )
+                seen = found_aliases.setdefault(group, {})
+                seen.update((name, canonical) for name in names if name != canonical)
 
             # A matching spelling alone must never collapse distinct commands.
             for alias, canonical in aliases.items():
@@ -496,10 +518,16 @@ class CommandTreeTests(unittest.TestCase):
                 inspect_app(item.typer_instance, item.name)
 
         inspect_app(cli.app)
-        expected_aliases = get_command_set().all_alias_pairs()
-        self.assertIn(("s", "source"), expected_aliases)
-        self.assertIn(("p", "profile"), expected_aliases)
-        self.assertEqual(found_aliases, expected_aliases)
+        commands = get_command_set()
+        expected_aliases = {
+            group: commands.aliases_for(group)
+            for group in (None, *(item.name for item in commands))
+            if commands.aliases_for(group)
+        }
+        actual_aliases = {
+            group: pairs for group, pairs in found_aliases.items() if pairs
+        }
+        self.assertEqual(actual_aliases, expected_aliases)
 
     def test_alias_help_matches_full_names_and_lists_aliases_together(self):
         def paths(command, prefix=(), canonical=()):
@@ -530,7 +558,8 @@ class CommandTreeTests(unittest.TestCase):
                 aliases = CommandGroup.aliases_for(path[-1] if path else None)
                 for canonical in dict.fromkeys(aliases.values()):
                     names = [canonical] + [
-                        alias for alias, target in aliases.items()
+                        alias
+                        for alias, target in aliases.items()
                         if target == canonical and alias in group.commands
                     ]
                     if len(names) == 1:
@@ -546,31 +575,64 @@ class CommandTreeTests(unittest.TestCase):
 
     def test_help_explains_operation_boundaries(self):
         cases = {
-            (): ("https://github.com/wowfun/hagency-kit/tree/main/tools/hagency-cli/docs",),
+            (): (
+                "https://github.com/wowfun/hagency-kit/tree/main/tools/hagency-cli/docs",
+            ),
             ("init",): ("replaces the entire config", "--force", "--dry-run"),
             ("source", "sync"): ("1-based", "local-only commits", "without fetching"),
             ("source", "remove"): ("keep its checkout", "retain their references"),
             ("skill", "add"): ("./.agents/skills", "without network access or writes"),
-            ("profile", "apply"): ("./.agents/skills", "--with-tools", "links may be retargeted"),
+            ("profile", "apply"): (
+                "./.agents/skills",
+                "--with-tools",
+                "links may be retargeted",
+            ),
             ("tool", "list"): ("--strict", "Exit 1", "version command", "--no-probe"),
             ("file", "push"): ("Destination-only", "--delete", "Connect and compare"),
             ("file", "pull"): ("Local-only", "--delete", "Connect and compare"),
-            ("file", "sync"): ("without deleting", "exact timestamp tie", "Connect and compare"),
+            ("file", "sync"): (
+                "without deleting",
+                "exact timestamp tie",
+                "Connect and compare",
+            ),
             ("file", "pack"): ("offline ZIP", "deletion markers", "creates no ZIP"),
-            ("file", "apply"): ("before writing", "removes extra paths", "marked for deletion"),
-            ("file", "purge"): ("Permanently delete", "previews unless --yes", "skip both deletion prompts"),
-            ("file", "clean"): ("Permanently remove", "previews unless --yes", "skip both deletion prompts"),
-            ("service", "model-proxy", "start"): ("Loopback IP", "same config path", "full request and response bodies"),
+            ("file", "apply"): (
+                "before writing",
+                "removes extra paths",
+                "marked for deletion",
+            ),
+            ("file", "purge"): (
+                "Permanently delete",
+                "previews unless --yes",
+                "skip both deletion prompts",
+            ),
+            ("file", "clean"): (
+                "Permanently remove",
+                "previews unless --yes",
+                "skip both deletion prompts",
+            ),
+            ("service", "model-proxy", "start"): (
+                "Loopback IP",
+                "same config path",
+                "full request and response bodies",
+            ),
             ("service", "model-proxy", "restart"): (
                 "Repeat custom",
                 "old worker remains stopped",
             ),
         }
         for path in (
-            ("skill", "list"), ("source", "list"), ("profile", "list"),
-            ("service", "model-proxy", "stop"), ("tool", "list"),
+            ("skill", "list"),
+            ("source", "list"),
+            ("profile", "list"),
+            ("service", "model-proxy", "stop"),
+            ("tool", "list"),
         ):
-            cases[path] = (*cases.get(path, ()), "current directory", "editable checkout")
+            cases[path] = (
+                *cases.get(path, ()),
+                "current directory",
+                "editable checkout",
+            )
         for path, phrases in cases.items():
             with self.subTest(path=path):
                 stdout, stderr = self.run_main(*path, "--help")

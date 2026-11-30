@@ -24,8 +24,8 @@ from hagency_cli.app import (
 from hagency_cli.builtin import BUILTIN_PLUGINS
 from hagency_cli.commands.shared import CommandGroup, render_command_error
 from hagency_cli.files.cleanup.config import (
-    CleanupConfigError,
     DEFAULTS_PATH,
+    CleanupConfigError,
     configuration_unchanged,
     load_rules,
 )
@@ -46,7 +46,6 @@ from hagency_cli.kernel.capabilities import (
     SyncTransportRegistry,
     ToolInstallerBackend,
     ToolInstallerKind,
-    ToolInstallerRegistry,
 )
 from hagency_cli.kernel.contributions import (
     SERVICE_COMMANDS,
@@ -121,7 +120,10 @@ def _collect_help_snapshots(root_command) -> dict[str, str]:
         rendered[filename] = ctx.get_help() + "\n"
         if not hasattr(command, "list_commands"):
             return
+        aliases = CommandGroup.aliases_for(path[0] if path else None)
         for name in command.list_commands(ctx):
+            if name in aliases:
+                continue
             child = command.get_command(ctx, name)
             if child is None or child.hidden:
                 continue
@@ -136,9 +138,7 @@ def _collect_help_snapshots(root_command) -> dict[str, str]:
 
     if not hasattr(root_command, "list_commands"):
         return rendered
-    root_ctx = Context(
-        root_command, info_name="hgc", terminal_width=80, color=False
-    )
+    root_ctx = Context(root_command, info_name="hgc", terminal_width=80, color=False)
     walk(root_command, root_ctx, ())
     return rendered
 
@@ -270,9 +270,7 @@ class PluginRegistryTests(unittest.TestCase):
         registry = PluginRegistry()
         registry.register(
             _DummyPlugin(
-                PluginManifest(
-                    id="core", requires=("missing",), essential=True
-                )
+                PluginManifest(id="core", requires=("missing",), essential=True)
             )
         )
         with self.assertRaises(EssentialPluginError) as ctx:
@@ -423,9 +421,7 @@ class CommandAssemblyTests(unittest.TestCase):
             ),
             on_apply=lambda ctx: (
                 ctx.services.require(SERVICE_COMMANDS).add(  # type: ignore[attr-defined]
-                    CommandContribution(
-                        "hello", lambda: None, short_help="Say hello."
-                    )
+                    CommandContribution("hello", lambda: None, short_help="Say hello.")
                 ),
                 ctx.services.require(SERVICE_PROVIDERS).register(  # type: ignore[attr-defined]
                     "acme",
@@ -457,17 +453,46 @@ class CommandAssemblyTests(unittest.TestCase):
         self.assertEqual(
             statuses["hgc.external.broken_ep"][0].origin, PluginOrigin.EXTERNAL
         )
-        self.assertEqual(
-            statuses["hgc.external.broken_ep"][1], PluginState.FAILED
-        )
-        self.assertIn(
-            "missing vendor sdk", statuses["hgc.external.broken_ep"][2] or ""
-        )
+        self.assertEqual(statuses["hgc.external.broken_ep"][1], PluginState.FAILED)
+        self.assertIn("missing vendor sdk", statuses["hgc.external.broken_ep"][2] or "")
 
         providers = registry.services.require(SERVICE_PROVIDERS)
         self.assertIsInstance(providers, ProviderRegistry)
         assert isinstance(providers, ProviderRegistry)
         self.assertIsNotNone(providers.get("acme"))
+
+    def test_optional_entry_point_cannot_override_builtin_or_keep_partial_commands(
+        self,
+    ) -> None:
+        def partial(ctx):
+            ctx.services.require(SERVICE_COMMANDS).add(
+                CommandContribution("partial", lambda: None)
+            )
+            ctx.services.require(SERVICE_PROVIDERS).register("partial", object())
+            raise RuntimeError("activation failed")
+
+        failing = _DummyPlugin(
+            PluginManifest(
+                "example.partial",
+                origin=PluginOrigin.EXTERNAL,
+                essential=True,
+                requires=(SERVICE_COMMANDS, SERVICE_PROVIDERS),
+            ),
+            on_apply=partial,
+        )
+        duplicate = _DummyPlugin(BUILTIN_PLUGINS[0].manifest)
+        entries = (
+            SimpleNamespace(name="duplicate", load=lambda: duplicate),
+            SimpleNamespace(name="partial", load=lambda: failing),
+        )
+        with mock.patch("hagency_cli.app.entry_points", return_value=entries):
+            registry = build_registry()
+        self.assertEqual(registry.statuses()["example.partial"][1], PluginState.FAILED)
+        self.assertEqual(
+            registry.statuses()["hgc.external.duplicate"][1], PluginState.FAILED
+        )
+        self.assertNotIn("partial", get_command(create_app(registry)).commands)
+        self.assertIsNone(registry.services.require(SERVICE_PROVIDERS).get("partial"))
 
     def test_command_tree_help_matches_snapshots(self) -> None:
         rendered = _collect_help_snapshots(get_command(cli.app))
@@ -598,9 +623,7 @@ class CapabilitySeamTests(unittest.TestCase):
             self.assertEqual(exited.exception.code, 1)
             self.assertIn("is referenced by", err.getvalue())
 
-            remove_source(
-                name="alpha", force=True, root_value=str(root), dry_run=False
-            )
+            remove_source(name="alpha", force=True, root_value=str(root), dry_run=False)
             self.assertTrue((root / "profiles/content/config.toml").is_file())
 
     def test_cleanup_rule_pack_is_fail_closed_and_tracks_signatures(
@@ -668,9 +691,7 @@ class CapabilitySeamTests(unittest.TestCase):
                             remote_endpoint=endpoint,
                             dry_run=True,
                         )
-                    self.assertIn(
-                        "custom sftp unavailable message", str(ctx.exception)
-                    )
+                    self.assertIn("custom sftp unavailable message", str(ctx.exception))
 
     def test_custom_tool_installer_backend_works_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -729,9 +750,7 @@ class CapabilitySeamTests(unittest.TestCase):
                 tools_ops.manage_tool(
                     declared["rg"], "install", install_dir=str(install_root)
                 )
-                self.assertEqual(
-                    applied_actions, [("install", install_root.resolve())]
-                )
+                self.assertEqual(applied_actions, [("install", install_root.resolve())])
                 record_mock.assert_called_once()
 
     def test_workspace_error_rendering_and_click_context_alias_routing(
@@ -805,9 +824,7 @@ class CapabilitySeamTests(unittest.TestCase):
         renderers.register(
             SpecificDomainError,
             lambda err, ctx: (
-                f"profile: {err}"
-                if ctx.command_path[:1] == ("profile",)
-                else None
+                f"profile: {err}" if ctx.command_path[:1] == ("profile",) else None
             ),
         )
         self.assertEqual(
@@ -828,9 +845,7 @@ class CapabilitySeamTests(unittest.TestCase):
 
 
 class OptionalExtraIsolationTests(unittest.TestCase):
-    def _run_isolated(
-        self, script: str, cwd: Path
-    ) -> subprocess.CompletedProcess[str]:
+    def _run_isolated(self, script: str, cwd: Path) -> subprocess.CompletedProcess[str]:
         result = subprocess.run(
             [sys.executable, "-c", script],
             cwd=cwd,

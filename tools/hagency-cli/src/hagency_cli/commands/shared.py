@@ -17,7 +17,7 @@ from typer.core import TyperGroup
 from hagency_cli.kernel.capabilities import SERVICE_ERRORS
 from hagency_cli.kernel.contributions import SERVICE_COMMANDS, CommandSet
 from hagency_cli.kernel.errors import ErrorRenderContext, ErrorRendererRegistry
-from hagency_cli.kernel.services import active_services
+from hagency_cli.kernel.services import Services, active_services, use_app_services
 from hagency_cli.workspace.errors import WorkspaceError
 from hagency_cli.workspace.events import OperationEvent, Severity
 
@@ -72,9 +72,7 @@ def _active_command_path() -> tuple[str, ...]:
     group: str | None = None
     for index, name in enumerate(raw):
         resolved = (
-            CommandGroup.aliases_for(group).get(name, name)
-            if index <= 1
-            else name
+            CommandGroup.aliases_for(group).get(name, name) if index <= 1 else name
         )
         canonical.append(resolved)
         group = resolved
@@ -116,7 +114,13 @@ class CommandGroup(TyperGroup):
     def command_names(cls, group: str | None, name: str) -> tuple[str, ...]:
         return get_command_set().command_names(group, name)
 
+    hgc_services: Services | None = None
+
     def main(self, *args, standalone_mode=True, **kwargs):
+        with use_app_services(self.hgc_services):
+            return self._invoke(*args, standalone_mode=standalone_mode, **kwargs)
+
+    def _invoke(self, *args, standalone_mode=True, **kwargs):
         # Let Typer format usage and hints, styling only the diagnostic itself.
         try:
             result = super().main(*args, standalone_mode=False, **kwargs)
@@ -150,11 +154,13 @@ class CommandGroup(TyperGroup):
             and not command.hidden
         }
         group_key = None if ctx.parent is None else ctx.info_name
-        aliases = {
-            alias: name
-            for alias, name in self.aliases_for(group_key).items()
-            if alias in commands and name in commands
-        }
+        root = ctx.find_root().command
+        with use_app_services(getattr(root, "hgc_services", None)):
+            aliases = {
+                alias: name
+                for alias, name in self.aliases_for(group_key).items()
+                if alias in commands and name in commands
+            }
         rows = []
         for name, command in commands.items():
             if name in aliases:
@@ -174,9 +180,18 @@ class CommandGroup(TyperGroup):
                 )
 
 
-def make_app(*, help_text: str, add_completion: bool) -> typer.Typer:
+def make_app(
+    *, help_text: str, add_completion: bool, services: Services | None = None
+) -> typer.Typer:
+    group = CommandGroup
+    if services is not None:
+
+        class AppCommandGroup(CommandGroup):
+            hgc_services = services
+
+        group = AppCommandGroup
     app = typer.Typer(
-        cls=CommandGroup,
+        cls=group,
         help=help_text,
         add_completion=add_completion,
         context_settings={"help_option_names": ["-h", "--help"]},

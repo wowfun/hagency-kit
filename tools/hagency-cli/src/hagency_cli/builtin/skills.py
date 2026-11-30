@@ -19,6 +19,7 @@ from hagency_cli.kernel.contributions import (
 from hagency_cli.kernel.errors import ErrorRenderContext, ErrorRendererRegistry
 from hagency_cli.kernel.manifest import PluginManifest
 from hagency_cli.kernel.plugin import PluginContext
+from hagency_cli.kernel.registration import record_undo
 from hagency_cli.workspace.errors import (
     SkillNameConflictError,
     SkillReferenceError,
@@ -34,19 +35,17 @@ class DefaultSkillsService:
         self._profile_loader: ProfileConfigLoader | None = None
 
     def register_profile_loader(self, loader: ProfileConfigLoader) -> None:
+        previous = self._profile_loader
+        record_undo(lambda: setattr(self, "_profile_loader", previous))
         self._profile_loader = loader
 
-    def load_profile(
-        self, repo_root: Path, profile_name: str
-    ) -> dict[str, Any]:
+    def load_profile(self, repo_root: Path, profile_name: str) -> dict[str, Any]:
         if self._profile_loader is None:
             fail("profile support is not enabled")
         return self._profile_loader(repo_root, profile_name)
 
 
-def _render_skill_conflict(
-    error: Exception, ctx: ErrorRenderContext
-) -> str | None:
+def _render_skill_conflict(error: Exception, ctx: ErrorRenderContext) -> str | None:
     if ctx.command_path[:1] != ("skill",):
         return None
     return (
@@ -55,18 +54,14 @@ def _render_skill_conflict(
     )
 
 
-def _render_skill_symlink(
-    error: Exception, _ctx: ErrorRenderContext
-) -> str | None:
+def _render_skill_symlink(error: Exception, _ctx: ErrorRenderContext) -> str | None:
     typed = cast(SkillSymlinkError, error)
     if not typed.windows:
         return None
     return f"{typed}; on Windows, rerun PowerShell or Git Bash as Administrator"
 
 
-def _render_skill_reference(
-    error: Exception, ctx: ErrorRenderContext
-) -> str | None:
+def _render_skill_reference(error: Exception, ctx: ErrorRenderContext) -> str | None:
     if ctx.command_path[:1] != ("skill",):
         return None
     typed = cast(SkillReferenceError, error)
@@ -74,8 +69,7 @@ def _render_skill_reference(
         typed.message
         + "\n"
         + "\n".join(
-            "  " + shlex.join(["hgc", "skill", "add", ref])
-            for ref in typed.references
+            "  " + shlex.join(["hgc", "skill", "add", ref]) for ref in typed.references
         )
     )
 

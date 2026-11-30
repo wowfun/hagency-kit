@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 
+from hagency_cli.kernel.registration import append_registration, record_undo
+
 SERVICE_COMMANDS = "commands"
 
 
@@ -51,13 +53,21 @@ class CommandSet:
                 )
             scoped[alias] = target
 
-        for name in (contribution.name, *contribution.aliases):
-            self._root_names.add(name)
+        names = (contribution.name, *contribution.aliases)
+
+        def remove_names():
+            self._root_names.difference_update(names)
+            for alias in contribution.aliases:
+                self._root_aliases.pop(alias, None)
+            self._group_aliases.pop(contribution.name, None)
+
+        record_undo(remove_names)
+        self._root_names.update(names)
         for alias in contribution.aliases:
             self._root_aliases[alias] = contribution.name
         if scoped:
             self._group_aliases[contribution.name] = scoped
-        self._items.append(contribution)
+        append_registration(self._items, contribution)
 
     def canonical_group(self, group: str | None) -> str | None:
         if group is None:
@@ -78,12 +88,6 @@ class CommandSet:
             name,
             *(alias for alias, target in aliases.items() if target == name),
         )
-
-    def all_alias_pairs(self) -> set[tuple[str, str]]:
-        pairs = set(self._root_aliases.items())
-        for scoped in self._group_aliases.values():
-            pairs.update(scoped.items())
-        return pairs
 
     def __iter__(self) -> Iterator[CommandContribution]:
         return iter(sorted(self._items, key=lambda item: item.order))

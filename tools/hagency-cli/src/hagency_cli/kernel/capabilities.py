@@ -6,6 +6,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from hagency_cli.kernel.registration import record_undo, remember_key
+
 SERVICE_ERRORS = "errors"
 SERVICE_SOURCES = "sources"
 SERVICE_SKILLS = "skills"
@@ -46,21 +48,20 @@ class CleanupRulePackRegistry:
     """Ordered cleanup rule-pack file registry (fail-closed on load/validation)."""
 
     def __init__(self) -> None:
-        self._packs: list[tuple[str, RulePackSource]] = []
-        self._ids: set[str] = set()
+        self._packs: dict[str, RulePackSource] = {}
 
     def register(self, pack_id: str, path: RulePackSource) -> None:
         if not pack_id:
             raise ValueError("rule pack id must not be empty")
-        if pack_id in self._ids:
+        if pack_id in self._packs:
             raise ValueError(f"duplicate cleanup rule pack: {pack_id}")
-        self._ids.add(pack_id)
-        self._packs.append((pack_id, path))
+        remember_key(self._packs, pack_id)
+        self._packs[pack_id] = path
 
     def packs(self) -> tuple[tuple[str, Path], ...]:
         return tuple(
             (pack_id, source() if callable(source) else source)
-            for pack_id, source in self._packs
+            for pack_id, source in self._packs.items()
         )
 
 
@@ -74,19 +75,20 @@ class SyncTransportRegistry:
     def register(self, name: str, factory: Callable[..., Any]) -> None:
         if name in self._factories:
             raise ValueError(f"duplicate sync transport: {name}")
+        remember_key(self._factories, name)
+        remember_key(self._hints, name)
         self._factories[name] = factory
         self._hints.pop(name, None)
 
     def register_unavailable(self, name: str, message: str) -> None:
         if name not in self._factories:
+            remember_key(self._hints, name)
             self._hints[name] = message
 
     def resolve(self, name: str) -> Callable[..., Any]:
         if name in self._factories:
             return self._factories[name]
-        message = self._hints.get(
-            name, f"sync transport {name!r} is not registered"
-        )
+        message = self._hints.get(name, f"sync transport {name!r} is not registered")
         raise CapabilityUnavailableError(name, message)
 
 
@@ -141,6 +143,7 @@ class ToolInstallerRegistry:
     def register(self, backend: ToolInstallerBackend) -> None:
         if backend.name in self._backends:
             raise ValueError(f"duplicate tool installer: {backend.name}")
+        remember_key(self._backends, backend.name)
         self._backends[backend.name] = backend
 
     def get(self, name: str) -> ToolInstallerBackend | None:
@@ -153,9 +156,7 @@ class ToolInstallerRegistry:
             if backend.kind is not ToolInstallerKind.PORTABLE
         )
 
-    def available_backends(
-        self, methods: Sequence[str]
-    ) -> list[ToolInstallerBackend]:
+    def available_backends(self, methods: Sequence[str]) -> list[ToolInstallerBackend]:
         return [
             backend
             for name in methods
@@ -173,6 +174,7 @@ class ProviderRegistry:
     def register(self, name: str, adapter: Any) -> None:
         if name in self._adapters:
             raise ValueError(f"duplicate provider adapter: {name}")
+        remember_key(self._adapters, name)
         self._adapters[name] = adapter
 
     def get(self, name: str) -> Any | None:
@@ -190,6 +192,8 @@ class ModelProxyRuntimeSlot:
         self._unavailable_message = unavailable_message
 
     def bind(self, worker_module: str) -> None:
+        previous = self._worker_module
+        record_undo(lambda: setattr(self, "_worker_module", previous))
         self._worker_module = worker_module
 
     @property

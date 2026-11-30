@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 
 from hagency_cli.kernel.manifest import (
     PLUGIN_API,
@@ -9,15 +10,14 @@ from hagency_cli.kernel.manifest import (
     api_compatible,
 )
 from hagency_cli.kernel.plugin import Plugin, PluginContext
+from hagency_cli.kernel.registration import track_registrations
 from hagency_cli.kernel.services import Services, UndeclaredService
 
 
 class EssentialPluginError(RuntimeError):
     """Raised when an enabled essential plugin fails to become active."""
 
-    def __init__(
-        self, plugin_id: str, state: PluginState, detail: str | None
-    ) -> None:
+    def __init__(self, plugin_id: str, state: PluginState, detail: str | None) -> None:
         suffix = f": {detail}" if detail else ""
         super().__init__(
             f"essential plugin {plugin_id} entered state {state.value}{suffix}"
@@ -32,7 +32,7 @@ class _Entry:
     plugin: Plugin
     enabled: bool = True
     state: PluginState = PluginState.OFF
-    provided: list[str] = field(default_factory=list)
+    undo: list[Callable[[], None]] = field(default_factory=list)
     error: str | None = None
 
 
@@ -66,6 +66,17 @@ class PluginRegistry:
             )
             return
         self._entries[manifest.id] = _Entry(plugin, enabled=enabled)
+
+    def register_failure(self, plugin: Plugin, error: Exception) -> None:
+        base_id = plugin.manifest.id
+        plugin_id = base_id
+        number = 2
+        while plugin_id in self._entries:
+            plugin_id = f"{base_id}.{number}"
+            number += 1
+        self._entries[plugin_id] = _Entry(
+            plugin, state=PluginState.FAILED, error=f"{type(error).__name__}: {error}"
+        )
 
     def reconcile(self) -> None:
         for entry in self._entries.values():
@@ -109,25 +120,27 @@ class PluginRegistry:
     def _apply(self, plugin_id: str, entry: _Entry) -> None:
         ctx = PluginContext(manifest=entry.plugin.manifest, services=self.services)
         try:
-            entry.plugin.apply(ctx)
-            missing = [
-                name
-                for name in entry.plugin.manifest.provides
-                if name not in ctx.provided
-            ]
-            if missing:
-                raise UndeclaredService(
-                    f"plugin {plugin_id} did not provide declared services: "
-                    + ", ".join(missing)
-                )
+            with track_registrations() as undo:
+                entry.plugin.apply(ctx)
+                missing = [
+                    name
+                    for name in entry.plugin.manifest.provides
+                    if name not in ctx.provided
+                ]
+                if missing:
+                    raise UndeclaredService(
+                        f"plugin {plugin_id} did not provide declared services: "
+                        + ", ".join(missing)
+                    )
         except Exception as exc:
             entry.state = PluginState.FAILED
             entry.error = f"{type(exc).__name__}: {exc}"
-            self.services.withdraw(tuple(ctx.provided))
+            for restore in reversed(undo):
+                restore()
             return
         entry.state = PluginState.ACTIVE
         entry.error = None
-        entry.provided = list(ctx.provided)
+        entry.undo = undo
         self._applied.append(plugin_id)
 
     def dispose_all(self) -> list[str]:
@@ -141,8 +154,9 @@ class PluginRegistry:
             except Exception as exc:
                 errors.append(f"{plugin_id}: {type(exc).__name__}: {exc}")
             finally:
-                self.services.withdraw(tuple(entry.provided))
-                entry.provided.clear()
+                for restore in reversed(entry.undo):
+                    restore()
+                entry.undo.clear()
                 entry.state = PluginState.DISPOSED
         self._applied.clear()
         return errors
@@ -151,6 +165,10 @@ class PluginRegistry:
         self,
     ) -> dict[str, tuple[PluginManifest, PluginState, str | None]]:
         return {
-            plugin_id: (entry.plugin.manifest, entry.state, entry.error)
+            plugin_id: (
+                replace(entry.plugin.manifest, id=plugin_id),
+                entry.state,
+                entry.error,
+            )
             for plugin_id, entry in self._entries.items()
         }

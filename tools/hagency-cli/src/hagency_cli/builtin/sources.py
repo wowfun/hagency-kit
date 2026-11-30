@@ -20,6 +20,7 @@ from hagency_cli.kernel.contributions import (
 from hagency_cli.kernel.errors import ErrorRenderContext, ErrorRendererRegistry
 from hagency_cli.kernel.manifest import PluginManifest
 from hagency_cli.kernel.plugin import PluginContext
+from hagency_cli.kernel.registration import append_registration
 from hagency_cli.workspace.errors import (
     SourceBatchError,
     SourceNotReadyError,
@@ -35,7 +36,7 @@ class DefaultSourcesService:
         self._profile_resolvers: list[GroupSourceResolver] = []
 
     def register_reference_finder(self, finder: ReferenceFinder) -> None:
-        self._reference_finders.append(finder)
+        append_registration(self._reference_finders, finder)
 
     def find_references(self, repo_root: Path, source_name: str) -> list[Path]:
         found: list[Path] = []
@@ -45,14 +46,10 @@ class DefaultSourcesService:
                     found.append(item)
         return found
 
-    def register_profile_sources_resolver(
-        self, resolver: GroupSourceResolver
-    ) -> None:
-        self._profile_resolvers.append(resolver)
+    def register_profile_sources_resolver(self, resolver: GroupSourceResolver) -> None:
+        append_registration(self._profile_resolvers, resolver)
 
-    def resolve_profile_sources(
-        self, repo_root: Path, profile_name: str
-    ) -> list[str]:
+    def resolve_profile_sources(self, repo_root: Path, profile_name: str) -> list[str]:
         if not self._profile_resolvers:
             fail("profile support is not enabled")
         names: list[str] = []
@@ -61,20 +58,14 @@ class DefaultSourcesService:
         return names
 
 
-def _render_source_not_ready(
-    error: Exception, _ctx: ErrorRenderContext
-) -> str | None:
+def _render_source_not_ready(error: Exception, _ctx: ErrorRenderContext) -> str | None:
     typed = cast(SourceNotReadyError, error)
     return (
-        str(typed)
-        + "; run: "
-        + shlex.join(["hgc", "source", "sync", *typed.sources])
+        str(typed) + "; run: " + shlex.join(["hgc", "source", "sync", *typed.sources])
     )
 
 
-def _render_source_batch(
-    error: Exception, _ctx: ErrorRenderContext
-) -> str | None:
+def _render_source_batch(error: Exception, _ctx: ErrorRenderContext) -> str | None:
     typed = cast(SourceBatchError, error)
     if not typed.reanchor:
         return None

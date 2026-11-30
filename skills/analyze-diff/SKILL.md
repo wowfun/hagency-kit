@@ -60,7 +60,7 @@ Special file appendix: `.local/diff/special-files.csv`
 file_path,file_extension,change_type,old_path,is_binary,reason,raw_additions,raw_deletions,notes
 ```
 
-The script uses pandas and assumes it is installed. If pandas or Excel writer packages are unavailable, report the failure plainly; do not install packages unless the user asks.
+CSV output uses the Python standard library. XLSX output requires pandas and an Excel writer. Report missing dependencies plainly. Untracked files are always listed, but line counts are omitted for linked files and files larger than 8 MiB.
 
 ## Output Contract
 

@@ -4,12 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import os
+import stat
 import subprocess
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
-
-import pandas as pd
-
 
 MAIN_COLUMNS = [
     "file_path",
@@ -57,7 +57,7 @@ def parse_numstat_z(raw: bytes) -> List[Dict[str, Optional[str]]]:
     i = 0
     while i < len(tokens):
         token = tokens[i].decode("utf-8", errors="replace")
-        parts = token.split("\t")
+        parts = token.split("\t", 2)
         if len(parts) < 3:
             i += 1
             continue
@@ -139,7 +139,7 @@ def extension_for(path: str) -> str:
 def build_tracked_tables(
     numstat_rows: Iterable[Dict[str, Optional[str]]],
     status_info: Dict[str, Dict[str, Optional[str]]],
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
+) -> Tuple[List[Dict[str, object]], List[Dict[str, object]]]:
     main_rows: List[Dict[str, object]] = []
     special_rows: List[Dict[str, object]] = []
 
@@ -188,37 +188,45 @@ def build_tracked_tables(
             }
         )
 
-    return (
-        pd.DataFrame(main_rows, columns=MAIN_COLUMNS),
-        pd.DataFrame(special_rows, columns=SPECIAL_COLUMNS),
+    return main_rows, special_rows
+
+
+MAX_UNTRACKED_BYTES = 8 * 1024 * 1024
+
+
+def inspect_untracked(path: Path) -> tuple[bool, Optional[int]]:
+    try:
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            return False, None
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or not os.path.samestat(before, info):
+                return False, None
+            sample = handle.read(8192)
+            if b"\0" in sample:
+                return True, None
+            if info.st_size > MAX_UNTRACKED_BYTES:
+                return False, None
+            payload = sample + handle.read(MAX_UNTRACKED_BYTES - len(sample) + 1)
+            if len(payload) > MAX_UNTRACKED_BYTES:
+                return False, None
+            return False, payload.count(b"\n") + int(
+                bool(payload and not payload.endswith(b"\n"))
+            )
+    except OSError:
+        return False, None
+
+
+def append_untracked(repo: Path, rows: List[Dict[str, object]]) -> None:
+    raw = run_git(
+        repo, ["ls-files", "--others", "--exclude-standard", "-z"], binary=True
     )
-
-
-def looks_binary(path: Path, sample_size: int = 8192) -> bool:
-    try:
-        with path.open("rb") as handle:
-            return b"\0" in handle.read(sample_size)
-    except OSError:
-        return False
-
-
-def count_text_lines(path: Path) -> Optional[int]:
-    try:
-        with path.open("rb") as handle:
-            return sum(1 for _ in handle)
-    except OSError:
-        return None
-
-
-def append_untracked(repo: Path, special_df: pd.DataFrame) -> pd.DataFrame:
-    raw = run_git(repo, ["ls-files", "--others", "--exclude-standard", "-z"], binary=True)
     paths = [p.decode("utf-8", errors="replace") for p in bytes(raw).split(b"\0") if p]
-    rows: List[Dict[str, object]] = []
-
     for rel_path in paths:
-        abs_path = repo / rel_path
-        is_binary = looks_binary(abs_path)
-        line_count = None if is_binary else count_text_lines(abs_path)
+        is_binary, line_count = inspect_untracked(repo / rel_path)
         rows.append(
             {
                 "file_path": rel_path,
@@ -233,10 +241,6 @@ def append_untracked(repo: Path, special_df: pd.DataFrame) -> pd.DataFrame:
             }
         )
 
-    if not rows:
-        return special_df
-    return pd.concat([special_df, pd.DataFrame(rows, columns=SPECIAL_COLUMNS)], ignore_index=True)
-
 
 def resolve_range(repo: Path, args: argparse.Namespace) -> Tuple[List[str], str, bool]:
     commit_mode = args.base is not None or args.target is not None
@@ -247,14 +251,18 @@ def resolve_range(repo: Path, args: argparse.Namespace) -> Tuple[List[str], str,
     if commit_mode and not (args.base and args.target):
         raise SystemExit("Commit range requires both --base and --target.")
     if branch_mode and not (args.base_branch and args.target_branch):
-        raise SystemExit("Branch compare requires both --base-branch and --target-branch.")
+        raise SystemExit(
+            "Branch compare requires both --base-branch and --target-branch."
+        )
 
     if commit_mode:
         diff_range = f"{args.base}..{args.target}"
         return [diff_range], diff_range, False
 
     if branch_mode:
-        merge_base = str(run_git(repo, ["merge-base", args.base_branch, args.target_branch])).strip()
+        merge_base = str(
+            run_git(repo, ["merge-base", args.base_branch, args.target_branch])
+        ).strip()
         diff_range = f"{merge_base}..{args.target_branch}"
         label = f"{args.base_branch}...{args.target_branch} ({diff_range})"
         return [diff_range], label, False
@@ -265,8 +273,8 @@ def resolve_range(repo: Path, args: argparse.Namespace) -> Tuple[List[str], str,
 def write_outputs(
     output_dir: Path,
     output_format: str,
-    main_df: pd.DataFrame,
-    special_df: pd.DataFrame,
+    main_df: List[Dict[str, object]],
+    special_df: List[Dict[str, object]],
 ) -> List[Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     written: List[Path] = []
@@ -274,15 +282,29 @@ def write_outputs(
     if output_format == "csv":
         main_path = output_dir / "file-change-table.csv"
         special_path = output_dir / "special-files.csv"
-        main_df.to_csv(main_path, index=False)
-        special_df.to_csv(special_path, index=False)
+        for path, columns, rows in (
+            (main_path, MAIN_COLUMNS, main_df),
+            (special_path, SPECIAL_COLUMNS, special_df),
+        ):
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=columns)
+                writer.writeheader()
+                writer.writerows(rows)
         written.extend([main_path, special_path])
         return written
 
+    try:
+        import pandas as pd
+    except ImportError as exc:
+        raise SystemExit("XLSX output requires pandas and an Excel writer") from exc
     workbook = output_dir / "file-change-table.xlsx"
     with pd.ExcelWriter(workbook) as writer:
-        main_df.to_excel(writer, sheet_name="file_changes", index=False)
-        special_df.to_excel(writer, sheet_name="special_files", index=False)
+        pd.DataFrame(main_df, columns=MAIN_COLUMNS).to_excel(
+            writer, sheet_name="file_changes", index=False
+        )
+        pd.DataFrame(special_df, columns=SPECIAL_COLUMNS).to_excel(
+            writer, sheet_name="special_files", index=False
+        )
     written.append(workbook)
     return written
 
@@ -291,13 +313,34 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Generate file change tables for analyze-diff.",
     )
-    parser.add_argument("--repo", default=".", help="Git repository path. Defaults to current directory.")
-    parser.add_argument("--base", help="Base commit for direct base..target comparison.")
-    parser.add_argument("--target", help="Target commit for direct base..target comparison.")
-    parser.add_argument("--base-branch", help="Base branch for merge-base branch comparison.")
-    parser.add_argument("--target-branch", help="Target branch for merge-base branch comparison.")
-    parser.add_argument("--output-dir", default=".local/diff", help="Output directory, relative to repo root unless absolute.")
-    parser.add_argument("--format", choices=["csv", "xlsx"], default="csv", help="Output format. Defaults to csv.")
+    parser.add_argument(
+        "--repo",
+        default=".",
+        help="Git repository path. Defaults to current directory.",
+    )
+    parser.add_argument(
+        "--base", help="Base commit for direct base..target comparison."
+    )
+    parser.add_argument(
+        "--target", help="Target commit for direct base..target comparison."
+    )
+    parser.add_argument(
+        "--base-branch", help="Base branch for merge-base branch comparison."
+    )
+    parser.add_argument(
+        "--target-branch", help="Target branch for merge-base branch comparison."
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=".local/diff",
+        help="Output directory, relative to repo root unless absolute.",
+    )
+    parser.add_argument(
+        "--format",
+        choices=["csv", "xlsx"],
+        default="csv",
+        help="Output format. Defaults to csv.",
+    )
     return parser.parse_args()
 
 
@@ -306,15 +349,19 @@ def main() -> None:
     root = repo_root(Path(args.repo).resolve())
     diff_args, range_label, include_untracked = resolve_range(root, args)
 
-    numstat_raw = run_git(root, ["diff", "--numstat", "-M", "-z", *diff_args], binary=True)
-    name_status_raw = run_git(root, ["diff", "--name-status", "-M", "-z", *diff_args], binary=True)
+    numstat_raw = run_git(
+        root, ["diff", "--numstat", "-M", "-z", *diff_args], binary=True
+    )
+    name_status_raw = run_git(
+        root, ["diff", "--name-status", "-M", "-z", *diff_args], binary=True
+    )
 
     main_df, special_df = build_tracked_tables(
         parse_numstat_z(bytes(numstat_raw)),
         parse_name_status_z(bytes(name_status_raw)),
     )
     if include_untracked:
-        special_df = append_untracked(root, special_df)
+        append_untracked(root, special_df)
 
     output_dir = Path(args.output_dir)
     if not output_dir.is_absolute():

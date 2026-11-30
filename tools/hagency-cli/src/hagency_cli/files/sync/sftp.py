@@ -13,21 +13,32 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Self
 
-from hagency_cli.files.sync.content import _content_digest, _content_digests_equal
-from hagency_cli.files.sync.local import _delete_local, _remove_local_for_replace
+from hagency_cli.files.sync.content import (
+    _content_digest,
+    _content_digests_equal,
+    _digest_chunks,
+)
+from hagency_cli.files.sync.local import (
+    _delete_local,
+    ensure_local_directory,
+    is_reparse_point,
+    replace_staged_file,
+    require_safe_local_path,
+)
 from hagency_cli.files.sync.models import (
+    CONTENT_CHUNK_SIZE,
     ActionKind,
     EntryKind,
     FileEntry,
     FileSyncConfigError,
     FileSyncError,
+    Progress,
     SFTPConfig,
     Snapshot,
     SyncAction,
 )
-from hagency_cli.files.sync.selection import IgnoreMatcher, _scan_path_selection
+from hagency_cli.files.sync.selection import IgnoreMatcher, _selected_children
 from hagency_cli.kernel.capabilities import missing_extra_hint
-
 
 SFTP_EXTRA_HINT = missing_extra_hint("SFTP sync", "sftp")
 
@@ -85,6 +96,9 @@ class SFTPRemote:
         self._proxy = None
         self._agent = None
         self._confirmed_directories: set[str] = set()
+        self._ignore = IgnoreMatcher(
+            config.ignore_patterns, config.protected_paths, protect_git=True
+        )
 
     def __enter__(self) -> Self:
         self._confirmed_directories.clear()
@@ -251,6 +265,7 @@ class SFTPRemote:
         paths: frozenset[PurePosixPath] | None = None,
     ) -> Snapshot:
         self._confirmed_directories.clear()
+        self._ignore = ignore
         try:
             root_info = self.sftp.lstat(self.config.remote_root)
         except OSError as exc:
@@ -265,32 +280,30 @@ class SFTPRemote:
             )
 
         entries: dict[PurePosixPath, FileEntry] = {}
-        selected_paths = _scan_path_selection(paths)
-        if selected_paths == frozenset():
-            return Snapshot(True, entries)
-
-        pending: list[tuple[str, PurePosixPath | None]] = [
-            (self.config.remote_root, None)
-        ]
+        selection = _selected_children(paths)
+        pending = [(self.config.remote_root, PurePosixPath("."))]
         while pending:
             remote_dir, relative_dir = pending.pop()
             try:
-                children = sorted(
-                    self.sftp.listdir_attr(remote_dir), key=lambda item: item.filename
-                )
+                if selection is None:
+                    children = [
+                        (item.filename, item)
+                        for item in self.sftp.listdir_attr(remote_dir)
+                    ]
+                else:
+                    children = []
+                    for name in selection.get(relative_dir, []):
+                        self._safe_child_name(remote_dir, name)
+                        info = self._lstat(posixpath.join(remote_dir, name))
+                        if info is not None:
+                            children.append((name, info))
             except OSError as exc:
                 raise FileSyncError(
-                    f"cannot list remote directory {remote_dir}: {exc}"
+                    f"cannot inspect remote directory {remote_dir}: {exc}"
                 ) from exc
-            for child in children:
-                child_name = self._safe_child_name(remote_dir, child.filename)
-                relative = (
-                    PurePosixPath(child_name)
-                    if relative_dir is None
-                    else relative_dir / child_name
-                )
-                if selected_paths is not None and relative not in selected_paths:
-                    continue
+            for name, child in children:
+                child_name = self._safe_child_name(remote_dir, name)
+                relative = relative_dir / child_name
                 kind = self._entry_kind(child.st_mode)
                 if kind is None:
                     continue
@@ -319,6 +332,32 @@ class SFTPRemote:
 
         return Snapshot(True, entries)
 
+    def _remote_chunks(self, handle):
+        readv = getattr(handle, "readv", None)
+        if readv is None:
+            yield from iter(lambda: handle.read(CONTENT_CHUNK_SIZE), b"")
+            return
+        before = handle.stat()
+        block_size = 32 * 1024
+        window_size = 128 * block_size
+        for start in range(0, before.st_size, window_size):
+            stop = min(start + window_size, before.st_size)
+            requests = [
+                (offset, min(block_size, stop - offset))
+                for offset in range(start, stop, block_size)
+            ]
+            for (_, length), chunk in zip(
+                requests,
+                readv(requests, max_concurrent_prefetch_requests=32),
+                strict=True,
+            ):
+                if len(chunk) != length:
+                    raise FileSyncError("remote file changed while reading")
+                yield chunk
+        after = handle.stat()
+        if (before.st_size, before.st_mtime) != (after.st_size, after.st_mtime):
+            raise FileSyncError("remote file changed while reading")
+
     def equivalent_file_content(
         self, relative: PurePosixPath, local_root: Path
     ) -> bool:
@@ -328,7 +367,7 @@ class SFTPRemote:
             with local_path.open("rb") as local_handle:
                 local_digest = _content_digest(local_handle)
             with self.sftp.open(remote_path, "rb") as remote_handle:
-                remote_digest = _content_digest(remote_handle)
+                remote_digest = _digest_chunks(self._remote_chunks(remote_handle))
         except Exception as exc:
             raise FileSyncError(
                 f"cannot compare local and remote content for {relative.as_posix()}: "
@@ -356,7 +395,7 @@ class SFTPRemote:
             if stat.S_ISDIR(info.st_mode):
                 self._confirmed_directories.add(path)
                 return
-            self._remove_tree(path, info.st_mode)
+            raise FileSyncError(f"remote parent is not a directory: {path}")
         if self._is_remote_root(path):
             return
         parent = posixpath.dirname(path)
@@ -410,15 +449,66 @@ class SFTPRemote:
                     pass
             raise
 
-    def _prepare_destination(self, path: str, desired: EntryKind) -> None:
-        info = self._lstat(path)
-        if info is None:
-            self._confirmed_directories.discard(path)
+    def protected_descendant(
+        self,
+        relative: PurePosixPath,
+        ignore: IgnoreMatcher,
+        *,
+        claimed: str | None = None,
+    ) -> PurePosixPath | None:
+        pending = [(claimed or self._path(relative), relative)]
+        while pending:
+            directory, prefix = pending.pop()
+            for child in self.sftp.listdir_attr(directory):
+                name = self._safe_child_name(directory, child.filename)
+                path = prefix / name
+                kind = self._entry_kind(child.st_mode)
+                if kind is None or ignore.matches(
+                    path, directory=kind is EntryKind.DIRECTORY
+                ):
+                    return path
+                if kind is EntryKind.DIRECTORY:
+                    pending.append((posixpath.join(directory, name), path))
+        return None
+
+    def _publish_remote(
+        self, staged: str, target: str, relative: PurePosixPath, desired: EntryKind
+    ) -> None:
+        current = self._lstat(target)
+        if current is None:
+            self.sftp.rename(staged, target)
             return
-        current = self._entry_kind(info.st_mode)
-        if current is desired and desired in {EntryKind.FILE, EntryKind.DIRECTORY}:
+        kind = self._entry_kind(current.st_mode)
+        if kind is desired and desired is EntryKind.FILE and self.config.open_ssh:
+            self.sftp.posix_rename(staged, target)
             return
-        self._remove_tree(path, info.st_mode)
+        backup = self._temporary_upload_path(target)
+        self.sftp.rename(target, backup)
+        try:
+            claimed = self.sftp.lstat(backup)
+            if stat.S_ISDIR(claimed.st_mode):
+                protected = self.protected_descendant(
+                    relative, self._ignore, claimed=backup
+                )
+                if protected is not None:
+                    raise FileSyncError(
+                        f"cannot replace remote directory containing an ignored path: {protected}"
+                    )
+            self.sftp.rename(staged, target)
+        except BaseException:
+            try:
+                self.sftp.rename(backup, target)
+            except OSError as exc:
+                raise FileSyncError(
+                    f"replacement failed; previous remote target retained at {backup}"
+                ) from exc
+            raise
+        try:
+            self._remove_tree(backup)
+        except OSError as exc:
+            raise FileSyncError(
+                f"replacement published; previous remote target retained at {backup}: {exc}"
+            ) from exc
 
     def _temporary_upload_path(self, remote_path: str) -> str:
         parent = posixpath.dirname(remote_path)
@@ -436,12 +526,11 @@ class SFTPRemote:
         self, local_path: Path, remote_path: str, action: SyncAction
     ) -> None:
         self._ensure_directory(posixpath.dirname(remote_path), self.config.dir_perm)
-        self._prepare_destination(remote_path, EntryKind.FILE)
-        upload_path = (
-            self._temporary_upload_path(remote_path)
-            if self.config.use_temp_file
-            else remote_path
+        existing = self._lstat(remote_path)
+        stage = self.config.use_temp_file or (
+            existing is not None and not stat.S_ISREG(existing.st_mode)
         )
+        upload_path = self._temporary_upload_path(remote_path) if stage else remote_path
         try:
             self.sftp.put(str(local_path), upload_path, confirm=True)
             source = action.source
@@ -456,11 +545,9 @@ class SFTPRemote:
                 if mode is not None:
                     self.sftp.chmod(upload_path, mode)
             if upload_path != remote_path:
-                if self.config.open_ssh:
-                    self.sftp.posix_rename(upload_path, remote_path)
-                else:
-                    self._remove_tree(remote_path)
-                    self.sftp.rename(upload_path, remote_path)
+                self._publish_remote(
+                    upload_path, remote_path, action.path, EntryKind.FILE
+                )
         except Exception:
             if upload_path != remote_path:
                 try:
@@ -473,22 +560,30 @@ class SFTPRemote:
         self, local_path: Path, remote_path: str, action: SyncAction
     ) -> None:
         self._ensure_directory(posixpath.dirname(remote_path), self.config.dir_perm)
-        self._prepare_destination(remote_path, EntryKind.SYMLINK)
         target = action.source.link_target if action.source else os.readlink(local_path)
         if target is None:
             raise FileSyncError(f"cannot read local symlink target: {local_path}")
-        self.sftp.symlink(target, remote_path)
+        staged = self._temporary_upload_path(remote_path)
+        try:
+            self.sftp.symlink(target, staged)
+            self._publish_remote(staged, remote_path, action.path, EntryKind.SYMLINK)
+        finally:
+            self._remove_tree(staged)
 
     def _download_file(
-        self, remote_path: str, local_path: Path, action: SyncAction
-    ) -> None:
+        self,
+        remote_path: str,
+        local_path: Path,
+        action: SyncAction,
+        *,
+        on_change: Progress | None = None,
+    ) -> bool:
         local_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             info = local_path.lstat()
         except FileNotFoundError:
             info = None
         if info is not None and not stat.S_ISREG(info.st_mode):
-            _remove_local_for_replace(local_path)
             info = None
         fd, temp_name = tempfile.mkstemp(
             prefix=f".{local_path.name}.hgc-", dir=local_path.parent
@@ -496,14 +591,33 @@ class SFTPRemote:
         os.close(fd)
         temp_path = Path(temp_name)
         try:
-            self.sftp.get(remote_path, str(temp_path))
+            if on_change is None:
+                self.sftp.get(remote_path, str(temp_path))
+            else:
+                with local_path.open("rb") as existing:
+                    local_digest = _content_digest(existing)
+                with (
+                    self.sftp.open(remote_path, "rb") as upstream,
+                    temp_path.open("wb") as staged,
+                ):
+
+                    def copied_chunks():
+                        for chunk in self._remote_chunks(upstream):
+                            staged.write(chunk)
+                            yield chunk
+
+                    remote_digest = _digest_chunks(copied_chunks())
+                if _content_digests_equal(local_digest, remote_digest):
+                    return False
+                on_change(action.path.as_posix())
             source = action.source
             if source is not None:
                 os.utime(temp_path, (source.mtime, source.mtime))
                 mode = stat.S_IMODE(info.st_mode) if info is not None else source.mode
                 if mode is not None:
                     os.chmod(temp_path, mode)
-            os.replace(temp_path, local_path)
+            replace_staged_file(temp_path, local_path, action.path, self._ignore)
+            return True
         finally:
             temp_path.unlink(missing_ok=True)
 
@@ -511,7 +625,6 @@ class SFTPRemote:
         self, remote_path: str, local_path: Path, action: SyncAction
     ) -> None:
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        _remove_local_for_replace(local_path)
         target = (
             action.source.link_target
             if action.source
@@ -519,26 +632,58 @@ class SFTPRemote:
         )
         if target is None:
             raise FileSyncError(f"cannot read remote symlink target: {remote_path}")
-        os.symlink(target, local_path)
+        with tempfile.TemporaryDirectory(
+            prefix=".hgc-link-", dir=local_path.parent
+        ) as directory:
+            staged = Path(directory) / "link"
+            os.symlink(target, staged)
+            replace_staged_file(staged, local_path, action.path, self._ignore)
+
+    def apply_compared_pull(
+        self, action: SyncAction, local_root: Path, on_change: Progress
+    ) -> bool:
+        require_safe_local_path(local_root, action.path)
+        local_path = local_root.joinpath(*action.path.parts)
+        info = local_path.lstat()
+        if not stat.S_ISREG(info.st_mode) or is_reparse_point(info):
+            raise FileSyncError(f"local comparison target changed: {local_path}")
+        return self._download_file(
+            self._path(action.path), local_path, action, on_change=on_change
+        )
 
     def apply(self, action: SyncAction, local_root: Path) -> None:
         local_path = local_root.joinpath(*action.path.parts)
         remote_path = self._path(action.path)
+        if action.kind in {
+            ActionKind.COPY_TO_LOCAL,
+            ActionKind.COPY_TO_REMOTE,
+            ActionKind.CREATE_LOCAL_DIRECTORY,
+            ActionKind.DELETE_LOCAL,
+        }:
+            require_safe_local_path(local_root, action.path)
+            if os.path.lexists(local_path):
+                info = local_path.lstat()
+                if is_reparse_point(info) and not stat.S_ISLNK(info.st_mode):
+                    raise FileSyncError(f"local entry is a reparse point: {local_path}")
         if action.kind is ActionKind.DELETE_REMOTE:
             self._delete(remote_path, action.existing)
         elif action.kind is ActionKind.DELETE_LOCAL:
             _delete_local(local_path, action.existing)
         elif action.kind is ActionKind.CREATE_REMOTE_DIRECTORY:
-            self._prepare_destination(remote_path, EntryKind.DIRECTORY)
-            self._ensure_directory(remote_path, self.config.dir_perm)
+            existing = self._lstat(remote_path)
+            if existing is not None and not stat.S_ISDIR(existing.st_mode):
+                staged = self._temporary_upload_path(remote_path)
+                try:
+                    self._ensure_directory(staged, self.config.dir_perm)
+                    self._publish_remote(
+                        staged, remote_path, action.path, EntryKind.DIRECTORY
+                    )
+                finally:
+                    self._remove_tree(staged)
+            else:
+                self._ensure_directory(remote_path, self.config.dir_perm)
         elif action.kind is ActionKind.CREATE_LOCAL_DIRECTORY:
-            try:
-                is_directory = local_path.is_dir() and not local_path.is_symlink()
-            except OSError:
-                is_directory = False
-            if not is_directory and (local_path.exists() or local_path.is_symlink()):
-                _remove_local_for_replace(local_path)
-            local_path.mkdir(parents=True, exist_ok=True)
+            ensure_local_directory(local_path)
         elif action.kind is ActionKind.COPY_TO_REMOTE:
             if action.source is not None and action.source.kind is EntryKind.SYMLINK:
                 self._upload_symlink(local_path, remote_path, action)

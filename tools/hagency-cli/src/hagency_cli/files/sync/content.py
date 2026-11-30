@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -25,15 +26,16 @@ class _ContentDigest:
 
 
 def _content_digest(stream: BinaryIO) -> _ContentDigest:
+    return _digest_chunks(iter(lambda: stream.read(CONTENT_CHUNK_SIZE), b""))
+
+
+def _digest_chunks(chunks: Iterable[bytes]) -> _ContentDigest:
     raw_digest = hashlib.sha256()
     normalized_digest = hashlib.sha256()
     contains_nul = False
     pending_carriage_return = False
 
-    while True:
-        chunk = stream.read(CONTENT_CHUNK_SIZE)
-        if not chunk:
-            break
+    for chunk in chunks:
         if not isinstance(chunk, bytes):
             raise FileSyncError("file content reader returned non-binary data")
         raw_digest.update(chunk)
@@ -71,21 +73,30 @@ def _content_sizes_may_match(left: int, right: int) -> bool:
     return max(left, right) <= 2 * min(left, right)
 
 
+def _compares_regular_files(action: SyncAction) -> bool:
+    return (
+        action.kind in {ActionKind.COPY_TO_LOCAL, ActionKind.COPY_TO_REMOTE}
+        and action.source is not None
+        and action.source.kind is EntryKind.FILE
+        and action.existing is not None
+        and action.existing.kind is EntryKind.FILE
+        and _content_sizes_may_match(action.source.size, action.existing.size)
+    )
+
+
 def _remove_equivalent_file_actions(
-    actions: list[SyncAction], remote: RemoteFileSystem, local_root: Path
+    actions: list[SyncAction],
+    remote: RemoteFileSystem,
+    local_root: Path,
+    *,
+    defer_pulls: bool = False,
 ) -> list[SyncAction]:
     filtered: list[SyncAction] = []
     for action in actions:
-        compares_regular_files = (
-            action.kind in {ActionKind.COPY_TO_LOCAL, ActionKind.COPY_TO_REMOTE}
-            and action.source is not None
-            and action.source.kind is EntryKind.FILE
-            and action.existing is not None
-            and action.existing.kind is EntryKind.FILE
-            and _content_sizes_may_match(action.source.size, action.existing.size)
-        )
-        if compares_regular_files and remote.equivalent_file_content(
-            action.path, local_root
+        if (
+            _compares_regular_files(action)
+            and not (defer_pulls and action.kind is ActionKind.COPY_TO_LOCAL)
+            and remote.equivalent_file_content(action.path, local_root)
         ):
             continue
         filtered.append(action)

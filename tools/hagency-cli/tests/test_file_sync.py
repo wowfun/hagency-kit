@@ -28,7 +28,6 @@ import hagency_cli.files.sync.operations as files_sync_operations_module
 import hagency_cli.files.sync.sftp as files_sync_sftp_module
 from hagency_cli import cli
 from hagency_cli.files.sync.bundle.apply import apply_sync_bundle
-from hagency_cli.files.sync.bundle.format import verify_sync_bundle
 from hagency_cli.files.sync.bundle.pack import pack_sync_bundle
 from hagency_cli.files.sync.config import (
     build_temporary_sftp_config,
@@ -38,6 +37,7 @@ from hagency_cli.files.sync.config import (
     parse_remote_endpoint,
     render_default_sftp_config,
 )
+from hagency_cli.files.sync.local import ensure_local_directory
 from hagency_cli.files.sync.models import (
     BUNDLE_FORMAT,
     BUNDLE_MANIFEST_PATH,
@@ -104,9 +104,19 @@ class FakeRemote:
 
 
 if __package__:
-    from .support import LocalSFTPAdapter, LocalSFTPRemote, file_symlink, try_file_symlink
+    from .support import (
+        LocalSFTPAdapter,
+        LocalSFTPRemote,
+        file_symlink,
+        try_file_symlink,
+    )
 else:
-    from support import LocalSFTPAdapter, LocalSFTPRemote, file_symlink, try_file_symlink
+    from support import (
+        LocalSFTPAdapter,
+        LocalSFTPRemote,
+        file_symlink,
+        try_file_symlink,
+    )
 
 
 class FileSyncTests(unittest.TestCase):
@@ -185,7 +195,51 @@ class FileSyncTests(unittest.TestCase):
                 + b"]" * (sys.getrecursionlimit() + 10),
             )
         with self.assertRaisesRegex(FileSyncConfigError, "manifest"):
-            verify_sync_bundle(bundle)
+            apply_sync_bundle(
+                bundle, self.root / "preview-target", dry_run=True
+            ).manifest
+
+    def test_changed_same_size_bundle_member_is_opened_twice(self) -> None:
+        source = self.root / "source"
+        target = self.root / "target"
+        source.mkdir()
+        target.mkdir()
+        (source / "sample.txt").write_bytes(b"new")
+        (target / "sample.txt").write_bytes(b"old")
+        os.utime(target / "sample.txt", (1_000_000, 1_000_000))
+        bundle = self.root / "sample.zip"
+        pack_sync_bundle(source, no_config=True, output_path=bundle)
+        opened = []
+        open_member = zipfile.ZipFile.open
+
+        def record_open(archive, member, *args, **kwargs):
+            opened.append(
+                member.filename if isinstance(member, zipfile.ZipInfo) else member
+            )
+            return open_member(archive, member, *args, **kwargs)
+
+        with mock.patch.object(zipfile.ZipFile, "open", record_open):
+            apply_sync_bundle(bundle, target)
+        self.assertEqual(opened.count("payload/sample.txt"), 2)
+        self.assertEqual((target / "sample.txt").read_bytes(), b"new")
+
+    def test_failed_file_to_directory_publication_restores_the_file(self) -> None:
+        target = self.root / "existing"
+        target.write_bytes(b"original")
+        mkdir = Path.mkdir
+
+        def fail_publication(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError("destination denied")
+            return mkdir(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "mkdir", fail_publication),
+            self.assertRaisesRegex(PermissionError, "destination denied"),
+        ):
+            ensure_local_directory(target)
+        self.assertEqual(target.read_bytes(), b"original")
+        self.assertEqual(list(self.root.glob(".hgc-backup-*")), [])
 
     def test_pack_enforces_manifest_limit_without_replacing_existing_output(
         self,
@@ -530,7 +584,9 @@ class FileSyncTests(unittest.TestCase):
             mock.patch.object(zipfile.ZipFile, "open", record_open),
             self.assertRaisesRegex(FileSyncConfigError, "protected|ignored"),
         ):
-            verify_sync_bundle(bundle)
+            apply_sync_bundle(
+                bundle, self.root / "preview-target", dry_run=True
+            ).manifest
         self.assertEqual(opened, [BUNDLE_MANIFEST_PATH])
 
     def test_full_bundle_keeps_existing_git_metadata_and_nested_configs(self) -> None:
@@ -593,7 +649,12 @@ class FileSyncTests(unittest.TestCase):
                 git_changed=True,
                 exclude=("ignored/", "!ignored/deleted.txt"),
             )
-        self.assertEqual(verify_sync_bundle(bundle).deletions, ())
+        self.assertEqual(
+            apply_sync_bundle(
+                bundle, self.root / "preview-target", dry_run=True
+            ).manifest.deletions,
+            (),
+        )
 
     def test_nested_sftp_configs_are_excluded_from_sync_and_bundles(self) -> None:
         self.write_config(
@@ -619,7 +680,9 @@ class FileSyncTests(unittest.TestCase):
             )
         bundle = self.root / "nested.zip"
         pack_sync_bundle(self.root, output_path=bundle)
-        manifest = verify_sync_bundle(bundle)
+        manifest = apply_sync_bundle(
+            bundle, self.root / "preview-target", dry_run=True
+        ).manifest
         self.assertNotIn(
             PurePosixPath("nested/.vscode/sftp.json"),
             {entry.path for entry in manifest.entries},
@@ -1102,7 +1165,8 @@ class FileSyncTests(unittest.TestCase):
         )
         self.assertEqual(result.entries[PurePosixPath("link")].kind, EntryKind.SYMLINK)
         self.assertEqual(
-            result.entries[PurePosixPath("link")].link_target, os.readlink(self.root / "link")
+            result.entries[PurePosixPath("link")].link_target,
+            os.readlink(self.root / "link"),
         )
 
     def test_local_scanner_keeps_negated_child_when_parent_is_traversable(
@@ -1576,12 +1640,21 @@ class FileSyncTests(unittest.TestCase):
         )
 
         remote = LocalSFTPRemote(load_sftp_config(self.root), remote_store)
-        with mock.patch.object(remote.adapter, "chmod", wraps=remote.adapter.chmod) as chmod:
-            sync_workspace_files(self.root, SyncDirection.LOCAL_TO_REMOTE, remote_factory=lambda config: remote)
+        with mock.patch.object(
+            remote.adapter, "chmod", wraps=remote.adapter.chmod
+        ) as chmod:
+            sync_workspace_files(
+                self.root,
+                SyncDirection.LOCAL_TO_REMOTE,
+                remote_factory=lambda config: remote,
+            )
         for directory in ("/ancestor", "/ancestor/remote"):
             self.assertIn(mock.call(directory, 0o750), chmod.call_args_list)
             if os.name != "nt":
-                self.assertEqual(stat.S_IMODE((remote_store / directory.lstrip("/")).stat().st_mode), 0o750)
+                self.assertEqual(
+                    stat.S_IMODE((remote_store / directory.lstrip("/")).stat().st_mode),
+                    0o750,
+                )
 
     def test_remote_directory_creation_omits_none_mode(self) -> None:
         self.write_config('{"name":"default-mode","host":"host","remotePath":"/new"}')
@@ -2170,7 +2243,10 @@ class FileSyncTests(unittest.TestCase):
             report.manifest.skipped_symlinks,
             (PurePosixPath("shortcut"),) if has_link else (),
         )
-        self.assertEqual(any("Warning: skipped symlink: shortcut" in line for line in messages), has_link)
+        self.assertEqual(
+            any("Warning: skipped symlink: shortcut" in line for line in messages),
+            has_link,
+        )
         self.assertEqual(
             (target / "nested" / "run.sh").read_bytes(), script.read_bytes()
         )
@@ -2187,7 +2263,12 @@ class FileSyncTests(unittest.TestCase):
                 0o751,
             )
         self.assertFalse(applied.dry_run)
-        self.assertEqual(verify_sync_bundle(bundle).mode, BundleMode.FULL)
+        self.assertEqual(
+            apply_sync_bundle(
+                bundle, self.root / "preview-target", dry_run=True
+            ).manifest.mode,
+            BundleMode.FULL,
+        )
 
     def test_pack_dry_run_force_and_atomic_failure_preserve_existing_output(
         self,
@@ -2517,6 +2598,55 @@ class FileSyncTests(unittest.TestCase):
             apply_sync_bundle(bundle, target)
         self.assertTrue(bundle.is_file())
 
+    def test_online_type_replacement_preserves_excluded_descendants(self) -> None:
+        local = self.root / "local"
+        remote_store = self.root / "store"
+        target = remote_store / "remote" / "entry"
+        local.mkdir()
+        target.mkdir(parents=True)
+        (local / "entry").write_text("incoming", encoding="utf-8")
+        protected = target / "keep.txt"
+        protected.write_text("preserve this", encoding="utf-8")
+        for preview in (True, False):
+            with (
+                self.subTest(preview=preview),
+                self.assertRaisesRegex(FileSyncError, "ignored"),
+            ):
+                sync_workspace_files(
+                    local,
+                    SyncDirection.LOCAL_TO_REMOTE,
+                    remote_endpoint="server:/remote",
+                    exclude=("keep.txt",),
+                    dry_run=preview,
+                    remote_factory=lambda config: LocalSFTPRemote(config, remote_store),
+                )
+            self.assertEqual(protected.read_text(encoding="utf-8"), "preserve this")
+
+    @unittest.skipUnless(os.name == "nt", "native Windows junction test")
+    def test_bundle_neither_traverses_nor_writes_through_a_junction(self) -> None:
+        from hagency_cli.files.links import create_windows_junction
+
+        source = self.root / "source"
+        dest = self.root / "target"
+        outside = self.root / "other"
+        source.mkdir()
+        dest.mkdir()
+        outside.mkdir()
+        (outside / "untouched").write_text("preserved", encoding="utf-8")
+        create_windows_junction(source / "other", outside)
+        preview = pack_sync_bundle(
+            source, no_config=True, output_path=self.root / "archive.zip", dry_run=True
+        )
+        self.assertEqual(preview.manifest.entries, ())
+        self.assertEqual(preview.manifest.skipped_symlinks, (PurePosixPath("other"),))
+
+        archive = self.root / "archive.zip"
+        self.write_test_bundle(archive, {"other/new": b"payload"})
+        create_windows_junction(dest / "other", outside)
+        with self.assertRaisesRegex(FileSyncError, "reparse"):
+            apply_sync_bundle(archive, dest)
+        self.assertFalse((outside / "new").exists())
+
     def test_apply_does_not_replace_a_directory_with_ignored_contents(self) -> None:
         source = self.root / "protected-conflict-source"
         source.mkdir()
@@ -2577,7 +2707,9 @@ class FileSyncTests(unittest.TestCase):
         bundle = self.root / "bundle.zip"
         identity = self.root / "not-used"
         with mock.patch.object(commands_file_module, "pack_sync_bundle") as pack_mock:
-            pack_mock.side_effect = lambda *args, warning, **kwargs: warning("Warning: skipped symlink: shortcut")
+            pack_mock.side_effect = lambda *args, warning, **kwargs: warning(
+                "Warning: skipped symlink: shortcut"
+            )
             pack_result = CliRunner().invoke(
                 cli.app,
                 [

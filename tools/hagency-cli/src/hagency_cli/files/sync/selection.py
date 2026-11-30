@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 
 from pathspec import GitIgnoreSpec
 
+from hagency_cli.files.sync.local import is_reparse_point
 from hagency_cli.files.sync.models import (
     GIT_COMMAND_TIMEOUT_SECONDS,
     ActionKind,
@@ -190,6 +191,33 @@ def _scan_path_selection(
     return paths.union(parent for path in paths for parent in path.parents)
 
 
+def _selected_children(
+    paths: frozenset[PurePosixPath] | None,
+) -> dict[PurePosixPath, list[str]] | None:
+    selected = _scan_path_selection(paths)
+    if selected is None:
+        return None
+    children: dict[PurePosixPath, list[str]] = {}
+    for path in sorted(selected):
+        if path.name:
+            children.setdefault(path.parent, []).append(path.name)
+    return children
+
+
+def _local_children(directory: Path, names: list[str] | None):
+    if names is not None:
+        for name in names:
+            path = directory / name
+            try:
+                yield name, path, path.lstat()
+            except FileNotFoundError:
+                continue
+    else:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                yield entry.name, Path(entry.path), entry.stat(follow_symlinks=False)
+
+
 def scan_local(
     root: Path,
     ignore: IgnoreMatcher,
@@ -198,37 +226,28 @@ def scan_local(
 ) -> Snapshot:
     if not root.exists():
         return Snapshot(False, {})
-    if not root.is_dir():
-        raise FileSyncError(f"local context is not a directory: {root}")
+    if not root.is_dir() or is_reparse_point(root.lstat()) or root.is_symlink():
+        raise FileSyncError(f"local context is not a safe directory: {root}")
 
     entries: dict[PurePosixPath, FileEntry] = {}
-    selected_paths = _scan_path_selection(paths)
-    if selected_paths == frozenset():
-        return Snapshot(True, entries)
-
-    pending: list[tuple[Path, PurePosixPath | None]] = [(root, None)]
+    skipped_links: list[PurePosixPath] = []
+    selection = _selected_children(paths)
+    pending = [(root, PurePosixPath("."))]
     while pending:
         directory, relative_dir = pending.pop()
+        names = selection.get(relative_dir, []) if selection is not None else None
         try:
-            children = sorted(os.scandir(directory), key=lambda item: item.name)
+            children = list(_local_children(directory, names))
         except OSError as exc:
             raise FileSyncError(
-                f"cannot list local directory {directory}: {exc}"
+                f"cannot inspect local directory {directory}: {exc}"
             ) from exc
-        for child in children:
-            relative = (
-                PurePosixPath(child.name)
-                if relative_dir is None
-                else relative_dir / child.name
-            )
-            if selected_paths is not None and relative not in selected_paths:
+        for name, child, info in children:
+            relative = relative_dir / name
+            if is_reparse_point(info) and not stat.S_ISLNK(info.st_mode):
+                if not ignore.matches(relative, directory=stat.S_ISDIR(info.st_mode)):
+                    skipped_links.append(relative)
                 continue
-            try:
-                info = child.stat(follow_symlinks=False)
-            except OSError as exc:
-                raise FileSyncError(
-                    f"cannot stat local path {child.path}: {exc}"
-                ) from exc
             if stat.S_ISDIR(info.st_mode):
                 kind = EntryKind.DIRECTORY
             elif stat.S_ISLNK(info.st_mode):
@@ -240,12 +259,10 @@ def scan_local(
             if ignore.matches(relative, directory=kind is EntryKind.DIRECTORY):
                 continue
             try:
-                link_target = (
-                    os.readlink(child.path) if kind is EntryKind.SYMLINK else None
-                )
+                link_target = os.readlink(child) if kind is EntryKind.SYMLINK else None
             except OSError as exc:
                 raise FileSyncError(
-                    f"cannot read local symlink {child.path}: {exc}"
+                    f"cannot read local symlink {child}: {exc}"
                 ) from exc
             entries[relative] = FileEntry(
                 kind=kind,
@@ -255,9 +272,9 @@ def scan_local(
                 link_target=link_target,
             )
             if kind is EntryKind.DIRECTORY:
-                pending.append((Path(child.path), relative))
+                pending.append((child, relative))
 
-    return Snapshot(True, entries)
+    return Snapshot(True, entries, tuple(skipped_links))
 
 
 def _ignored_bundle_path(path: PurePosixPath, ignore: IgnoreMatcher) -> bool:

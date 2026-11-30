@@ -14,7 +14,7 @@ hgc file apply release.zip -r /path/to/destination --delete
 
 ## Packing archives (`file pack`)
 
-- **Output**: Defaults to `./hgc-sync.zip` in the invocation directory, written via a same-directory temporary file and atomic rename. Existing output files require `--force`. `--dry-run` scans and hashes selected files without creating a ZIP.
+- **Output**: Defaults to `./hgc-sync.zip` in the invocation directory, published from a completed same-directory temporary file. A concurrent writer creating the same output is respected unless `--force` is supplied. Existing output files require `--force`. `--dry-run` scans and hashes selected files without creating a ZIP.
 - **Ignore configuration**: When `.vscode/sftp.json` is present in `--root` (or current directory), `pack` reuses only `context`, profile selection (`--profile`), `ignore`, and `ignoreFile` — never reading or recording host/auth fields. Invalid JSON or ambiguous profile selection is an error unless `--no-config` (mutually exclusive with `--profile`) is passed to ignore `.vscode/sftp.json`. Absence of `.vscode/sftp.json` runs in plain-directory mode.
 - **Full snapshot vs `--git-changed` patch**:
   - Default mode packs a full snapshot of non-ignored files; Git is not needed for full packs or ordinary directories.
@@ -26,7 +26,7 @@ hgc file apply release.zip -r /path/to/destination --delete
 Each bundle ZIP stores a versioned `manifest.json` alongside raw file payloads under `payload/`:
 
 - **Manifest cap**: Uncompressed `manifest.json` is capped at **16 MiB** during both `pack` (including `--dry-run`) and `apply`; total payload size is uncapped.
-- **Recorded metadata**: Relative portable paths, entry kind, byte size, nanosecond mtime, POSIX mode, SHA-256 digest, effective ignore rules, deletion markers, and skipped symlinks. Hostnames, credentials, and absolute local paths are never stored.
+- **Recorded metadata**: Relative portable paths, entry kind, byte size, nanosecond mtime, POSIX mode, SHA-256 digest, effective ignore rules, deletion markers, and skipped links, including Windows junctions. Hostnames, credentials, and absolute local paths are never stored.
 - **Integrity vs authenticity**: SHA-256 digests guard against accidental corruption; bundles are not signed, authenticated, or encrypted.
 
 ## Verifying and applying archives (`file apply`)

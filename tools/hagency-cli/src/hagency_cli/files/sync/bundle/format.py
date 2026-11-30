@@ -7,15 +7,15 @@ import re
 import unicodedata
 import zipfile
 from datetime import UTC, datetime
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 
+from hagency_cli.files.sync.content import _content_digest, _ContentDigest
 from hagency_cli.files.sync.models import (
     BUNDLE_FORMAT,
     BUNDLE_MANIFEST_MAX_BYTES,
     BUNDLE_MANIFEST_PATH,
     BUNDLE_PAYLOAD_PREFIX,
     BUNDLE_VERSION,
-    CONTENT_CHUNK_SIZE,
     PROTECTED_CONFIG_PATTERN,
     BundleEntry,
     BundleManifest,
@@ -54,11 +54,15 @@ def _bundle_manifest_payload(manifest: BundleManifest) -> bytes:
         "skipped_symlinks": [path.as_posix() for path in manifest.skipped_symlinks],
     }
     encoded = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    if len(encoded) > BUNDLE_MANIFEST_MAX_BYTES:
+    _check_manifest_size(len(encoded))
+    return encoded
+
+
+def _check_manifest_size(size: int) -> None:
+    if size > BUNDLE_MANIFEST_MAX_BYTES:
         raise FileSyncConfigError(
             f"sync bundle manifest exceeds {BUNDLE_MANIFEST_MAX_BYTES} bytes"
         )
-    return encoded
 
 
 def _zip_info(name: str) -> zipfile.ZipInfo:
@@ -314,7 +318,7 @@ def _validate_bundle_source(manifest: BundleManifest, ignore: IgnoreMatcher) -> 
             )
 
 
-def _read_and_verify_bundle(archive: zipfile.ZipFile) -> BundleManifest:
+def _read_bundle_manifest(archive: zipfile.ZipFile) -> BundleManifest:
     infos = archive.infolist()
     names = [info.filename for info in infos]
     if len(names) != len(set(names)):
@@ -363,49 +367,38 @@ def _read_and_verify_bundle(archive: zipfile.ZipFile) -> BundleManifest:
             f"sync bundle payload does not match manifest: {'; '.join(detail)}"
         )
 
-    info_by_name = {info.filename: info for info in infos}
+    return manifest
+
+
+def _verify_bundle_payloads(
+    archive: zipfile.ZipFile,
+    manifest: BundleManifest,
+    compare: set[PurePosixPath] | None = None,
+) -> dict[PurePosixPath, _ContentDigest]:
+    digests = {}
     for entry in manifest.entries:
         if entry.kind is not EntryKind.FILE:
             continue
-        payload_path = _bundle_payload_path(entry.path)
-        info = info_by_name[payload_path]
+        info = archive.getinfo(_bundle_payload_path(entry.path))
         if info.is_dir() or info.file_size != entry.size:
             raise FileSyncConfigError(
                 f"sync bundle size mismatch for {entry.path.as_posix()}"
             )
-        digest = hashlib.sha256()
-        size = 0
         try:
             with archive.open(info, "r") as source:
-                while True:
-                    chunk = source.read(CONTENT_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    size += len(chunk)
-                    if size > entry.size:
-                        raise FileSyncConfigError(
-                            f"sync bundle size mismatch for {entry.path.as_posix()}"
-                        )
-                    digest.update(chunk)
+                if compare is not None and entry.path in compare:
+                    content = _content_digest(source)
+                    digests[entry.path] = content
+                    digest = content.raw.hex()
+                else:
+                    digest = hashlib.file_digest(source, "sha256").hexdigest()
+                size = source.tell()
         except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
             raise FileSyncConfigError(
                 f"cannot verify sync bundle payload {entry.path.as_posix()}: {exc}"
             ) from exc
-        if size != entry.size or digest.hexdigest() != entry.sha256:
+        if size != entry.size or digest != entry.sha256:
             raise FileSyncConfigError(
                 f"sync bundle checksum mismatch for {entry.path.as_posix()}"
             )
-    return manifest
-
-
-def verify_sync_bundle(bundle_path: Path) -> BundleManifest:
-    bundle = Path(os.path.abspath(bundle_path))
-    if not bundle.is_file():
-        raise FileSyncConfigError(f"sync bundle is not a file: {bundle}")
-    try:
-        with zipfile.ZipFile(bundle, "r") as archive:
-            return _read_and_verify_bundle(archive)
-    except FileSyncConfigError:
-        raise
-    except (OSError, zipfile.BadZipFile) as exc:
-        raise FileSyncConfigError(f"cannot read sync bundle {bundle}: {exc}") from exc
+    return digests

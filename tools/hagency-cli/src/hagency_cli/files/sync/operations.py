@@ -4,7 +4,11 @@ from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 
 from hagency_cli.files.sync.config import build_temporary_sftp_config, load_sftp_config
-from hagency_cli.files.sync.content import _remove_equivalent_file_actions
+from hagency_cli.files.sync.content import (
+    _compares_regular_files,
+    _remove_equivalent_file_actions,
+)
+from hagency_cli.files.sync.local import protected_local_descendant
 from hagency_cli.files.sync.models import (
     ActionKind,
     EntryKind,
@@ -13,6 +17,8 @@ from hagency_cli.files.sync.models import (
     FileSyncUsageError,
     Progress,
     RemoteFactory,
+    RemoteFileSystem,
+    SyncAction,
     SyncDirection,
     SyncOptions,
     SyncReport,
@@ -40,6 +46,60 @@ def _resolve_sftp_transport() -> RemoteFactory:
         return transports.resolve("sftp")
     except CapabilityUnavailableError as exc:
         raise FileSyncConfigError(str(exc)) from exc
+
+
+class _UnfilteredMatcher(IgnoreMatcher):
+    def matches(self, path: PurePosixPath, *, directory: bool) -> bool:
+        return False
+
+
+def _check_replacements(
+    actions: list[SyncAction],
+    remote: RemoteFileSystem,
+    local_root: Path,
+    ignore: IgnoreMatcher,
+    skipped_links: tuple[PurePosixPath, ...],
+) -> None:
+    blocked = set(skipped_links)
+    inspect_remote = getattr(remote, "protected_descendant", None)
+    unfiltered = None
+    for action in actions:
+        if blocked.intersection((action.path, *action.path.parents)):
+            raise FileSyncError(f"local sync path is a reparse point: {action.path}")
+        if not (
+            action.kind in {ActionKind.COPY_TO_LOCAL, ActionKind.COPY_TO_REMOTE}
+            and action.existing is not None
+            and action.existing.kind is EntryKind.DIRECTORY
+        ):
+            continue
+        if action.kind is ActionKind.COPY_TO_LOCAL:
+            protected = protected_local_descendant(
+                local_root.joinpath(*action.path.parts), action.path, ignore
+            )
+        elif inspect_remote is not None:
+            protected = inspect_remote(action.path, ignore)
+        else:
+            if unfiltered is None:
+                unfiltered = remote.snapshot(_UnfilteredMatcher(()))
+            if action.path not in unfiltered.entries:
+                raise FileSyncError(
+                    f"cannot inspect remote directory before replacement: {action.path}"
+                )
+            protected = next(
+                (
+                    path
+                    for path, entry in unfiltered.entries.items()
+                    if action.path in path.parents
+                    and ignore.matches(
+                        path, directory=entry.kind is EntryKind.DIRECTORY
+                    )
+                ),
+                None,
+            )
+        if protected is not None:
+            raise FileSyncError(
+                f"cannot replace target directory containing an ignored or linked path: {protected}"
+            )
 
 
 def sync_workspace_files(
@@ -148,17 +208,19 @@ def sync_workspace_files(
             )
             if changed_paths is not None:
                 actions = _filter_actions_for_git_paths(actions, changed_paths)
-            if any(
-                action.kind in {ActionKind.COPY_TO_LOCAL, ActionKind.COPY_TO_REMOTE}
-                and action.source is not None
-                and action.source.kind is EntryKind.FILE
-                and action.existing is not None
-                and action.existing.kind is EntryKind.FILE
-                for action in actions
-            ):
+            _check_replacements(
+                actions, remote, config.local_root, ignore, local.skipped_links
+            )
+            compare_pull = (
+                None if dry_run else getattr(remote, "apply_compared_pull", None)
+            )
+            if any(_compares_regular_files(action) for action in actions):
                 emit("comparing changed file contents...")
                 actions = _remove_equivalent_file_actions(
-                    actions, remote, config.local_root
+                    actions,
+                    remote,
+                    config.local_root,
+                    defer_pulls=compare_pull is not None,
                 )
             if not dry_run:
                 # Deletes operate on already-scanned roots; only copy/create actions
@@ -183,9 +245,23 @@ def sync_workspace_files(
                     config.local_root.mkdir(parents=True, exist_ok=True)
                 if writes_remote:
                     remote.ensure_root()
+                executed = []
                 for action in actions:
-                    emit(format_action(action, dry_run=False))
-                    remote.apply(action, config.local_root)
+                    message = format_action(action, dry_run=False)
+                    if (
+                        compare_pull is not None
+                        and action.kind is ActionKind.COPY_TO_LOCAL
+                        and _compares_regular_files(action)
+                    ):
+                        if compare_pull(
+                            action, config.local_root, lambda _path: emit(message)
+                        ):
+                            executed.append(action)
+                    else:
+                        emit(message)
+                        remote.apply(action, config.local_root)
+                        executed.append(action)
+                actions = executed
             else:
                 for action in actions:
                     emit(format_action(action, dry_run=True))

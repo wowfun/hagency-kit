@@ -10,15 +10,24 @@ from pathlib import Path, PurePosixPath
 
 from hagency_cli.files.sync.bundle.format import (
     _bundle_payload_path,
-    _read_and_verify_bundle,
+    _read_bundle_manifest,
     _validate_bundle_source,
+    _verify_bundle_payloads,
 )
 from hagency_cli.files.sync.content import (
     _content_digest,
     _content_digests_equal,
     _content_sizes_may_match,
+    _ContentDigest,
 )
-from hagency_cli.files.sync.local import _delete_local, _remove_local_for_replace
+from hagency_cli.files.sync.local import (
+    _delete_local,
+    ensure_local_directory,
+    is_reparse_point,
+    protected_local_descendant,
+    replace_staged_file,
+    require_safe_local_path,
+)
 from hagency_cli.files.sync.models import (
     CONFIG_RELATIVE_PATH,
     CONTENT_CHUNK_SIZE,
@@ -45,13 +54,11 @@ from hagency_cli.files.sync.selection import (
 
 
 def _bundle_file_content_matches(
-    archive: zipfile.ZipFile,
+    digest: _ContentDigest,
     entry: BundleEntry,
     target_path: Path,
 ) -> bool:
     try:
-        with archive.open(_bundle_payload_path(entry.path), "r") as source:
-            source_digest = _content_digest(source)
         with target_path.open("rb") as target:
             target_digest = _content_digest(target)
     except Exception as exc:
@@ -59,7 +66,7 @@ def _bundle_file_content_matches(
             f"cannot compare bundle and target content for {entry.path.as_posix()}: "
             f"{exc}"
         ) from exc
-    return _content_digests_equal(source_digest, target_digest)
+    return _content_digests_equal(digest, target_digest)
 
 
 def _apply_action_message(action: SyncAction, *, dry_run: bool) -> str:
@@ -72,26 +79,11 @@ def _apply_action_message(action: SyncAction, *, dry_run: bool) -> str:
     return f"{prefix}{verbs[action.kind]}: {action.path.as_posix()}"
 
 
-def _require_safe_target_parent(target_root: Path, relative: PurePosixPath) -> None:
-    current = target_root
-    for part in relative.parent.parts:
-        current /= part
-        try:
-            info = current.lstat()
-        except FileNotFoundError as exc:
-            raise FileSyncError(
-                f"bundle target parent does not exist: {current}"
-            ) from exc
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            raise FileSyncError(
-                f"bundle target parent is not a safe directory: {current}"
-            )
-
-
 def _write_bundle_file(
     archive: zipfile.ZipFile,
     entry: BundleEntry,
     target_path: Path,
+    ignore: IgnoreMatcher,
 ) -> None:
     try:
         current = target_path.lstat()
@@ -102,9 +94,6 @@ def _write_bundle_file(
         if current is not None and stat.S_ISREG(current.st_mode)
         else None
     )
-    if current is not None and not stat.S_ISREG(current.st_mode):
-        _remove_local_for_replace(target_path)
-
     file_descriptor = -1
     temporary_path: Path | None = None
     try:
@@ -134,7 +123,7 @@ def _write_bundle_file(
         if os.name != "nt":
             os.chmod(temporary_path, mode)
         os.utime(temporary_path, ns=(entry.mtime_ns, entry.mtime_ns))
-        os.replace(temporary_path, target_path)
+        replace_staged_file(temporary_path, target_path, entry.path, ignore)
     finally:
         if file_descriptor >= 0:
             try:
@@ -153,10 +142,11 @@ def _apply_bundle_action(
     action: SyncAction,
     entries: dict[PurePosixPath, BundleEntry],
     target_root: Path,
+    ignore: IgnoreMatcher,
 ) -> None:
     target_path = target_root.joinpath(*action.path.parts)
     if action.path != PurePosixPath("."):
-        _require_safe_target_parent(target_root, action.path)
+        require_safe_local_path(target_root, action.path)
     if action.kind is ActionKind.DELETE_REMOTE:
         _delete_local(target_path, action.existing)
         return
@@ -164,16 +154,10 @@ def _apply_bundle_action(
         if action.path == PurePosixPath("."):
             target_root.mkdir(parents=True, exist_ok=True)
             return
-        try:
-            current = target_path.lstat()
-        except FileNotFoundError:
-            current = None
-        if current is not None and not stat.S_ISDIR(current.st_mode):
-            _remove_local_for_replace(target_path)
-        target_path.mkdir(exist_ok=True)
+        ensure_local_directory(target_path)
         return
     if action.kind is ActionKind.COPY_TO_REMOTE:
-        _write_bundle_file(archive, entries[action.path], target_path)
+        _write_bundle_file(archive, entries[action.path], target_path, ignore)
         return
     raise FileSyncError(f"unsupported bundle action: {action.kind.value}")
 
@@ -200,42 +184,6 @@ def _restore_created_directory_metadata(
         os.utime(target_path, ns=(entry.mtime_ns, entry.mtime_ns))
 
 
-def _first_ignored_descendant(
-    target_root: Path,
-    directory: PurePosixPath,
-    ignore: IgnoreMatcher,
-) -> PurePosixPath | None:
-    base = target_root.joinpath(*directory.parts)
-
-    def visit(
-        local_directory: Path, relative_directory: PurePosixPath
-    ) -> PurePosixPath | None:
-        try:
-            children = sorted(os.scandir(local_directory), key=lambda item: item.name)
-        except OSError as exc:
-            raise FileSyncError(
-                f"cannot inspect target directory before replacement {local_directory}: "
-                f"{exc}"
-            ) from exc
-        for child in children:
-            relative = relative_directory / child.name
-            try:
-                is_directory = child.is_dir(follow_symlinks=False)
-            except OSError as exc:
-                raise FileSyncError(
-                    f"cannot inspect target path before replacement {child.path}: {exc}"
-                ) from exc
-            if ignore.matches(relative, directory=is_directory):
-                return relative
-            if is_directory:
-                match = visit(Path(child.path), relative)
-                if match is not None:
-                    return match
-        return None
-
-    return visit(base, directory)
-
-
 def apply_sync_bundle(
     bundle_path: Path,
     target_root: Path,
@@ -252,12 +200,14 @@ def apply_sync_bundle(
     target = Path(os.path.abspath(target_root))
     if not bundle.is_file():
         raise FileSyncConfigError(f"sync bundle is not a file: {bundle}")
-    if os.path.lexists(target) and (target.is_symlink() or not target.is_dir()):
+    if os.path.lexists(target) and (
+        target.is_symlink() or not target.is_dir() or is_reparse_point(target.lstat())
+    ):
         raise FileSyncConfigError(f"bundle target is not a directory: {target}")
 
     try:
         with zipfile.ZipFile(bundle, "r") as archive:
-            manifest = _read_and_verify_bundle(archive)
+            manifest = _read_bundle_manifest(archive)
             entries = {entry.path: entry for entry in manifest.entries}
             protected_paths = [
                 PurePosixPath(CONFIG_RELATIVE_PATH.as_posix()),
@@ -336,14 +286,19 @@ def apply_sync_bundle(
             if selected_paths is not None:
                 actions = _filter_actions_for_git_paths(actions, selected_paths)
 
+            blocked = set(target_snapshot.skipped_links)
             for action in actions:
+                if blocked.intersection((action.path, *action.path.parents)):
+                    raise FileSyncError(
+                        f"bundle target is a reparse point: {action.path}"
+                    )
                 if (
                     action.kind is ActionKind.COPY_TO_REMOTE
                     and action.existing is not None
                     and action.existing.kind is EntryKind.DIRECTORY
                 ):
-                    ignored_descendant = _first_ignored_descendant(
-                        target, action.path, ignore
+                    ignored_descendant = protected_local_descendant(
+                        target.joinpath(*action.path.parts), action.path, ignore
                     )
                     if ignored_descendant is not None:
                         raise FileSyncError(
@@ -351,24 +306,27 @@ def apply_sync_bundle(
                             f"path: {ignored_descendant.as_posix()}"
                         )
 
-            filtered_actions: list[SyncAction] = []
-            for action in actions:
-                entry = entries.get(action.path)
-                if (
-                    action.kind is ActionKind.COPY_TO_REMOTE
-                    and entry is not None
-                    and entry.kind is EntryKind.FILE
-                    and action.existing is not None
-                    and action.existing.kind is EntryKind.FILE
-                    and _content_sizes_may_match(entry.size, action.existing.size)
-                    and _bundle_file_content_matches(
-                        archive,
-                        entry,
-                        target.joinpath(*action.path.parts),
-                    )
-                ):
-                    continue
-                filtered_actions.append(action)
+            comparisons = {
+                action.path
+                for action in actions
+                if action.kind is ActionKind.COPY_TO_REMOTE
+                and action.source is not None
+                and action.source.kind is EntryKind.FILE
+                and action.existing is not None
+                and action.existing.kind is EntryKind.FILE
+                and _content_sizes_may_match(action.source.size, action.existing.size)
+            }
+            digests = _verify_bundle_payloads(archive, manifest, comparisons)
+            filtered_actions = [
+                action
+                for action in actions
+                if action.path not in digests
+                or not _bundle_file_content_matches(
+                    digests[action.path],
+                    entries[action.path],
+                    target.joinpath(*action.path.parts),
+                )
+            ]
             non_deletes = [
                 action
                 for action in filtered_actions
@@ -389,7 +347,7 @@ def apply_sync_bundle(
             else:
                 for action in actions:
                     emit(_apply_action_message(action, dry_run=False))
-                    _apply_bundle_action(archive, action, entries, target)
+                    _apply_bundle_action(archive, action, entries, target, ignore)
                 _restore_created_directory_metadata(actions, entries, target)
     except (FileSyncConfigError, FileSyncError):
         raise

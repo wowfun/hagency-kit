@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 from hagency_cli.files.sync.bundle.format import (
     _bundle_manifest_payload,
     _bundle_payload_path,
+    _check_manifest_size,
     _zip_info,
 )
 from hagency_cli.files.sync.config import load_local_sync_selection
@@ -176,6 +177,20 @@ def _build_bundle_manifest(
     )
 
 
+def _check_output(output: Path, force: bool) -> bool:
+    output_parent = output.parent
+    if not output_parent.exists():
+        raise FileSyncConfigError(f"output directory does not exist: {output_parent}")
+    if not output_parent.is_dir():
+        raise FileSyncConfigError(f"output parent is not a directory: {output_parent}")
+    output_exists = os.path.lexists(output)
+    if output_exists and output.is_dir():
+        raise FileSyncConfigError(f"bundle output is a directory: {output}")
+    if output_exists and not force:
+        raise FileSyncConfigError(f"bundle output already exists: {output}")
+    return output_exists
+
+
 def pack_sync_bundle(
     project_root: Path,
     *,
@@ -214,10 +229,14 @@ def pack_sync_bundle(
     ignore = IgnoreMatcher(
         selection.ignore_patterns, selection.protected_paths, protect_git=True
     )
+    output_exists = _check_output(output, force) if not git_changed else False
     changed_paths = git_changed_paths(selection.local_root) if git_changed else None
     snapshot = scan_local(selection.local_root, ignore, paths=changed_paths)
     selected_paths, deletions, skipped_symlinks = _bundle_candidate_paths(
         selection.local_root, snapshot, ignore, changed_paths
+    )
+    skipped_symlinks = tuple(
+        sorted(set(skipped_symlinks) | set(snapshot.skipped_links))
     )
     mode = BundleMode.GIT_PATCH if git_changed else BundleMode.FULL
 
@@ -232,16 +251,19 @@ def pack_sync_bundle(
             dry_run=dry_run,
         )
 
+    if git_changed:
+        output_exists = _check_output(output, force)
     output_parent = output.parent
-    if not output_parent.exists():
-        raise FileSyncConfigError(f"output directory does not exist: {output_parent}")
-    if not output_parent.is_dir():
-        raise FileSyncConfigError(f"output parent is not a directory: {output_parent}")
-    output_exists = os.path.lexists(output)
-    if output_exists and output.is_dir():
-        raise FileSyncConfigError(f"bundle output is a directory: {output}")
-    if output_exists and not force:
-        raise FileSyncConfigError(f"bundle output already exists: {output}")
+    if not dry_run:
+        # Each serialized entry needs at least 100 bytes for fields other than
+        # its path, even with the shortest numbers and no file digest.
+        overhead = 100 * len(selected_paths)
+        path_length = sum(
+            len(path.as_posix())
+            for paths in (selected_paths, deletions, skipped_symlinks)
+            for path in paths
+        )
+        _check_manifest_size(overhead + path_length)
 
     if dry_run:
         manifest = _build_bundle_manifest(
@@ -297,7 +319,12 @@ def pack_sync_bundle(
             )
         with temporary_path.open("rb+") as handle:
             os.fsync(handle.fileno())
-        os.replace(temporary_path, output)
+        if force:
+            os.replace(temporary_path, output)
+        elif os.name == "nt":
+            temporary_path.rename(output)
+        else:
+            os.link(temporary_path, output)
     except (FileSyncConfigError, FileSyncError):
         raise
     except (OSError, zipfile.BadZipFile) as exc:

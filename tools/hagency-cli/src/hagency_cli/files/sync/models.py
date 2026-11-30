@@ -133,6 +133,7 @@ class FileEntry:
 class Snapshot:
     exists: bool
     entries: dict[PurePosixPath, FileEntry]
+    skipped_links: tuple[PurePosixPath, ...] = ()
 
 
 @dataclass(frozen=True)

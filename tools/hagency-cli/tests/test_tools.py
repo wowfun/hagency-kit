@@ -338,7 +338,7 @@ class ToolTests(unittest.TestCase):
             {},
         )["demo"]
         with (
-            patch("hagency_cli.workspace.operations.tools.owned", return_value=None),
+            patch.object(tool_packages, "owned_entry", return_value=None),
             patch.object(tool_packages, "change_package") as change,
         ):
             with self.assertRaisesRegex(WorkspaceError, "no installation owned"):

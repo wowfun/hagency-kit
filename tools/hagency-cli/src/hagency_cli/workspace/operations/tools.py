@@ -34,10 +34,11 @@ from hagency_cli.workspace.tool_catalog import (
 )
 from hagency_cli.workspace.tool_state import (
     Receipt,
+    directory_lock,
     lookup,
     publish,
     receipts,
-    release_receipt,
+    release_installation,
     remember,
     tool_lock,
     windows_root,
@@ -57,9 +58,7 @@ class Target:
 
 def _bounded_entry(entry: Path | None, root: Path | None) -> Path | None:
     return (
-        entry
-        if entry and (not root or entry.absolute().is_relative_to(root))
-        else None
+        entry if entry and (not root or entry.absolute().is_relative_to(root)) else None
     )
 
 
@@ -101,9 +100,7 @@ def build_default_tool_installers() -> ToolInstallerRegistry:
                 owned_entry=lambda tool, root, m=method: tool_packages.owned_entry(
                     tool, m, root
                 ),
-                apply_change=lambda req, m=method: _apply_language_change(
-                    req, m
-                ),
+                apply_change=lambda req, m=method: _apply_language_change(req, m),
                 supports_custom_root=True,
                 has_extras=tool_packages.uv_has_extras if method == "uv" else None,
             )
@@ -179,7 +176,11 @@ def _apply_portable_change(
         fail("the portable FFmpeg downloader has no package-manager arguments")
     path = ffmpeg_portable.destination(req.root)
     checksum = ffmpeg_portable.change_portable(
-        req.tool, path, req.checksum, req.action == "uninstall"
+        req.tool,
+        path,
+        req.checksum,
+        req.action == "uninstall",
+        already_verified=req.checksum is not None,
     )
     return path if path.is_file() else None, checksum
 
@@ -189,13 +190,6 @@ def _active_installers() -> ToolInstallerRegistry:
     if not isinstance(installers, ToolInstallerRegistry):
         fail("no tool installers registered")
     return installers
-
-
-def owned(tool: Tool, method: str, root: Path | None) -> Path | None:
-    backend = _active_installers().get(method)
-    if backend is None:
-        return None
-    return _owned_by_backend(backend, tool, root)
 
 
 def same_entry(left: Path | None, right: Path | None) -> bool:
@@ -238,8 +232,7 @@ def forget_installation(
                     f"no recorded installation for {name} at {explicit or 'the selected location'}"
                 )
             if not dry_run:
-                with receipts(write=True) as db:
-                    release_receipt(db, receipt, forget=True)
+                release_installation(receipt, forget=True)
             emit_event(
                 progress,
                 f"{'Would forget' if dry_run else 'Forgot'} {name} at {receipt.path}",
@@ -364,7 +357,7 @@ def record_install(
         str(installed),
         checksum,
     )
-    with receipts(write=True) as db:
+    with directory_lock(installed.parent), receipts(write=True) as db:
         remember(db, record)
         if os.name == "nt" and target.root:
             try:
@@ -483,8 +476,7 @@ def _apply(
     if action in {"uninstall", "upgrade"} and (not entry or not entry.is_file()):
         if action == "uninstall" and receipt and not Path(receipt.path).exists():
             if not dry_run:
-                with receipts(write=True) as db:
-                    release_receipt(db, receipt)
+                release_installation(receipt)
             emit_event(progress, f"{tool.name}: already removed from {receipt.path}")
             report_active(tool, progress)
             return
@@ -498,7 +490,11 @@ def _apply(
         )
 
     status = Status(None, None, "missing")
-    if entry and action != "uninstall":
+    if (
+        entry
+        and action != "uninstall"
+        and not (action == "upgrade" and target.method == "portable")
+    ):
         status = (
             current
             if current and same_entry(current.path, entry)
@@ -576,8 +572,7 @@ def finish_change(
                 f"{target.method} still reports an installed executable at {installed}"
             )
         if receipt:
-            with receipts(write=True) as db:
-                release_receipt(db, receipt)
+            release_installation(receipt)
         report_active(tool, progress)
         return
     if not installed:

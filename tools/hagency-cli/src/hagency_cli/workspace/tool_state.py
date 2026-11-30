@@ -9,7 +9,8 @@ import hashlib
 import os
 import sqlite3
 import tempfile
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -55,6 +56,65 @@ def tool_lock(*identities: str):
         yield
 
 
+# Keep registry changes paired with the receipt write and notify shells only
+# after releasing the SQLite writer lock.
+_path_changes: ContextVar[list[tuple[str | None, int, str]] | None] = ContextVar(
+    "receipt_path_changes", default=None
+)
+
+
+def _directory_key(directory: Path) -> str:
+    return os.path.normcase(os.path.normpath(directory))
+
+
+def _notify_path_changed() -> None:
+    ctypes.windll.user32.SendMessageTimeoutW(
+        0xFFFF, 0x001A, 0, "Environment", 2, 1000, None
+    )
+
+
+def _restore_path(previous: str | None, kind: int, written: str) -> None:
+    import winreg
+
+    with winreg.OpenKey(
+        winreg.HKEY_CURRENT_USER,
+        "Environment",
+        0,
+        winreg.KEY_READ | winreg.KEY_SET_VALUE,
+    ) as key:
+        current, current_kind = winreg.QueryValueEx(key, "Path")
+        if (current, current_kind) != (written, kind):
+            fail("Windows PATH changed concurrently while saving tool receipts")
+        if previous is None:
+            winreg.DeleteValue(key, "Path")
+        else:
+            winreg.SetValueEx(key, "Path", 0, kind, previous)
+
+
+def _prepare_receipts(db) -> None:
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS installs "
+        "(name, root, method, package, path, checksum, directory_key TEXT, PRIMARY KEY(name, root))"
+    )
+    if "directory_key" not in {
+        row[1] for row in db.execute("PRAGMA table_info(installs)")
+    }:
+        db.execute("ALTER TABLE installs ADD COLUMN directory_key TEXT")
+        db.executemany(
+            "UPDATE installs SET directory_key=? WHERE name=? AND root=?",
+            (
+                (_directory_key(Path(path).parent), name, root)
+                for name, root, path in db.execute(
+                    "SELECT name, root, path FROM installs"
+                )
+            ),
+        )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS installs_by_directory ON installs(directory_key)"
+    )
+    db.execute("CREATE TABLE IF NOT EXISTS published_dirs (path TEXT PRIMARY KEY)")
+
+
 @contextmanager
 def receipts(write: bool):
     file = user_state_dir() / "tools" / "installs.sqlite3"
@@ -66,20 +126,24 @@ def receipts(write: bool):
     db = sqlite3.connect(
         file.as_uri() + ("?mode=rwc" if write else "?mode=ro"), uri=True, timeout=60
     )
+    changes: list[tuple[str | None, int, str]] = []
+    token = _path_changes.set(changes if write else None)
     try:
         if write:
             db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS installs (name, root, method, package, path, checksum, PRIMARY KEY(name, root))"
-            )
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS published_dirs (path TEXT PRIMARY KEY)"
-            )
+            _prepare_receipts(db)
         yield db
         if write:
             db.commit()
+    except BaseException:
+        for change in reversed(changes):
+            _restore_path(*change)
+        raise
     finally:
+        _path_changes.reset(token)
         db.close()
+    if changes:
+        _notify_path_changed()
 
 
 def lookup(db, name: str) -> list[Receipt]:
@@ -97,9 +161,9 @@ def lookup(db, name: str) -> list[Receipt]:
 
 def remember(db, receipt: Receipt) -> None:
     db.execute(
-        "INSERT OR REPLACE INTO installs (name, root, method, package, path, checksum) "
-        "VALUES (:name, :root, :method, :package, :path, :checksum)",
-        vars(receipt),
+        "INSERT OR REPLACE INTO installs (name, root, method, package, path, checksum, directory_key) "
+        "VALUES (:name, :root, :method, :package, :path, :checksum, :directory_key)",
+        {**vars(receipt), "directory_key": _directory_key(Path(receipt.path).parent)},
     )
 
 
@@ -144,7 +208,7 @@ def expose_windows(directory: Path, *, remove: bool = False) -> bool:
         try:
             value, kind = winreg.QueryValueEx(key, "Path")
         except FileNotFoundError:
-            value, kind = "", winreg.REG_EXPAND_SZ
+            value, kind = None, winreg.REG_EXPAND_SZ
         parts = value.split(";") if value else []
         remaining = [
             part for part in parts if normalized(part) != normalized(str(directory))
@@ -161,14 +225,19 @@ def expose_windows(directory: Path, *, remove: bool = False) -> bool:
                     f"cannot add directory containing ';' to Windows PATH: {directory}"
                 )
             parts.insert(0, str(directory))
-        winreg.SetValueEx(key, "Path", 0, kind, ";".join(parts))
-    ctypes.windll.user32.SendMessageTimeoutW(
-        0xFFFF, 0x001A, 0, "Environment", 2, 1000, None
-    )
+        written = ";".join(parts)
+        winreg.SetValueEx(key, "Path", 0, kind, written)
+    changes = _path_changes.get()
+    if changes is None:
+        _notify_path_changed()
+    else:
+        changes.append((value, kind, written))
     return True
 
 
-def release_receipt(db, receipt: Receipt, *, forget: bool = False) -> None:
+def release_receipt(
+    db, receipt: Receipt, *, forget: bool = False, occupied: bool | None = None
+) -> None:
     db.execute(
         "DELETE FROM installs WHERE name=? AND root=?", (receipt.name, receipt.root)
     )
@@ -180,16 +249,39 @@ def release_receipt(db, receipt: Receipt, *, forget: bool = False) -> None:
         ).fetchone()
     ):
         return
-    if any(
-        Path(row[0]).parent == directory
-        for row in db.execute("SELECT path FROM installs")
-    ):
+    if db.execute(
+        "SELECT 1 FROM installs WHERE directory_key=? LIMIT 1",
+        (_directory_key(directory),),
+    ).fetchone():
         return
     if not forget:
-        extensions = {".exe", ".com", ".cmd", ".bat", ".ps1"}
-        if directory.is_dir() and any(
-            p.suffix.lower() in extensions and p.is_file() for p in directory.iterdir()
-        ):
+        if occupied is None:
+            occupied = _contains_windows_commands(directory)
+        if occupied:
             return
         expose_windows(directory, remove=True)
     db.execute("DELETE FROM published_dirs WHERE path=?", (str(directory),))
+
+
+def _contains_windows_commands(directory: Path) -> bool:
+    extensions = {".exe", ".com", ".cmd", ".bat", ".ps1"}
+    return directory.is_dir() and any(
+        path.suffix.lower() in extensions and path.is_file()
+        for path in directory.iterdir()
+    )
+
+
+def directory_lock(directory: Path):
+    if os.name == "nt":
+        return tool_lock("directory:" + _directory_key(directory))
+    return nullcontext()
+
+
+def release_installation(receipt: Receipt, *, forget: bool = False) -> None:
+    directory = Path(receipt.path).parent
+    with directory_lock(directory):
+        occupied = (
+            os.name == "nt" and not forget and _contains_windows_commands(directory)
+        )
+        with receipts(write=True) as db:
+            release_receipt(db, receipt, forget=forget, occupied=occupied)

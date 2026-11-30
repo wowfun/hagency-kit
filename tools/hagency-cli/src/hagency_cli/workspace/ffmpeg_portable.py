@@ -105,9 +105,15 @@ def verify_destination(path: Path, previous_hash: str | None) -> None:
 
 
 def change_portable(
-    tool: Tool, path: Path, previous_hash: str | None, remove: bool
+    tool: Tool,
+    path: Path,
+    previous_hash: str | None,
+    remove: bool,
+    *,
+    already_verified: bool = False,
 ) -> str | None:
-    verify_destination(path, previous_hash)
+    if remove or not already_verified:
+        verify_destination(path, previous_hash)
     if remove:
         path.unlink(missing_ok=True)
         return None
@@ -136,8 +142,8 @@ def change_portable(
         if probe(tool, staged).status != "available":
             fail(f"downloaded FFmpeg did not pass the version check: {url}")
         checksum = digest(staged)
-        if path.exists():
-            if not previous_hash or digest(path) != previous_hash:
+        if os.path.lexists(path):
+            if path.is_symlink() or not previous_hash or digest(path) != previous_hash:
                 fail(f"portable destination changed: {path}")
             os.replace(staged, path)
         else:

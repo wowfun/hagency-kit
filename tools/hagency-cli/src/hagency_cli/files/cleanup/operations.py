@@ -124,7 +124,6 @@ def _cascade_empty_directories(
     issues: list[CleanupIssue] = []
     scope_index = ScopeIndex(tuple(dict.fromkeys(plan.empty_directory_scopes)))
     policy_index = ScopeIndex(plan.policy_scopes)
-    removed_identities = frozenset(removed_links)
     pending: list[tuple[int, int, Path]] = []
     scheduled: set[Path] = set()
 
@@ -192,7 +191,7 @@ def _cascade_empty_directories(
                         )
                     )
                     continue
-                candidate = replace(candidate, removed_links=removed_identities)
+                candidate = replace(candidate, removed_links=removed_links)
                 if plan.snapshot is not None and not configuration_unchanged(
                     plan.snapshot
                 ):
@@ -281,6 +280,13 @@ def cleanup(request: PurgeRequest | CleanRequest, *, ui: CleanupUI) -> CleanupRe
             command="purge" if isinstance(request, PurgeRequest) else "clean",
         )
         return _make_report(plan, CleanupDisposition.PARTIAL)
+    plan = replace(
+        plan,
+        candidates=tuple(
+            replace(candidate, choice=replace(candidate.choice, id=str(index)))
+            for index, candidate in enumerate(plan.candidates, start=1)
+        ),
+    )
     interactive = ui.is_interactive()
 
     if not interactive and not request.yes:
@@ -347,7 +353,7 @@ def cleanup(request: PurgeRequest | CleanRequest, *, ui: CleanupUI) -> CleanupRe
     removed_links: set[tuple[int, int]] = set()
     extra_issues: tuple[CleanupIssue, ...] = ()
     for index, item in enumerate(selected):
-        item = replace(item, removed_links=frozenset(removed_links))
+        item = replace(item, removed_links=removed_links)
         if plan.snapshot is not None and not configuration_unchanged(plan.snapshot):
             reason = "cleanup configuration changed after review; preview again"
             extra_issues = (CleanupIssue("config_changed", None, reason),)

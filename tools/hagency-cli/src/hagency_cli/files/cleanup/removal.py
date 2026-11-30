@@ -12,7 +12,7 @@ from hagency_cli.files.cleanup import agents
 from hagency_cli.files.cleanup.inspection import (
     _artifact_verification_reason,
     _context_protection_reason,
-    _discover_git_contexts,
+    _discover_ancestor_git_contexts,
     _find_project_root,
     _git_tracked_state,
     _has_link_or_reparse_component,
@@ -20,12 +20,14 @@ from hagency_cli.files.cleanup.inspection import (
     _is_reparse_stat,
     _is_within,
     _measure_candidate,
+    _merge_git_contexts,
     _resolve_path,
     _same_identity,
 )
 from hagency_cli.files.cleanup.models import (
     Activity,
     _BoundCandidate,
+    _GitContext,
     _Identity,
     _TreeEntry,
 )
@@ -108,9 +110,29 @@ def _revalidate(candidate: _BoundCandidate) -> str | None:
         if reason:
             return reason
 
-    git_contexts, git_error = _discover_git_contexts(path)
+    git_contexts, git_error = _discover_ancestor_git_contexts(path)
     if git_error is not None:
         return f"Git safety check failed: {git_error}"
+    now_ns = time.time_ns()
+    tree: list[_TreeEntry] = []
+    nested_contexts: list[_GitContext] = []
+    _size, activity, measure_error, _entries = _measure_candidate(
+        path,
+        now_ns,
+        inspect_entry=inspect_policy(
+            candidate.exclusions, agent=candidate.agent, project=is_project
+        ),
+        tree=tree,
+        git_contexts=nested_contexts,
+        account_size=False,
+    )
+    if measure_error is None:
+        activity, measure_error = age_policy(
+            path, tree, candidate.scopes, candidate.exclusions, now_ns
+        )
+    if measure_error is not None:
+        return f"activity safety check failed: {measure_error}"
+    git_contexts = _merge_git_contexts(git_contexts, nested_contexts)
     if git_contexts != candidate.git_contexts:
         return "candidate Git repository identity changed after review"
     for git_context in git_contexts:
@@ -125,22 +147,6 @@ def _revalidate(candidate: _BoundCandidate) -> str | None:
         if tracked:
             return "candidate now contains Git-tracked content"
 
-    now_ns = time.time_ns()
-    tree: list[_TreeEntry] = []
-    _size, activity, measure_error, _entries = _measure_candidate(
-        path,
-        now_ns,
-        inspect_entry=inspect_policy(
-            candidate.exclusions, agent=candidate.agent, project=is_project
-        ),
-        tree=tree,
-    )
-    if measure_error is None:
-        activity, measure_error = age_policy(
-            path, tree, candidate.scopes, candidate.exclusions, now_ns
-        )
-    if measure_error is not None:
-        return f"activity safety check failed: {measure_error}"
     if len(tree) != len(candidate.tree) or any(
         not _same_tree_entry(expected, actual, candidate.removed_links)
         for expected, actual in zip(candidate.tree, tree, strict=True)
@@ -396,7 +402,11 @@ def _remove_tree_from_fd(
 def _permanently_remove(candidate: _BoundCandidate) -> None:
     path = candidate.choice.exact_path
     manifest = _frozen_manifest(candidate.tree)
-    removed_links = set(candidate.removed_links)
+    removed_links = (
+        candidate.removed_links
+        if isinstance(candidate.removed_links, set)
+        else set(candidate.removed_links)
+    )
     has_fd_removal = os.listdir in os.supports_fd and all(
         function in os.supports_dir_fd
         for function in (os.open, os.stat, os.unlink, os.rmdir, os.rename)

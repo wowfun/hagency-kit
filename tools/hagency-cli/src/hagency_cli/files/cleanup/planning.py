@@ -21,6 +21,10 @@ class PlanningSession:
         self.timeout = timeout
         self.remaining = float(timeout) if timeout else None
         self.progress = progress
+        observer = getattr(progress, "__self__", None)
+        self.track_timings = progress is not None and getattr(
+            observer, "scan_progress_details", True
+        )
         self.started = self.changed = time.monotonic()
         self.last_emit = float("-inf")
         self.stage = "scanning"
@@ -33,19 +37,23 @@ class PlanningSession:
         self.tracked: dict[Path, tuple[tuple[bytes, ...], str | None]] = {}
 
     def update(self, stage: str, path: Path | None = None) -> None:
-        now = time.monotonic()
-        self.stage_seconds[self.stage] += now - self.changed
-        self.changed = now
+        if self.track_timings and stage != self.stage:
+            now = time.monotonic()
+            self.stage_seconds[self.stage] += now - self.changed
+            self.changed = now
         self.stage, self.path = stage, path
         self.tick()
 
     def tick(self, *, finished: bool = False) -> None:
+        if self.progress is None:
+            return
         now = time.monotonic()
-        if self.progress is None or (not finished and now - self.last_emit < 0.2):
+        if not finished and now - self.last_emit < 0.2:
             return
         self.last_emit = now
         timings = dict(self.stage_seconds)
-        timings[self.stage] = timings.get(self.stage, 0) + now - self.changed
+        if self.track_timings:
+            timings[self.stage] = timings.get(self.stage, 0) + now - self.changed
         self.progress(
             ScanProgress(
                 self.stage,
@@ -85,7 +93,9 @@ class PlanningSession:
                 )
             )
 
-    def git_contexts(self, path: Path) -> tuple[tuple[_GitContext, ...], str | None]:
+    def git_contexts(
+        self, path: Path, *, nested: bool = True
+    ) -> tuple[tuple[_GitContext, ...], str | None]:
         is_directory = path.is_dir()
         origin = path if is_directory else path.parent
         current = origin
@@ -109,7 +119,7 @@ class PlanningSession:
                 )
             self.ancestors[directory] = (contexts, error)
         contexts, error = self.ancestors[origin]
-        if is_directory and error is None:
+        if nested and is_directory and error is None:
             # Ancestor discovery is shared; every directory still gets a complete
             # nested-repository inspection, including newly encountered markers.
             return inspection._discover_nested_git_contexts(path, contexts)

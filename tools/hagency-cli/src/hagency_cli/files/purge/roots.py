@@ -239,15 +239,7 @@ def _resolve_roots(
     if request.paths:
         return _validate_roots(request.paths, home)
 
-    configured = _read_configured_paths(purge_config_path(home=home), home)
-    discovered = (
-        _DiscoveredRoots(configured.paths, ())
-        if configured.has_entries
-        else _autodiscover_roots(home)
-    )
-    raw_paths = discovered.paths
-    roots, validation_issues = _validate_roots(raw_paths, home)
-    return roots, (*configured.issues, *discovered.issues, *validation_issues)
+    return _effective_config_roots(purge_config_path(home=home), home)
 
 
 def _write_config_template(config_path: Path) -> None:

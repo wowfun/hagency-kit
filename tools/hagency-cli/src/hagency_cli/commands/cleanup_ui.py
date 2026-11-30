@@ -8,6 +8,7 @@ import questionary
 
 from hagency_cli.commands.cleanup_render import (
     EMPTY_DIRECTORY_CASCADE_NOTICE,
+    PresentedCleanup,
     _render_issues,
     format_bytes,
 )
@@ -22,8 +23,10 @@ from hagency_cli.files.cleanup.models import (
 class QuestionaryCleanupUI:
     """Interactive cleanup prompts backed by Questionary."""
 
+    scan_progress_details = False
+
     def __init__(self) -> None:
-        self.presented_plan: CleanupPlan | None = None
+        self.presented_plan: PresentedCleanup | None = None
         self._progress_visible = False
 
     def scan_progress(self, progress: ScanProgress) -> None:
@@ -58,7 +61,13 @@ class QuestionaryCleanupUI:
                     + (" (missing; builtins apply)" if signature is None else "")
                 )
         _render_issues(plan.issues)
-        self.presented_plan = plan
+        self.presented_plan = PresentedCleanup(
+            plan.issues,
+            frozenset(path for path, _ in plan.snapshot.files)
+            if plan.snapshot
+            else frozenset(),
+            bool(plan.empty_directory_scopes),
+        )
 
     def select(self, choices: tuple[CleanupCandidate, ...]) -> tuple[str, ...] | None:
         prompt_choices: list[questionary.Choice | questionary.Separator] = []
@@ -90,7 +99,7 @@ class QuestionaryCleanupUI:
         print("Selected paths:")
         for path in paths:
             print(f"  {path}")
-        if self.presented_plan and self.presented_plan.empty_directory_scopes:
+        if self.presented_plan and self.presented_plan.cascade:
             print(EMPTY_DIRECTORY_CASCADE_NOTICE)
         prompt = questionary.confirm(
             f"Remove {len(paths)} selected item(s) "

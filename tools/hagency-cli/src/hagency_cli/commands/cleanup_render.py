@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Mapping
-from dataclasses import fields
+from dataclasses import dataclass, fields
+from pathlib import Path
 from typing import Any
 
 from hagency_cli.commands.shared import diagnostic
 from hagency_cli.files.cleanup.conditions import Condition, entries, walk
 from hagency_cli.files.cleanup.models import (
-    CleanupPlan,
+    CleanupIssue,
     CleanupReport,
     CleanupRule,
     PathsEditReport,
@@ -167,22 +168,27 @@ def _render_results(report: CleanupReport) -> None:
             print(line)
 
 
+@dataclass(frozen=True)
+class PresentedCleanup:
+    issues: tuple[CleanupIssue, ...]
+    config_files: frozenset[Path]
+    cascade: bool
+
+
 def render_cleanup_report(
-    report: CleanupReport, *, presented_plan: CleanupPlan | None = None
+    report: CleanupReport, *, presented_plan: PresentedCleanup | None = None
 ) -> None:
     shown_issues = presented_plan.issues if presented_plan else ()
-    shown_files = (
-        {path for path, _signature in presented_plan.snapshot.files}
-        if presented_plan and presented_plan.snapshot
-        else set()
-    )
+    shown_files = presented_plan.config_files if presented_plan else frozenset()
     _render_issues(issue for issue in report.issues if issue not in shown_issues)
     action = report.command.capitalize()
     for path in report.config_files:
         if path not in shown_files:
             print(f"Rules: {path}")
 
-    if report.choices:
+    if report.choices and (
+        presented_plan is None or _value(report.disposition) == "preview"
+    ):
         _render_choices(report)
     _render_results(report)
 
@@ -207,12 +213,17 @@ def render_cleanup_report(
             )
         state = "incomplete" if report.failed else "complete"
         print(f"Preview {state}: {selected_count} artifact(s), {size}.")
-    elif disposition == "partial":
-        print(
-            f"{action} partially completed: {selected_count} selected artifact(s), {size}."
-        )
     else:
-        print(f"{action} complete: {selected_count} selected artifact(s), {size}.")
+        state = "partially completed" if disposition == "partial" else "complete"
+        counts = {key: 0 for key in ("removed", "skipped", "failed")}
+        for item in report.results:
+            outcome = _value(item.disposition)
+            if outcome in counts:
+                counts[outcome] += 1
+        print(
+            f"{action} {state}: {selected_count} selected artifact(s), {size} estimated for selection. "
+            f"{counts['removed']} removed, {counts['skipped']} skipped, {counts['failed']} failed."
+        )
 
 
 def render_paths_edit_report(report: PathsEditReport) -> None:

@@ -309,9 +309,12 @@ def _context_protection_reason(path: Path, project_root: Path) -> str | None:
     return None
 
 
-def _git_context_from_marker(marker: Path) -> tuple[_GitContext | None, str | None]:
+def _git_context_from_marker(
+    marker: Path, info: os.stat_result | None = None
+) -> tuple[_GitContext | None, str | None]:
     try:
-        info = marker.stat(follow_symlinks=False)
+        if info is None:
+            info = marker.stat(follow_symlinks=False)
     except FileNotFoundError:
         return None, None
     except OSError as exc:
@@ -337,7 +340,7 @@ def _git_context_from_marker(marker: Path) -> tuple[_GitContext | None, str | No
     )
 
 
-def _discover_git_contexts(
+def _discover_ancestor_git_contexts(
     path: Path,
 ) -> tuple[tuple[_GitContext, ...], str | None]:
     contexts: dict[str, _GitContext] = {}
@@ -352,7 +355,23 @@ def _discover_git_contexts(
             break
         current = current.parent
 
-    return _discover_nested_git_contexts(path, tuple(contexts.values()))
+    return _merge_git_contexts(tuple(contexts.values())), None
+
+
+def _merge_git_contexts(
+    *groups: tuple[_GitContext, ...] | list[_GitContext],
+) -> tuple[_GitContext, ...]:
+    contexts = {
+        _canonical_key(context.root): context for group in groups for context in group
+    }
+    return tuple(contexts[key] for key in sorted(contexts))
+
+
+def _discover_git_contexts(path: Path) -> tuple[tuple[_GitContext, ...], str | None]:
+    ancestors, error = _discover_ancestor_git_contexts(path)
+    if error is not None:
+        return (), error
+    return _discover_nested_git_contexts(path, ancestors)
 
 
 def _discover_nested_git_contexts(
@@ -474,15 +493,17 @@ def _measure_candidate(
     *,
     inspect_entry: Callable[[Path, os.stat_result], str | None] | None = None,
     tree: list[_TreeEntry] | None = None,
+    git_contexts: list[_GitContext] | None = None,
+    account_size: bool = True,
 ) -> tuple[int | None, Activity, str | None, tuple[_HardlinkEntry, ...]]:
     seen: set[tuple[int, int]] = set()
     hardlink_entries: list[_HardlinkEntry] = []
     total = 0
     newest = 0
-    stack = [path]
+    stack = [(path, False)]
     try:
         while stack:
-            current = stack.pop()
+            current, inside_git = stack.pop()
             hook = _MEASURE_HOOK.get()
             if hook is not None:
                 hook(current, current != path)
@@ -499,6 +520,18 @@ def _measure_candidate(
                     f"protected: foreign owner uid {info.st_uid} at {current}",
                     (),
                 )
+            marker = current != path and current.name.casefold() == ".git"
+            if git_contexts is not None and marker and not inside_git:
+                context, error = _git_context_from_marker(current, info)
+                if error is not None:
+                    return (
+                        None,
+                        Activity.UNCERTAIN,
+                        f"Git safety check failed: {error}",
+                        (),
+                    )
+                if context is not None:
+                    git_contexts.append(context)
             if inspect_entry is not None:
                 reason = inspect_entry(current, info)
                 if reason:
@@ -532,7 +565,7 @@ def _measure_candidate(
                     (),
                 )
             identity = (info.st_dev, info.st_ino)
-            if identity not in seen:
+            if account_size and identity not in seen:
                 seen.add(identity)
                 blocks = getattr(info, "st_blocks", None)
                 allocated = (
@@ -547,7 +580,9 @@ def _measure_candidate(
             if not stat.S_ISDIR(info.st_mode):
                 continue
             with os.scandir(current) as entries:
-                stack.extend(Path(entry.path) for entry in entries)
+                stack.extend(
+                    (Path(entry.path), inside_git or marker) for entry in entries
+                )
     except ScanTimeout:
         raise
     except OSError as exc:

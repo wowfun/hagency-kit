@@ -326,10 +326,9 @@ class CleanupCandidate:
             _format_bytes(self.size_bytes) if self.size_bytes is not None else "unknown"
         )
         return (
-            f"{self.project_path.name} | {self.artifact_kind} | {self.entry_kind} | {size} | "
-            f"{self.activity.value} | {self.exact_path} | "
+            f"{self.exact_path} | {self.verification_note or self.activity.value} | {size} | "
+            f"{self.entry_kind} | "
             f"rules: {', '.join(self.rule_ids)} | config: {', '.join(self.rule_origins)}"
-            + (f" | {self.verification_note}" if self.verification_note else "")
         )
 
 
@@ -461,7 +460,7 @@ class _BoundCandidate:
     exclusions: tuple[RuleScope, ...] = ()
     agent: str | None = None
     tree: tuple[_TreeEntry, ...] = ()
-    removed_links: frozenset[tuple[int, int]] = frozenset()
+    removed_links: set[tuple[int, int]] | frozenset[tuple[int, int]] = frozenset()
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import os
 import stat
 import sys
@@ -17,7 +16,8 @@ from hagency_cli.files.cleanup.inspection import (
     _artifact_verification_reason,
     _canonical_key,
     _context_protection_reason,
-    _discover_git_contexts,
+    _discover_ancestor_git_contexts,
+    _discover_nested_git_contexts,
     _find_project_root,
     _git_tracked_state,
     _identity,
@@ -25,6 +25,7 @@ from hagency_cli.files.cleanup.inspection import (
     _is_reparse_stat,
     _is_within,
     _measure_candidate,
+    _merge_git_contexts,
     _same_identity,
     checkpoint,
     mount_check_scope,
@@ -50,7 +51,7 @@ from hagency_cli.files.cleanup.models import (
     RulesSnapshot,
     ScanProgress,
     _BoundCandidate,
-    _Identity,
+    _GitContext,
     _TreeEntry,
     _unsafe_text,
 )
@@ -65,9 +66,29 @@ from hagency_cli.files.cleanup.selection import select_rules
 from hagency_cli.files.purge.roots import _resolve_roots, _validate_roots
 
 
-def _candidate_id(path: Path, identity: _Identity) -> str:
-    payload = f"{path}\0{identity.device}\0{identity.inode}".encode()
-    return hashlib.sha256(payload).hexdigest()[:16]
+def _check_git_protection(
+    path: Path, contexts: tuple[_GitContext, ...], session
+) -> CleanupIssue | None:
+    for context in contexts:
+        tracked_path = (
+            path if _is_within(path, context.root, allow_equal=True) else context.root
+        )
+        tracked, error = (
+            session.git_tracked(tracked_path, context.root)
+            if session
+            else _git_tracked_state(tracked_path, context.root)
+        )
+        if tracked is None:
+            return CleanupIssue(
+                "git_check_failed",
+                path,
+                f"could not prove candidate is untracked: {error}",
+            )
+        if tracked:
+            return CleanupIssue(
+                "protected", path, "Git-tracked content is protected", False
+            )
+    return None
 
 
 def _bind_candidate(
@@ -107,7 +128,9 @@ def _bind_candidate(
         if session:
             session.update("git", path)
         git_contexts, git_error = (
-            session.git_contexts(path) if session else _discover_git_contexts(path)
+            session.git_contexts(path, nested=False)
+            if session
+            else _discover_ancestor_git_contexts(path)
         )
         if git_error is not None:
             return None, [
@@ -117,32 +140,11 @@ def _bind_candidate(
                     f"could not prove candidate is untracked: {git_error}",
                 )
             ]
-        for context in git_contexts:
-            tracked_path = (
-                path
-                if _is_within(path, context.root, allow_equal=True)
-                else context.root
-            )
-            tracked, git_error = (
-                session.git_tracked(tracked_path, context.root)
-                if session
-                else _git_tracked_state(tracked_path, context.root)
-            )
-            if tracked is None:
-                return None, [
-                    CleanupIssue(
-                        "git_check_failed",
-                        path,
-                        f"could not prove candidate is untracked: {git_error}",
-                    )
-                ]
-            if tracked:
-                return None, [
-                    CleanupIssue(
-                        "protected", path, "Git-tracked content is protected", False
-                    )
-                ]
+        issue = _check_git_protection(path, git_contexts, session)
+        if issue is not None:
+            return None, [issue]
         tree: list[_TreeEntry] = []
+        nested_contexts: list[_GitContext] = []
         if session:
             session.update("measuring", path)
         size, activity, error, hardlinks = _measure_candidate(
@@ -150,7 +152,22 @@ def _bind_candidate(
             now_ns,
             inspect_entry=inspect_policy(exclusions, agent=agent, project=is_project),
             tree=tree,
+            git_contexts=nested_contexts,
         )
+        if error is not None and not error.startswith("protected:"):
+            # Incomplete measurement may leave a nested Git marker unread.
+            all_contexts, git_error = _discover_nested_git_contexts(path, git_contexts)
+            if git_error is not None:
+                return None, [CleanupIssue("git_check_failed", path, git_error)]
+        else:
+            all_contexts = _merge_git_contexts(git_contexts, nested_contexts)
+        nested = tuple(
+            context for context in all_contexts if context not in git_contexts
+        )
+        issue = _check_git_protection(path, nested, session)
+        if issue is not None:
+            return None, [issue]
+        git_contexts = all_contexts
         if error is None and tree:
             if not all(
                 included(scope, path, tree[0].identity.mode, tree[0].size)
@@ -196,7 +213,7 @@ def _bind_candidate(
             )
         )
         choice = CleanupCandidate(
-            id=_candidate_id(path, target_identity),
+            id="",
             exact_path=path,
             project_path=project,
             artifact_kind=CACHEDIR_TAG_NAME if tagged else path.name,
@@ -801,9 +818,7 @@ def _plan_with_rules(
             return CleanupPlan(
                 (),
                 (),
-                (
-                    CleanupIssue("unsupported_platform", None, f"{reason}: {names}"),
-                ),
+                (CleanupIssue("unsupported_platform", None, f"{reason}: {names}"),),
                 snapshot,
                 command,
             )

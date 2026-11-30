@@ -149,24 +149,30 @@ def _owned_entry(tool: Tool, method: str, root: Path | None) -> Path | None:
 
 
 def npm_spec(tool: Tool, method: str, env: dict) -> str:
-    if not version_range(tool.version):
+    specifier = version_range(tool.version)
+    if not specifier:
         return tool.package + "@latest"
     versions = query_json([method, "view", tool.package, "versions", "--json"], env)
     if not isinstance(versions, (str, list)) or (
         isinstance(versions, list) and not all(isinstance(v, str) for v in versions)
     ):
         fail(f"{method} returned invalid version metadata for {tool.package}")
-    candidates = []
+    best = None
     for raw in versions if isinstance(versions, list) else [versions]:
         try:
             version = Version(raw)
         except InvalidVersion:
             continue
-        if not version.is_prerelease and tool.accepts(version):
-            candidates.append((version, raw))
-    if not candidates:
+        candidate = (version, raw)
+        if (
+            not version.is_prerelease
+            and version in specifier
+            and (best is None or candidate > best)
+        ):
+            best = candidate
+    if best is None:
         fail(f"{method}: no stable version of {tool.package} matches {tool.version}")
-    return f"{tool.package}@{max(candidates)[1]}"
+    return f"{tool.package}@{best[1]}"
 
 
 def change_package(

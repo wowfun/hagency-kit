@@ -63,12 +63,15 @@ def tool_list(
     strict: Annotated[
         bool,
         typer.Option(
-            "--strict", help="Exit 1 if any tool is unavailable or fails its version requirement"
+            "--strict",
+            help="Exit 1 if any tool is unavailable or fails its version requirement",
         ),
     ] = False,
     no_probe: Annotated[
         bool,
-        typer.Option("--no-probe", help="Show configuration only (incompatible with --strict)"),
+        typer.Option(
+            "--no-probe", help="Show configuration only (incompatible with --strict)"
+        ),
     ] = False,
 ) -> None:
     """List tools and run each selected tool's version command on PATH (up to 60 seconds each)."""
@@ -81,8 +84,13 @@ def tool_list(
         path = ""
         if not no_probe:
             status = probe(tool)
-            detected = status.status in {"available", "version-mismatch", "version-unknown"}
-            label = "Detected" if detected else "Undetected"
+            label = {
+                "available": "Detected",
+                "missing": "Undetected",
+                "unavailable": "Unavailable",
+                "version-mismatch": "Version mismatch",
+                "version-unknown": "Version unknown",
+            }.get(status.status, "Undetected")
             version = f" v{status.version}" if status.version is not None else ""
             heading = f"{label}: {tool.name}{version}"
             if status.path is not None:
@@ -107,9 +115,7 @@ def tool_list(
         raise typer.Exit(1)
 
 
-@aliased_command(
-    tool_app, "add", aliases=("a",), short_help="Register or edit a tool."
-)
+@aliased_command(tool_app, "add", aliases=("a",), short_help="Register or edit a tool.")
 @command_errors
 def tool_add(
     name: str,
@@ -168,7 +174,10 @@ def tool_add(
 )
 @command_errors
 def tool_remove(
-    name: Name, profile: Profile = None, root: WorkspaceRootOption = None, dry_run: DryRun = False
+    name: Name,
+    profile: Profile = None,
+    root: WorkspaceRootOption = None,
+    dry_run: DryRun = False,
 ) -> None:
     """Remove a tool declaration. Removing an inherited tool from a profile disables it there."""
     print(edit_tool(workspace_root_arg(root), profile, name, None, dry_run))

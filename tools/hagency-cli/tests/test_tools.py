@@ -248,10 +248,10 @@ class ToolTests(unittest.TestCase):
             },
         )
         for version_args, required, heading, code in (
-            (["-c", "print('2.0')"], "<2", "Detected: demo v2.0", 1),
-            (["-c", "print('unknown')"], "<2", "Detected: demo", 1),
+            (["-c", "print('2.0')"], "<2", "Version mismatch: demo v2.0", 1),
+            (["-c", "print('unknown')"], "<2", "Version unknown: demo", 1),
             (["-c", "print('unknown')"], "*", "Detected: demo", 0),
-            (["-c", "raise SystemExit(1)"], "<2", "Undetected: demo", 1),
+            (["-c", "raise SystemExit(1)"], "<2", "Unavailable: demo", 1),
         ):
             with self.subTest(args=version_args, required=required):
                 write_toml(
@@ -285,7 +285,8 @@ class ToolTests(unittest.TestCase):
             {"tool": {"demo": {"version": "<2"}, "extra": {"install": "uv"}}},
         )
         with patch(
-            "hagency_cli.commands.tool.probe", side_effect=AssertionError("unexpected probe")
+            "hagency_cli.commands.tool.probe",
+            side_effect=AssertionError("unexpected probe"),
         ):
             self.assertEqual(
                 self.cli("tool", "list", "--no-probe"), "demo\n    install: npm\n"
@@ -299,18 +300,22 @@ class ToolTests(unittest.TestCase):
                 "extra\n    install: uv\n",
             )
             self.assertIn(
-                "not in the effective catalog", self.cli("tool", "ls", "extra", "--no-probe", code=1)
+                "not in the effective catalog",
+                self.cli("tool", "ls", "extra", "--no-probe", code=1),
             )
             self.assertIn(
-                "mutually exclusive", self.cli("tool", "ls", "--no-probe", "--strict", code=2)
+                "mutually exclusive",
+                self.cli("tool", "ls", "--no-probe", "--strict", code=2),
             )
 
     def test_list_unknown_probe_status_does_not_claim_detection(self):
         with patch(
-            "hagency_cli.commands.tool.probe", return_value=Status(None, None, "new-failure")
+            "hagency_cli.commands.tool.probe",
+            return_value=Status(None, None, "new-failure"),
         ):
             self.assertEqual(
-                self.cli("tool", "ls", "--strict", code=1), "Undetected: demo\n    install: npm\n"
+                self.cli("tool", "ls", "--strict", code=1),
+                "Undetected: demo\n    install: npm\n",
             )
 
     def test_list_empty_catalog_errors_and_removed_check_command(self):

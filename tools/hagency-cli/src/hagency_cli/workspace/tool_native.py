@@ -181,13 +181,18 @@ def candidates(method: str, package: str) -> list[str]:
 
 
 def compatible(tool: Tool, method: str) -> str | None:
-    versions = []
+    specifier = version_range(tool.version)
+    best = None
     for raw in candidates(method, package_id(tool, method)):
-        # Compare upstream versions, retaining the full distributor revision for installation.
         version = upstream_version(raw.split(":")[-1])
-        if version is not None and not version.is_prerelease and tool.accepts(version):
-            versions.append((version, raw))
-    return max(versions, key=lambda pair: pair[0])[1] if versions else None
+        if (
+            version is not None
+            and not version.is_prerelease
+            and version in specifier
+            and (best is None or version > best[0])
+        ):
+            best = version, raw
+    return best[1] if best is not None else None
 
 
 def change_native(

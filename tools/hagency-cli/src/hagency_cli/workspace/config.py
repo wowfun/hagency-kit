@@ -1,20 +1,24 @@
 from __future__ import annotations
 
-import json
-import re
+import errno
+import hashlib
+import os
+import stat
+import tempfile
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
 
+from hagency_cli.paths import user_state_dir
 from hagency_cli.workspace.errors import fail
 
 
 def read_toml_document(path: Path) -> tuple[str, dict]:
-    if not path.exists():
-        fail(f"missing config: {path}")
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_bytes().decode("utf-8")
         return text, tomllib.loads(text)
+    except FileNotFoundError:
+        fail(f"missing config: {path}")
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
         fail(f"cannot read config {path}: {exc}")
 
@@ -23,102 +27,104 @@ def read_toml(path: Path) -> dict:
     return read_toml_document(path)[1]
 
 
-def write_toml(path: Path, data: dict) -> None:
-    content = render_toml(data)
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.replace(path)
+@contextmanager
+def _config_lock(path: Path):
+    directory = user_state_dir() / "config-locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    identity = hashlib.sha256(os.fsencode(os.path.normcase(path))).hexdigest()
+    with (directory / identity).open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                fail(f"another process is editing {path}; retry after it finishes")
+            raise
+        yield
 
 
-def toml_value(value: Any) -> str:
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False).replace(chr(127), "\\u007f")
-    if isinstance(value, list):
-        return "[" + ", ".join(toml_value(item) for item in value) + "]"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int | float):
-        return str(value)
-    fail(f"unsupported TOML value type: {type(value).__name__}")
-
-
-def toml_key_part(value: str) -> str:
-    if re.fullmatch(r"[A-Za-z0-9_-]+", value):
-        return value
-    return toml_value(value)
-
-
-def toml_table(parts: list[str]) -> str:
-    return "[" + ".".join(toml_key_part(part) for part in parts) + "]"
-
-
-def append_scalar_lines(lines: list[str], mapping: dict, keys: list[str]) -> None:
-    seen = set()
-    for key in keys:
-        if key in mapping and mapping[key] is not None:
-            lines.append(f"{key} = {toml_value(mapping[key])}")
-            seen.add(key)
-    for key, value in mapping.items():
-        if key in seen or isinstance(value, dict | list) or value is None:
+def _update_document(document, previous: dict, updated: dict) -> None:
+    for key in previous.keys() - updated.keys():
+        del document[key]
+    for key, value in updated.items():
+        if (
+            key in previous
+            and type(previous[key]) is type(value)
+            and previous[key] == value
+        ):
             continue
-        lines.append(f"{key} = {toml_value(value)}")
+        old = previous.get(key)
+        if isinstance(old, dict) and isinstance(value, dict):
+            _update_document(document[key], old, value)
+        else:
+            document[key] = value
 
 
-def render_toml(data: dict) -> str:
-    lines: list[str] = []
-    top_level = {
-        key: value
-        for key, value in data.items()
-        if key not in {"defaults", "source", "skill"}
-        and not isinstance(value, dict | list)
-        and value is not None
-    }
-    if top_level:
-        append_scalar_lines(lines, top_level, ["name", "description"])
+def render_toml(data: dict, *, original: str | None = None) -> str:
+    import tomlkit
 
-    defaults = data.get("defaults")
-    if defaults:
-        if lines:
-            lines.append("")
-        lines.append("[defaults]")
-        append_scalar_lines(
-            lines,
-            defaults,
-            [
-                "checkout_dir",
-                "checkout_dir_windows",
-                "depth",
-                "remote_name",
-                "remote_ref",
-            ],
-        )
+    try:
+        if original is None:
+            return tomlkit.dumps(
+                {
+                    key: value
+                    for key, value in data.items()
+                    if key not in {"defaults", "source", "skill", "tool"} or value != {}
+                }
+            )
+        previous = tomllib.loads(original)
+        document = tomlkit.parse(original)
+        _update_document(document, previous, data)
+        return document.as_string()
+    except (TypeError, ValueError, tomlkit.exceptions.TOMLKitError) as exc:
+        fail(f"cannot render TOML: {exc}")
 
-    for name, raw_source in data.get("source", {}).items():
-        if lines:
-            lines.append("")
-        lines.append(toml_table(["source", name]))
-        append_scalar_lines(lines, raw_source, ["path"])
-        remote = raw_source.get("remote")
-        if remote:
-            lines.append("")
-            lines.append(toml_table(["source", name, "remote"]))
-            append_scalar_lines(lines, remote, ["url", "name", "ref"])
 
-    for name, raw_skill in data.get("skill", {}).items():
-        if not isinstance(raw_skill, dict):
-            fail(f"profile skill {name} must be a table")
-        if lines:
-            lines.append("")
-        lines.append(toml_table(["skill", name]))
-        append_scalar_lines(lines, raw_skill, ["include", "exclude"])
+_UNCONDITIONAL = object()
 
-    for name, tool in data.get("tool", {}).items():
-        if not isinstance(tool, dict):
-            fail(f"tool {name} must be a table")
-        if lines:
-            lines.append("")
-        lines.append(toml_table(["tool", name]))
-        for key, value in tool.items():
-            lines.append(f"{toml_key_part(key)} = {toml_value(value)}")
 
-    return "\n".join(lines).rstrip() + "\n"
+def write_toml(
+    path: Path, data: dict, *, original: str | None | object = _UNCONDITIONAL
+) -> None:
+    expected = original if isinstance(original, str) else None
+    contents = render_toml(data, original=expected)
+    try:
+        tomllib.loads(contents)
+        path = path.resolve()
+        with _config_lock(path):
+            if original is not _UNCONDITIONAL:
+                try:
+                    current = path.read_bytes()
+                except FileNotFoundError:
+                    current = None
+                if current != (
+                    expected.encode("utf-8") if expected is not None else None
+                ):
+                    fail(f"config changed while editing {path}; retry")
+            try:
+                mode = stat.S_IMODE(path.stat().st_mode)
+            except FileNotFoundError:
+                mode = None
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    dir=path.parent, prefix=f".{path.name}.hgc-", delete=False
+                ) as stream:
+                    temporary = Path(stream.name)
+                    if mode is not None and os.name != "nt":
+                        os.fchmod(stream.fileno(), mode)
+                    stream.write(contents.encode("utf-8"))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, path)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+        fail(f"cannot write config {path}: {exc}")

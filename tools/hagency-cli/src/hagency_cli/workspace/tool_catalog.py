@@ -18,10 +18,19 @@ from hagency_cli.kernel.capabilities import (
     ToolInstallerRegistry,
 )
 from hagency_cli.kernel.services import active_services
-from hagency_cli.workspace.config import read_toml, render_toml, write_toml
+from hagency_cli.workspace.config import (
+    read_toml,
+    read_toml_document,
+    render_toml,
+    write_toml,
+)
 from hagency_cli.workspace.discovery import workspace_config_path
 from hagency_cli.workspace.errors import WorkspaceError, fail
-from hagency_cli.workspace.profiles import profile_config_path, read_profile_config
+from hagency_cli.workspace.profiles import (
+    profile_config_path,
+    read_profile_config,
+    require_profile_schema,
+)
 from hagency_cli.workspace.tool_process import process
 
 LANGUAGE_METHODS = {"pnpm", "npm", "uv"}
@@ -189,13 +198,17 @@ def edit_tool(
     path = (
         profile_config_path(root, profile) if profile else workspace_config_path(root)
     )
-    registry = read_toml(workspace_config_path(root))
-    doc = read_profile_config(root, profile) if profile else registry
+    original, doc = read_toml_document(path)
+    if profile:
+        require_profile_schema(doc)
+    registry = read_toml(workspace_config_path(root)) if profile else doc
     table = doc.setdefault("tool", {})
     _table(doc)
     if updates is None:
-        select_tools(effective_tools(registry, doc if profile else {}), name)
-        if profile and name in _table(registry):
+        inherited = profile is not None and name in _table(registry)
+        if name not in table and not inherited:
+            fail(f"tool is not in the effective catalog: {name}")
+        if inherited:
             table[name] = {"enabled": False}
         else:
             del table[name]
@@ -210,8 +223,8 @@ def edit_tool(
         )
     effective_tools(registry, doc if profile else {})
     if not dry_run:
-        write_toml(path, doc)
-    return render_toml(doc) if dry_run else str(path)
+        write_toml(path, doc, original=original)
+    return render_toml(doc, original=original) if dry_run else str(path)
 
 
 @dataclass(frozen=True)

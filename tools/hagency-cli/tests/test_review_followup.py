@@ -233,12 +233,29 @@ class ReviewFollowupTests(unittest.TestCase):
                     [item.value for item in parameter.shell_complete(context, "d")],
                 )
 
+    def test_toml_edit_preserves_unowned_content_and_rejects_stale_writes(self):
+        from hagency_cli.workspace.config import read_toml_document, write_toml
+
+        path = self.root / "round-trip.toml"
+        path.write_text(
+            '# retain this comment\n["other section"]\n"custom label" = [1, 2]\n\n[skill]\n',
+            encoding="utf-8",
+        )
+        original, data = read_toml_document(path)
+        data["skill"]["workspace"] = {}
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}):
+            write_toml(path, data, original=original)
+            written = path.read_text(encoding="utf-8")
+            self.assertIn("# retain this comment", written)
+            self.assertIn('"custom label" = [1, 2]', written)
+            with self.assertRaisesRegex(WorkspaceError, "changed while editing"):
+                write_toml(path, data, original=original)
+            self.assertEqual(path.read_text(encoding="utf-8"), written)
+
     def test_toml_null_is_rejected_before_existing_config_changes(self):
         config = self.root / "config.toml"
         config.write_text("name = 'original'\n")
-        with self.assertRaisesRegex(
-            WorkspaceError, "unsupported TOML value type: NoneType"
-        ):
+        with self.assertRaisesRegex(WorkspaceError, "cannot render TOML"):
             write_toml(config, {"skill": {"demo": {"include": [None]}}})
         self.assertEqual(config.read_text(), "name = 'original'\n")
         self.assertFalse((self.root / ".config.toml.tmp").exists())

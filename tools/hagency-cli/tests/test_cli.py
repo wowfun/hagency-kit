@@ -282,12 +282,8 @@ class CliTests(unittest.TestCase):
             )
         extras = project["optional-dependencies"]
         self.assertLessEqual({"sftp", "model-proxy", "all"}, set(extras))
-        self.assertTrue(
-            any(dep.startswith("paramiko") for dep in extras["sftp"])
-        )
-        self.assertTrue(
-            any(dep.startswith("aiohttp") for dep in extras["model-proxy"])
-        )
+        self.assertTrue(any(dep.startswith("paramiko") for dep in extras["sftp"]))
+        self.assertTrue(any(dep.startswith("aiohttp") for dep in extras["model-proxy"]))
         self.assertTrue(
             any(dep.startswith("multidict") for dep in extras["model-proxy"])
         )

@@ -1,19 +1,18 @@
 from __future__ import annotations
 
 import subprocess
-from pathlib import Path
 
 from hagency_cli.kernel.capabilities import SERVICE_SOURCES, SourcesService
 from hagency_cli.kernel.services import active_services
-from hagency_cli.workspace.config import render_toml, write_toml
+from hagency_cli.workspace.config import read_toml_document, render_toml, write_toml
 from hagency_cli.workspace.context import (
     load_registry,
     workspace_root_arg,
 )
 from hagency_cli.workspace.discovery import workspace_config_path
 from hagency_cli.workspace.errors import (
-    GitCommandError,
     SourceBatchError,
+    WorkspaceError,
     fail,
     format_called_process_error,
 )
@@ -117,7 +116,7 @@ def sync_sources_with_progress(
             emit_event(
                 progress, f"Error: source {source.name} failed: {exc}", severity="error"
             )
-        except (SourceSyncError, GitCommandError) as exc:
+        except (SourceSyncError, WorkspaceError, OSError) as exc:
             failures.append(source.name)
             emit_event(
                 progress, f"Error: source {source.name} failed: {exc}", severity="error"
@@ -155,14 +154,12 @@ def sync_selected_sources(
     selected_names = list(names)
     if profile_name:
         selected_names.extend(
-            _require_sources_service().resolve_profile_sources(
-                root, profile_name
-            )
+            _require_sources_service().resolve_profile_sources(root, profile_name)
         )
 
     selected = (
         select_sources(sources, selected_names)
-        if selected_names
+        if selected_names or profile_name is not None
         else list(sources.values())
     )
     total = len(selected)
@@ -191,7 +188,7 @@ def add_source(
 ) -> str:
     root = workspace_root_arg(root_value)
     config_path = workspace_config_path(root)
-    registry = load_registry(root)
+    original, registry = read_toml_document(config_path)
     resolve_sources(registry, repo_root=root, checkout_override=None)
     name, url = resolve_source_add_args(source_value, name=name_value, url=url_value)
     if (
@@ -242,7 +239,7 @@ def add_source(
             )
         return source_name
 
-    write_toml(config_path, registry)
+    write_toml(config_path, registry, original=original)
     emit_event(progress, f"added source: {source_name}")
     if sync_source_entry is not None:
         sync_sources_with_progress(
@@ -265,7 +262,7 @@ def remove_source(
 ) -> str:
     root = workspace_root_arg(root_value)
     config_path = workspace_config_path(root)
-    registry = load_registry(root)
+    original, registry = read_toml_document(config_path)
     resolve_sources(registry, repo_root=root, checkout_override=None)
 
     references = _require_sources_service().find_references(root, name)
@@ -280,6 +277,6 @@ def remove_source(
         emit_event(progress, f"Would remove source: {name}")
         return name
 
-    write_toml(config_path, registry)
+    write_toml(config_path, registry, original=original)
     emit_event(progress, f"removed source: {name}")
     return name

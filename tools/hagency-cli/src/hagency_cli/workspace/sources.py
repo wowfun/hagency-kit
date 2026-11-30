@@ -5,7 +5,7 @@ import re
 import shlex
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlsplit
@@ -338,7 +338,7 @@ def remote_tracking_name(remote: Remote) -> str:
 
 
 def remote_tracking_refspec(remote: Remote) -> str:
-    return f"+{remote.ref}:{remote_tracking_ref(remote)}"
+    return f"+refs/heads/{remote.ref}:{remote_tracking_ref(remote)}"
 
 
 def git_network_label(cmd: list[str]) -> str:
@@ -496,6 +496,59 @@ def reanchor_source_branch(
     )
 
 
+def _source_ref_kind(
+    source: Source, remote: Remote, *, dry_run: bool
+) -> tuple[str, Remote]:
+    for kind in ("heads", "tags"):
+        if remote.ref.startswith(f"refs/{kind}/"):
+            return kind, replace(remote, ref=remote.ref.removeprefix(f"refs/{kind}/"))
+
+    tag = f"refs/tags/{remote.ref}"
+    branch = f"refs/heads/{remote.ref}"
+    if dry_run:
+        local_tag = git_ok(
+            ["git", "show-ref", "--verify", "--quiet", tag], cwd=source.path
+        )
+        tracked_branch = local_tag and git_ok(
+            ["git", "show-ref", "--verify", "--quiet", remote_tracking_ref(remote)],
+            cwd=source.path,
+        )
+        return ("tags" if local_tag and not tracked_branch else "heads"), remote
+
+    advertised = git_output(
+        ["git", "ls-remote", "--refs", "--", remote.url, branch, tag], cwd=source.path
+    )
+    refs = {line.partition("\t")[2] for line in advertised.splitlines()}
+    if branch in refs:
+        return "heads", remote
+    if tag in refs:
+        return "tags", remote
+    raise SourceSyncError(f"remote ref does not exist: {remote.ref}")
+
+
+def _sync_tag(
+    source: Source,
+    remote: Remote,
+    *,
+    dry_run: bool,
+    depth: int | None,
+    progress: Progress | None,
+) -> None:
+    tag = f"refs/tags/{remote.ref}"
+    run_git_network(
+        ["git", "fetch", "--no-tags", *depth_args(depth), remote.name, f"{tag}:{tag}"],
+        cwd=source.path,
+        dry_run=dry_run,
+        progress=progress,
+    )
+    run(
+        ["git", "checkout", "--detach", tag],
+        cwd=source.path,
+        dry_run=dry_run,
+        progress=progress,
+    )
+
+
 def sync_source(
     source: Source,
     *,
@@ -510,8 +563,19 @@ def sync_source(
             if not source.path.is_dir():
                 fail(f"local source is not a directory: {source.path}")
             return
-        if not git_ok(["git", "rev-parse", "--is-inside-work-tree"], cwd=source.path):
+        root = git_process(["git", "rev-parse", "--show-toplevel"], cwd=source.path)
+        if root.returncode != 0:
             fail(f"remote-bound source exists but is not a git repo: {source.path}")
+        if Path(root.stdout.rstrip("\r\n")).resolve() != source.path.resolve():
+            fail(
+                f"remote-bound source is inside a different git checkout: {source.path}"
+            )
+        if dry_run and not remote.ref.startswith(("refs/heads/", "refs/tags/")):
+            emit_event(
+                progress,
+                f"Would resolve {remote.ref!r} on the remote; preview uses local refs",
+            )
+        kind, remote = _source_ref_kind(source, remote, dry_run=dry_run)
         current_url = git_process(
             ["git", "remote", "get-url", remote.name],
             cwd=source.path,
@@ -530,6 +594,9 @@ def sync_source(
                 dry_run=dry_run,
                 progress=progress,
             )
+        if kind == "tags":
+            _sync_tag(source, remote, dry_run=dry_run, depth=depth, progress=progress)
+            return
         fetch_remote_branch(
             source, remote, dry_run=dry_run, depth=depth, progress=progress
         )
@@ -538,7 +605,7 @@ def sync_source(
             local_branch = f"refs/heads/{remote.ref}"
             if git_ok(["git", "rev-parse", "--verify", local_branch], cwd=source.path):
                 run(
-                    ["git", "checkout", remote.ref],
+                    ["git", "switch", "--no-guess", remote.ref],
                     cwd=source.path,
                     dry_run=False,
                     progress=progress,
@@ -596,6 +663,35 @@ def sync_source(
 
     if remote is None:
         fail(f"local source path does not exist: {source.path}")
+    if remote.ref.startswith(("refs/heads/", "refs/tags/")):
+        run(["git", "init", str(source.path)], dry_run=dry_run, progress=progress)
+        run(
+            ["git", "remote", "add", remote.name, remote.url],
+            cwd=source.path,
+            dry_run=dry_run,
+            progress=progress,
+        )
+        kind, remote = _source_ref_kind(source, remote, dry_run=dry_run)
+        if kind == "tags":
+            _sync_tag(source, remote, dry_run=dry_run, depth=depth, progress=progress)
+        else:
+            fetch_remote_branch(
+                source, remote, dry_run=dry_run, depth=depth, progress=progress
+            )
+            run(
+                [
+                    "git",
+                    "checkout",
+                    "-b",
+                    remote.ref,
+                    "--track",
+                    remote_tracking_name(remote),
+                ],
+                cwd=source.path,
+                dry_run=dry_run,
+                progress=progress,
+            )
+        return
     run_git_network(
         [
             "git",

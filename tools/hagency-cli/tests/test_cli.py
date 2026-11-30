@@ -1823,7 +1823,9 @@ class CliTests(unittest.TestCase):
             "source", "sync", "remote-source", "--reanchor", "--dry-run"
         )
 
-        self.assertIn("git fetch origin +main:refs/remotes/origin/main", stdout)
+        self.assertIn(
+            "git fetch origin +refs/heads/main:refs/remotes/origin/main", stdout
+        )
         self.assertIn(
             "Would reanchor source remote-source to origin/main "
             "only if the fetched history cannot fast-forward and the checkout is clean",
@@ -2026,9 +2028,19 @@ class CliTests(unittest.TestCase):
 
         stdout = io.StringIO()
         with (
-            mock.patch.object(workspace_sources_module, "git_ok", return_value=True),
             mock.patch.object(
-                workspace_sources_module.subprocess, "run", return_value=current_remote
+                workspace_sources_module,
+                "_source_ref_kind",
+                return_value=("heads", source.remote),
+            ),
+            mock.patch.object(
+                workspace_sources_module.subprocess,
+                "run",
+                side_effect=lambda cmd, **_kwargs: (
+                    subprocess.CompletedProcess(cmd, 0, str(source_path) + "\n", "")
+                    if "--show-toplevel" in cmd
+                    else current_remote
+                ),
             ),
             mock.patch.object(workspace_sources_module, "run", side_effect=fail_run),
             mock.patch.object(workspace_sources_module.time, "sleep"),
@@ -2093,7 +2105,13 @@ class CliTests(unittest.TestCase):
         with (
             mock.patch.object(workspace_sources_module, "git_ok", return_value=True),
             mock.patch.object(
-                workspace_sources_module.subprocess, "run", return_value=missing_remote
+                workspace_sources_module.subprocess,
+                "run",
+                side_effect=lambda cmd, **_kwargs: (
+                    subprocess.CompletedProcess(cmd, 0, str(source_path) + "\n", "")
+                    if "--show-toplevel" in cmd
+                    else missing_remote
+                ),
             ),
             contextlib.redirect_stdout(stdout),
         ):

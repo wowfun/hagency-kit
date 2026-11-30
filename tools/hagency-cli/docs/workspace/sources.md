@@ -50,7 +50,7 @@ Both commands inspect local paths on stderr without fetching:
 
 ### Diverged branches and `--reanchor`
 
-Normal sync fast-forwards remote checkouts and refuses diverged histories. When upstream rewrites history on a clean, disposable checkout, `--reanchor` resets the branch to fetched upstream history without creating backup refs:
+Normal sync verifies that the configured path is the root of the Git checkout before changing it. Branches fast-forward and diverged histories are refused. Tags stay detached and updates to an existing tag are refused. Use `refs/tags/NAME` when a branch and tag share a name. Config edits preserve unrelated TOML and report a retryable conflict if another writer changes the file. When upstream rewrites history on a clean, disposable checkout, `--reanchor` resets the branch to fetched upstream history without creating backup refs:
 
 ```sh
 hgc source sync repo --reanchor --dry-run

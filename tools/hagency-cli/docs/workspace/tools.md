@@ -12,6 +12,7 @@ hgc tool a playwright -i pnpm -i npm
 hgc tool a ffmpeg --profile dev --version ">=7,<10"
 hgc tool rm ffmpeg --profile dev
 hgc tool i playwright --install-dir ./tools
+hgc tool i rg
 hgc tool i markitdown --install-dir ./tools -- --offline
 hgc tool update markitdown -- --offline
 hgc tool uninstall playwright --install-dir ./tools
@@ -25,6 +26,9 @@ hgc profile i dev -T --dry-run
 install = ["pnpm", "npm"]
 
 [tool.ffmpeg]
+
+[tool.rg]
+package = "ripgrep"
 
 [tool.markitdown]
 install = ["uv"]
@@ -73,7 +77,7 @@ Hagency selects the first available manager from `ToolInstallerRegistry` in decl
 | --- | --- |
 | `pnpm`, `npm` | Install a global Node.js command (supports isolated `--install-dir`). `playwright` installs the `playwright` npm package; run `playwright install` separately when browser downloads are needed. |
 | `uv` | Install an isolated Python tool environment with declared extras (supports `--install-dir`). `markitdown[pdf,docx,pptx]` ensures configured PDF, Word, and PowerPoint extras even when a base `uv` installation already exists. |
-| `winget` | Select the exact Windows package ID (`ffmpeg` maps to `Gyan.FFmpeg`; supports `--install-dir`). |
+| `winget` | Select the exact Windows package ID. Hagency maps `ffmpeg` to `Gyan.FFmpeg` and `ripgrep` to `BurntSushi.ripgrep.MSVC`. Supports `--install-dir`. |
 | `brew` | Select the matching macOS Homebrew formula. |
 | `apt`, `dnf`, `pacman` | Install the distribution package (interactive terminals can authenticate with `sudo`; unattended runs need existing credentials or passwordless `sudo`). |
 | Portable FFmpeg | For a new `ffmpeg` installation whose version or `--install-dir` destination the native manager cannot satisfy (or when no declared manager is installed), download, SHA-256-verify, and extract a Gyan Windows x64 build or Martin Riedl Linux/macOS (`amd64` / `arm64`) archive. Upgrades retain the recorded installation and manager. |

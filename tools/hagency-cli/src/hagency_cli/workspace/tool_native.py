@@ -11,13 +11,16 @@ from pathlib import Path
 
 from hagency_cli.workspace.errors import fail
 from hagency_cli.workspace.events import Progress
-from hagency_cli.workspace.tool_catalog import Tool, upstream_version
+from hagency_cli.workspace.tool_catalog import Tool, upstream_version, version_range
 from hagency_cli.workspace.tool_process import external_metadata, process, query_json
 
 
 def package_id(tool: Tool, method: str) -> str:
-    if method == "winget" and tool.package == "ffmpeg":
-        return "Gyan.FFmpeg"
+    if method == "winget":
+        return {
+            "ffmpeg": "Gyan.FFmpeg",
+            "ripgrep": "BurntSushi.ripgrep.MSVC",
+        }.get(tool.package, tool.package)
     return tool.package
 
 

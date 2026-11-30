@@ -20,6 +20,17 @@ from hagency_cli.workspace.tool_catalog import Status, catalog, effective_tools,
 
 
 class ToolTests(unittest.TestCase):
+    def test_workspace_rg_uses_native_ripgrep_packages(self):
+        workspace = Path(__file__).resolve().parents[3]
+        tool = catalog(workspace, None)["rg"]
+        self.assertEqual(tool.command, "rg")
+        self.assertEqual(
+            tool_native.package_id(tool, "winget"), "BurntSushi.ripgrep.MSVC"
+        )
+        for method in ("brew", "apt", "dnf", "pacman"):
+            with self.subTest(method=method):
+                self.assertEqual(tool_native.package_id(tool, method), "ripgrep")
+
     def test_native_package_install_uses_the_terminal_for_sudo_authentication(self):
         tool = effective_tools({"tool": {"demo": {}}}, {})["demo"]
         with (

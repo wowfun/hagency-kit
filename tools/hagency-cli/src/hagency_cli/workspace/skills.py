@@ -4,13 +4,18 @@ import os
 import shutil
 import stat
 import subprocess
+import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PureWindowsPath
 from typing import Literal, Protocol
 
-from hagency_cli.files.links import create_windows_junction
+from hagency_cli.files.links import (
+    create_windows_junction,
+    stage_windows_junctions,
+    windows_case_sensitive,
+)
 from hagency_cli.paths import expand_path
 from hagency_cli.workspace.errors import (
     SkillNameConflictError,
@@ -130,10 +135,13 @@ def _prefer_non_plugin_candidates(
         plugins = [
             candidate
             for candidate in group
-            if "plugin" in candidate.target.resolve().relative_to(root).as_posix().casefold()
+            if "plugin"
+            in candidate.target.resolve().relative_to(root).as_posix().casefold()
         ]
         if len(plugins) < len(group):
-            discarded.update(candidate for candidate in plugins if not candidate.explicit)
+            discarded.update(
+                candidate for candidate in plugins if not candidate.explicit
+            )
     return [candidate for candidate in candidates if candidate not in discarded]
 
 
@@ -274,6 +282,7 @@ class SkillScan:
 
     def __init__(self, source: Source, skip_roots: set[Path] | None = None):
         self.source = source
+        self.root = source.path.resolve()
         self.skip_roots = {path.resolve() for path in (skip_roots or set())}
         self._archive_roots: list[Path] = []
         self._explicit_subtrees: dict[Path, list[Path]] = {}
@@ -296,28 +305,23 @@ class SkillScan:
 
     def paths_under(self, path: Path) -> list[Path]:
         root = path.resolve()
-        if not self.contains(path) or is_archived_location(path):
+        if not self._contains_resolved(root) or is_archived_location(path):
             return []
-        if root == self.source.path.resolve():
+        if root == self.root:
             return self.active
-        # An explicit subtree can be inside a directory normally skipped at the
-        # source root. Preserve scoped discovery there without broadening queries.
-        relative = root.relative_to(self.source.path.resolve())
-        if SKIP_DISCOVERY_DIRS.intersection(relative.parts):
-            if root not in self._explicit_subtrees:
-                self._explicit_subtrees[root] = _walk_skills(
-                    root, self.skip_roots, pruned=[]
-                )
-            return self._explicit_subtrees[root]
-        return [
-            target for target in self.active if target.resolve().is_relative_to(root)
-        ]
+        if root not in self._explicit_subtrees:
+            self._explicit_subtrees[root] = _walk_skills(
+                root, self.skip_roots, pruned=[]
+            )
+        return self._explicit_subtrees[root]
 
-    def contains(self, path: Path) -> bool:
-        target = path.resolve()
-        return target.is_relative_to(self.source.path.resolve()) and not any(
+    def _contains_resolved(self, target: Path) -> bool:
+        return target.is_relative_to(self.root) and not any(
             target.is_relative_to(skip) for skip in self.skip_roots
         )
+
+    def contains(self, path: Path) -> bool:
+        return self._contains_resolved(path.resolve())
 
 
 def discover_skill_dirs(
@@ -492,19 +496,23 @@ def resolve_link_name_conflicts(
     *,
     sources: dict[str, Source],
     preview_conflicts: bool = False,
+    destination: Path | None = None,
     progress: Progress | None = None,
 ) -> list[SkillLinkCandidate]:
     candidates_by_name: dict[str, list[SkillLinkCandidate]] = {}
     resolved_by_name: dict[str, set[Path]] = {}
+    case_sensitive = destination is None or windows_case_sensitive(destination)
     for link in _prefer_non_plugin_candidates(links, sources):
+        name_key = link.name if case_sensitive else os.path.normcase(link.name)
         resolved = link.target.resolve()
-        if resolved in resolved_by_name.setdefault(link.name, set()):
+        if resolved in resolved_by_name.setdefault(name_key, set()):
             continue
-        resolved_by_name[link.name].add(resolved)
-        candidates_by_name.setdefault(link.name, []).append(link)
+        resolved_by_name[name_key].add(resolved)
+        candidates_by_name.setdefault(name_key, []).append(link)
 
     selected: list[SkillLinkCandidate] = []
-    for name, candidates in candidates_by_name.items():
+    for candidates in candidates_by_name.values():
+        name = candidates[0].name
         if len(candidates) == 1:
             selected.append(candidates[0])
             continue
@@ -591,6 +599,96 @@ def _create_skills_dir(skills_dir: Path) -> None:
         fail(f"could not create skills destination {skills_dir}: {exc}")
 
 
+def _publish_link(staged: Path, link: Path, expected: os.stat_result) -> None:
+    directory = Path(tempfile.mkdtemp(prefix=".hgc-previous-skill-", dir=link.parent))
+    backup = directory / "previous"
+    try:
+        link.rename(backup)
+        try:
+            if not os.path.samestat(backup.lstat(), expected):
+                fail(f"skill destination changed before publication: {link}")
+            if os.name == "nt":
+                staged.rename(link)
+            else:
+                os.link(staged, link, follow_symlinks=False)
+        except BaseException:
+            try:
+                if os.path.lexists(link):
+                    raise FileExistsError(link)
+                backup.rename(link)
+            except OSError as exc:
+                raise OSError(
+                    f"skill replacement failed; previous entry retained at {backup}"
+                ) from exc
+            raise
+        if is_junction(backup):
+            backup.rmdir()
+        else:
+            backup.unlink()
+    finally:
+        if not os.path.lexists(backup):
+            directory.rmdir()
+
+
+def install_skills(
+    skills_dir: Path,
+    candidates: list[SkillLinkCandidate] | tuple[SkillLinkCandidate, ...],
+    *,
+    link_mode: str,
+    dry_run: bool,
+    progress: Progress | None = None,
+) -> None:
+    if dry_run or os.name != "nt" or link_mode != "junction" or len(candidates) < 2:
+        for candidate in candidates:
+            install_skill(
+                skills_dir,
+                candidate.name,
+                candidate.target,
+                link_mode=link_mode,
+                dry_run=dry_run,
+                progress=progress,
+            )
+        return
+    validate_skills_dir(skills_dir)
+    updates = []
+    for candidate in candidates:
+        link = skills_dir / candidate.name
+        target = candidate.target.resolve()
+        if not target.is_dir():
+            fail(f"junction target is not a directory: {target}")
+        if is_junction(link) and link.resolve() == target:
+            emit_event(progress, f"ok {link} -> {target}")
+            continue
+        if os.path.lexists(link) and not (is_junction(link) or link.is_symlink()):
+            fail(f"refusing to overwrite non-junction: {link}")
+        expected = link.lstat() if os.path.lexists(link) else None
+        updates.append((link, target, expected))
+    if not updates:
+        return
+    _create_skills_dir(skills_dir)
+    with tempfile.TemporaryDirectory(
+        prefix=".hgc-skill-batch-", dir=skills_dir
+    ) as directory:
+        staging = [
+            (Path(directory) / str(i), target)
+            for i, (_, target, _) in enumerate(updates)
+        ]
+        try:
+            stage_windows_junctions(staging)
+        except (OSError, subprocess.SubprocessError) as exc:
+            link, target, _ = updates[0]
+            fail(junction_failure_message(link, target, exc))
+        for (staged, target), (link, _, expected) in zip(staging, updates, strict=True):
+            emit_event(progress, f"junction {link} -> {target}")
+            try:
+                if expected is None:
+                    staged.rename(link)
+                else:
+                    _publish_link(staged, link, expected)
+            except OSError as exc:
+                fail(junction_failure_message(link, target, exc))
+
+
 def install_skill(
     skills_dir: Path,
     name: str,
@@ -622,6 +720,7 @@ def install_skill(
             fail("skill link mode junction is only supported on Windows")
         if not dry_run and not real_target.is_dir():
             fail(f"junction target is not a directory: {real_target}")
+        expected = None
         if is_junction(link):
             existing = link.resolve()
             if existing == real_target:
@@ -629,11 +728,11 @@ def install_skill(
                 return
             emit_event(progress, f"remove {link}")
             if not dry_run:
-                link.rmdir()
+                expected = link.lstat()
         elif link.is_symlink():
             emit_event(progress, f"remove {link}")
             if not dry_run:
-                link.unlink()
+                expected = link.lstat()
         elif link.exists():
             fail(f"refusing to overwrite non-junction: {link}")
 
@@ -641,14 +740,23 @@ def install_skill(
         if not dry_run:
             _create_skills_dir(skills_dir)
             try:
-                create_windows_junction(link, real_target)
-            except (OSError, subprocess.CalledProcessError) as exc:
+                if expected is None:
+                    create_windows_junction(link, real_target)
+                else:
+                    with tempfile.TemporaryDirectory(
+                        prefix=".hgc-skill-", dir=link.parent
+                    ) as directory:
+                        staged = Path(directory) / "link"
+                        create_windows_junction(staged, real_target)
+                        _publish_link(staged, link, expected)
+            except (OSError, subprocess.SubprocessError) as exc:
                 fail(junction_failure_message(link, real_target, exc))
         return
 
     if link_mode != "symlink":
         fail(f"unsupported skill link mode: {link_mode}")
 
+    expected = None
     if link.is_symlink():
         existing = link.resolve()
         if existing == real_target:
@@ -656,7 +764,7 @@ def install_skill(
             return
         emit_event(progress, f"remove {link}")
         if not dry_run:
-            link.unlink()
+            expected = link.lstat()
     elif link.exists():
         fail(f"refusing to overwrite non-symlink: {link}")
 
@@ -664,7 +772,17 @@ def install_skill(
     if not dry_run:
         _create_skills_dir(skills_dir)
         try:
-            os.symlink(real_target, link, target_is_directory=real_target.is_dir())
+            if expected is None:
+                os.symlink(real_target, link, target_is_directory=real_target.is_dir())
+            else:
+                with tempfile.TemporaryDirectory(
+                    prefix=".hgc-skill-", dir=link.parent
+                ) as directory:
+                    staged = Path(directory) / "link"
+                    os.symlink(
+                        real_target, staged, target_is_directory=real_target.is_dir()
+                    )
+                    _publish_link(staged, link, expected)
         except OSError as exc:
             raise SkillSymlinkError(
                 f"could not create symlink {link} -> {real_target}: {exc}",

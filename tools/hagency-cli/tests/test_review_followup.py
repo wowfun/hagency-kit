@@ -28,12 +28,12 @@ from hagency_cli.files.sync.operations import sync_workspace_files
 from hagency_cli.files.sync.sftp import SFTPRemote
 from hagency_cli.workspace import git
 from hagency_cli.workspace.catalog import source_health_warning
-from hagency_cli.workspace.profiles import inspect_profile
-from hagency_cli.workspace.skills import SkillScan
 from hagency_cli.workspace.config import read_toml, write_toml
 from hagency_cli.workspace.errors import SourceBatchError, WorkspaceError
 from hagency_cli.workspace.operations.skills import add_skills
 from hagency_cli.workspace.operations.sources import sync_sources_with_progress
+from hagency_cli.workspace.profiles import inspect_profile
+from hagency_cli.workspace.skills import SkillScan
 from hagency_cli.workspace.sources import Remote, Source, validate_git_url
 
 if __package__:
@@ -265,7 +265,9 @@ class ReviewFollowupTests(unittest.TestCase):
             (self.root / str(index) / "nested").mkdir(parents=True)
         (self.root / "0/SKILL.md").write_text("demo")
         source = Source("fixture", self.root, None)
-        with mock.patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve:
+        with mock.patch.object(
+            Path, "resolve", autospec=True, side_effect=Path.resolve
+        ) as resolve:
             self.assertEqual(SkillScan(source).active, [self.root / "0"])
         self.assertLess(resolve.call_count, 5)
 
@@ -286,8 +288,11 @@ class ReviewFollowupTests(unittest.TestCase):
         source = Source("fixture", self.root, None)
         for include in ([], ["*"]):
             with self.subTest(include=include):
-                result = inspect_profile("demo", {"skill": {"fixture": {"include": include}}},
-                                         {"fixture": SkillScan(source)})
+                result = inspect_profile(
+                    "demo",
+                    {"skill": {"fixture": {"include": include}}},
+                    {"fixture": SkillScan(source)},
+                )
                 self.assertEqual(result.problems, [])
                 self.assertEqual([link.target for link in result.links], [skill])
 

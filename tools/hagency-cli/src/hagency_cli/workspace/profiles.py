@@ -4,14 +4,15 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from hagency_cli.workspace.config import read_toml, write_toml
+from hagency_cli.workspace.config import read_toml, read_toml_document, write_toml
 from hagency_cli.workspace.errors import WorkspaceError, fail
 from hagency_cli.workspace.events import Progress, emit_event
 from hagency_cli.workspace.skills import (
     SkillConflictUI,
     SkillLinkCandidate,
     SkillScan,
-    install_skill,
+    install_skills,
+    is_archived_location,
     resolve_link_name_conflicts,
     resolve_selector,
     skill_skip_roots,
@@ -75,15 +76,21 @@ def require_profile_schema(profile: dict) -> None:
 
 
 def read_profile_config(repo_root: Path, profile_name: str) -> dict:
-    profile = read_toml(profile_config_path(repo_root, profile_name))
+    return read_profile_document(repo_root, profile_name)[1]
+
+
+def read_profile_document(repo_root: Path, profile_name: str) -> tuple[str, dict]:
+    text, profile = read_toml_document(profile_config_path(repo_root, profile_name))
     require_profile_schema(profile)
-    return profile
+    return text, profile
 
 
-def write_profile_config(repo_root: Path, profile_name: str, profile: dict) -> None:
+def write_profile_config(
+    repo_root: Path, profile_name: str, profile: dict, *, original: str | None = None
+) -> None:
     path = profile_config_path(repo_root, profile_name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_toml(path, profile)
+    write_toml(path, profile, original=original)
 
 
 def list_profile_configs(
@@ -149,6 +156,7 @@ def set_profile_skill(
     include: list[str] | None,
     exclude: list[str] | None,
     replace: bool,
+    source: Source | None = None,
 ) -> None:
     require_profile_schema(profile)
     skills = profile.setdefault("skill", {})
@@ -168,12 +176,26 @@ def set_profile_skill(
     config = dict(existing)
     if include:
         current_include = config.get("include")
-        if current_include is not None:
-            include_values = require_string_list(
+        include_values = (
+            require_string_list(
                 current_include, field="include", source_name=source_name
             )
-            if "*" not in include_values:
-                config["include"] = dedupe_append(include_values, include)
+            if current_include is not None
+            else []
+        )
+        if not include_values or "*" in include_values:
+            # Wildcard discovery already covers active skills and subtrees.
+            include = [
+                selector
+                for selector in include
+                if source is not None
+                and (target := source.path / selector).joinpath("SKILL.md").is_file()
+                and is_archived_location(target)
+            ]
+            if include:
+                config["include"] = dedupe_append(include_values or ["*"], include)
+        else:
+            config["include"] = dedupe_append(include_values, include)
     if exclude:
         current_exclude = config.get("exclude")
         exclude_values = (
@@ -274,6 +296,7 @@ def update_profile_config(
     replace: bool,
     sources: dict[str, Source],
     wildcard_exclusion: bool = True,
+    source: Source | None = None,
 ) -> dict:
     require_profile_schema(profile)
     updated = dict(profile)
@@ -287,7 +310,12 @@ def update_profile_config(
     if add_skill:
         validate_skill_source(add_skill, sources)
         set_profile_skill(
-            updated, add_skill, include=include, exclude=exclude, replace=replace
+            updated,
+            add_skill,
+            include=include,
+            exclude=exclude,
+            replace=replace,
+            source=source,
         )
         changed = True
     if remove_skill:
@@ -334,7 +362,13 @@ def validate_profile_skill_selectors(
         return
     scan = scan or SkillScan(source, skill_skip_roots(source_name, sources))
     for selector in selectors:
-        resolve_selector(source, selector, scan=scan, progress=progress)
+        resolve_selector(
+            source,
+            selector,
+            scan=scan,
+            progress=progress,
+            allow_name_conflicts=selector == "*" or (source.path / selector).is_dir(),
+        )
 
 
 @dataclass
@@ -350,6 +384,7 @@ def inspect_profile(
     *,
     invalid_sources: dict[str, str] | None = None,
     progress: Progress | None = None,
+    collect_links: bool = True,
 ) -> ProfileSelection:
     require_profile_schema(profile)
     selection = ProfileSelection()
@@ -384,6 +419,13 @@ def inspect_profile(
                         validate_skill_selector(scan.source, selector)
                         selection.problems.append(f"{label}: {unavailable}")
                         continue
+                    if (
+                        key == "include"
+                        and selector == "*"
+                        and any(value != "*" for value in values)
+                        and not scan.active
+                    ):
+                        continue
                     links = resolve_selector(
                         scan.source,
                         selector,
@@ -395,13 +437,18 @@ def inspect_profile(
                 except WorkspaceError as exc:
                     selection.problems.append(f"{label}: {exc}")
                     continue
-                explicit = key == "include" and (
-                    scan.source.path / selector / "SKILL.md"
-                ).is_file()
+                if not collect_links:
+                    continue
+                explicit = (
+                    key == "include"
+                    and (scan.source.path / selector / "SKILL.md").is_file()
+                )
                 for name, target in links:
                     if key == "include":
                         includes.append(
-                            SkillLinkCandidate(name, source_name, target, explicit=explicit)
+                            SkillLinkCandidate(
+                                name, source_name, target, explicit=explicit
+                            )
                         )
                     else:
                         excluded.add(target.resolve())
@@ -440,15 +487,10 @@ def apply_profile(
         conflict_ui,
         sources={name: scan.source for name, scan in scans.items()},
         preview_conflicts=dry_run,
+        destination=skills_dir,
         progress=progress,
     )
-    for link in selected:
-        install_skill(
-            skills_dir,
-            link.name,
-            link.target,
-            link_mode=link_mode,
-            dry_run=dry_run,
-            progress=progress,
-        )
+    install_skills(
+        skills_dir, selected, link_mode=link_mode, dry_run=dry_run, progress=progress
+    )
     return tuple(selected)

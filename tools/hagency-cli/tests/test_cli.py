@@ -2453,6 +2453,29 @@ class CliTests(unittest.TestCase):
         )
         self.assertEqual(self.read_profile()["skill"]["local-source"]["include"], ["*"])
 
+    def test_profile_update_retains_archived_selector_with_wildcard(self) -> None:
+        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path.write_text(
+            'name = "content"\n[skill.local-source]\n', encoding="utf-8"
+        )
+        self.write_skill(self.root / "local-source" / "archived" / "older")
+        self.write_skill(self.root / "local-source" / "nested" / "external-two")
+        self.run_cli(
+            "profile",
+            "update",
+            "content",
+            "-AS",
+            "local-source",
+            "-i",
+            "nested",
+            "-i",
+            "archived/older",
+        )
+        self.assertEqual(
+            self.read_profile()["skill"]["local-source"]["include"],
+            ["*", "archived/older"],
+        )
+
     def test_profile_update_add_skill_replace(self) -> None:
         self.write_skill(self.root / "local-source" / "other")
         profile_path = self.root / "profiles" / "content" / "config.toml"
@@ -2985,12 +3008,8 @@ class CliTests(unittest.TestCase):
         ):
             files_links_module.create_windows_junction(link, target)
 
-            self.assertNotIn(
-                "HAGENCY_JUNCTION_LINK", files_links_module.os.environ
-            )
-            self.assertNotIn(
-                "HAGENCY_JUNCTION_TARGET", files_links_module.os.environ
-            )
+            self.assertNotIn("HAGENCY_JUNCTION_LINK", files_links_module.os.environ)
+            self.assertNotIn("HAGENCY_JUNCTION_TARGET", files_links_module.os.environ)
 
         run.assert_called_once()
         command = run.call_args.args[0]
@@ -3757,7 +3776,11 @@ class CliTests(unittest.TestCase):
                 preview, stderr = self.run_cli("skill", "add", reference, "--dry-run")
                 self.assertEqual(stderr, "")
                 self.assertEqual(
-                    [line.split(" -> ", 1)[1] for line in preview.splitlines() if " -> " in line],
+                    [
+                        line.split(" -> ", 1)[1]
+                        for line in preview.splitlines()
+                        if " -> " in line
+                    ],
                     [str(expected[reference].resolve())],
                 )
 
@@ -3905,7 +3928,9 @@ class CliTests(unittest.TestCase):
             link.parent.mkdir()
             directory_link(link, checkout)
         self.config_path.write_text('[source.skills]\npath = "archive/registered"\n')
-        stdout, stderr = self.run_cli("skill", "add", "./deprecated/input/nested/external-one", "--dry-run")
+        stdout, stderr = self.run_cli(
+            "skill", "add", "./deprecated/input/nested/external-one", "--dry-run"
+        )
         self.assertIn("external-one", stdout)
         self.assertEqual(stderr.count("Warning:"), 1, stderr)
         self.assertIn("deprecated", stderr)

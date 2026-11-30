@@ -7,8 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
-from hagency_cli.workspace.config import write_toml
-from hagency_cli.workspace.context import load_registry
+from hagency_cli.workspace.config import read_toml_document, write_toml
 from hagency_cli.workspace.discovery import (
     resolve_workspace_root,
     workspace_config_path,
@@ -26,7 +25,7 @@ from hagency_cli.workspace.skills import (
     SkillLinkCandidate,
     SkillScan,
     default_link_mode,
-    install_skill,
+    install_skills,
     is_archived_location,
     resolve_link_name_conflicts,
     resolve_selector,
@@ -86,15 +85,22 @@ def _check_requested_ref(source: Source, ref: str) -> None:
             text=True,
             timeout=10,
         )
-        if branch.returncode == 0 and branch.stdout.strip() == ref.removeprefix(
-            "refs/heads/"
+        if (
+            not ref.startswith("refs/tags/")
+            and branch.returncode == 0
+            and branch.stdout.strip() == ref.removeprefix("refs/heads/")
         ):
             return
         # Tags are valid clone refs and yield detached HEADs. Do not accept a
         # different checked-out branch just because its commit happens to match.
-        if branch.returncode != 0:
+        if branch.returncode != 0 and not ref.startswith("refs/heads/"):
             tag = subprocess.run(
-                ["git", "rev-parse", "--verify", f"refs/tags/{ref}^{{commit}}"],
+                [
+                    "git",
+                    "rev-parse",
+                    "--verify",
+                    f"refs/tags/{ref.removeprefix('refs/tags/')}^{{commit}}",
+                ],
                 cwd=source.path,
                 capture_output=True,
                 text=True,
@@ -128,6 +134,7 @@ def _select_candidates(
     scan: SkillScan,
     ui: SkillSelectionUI | None,
     dry_run: bool,
+    destination: Path,
     progress: Progress | None,
 ) -> tuple[SkillLinkCandidate, ...]:
     source = selection.source
@@ -216,6 +223,7 @@ def _select_candidates(
             ui,
             sources={source.name: source},
             preview_conflicts=dry_run,
+            destination=destination,
             progress=progress,
         )
     )
@@ -247,7 +255,8 @@ def add_skills(
     ):
         fail("--ref must be a nonempty Git branch or tag")
     root = resolve_workspace_root(root_value, cwd)
-    registry = load_registry(root)
+    config_path = workspace_config_path(root)
+    original, registry = read_toml_document(config_path)
     sources = resolve_sources(registry, repo_root=root, checkout_override=checkout_dir)
     destination = resolve_skill_install_dir(
         skills_path, skills_root, global_install, cwd
@@ -303,7 +312,7 @@ def add_skills(
             emit_event(progress, f"Would register source {source.name}: {source.path}")
         else:
             add_source_entry(registry, source.name, selection.new_entry)
-            write_toml(workspace_config_path(root), registry)
+            write_toml(config_path, registry, original=original)
             registered = True
             emit_event(progress, f"registered source {source.name}: {source.path}")
         sources = {**sources, source.name: source}
@@ -363,17 +372,16 @@ def add_skills(
         or SkillScan(source, skill_skip_roots(source.name, sources)),
         ui=ui,
         dry_run=dry_run,
+        destination=destination,
         progress=progress,
     )
-    for candidate in selected:
-        install_skill(
-            destination,
-            candidate.name,
-            candidate.target,
-            link_mode=default_link_mode(),
-            dry_run=dry_run,
-            progress=progress,
-        )
+    install_skills(
+        destination,
+        selected,
+        link_mode=default_link_mode(),
+        dry_run=dry_run,
+        progress=progress,
+    )
     return SkillAddReport(
         source,
         registered,

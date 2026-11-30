@@ -5,7 +5,11 @@ from pathlib import Path
 from hagency_cli.kernel.capabilities import SERVICE_TOOLS, ToolsService
 from hagency_cli.kernel.services import active_services
 from hagency_cli.workspace.config import render_toml
-from hagency_cli.workspace.context import load_sources, workspace_root_arg
+from hagency_cli.workspace.context import (
+    load_registry,
+    load_sources,
+    workspace_root_arg,
+)
 from hagency_cli.workspace.discovery import resolve_workspace_root
 from hagency_cli.workspace.errors import SkillReferenceError, WorkspaceError, fail
 from hagency_cli.workspace.events import Progress, emit_event
@@ -15,6 +19,7 @@ from hagency_cli.workspace.profiles import (
     profile_config_path,
     profile_dir_path,
     read_profile_config,
+    read_profile_document,
     remove_profile_directory,
     update_profile_config,
     validate_profile_name,
@@ -31,6 +36,7 @@ from hagency_cli.workspace.skills import (
     resolve_skill_reference,
     workspace_skill_scans,
 )
+from hagency_cli.workspace.sources import resolve_sources
 
 
 def _require_tools_service() -> ToolsService:
@@ -58,7 +64,10 @@ def apply_profile_to_directory(
 ) -> tuple[SkillLinkCandidate, ...]:
     root = resolve_workspace_root(root_value, cwd)
     invalid: dict[str, str] = {}
-    sources = load_sources(root, checkout_dir, invalid=invalid)
+    registry_data = load_registry(root)
+    sources = resolve_sources(
+        registry_data, repo_root=root, checkout_override=checkout_dir, invalid=invalid
+    )
     profile = read_profile_config(root, name)
     skills_dir = resolve_skill_install_dir(
         skills_path,
@@ -70,13 +79,8 @@ def apply_profile_to_directory(
     tools_service: ToolsService | None = None
     tools: dict[str, object] = {}
     if with_tools:
-        from hagency_cli.workspace.context import load_registry
-
-        registry_data = load_registry(root)
         tools_service = _require_tools_service()
-        tools = tools_service.effective_tools_for_profile(
-            registry_data, profile
-        )
+        tools = tools_service.effective_tools_for_profile(registry_data, profile)
     links = apply_profile(
         profile,
         sources,
@@ -266,8 +270,9 @@ def update_profile(
     include, exclude = validate_profile_skill_args(include, exclude, add_skill)
     if replace and not add_skill:
         fail("--replace requires --add-skill")
-    profile = read_profile_config(root, name)
+    original, profile = read_profile_document(root, name)
     sources = load_sources(root, checkout_dir) if add_skill else {}
+    source = None
     if add_skill:
         scans = workspace_skill_scans(root, sources)
         add_skill, inferred_include = resolve_skill_reference(
@@ -283,6 +288,7 @@ def update_profile(
             progress=progress,
             scan=scans[add_skill],
         )
+        source = scans[add_skill].source
     remove_skill_selector = None
     wildcard_exclusion = True
     if remove_skill:
@@ -304,6 +310,7 @@ def update_profile(
         remove_skill=remove_skill,
         remove_skill_selector=remove_skill_selector,
         wildcard_exclusion=wildcard_exclusion,
+        source=source,
         include=include,
         exclude=exclude,
         replace=replace,
@@ -315,7 +322,7 @@ def update_profile(
         emit_event(progress, render_toml(updated).rstrip())
         return updated
 
-    write_profile_config(root, name, updated)
+    write_profile_config(root, name, updated, original=original)
     emit_event(progress, f"updated profile: {name}")
     return updated
 

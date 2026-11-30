@@ -48,7 +48,12 @@ def _report_profile(
     name: str, profile: dict, scans: dict[str, SkillScan], invalid: dict[str, str]
 ) -> None:
     result = inspect_profile(
-        name, profile, scans, invalid_sources=invalid, progress=render_event
+        name,
+        profile,
+        scans,
+        invalid_sources=invalid,
+        progress=render_event,
+        collect_links=False,
     )
     for problem in result.problems:
         diagnostic(f"Warning: {problem}", "warning")
@@ -90,9 +95,7 @@ def profile_list_cli(
     profile_list_command(root_value=root)
 
 
-@aliased_command(
-    profile_app, "add", aliases=("a",), short_help="Add a profile."
-)
+@aliased_command(profile_app, "add", aliases=("a",), short_help="Add a profile.")
 @command_errors
 def profile_add_cli(
     name: Annotated[str, typer.Argument(help="Profile name under profiles/")],
@@ -237,9 +240,7 @@ def profile_update_cli(
     )
 
 
-@aliased_command(
-    profile_app, "remove", aliases=("rm",), short_help="Remove a profile."
-)
+@aliased_command(profile_app, "remove", aliases=("rm",), short_help="Remove a profile.")
 @command_errors
 def profile_remove_cli(
     name: Annotated[
@@ -298,11 +299,16 @@ def profile_apply_cli(
         ),
     ] = None,
     with_tools: Annotated[
-        bool, typer.Option("--with-tools", "-T", help="Also install effective profile tools")
+        bool,
+        typer.Option("--with-tools", "-T", help="Also install effective profile tools"),
     ] = False,
     install_dir: Annotated[
         str | None,
-        typer.Option("--install-dir", help="Installation root for tools", autocompletion=complete_directory),
+        typer.Option(
+            "--install-dir",
+            help="Installation root for tools",
+            autocompletion=complete_directory,
+        ),
     ] = None,
     skills_root: Annotated[
         str | None,

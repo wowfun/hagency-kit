@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -32,8 +33,58 @@ def create_windows_junction(link: Path, target: Path) -> None:
             encoding="utf-8",
             errors="replace",
             env=env,
+            timeout=60,
         )
         staging_link.rename(link)
+
+
+def stage_windows_junctions(entries: list[tuple[Path, Path]]) -> None:
+    command = (
+        "[Console]::InputEncoding = [Text.Encoding]::UTF8; "
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+        "$items = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd()); "
+        "foreach ($item in $items) { "
+        "New-Item -ItemType Junction -ErrorAction Stop -Path $item.link "
+        "-Target ([WildcardPattern]::Escape($item.target)) | Out-Null }"
+    )
+    for offset in range(0, len(entries), 64):
+        batch = entries[offset : offset + 64]
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+            input=json.dumps(
+                [{"link": str(link), "target": str(target)} for link, target in batch]
+            ),
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+
+
+def windows_case_sensitive(directory: Path) -> bool:
+    if os.name != "nt":
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        query = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByName
+    except AttributeError:
+        return False
+    query.argtypes = (wintypes.LPCWSTR, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    query.restype = wintypes.BOOL
+    flags = wintypes.DWORD()
+    file_case_sensitive_by_name = 2
+    return bool(
+        query(
+            str(directory),
+            file_case_sensitive_by_name,
+            ctypes.byref(flags),
+            ctypes.sizeof(flags),
+        )
+        and flags.value & 1
+    )
 
 
 def create_symbolic_link(target: str, destination: str, *, cwd: Path) -> None:

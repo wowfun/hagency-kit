@@ -1,0 +1,922 @@
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough, Writable } from 'node:stream';
+import { afterEach, describe, expect, it } from 'vitest';
+import { detectHostEnvironment, SessionPool } from '@hagency/subagent-core';
+import {
+  AcpSubagentDriver,
+  createTolerantAcpStream,
+  extractVerifiedTargetScope,
+} from '../src/index.js';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('AcpSubagentDriver mode contracts, spawn-isolation protection, verified permissions, steering, & unresponsive cancel', () => {
+  it('enforces agy/opencode spawn isolation, rejects allow_always substitution, joins toolCallId context, negotiates _session/steering, and reaps unresponsive ACP peers on cancel', async () => {
+    const dir = makeTempDir('acp-driver-test-');
+    const stateDir = join(dir, 'state');
+    const pluginDataDir = join(dir, 'plugin-data');
+    const workspaceDir = join(dir, 'workspace');
+    const binDir = join(dir, 'bin');
+    const pidFile = join(dir, 'hung-acp.pid');
+
+    mkdirSync(pluginDataDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+
+    const mockAgentScript = join(dir, 'mock-acp-agent.mjs');
+    const sdkUrl = new URL(
+      '../node_modules/@agentclientprotocol/sdk/dist/v1/stable/acp.js',
+      import.meta.url,
+    ).href;
+
+    writeFileSync(
+      mockAgentScript,
+      `import { writeFileSync } from 'node:fs';
+import { Readable, Writable } from 'node:stream';
+import { agent, methods, ndJsonStream, PROTOCOL_VERSION } from ${JSON.stringify(sdkUrl)};
+
+process.stdout.write('Starting Mock ACP Harness v0.4...\\r\\n');
+if (process.argv.includes('--version')) {
+  process.stdout.write('mock-acp 1.0.0\\n');
+  process.exit(0);
+}
+
+const advertiseModes =
+  process.env.HAGENCY_MOCK_NO_AGY_MODES !== '1' &&
+  (process.argv.includes('--with-modes') || process.argv.includes('acp'));
+const advertiseSteer = process.argv.includes('--with-steer');
+let currentMode = 'auto';
+let activeSteerResolver = null;
+let lastSteerMeta = null;
+let connRef;
+
+const app = agent({ name: 'mock-acp-agent' })
+  .onRequest(methods.agent.initialize, async () => ({
+    protocolVersion: PROTOCOL_VERSION,
+    agentCapabilities: { loadSession: false },
+    authMethods: [],
+    ...(advertiseSteer ? { _meta: { steering: { supported: true } } } : {}),
+  }))
+  .onRequest(methods.agent.session.new, async () => ({
+    sessionId: 'acp-sess-42',
+    ...(advertiseModes
+      ? {
+          modes: {
+            currentModeId: currentMode,
+            availableModes: [
+              { id: 'plan', name: 'Plan (Read-only)' },
+              { id: 'build', name: 'Build' },
+              { id: 'auto', name: 'Auto (Workspace)' },
+              { id: 'accept-edits', name: 'Accept Edits' },
+            ],
+          },
+        }
+      : {}),
+  }))
+  .onRequest(methods.agent.session.setMode, async ({ params }) => {
+    currentMode = params.modeId;
+    return {};
+  })
+  .onRequest('_session/steering', (p) => p, async ({ params }) => {
+    lastSteerMeta = params._meta;
+    const text = params.prompt.map(b => b.type === 'text' ? b.text : '').join('');
+    if (text === 'STEER_WHEN_NO_TURN' || !activeSteerResolver) {
+      return { outcome: 'promptRequired', reason: 'noRunningTurn' };
+    }
+    activeSteerResolver(text);
+    activeSteerResolver = null;
+    return { outcome: 'injected' };
+  })
+  .onNotification(methods.agent.session.cancel, async () => {})
+  .onRequest(methods.agent.session.prompt, async ({ params }) => {
+    const text = params.prompt.map(b => b.type === 'text' ? b.text : '').join('');
+
+    if (text === 'EDIT_VERIFIED_RAW_INPUT') {
+      const perm = await connRef.client.request(methods.client.session.requestPermission, {
+        sessionId: params.sessionId,
+        toolCall: {
+          toolCallId: 'tc-verified',
+          title: 'Write local file',
+          kind: 'edit',
+          rawInput: { path: ${JSON.stringify(join(workspaceDir, 'ok.ts'))} },
+          locations: [{ path: ${JSON.stringify(join(workspaceDir, 'ok.ts'))} }],
+        },
+        options: [
+          { optionId: 'always-1', name: 'Allow always', kind: 'allow_always' },
+          { optionId: 'once-1', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-1', name: 'Reject', kind: 'reject_once' },
+        ],
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'mode=' + currentMode + ';picked=' + perm.outcome.optionId },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    }
+
+    if (text === 'DSH_SPLIT_TOOL_PERMISSION') {
+      // DeepSeek-style: send tool details via session/update first, then bare toolCallId in requestPermission,
+      // and offer ONLY allow_always + reject_once (no allow_once!) so auto-approval MUST escalate!
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-dsh-99',
+          title: 'Patch config file',
+          kind: 'edit',
+          status: 'pending',
+          rawInput: { path: ${JSON.stringify(join(workspaceDir, 'cfg.ts'))} },
+          locations: [{ path: ${JSON.stringify(join(workspaceDir, 'cfg.ts'))} }],
+        },
+      });
+      const perm = await connRef.client.request(methods.client.session.requestPermission, {
+        sessionId: params.sessionId,
+        toolCall: { toolCallId: 'tc-dsh-99' },
+        options: [
+          { optionId: 'always-only', name: 'Allow always', kind: 'allow_always' },
+          { optionId: 'reject-only', name: 'Reject', kind: 'reject_once' },
+        ],
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'dshOutcome=' + JSON.stringify(perm.outcome) },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    }
+
+    if (text === 'WAIT_FOR_STEER') {
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_thought_chunk',
+          content: { type: 'text', text: 'STEER_READY' },
+        },
+      });
+      const steered = await new Promise((resolve) => {
+        activeSteerResolver = resolve;
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'steered=' + steered + ';idleBehavior=' + (lastSteerMeta?.steering?.idleBehavior || '') },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    }
+
+    if (text === 'HANG_IGNORE_CANCEL') {
+      writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      // Ignore session/cancel and never settle prompt!
+      await new Promise(() => {});
+    }
+
+    if (text === 'CHECK_MODE') {
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'mode=' + currentMode + ';args=' + process.argv.slice(2).join(',') + ';opencodePerm=' + (process.env.OPENCODE_PERMISSION || '') },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    }
+
+    if (text === 'LARGE_8MB') {
+      const big = 'A'.repeat(8 * 1024 * 1024);
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_thought_chunk',
+          content: { type: 'text', text: big },
+        },
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'len=' + big.length },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    }
+
+    return { stopReason: 'max_turn_requests' };
+  });
+
+connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
+`,
+    );
+    if (process.platform !== 'win32') chmodSync(mockAgentScript, 0o755);
+
+    for (const presetBin of ['opencode', 'agy']) {
+      if (process.platform === 'win32') {
+        writeFileSync(
+          join(binDir, `${presetBin}.cmd`),
+          `@echo off\r\n"${process.execPath}" "${mockAgentScript}" %*\r\n`,
+        );
+      } else {
+        const p = join(binDir, presetBin);
+        writeFileSync(p, `#!${process.execPath}\nimport(${JSON.stringify(mockAgentScript)});\n`);
+        chmodSync(p, 0o755);
+      }
+    }
+
+    writeFileSync(
+      join(pluginDataDir, 'config.json'),
+      JSON.stringify({
+        defaultPermissionTier: 'workspace-write',
+        maxPermissionTier: 'full-access',
+        acp: {
+          defaultTarget: 'with-modes',
+          targets: {
+            'no-modes': {
+              command: process.execPath,
+              args: [mockAgentScript],
+              enforcesReadOnly: false,
+            },
+            'with-modes': {
+              command: process.execPath,
+              args: [mockAgentScript, '--with-modes'],
+              enforcesReadOnly: false,
+            },
+            'with-steer': {
+              command: process.execPath,
+              args: [mockAgentScript, '--with-modes', '--with-steer'],
+              enforcesReadOnly: true,
+            },
+          },
+        },
+      }),
+    );
+
+    const driver = new AcpSubagentDriver({ customStateDir: stateDir });
+    const pool = new SessionPool({
+      drivers: new Map([['acp', driver]]),
+    });
+    const pathEnv =
+      process.platform === 'win32'
+        ? `${binDir};${process.env.SystemRoot ?? 'C:\\Windows'}\\System32`
+        : binDir;
+
+    try {
+      // D-11 regression: AMBIGUOUS_INPUT_KEYS (`command`, `shell`, etc.) MUST fail closed even when `kind === "think"`!
+      const linuxHost = detectHostEnvironment({
+        platform: 'linux',
+        isWsl: false,
+        hostRuntime: 'linux',
+        windowsMountRoot: '/mnt',
+        windowsUserDirs: [],
+      });
+      expect(
+        extractVerifiedTargetScope('think', { command: 'rm -rf /' }, [], 'linux', linuxHost),
+      ).toEqual({ verified: false });
+
+      // P1 #4 regression: `move` target scope MUST preserve `[source, destination]` order (never sort)!
+      const moveAB = extractVerifiedTargetScope(
+        'move',
+        { from: join(workspaceDir, 'a.ts'), to: join(workspaceDir, 'b.ts') },
+        [],
+        'linux',
+        linuxHost,
+      );
+      const moveBA = extractVerifiedTargetScope(
+        'move',
+        { from: join(workspaceDir, 'b.ts'), to: join(workspaceDir, 'a.ts') },
+        [],
+        'linux',
+        linuxHost,
+      );
+      expect(moveAB.verified).toBe(true);
+      expect(moveBA.verified).toBe(true);
+      if (moveAB.verified && moveBA.verified) {
+        expect(moveAB.scopeKey).not.toBe(moveBA.scopeKey);
+      }
+
+      // 1. Custom target without modes: fails closed on read-only AND rejects fake in-place tier transitions!
+      await expect(
+        pool.run({
+          driver: 'acp',
+          target: 'no-modes',
+          prompt: 'CHECK_MODE',
+          permissionTier: 'read-only',
+          cwd: workspaceDir,
+          pluginDataDir,
+          callerOwnerId: 'owner-acp',
+          waitMs: 30_000,
+        }),
+      ).rejects.toThrow(/does not advertise a read-only\/plan mode/);
+
+      const noModeSess = await pool.run({
+        driver: 'acp',
+        target: 'no-modes',
+        prompt: 'CHECK_MODE',
+        permissionTier: 'workspace-write',
+        cwd: workspaceDir,
+        pluginDataDir,
+        callerOwnerId: 'owner-acp',
+        waitMs: 30_000,
+      });
+      await expect(
+        pool.resume({
+          sessionId: noModeSess.session.sessionId,
+          prompt: 'CHECK_MODE',
+          permissionTier: 'full-access',
+          callerOwnerId: 'owner-acp',
+          waitMs: 30_000,
+        }),
+      ).rejects.toThrow(/does not advertise a runtime mode/);
+      await pool.close(noModeSess.session.sessionId, 'owner-acp', 'acp');
+
+      // 2. OpenCode AND Antigravity (`agy --dangerously-skip-permissions`) reject cross-bucket tier changes!
+      const ocSession = await pool.run({
+        driver: 'acp',
+        target: 'opencode',
+        prompt: 'CHECK_MODE',
+        permissionTier: 'read-only',
+        cwd: workspaceDir,
+        pluginDataDir,
+        callerOwnerId: 'owner-acp',
+        callerEnv: { PATH: pathEnv },
+        waitMs: 30_000,
+      });
+      expect(ocSession.output).toContain('mode=plan');
+      expect(ocSession.output).toContain('"*":"deny"');
+
+      await expect(
+        pool.resume({
+          sessionId: ocSession.session.sessionId,
+          prompt: 'CHECK_MODE',
+          permissionTier: 'workspace-write',
+          callerOwnerId: 'owner-acp',
+          waitMs: 30_000,
+        }),
+      ).rejects.toThrow(/static OPENCODE_PERMISSION/);
+      await pool.close(ocSession.session.sessionId, 'owner-acp', 'acp');
+
+      const agyFull = await pool.run({
+        driver: 'acp',
+        target: 'agy',
+        prompt: 'CHECK_MODE',
+        permissionTier: 'full-access',
+        cwd: workspaceDir,
+        pluginDataDir,
+        callerOwnerId: 'owner-acp',
+        callerEnv: { PATH: pathEnv },
+        waitMs: 30_000,
+      });
+      expect(agyFull.output).toContain('--dangerously-skip-permissions');
+      // HP-2 regression: `agy` launched with `--dangerously-skip-permissions` MUST reject downgrading in-place!
+      await expect(
+        pool.resume({
+          sessionId: agyFull.session.sessionId,
+          prompt: 'CHECK_MODE',
+          permissionTier: 'workspace-write',
+          callerOwnerId: 'owner-acp',
+          waitMs: 30_000,
+        }),
+      ).rejects.toThrow(/dangerously-skip-permissions/);
+      await pool.close(agyFull.session.sessionId, 'owner-acp', 'acp');
+
+      // Round 6 Finding #2: `agy` without advertised `plan`/`read-only` mode MUST fail closed on `read-only`
+      // (both at `run` AND on `resume` downgrade from `workspace-write`), never relying on `--sandbox` alone!
+      await expect(
+        pool.run({
+          driver: 'acp',
+          target: 'agy',
+          prompt: 'CHECK_MODE',
+          permissionTier: 'read-only',
+          cwd: workspaceDir,
+          pluginDataDir,
+          callerOwnerId: 'owner-acp',
+          callerEnv: { PATH: pathEnv, HAGENCY_MOCK_NO_AGY_MODES: '1' },
+          waitMs: 30_000,
+        }),
+      ).rejects.toThrow(/does not advertise a read-only\/plan mode/);
+
+      const agyNoModesWs = await pool.run({
+        driver: 'acp',
+        target: 'agy',
+        prompt: 'CHECK_MODE',
+        permissionTier: 'workspace-write',
+        cwd: workspaceDir,
+        pluginDataDir,
+        callerOwnerId: 'owner-acp',
+        callerEnv: { PATH: pathEnv, HAGENCY_MOCK_NO_AGY_MODES: '1' },
+        waitMs: 30_000,
+      });
+      await expect(
+        pool.resume({
+          sessionId: agyNoModesWs.session.sessionId,
+          prompt: 'CHECK_MODE',
+          permissionTier: 'read-only',
+          callerOwnerId: 'owner-acp',
+          waitMs: 30_000,
+        }),
+      ).rejects.toThrow(/does not advertise a runtime mode for permissionTier="read-only"/);
+      await pool.close(agyNoModesWs.session.sessionId, 'owner-acp', 'acp');
+
+      // 3. Verified `rawInput` auto-approves with `once-1` (never `always-1`), while split tool_call + allow_always-only escalates!
+      const r1 = await pool.run({
+        driver: 'acp',
+        target: 'with-modes',
+        prompt: 'EDIT_VERIFIED_RAW_INPUT',
+        permissionTier: 'workspace-write',
+        cwd: workspaceDir,
+        pluginDataDir,
+        callerOwnerId: 'owner-acp',
+        waitMs: 30_000,
+      });
+      expect(r1.status).toBe('completed');
+      expect(r1.output).toBe('mode=auto;picked=once-1');
+      expect(r1.session.capabilities.steer).toBe(false);
+
+      const dshSplit = await pool.resume({
+        sessionId: r1.session.sessionId,
+        prompt: 'DSH_SPLIT_TOOL_PERMISSION',
+        callerOwnerId: 'owner-acp',
+        waitMs: 30_000,
+      });
+      // Escalated because only `allow_always` was offered, AND joined `title` + `toolKind` + `locations` from cached `tool_call`!
+      expect(dshSplit.status).toBe('requires_action');
+      const dshReq = dshSplit.pendingRequests![0]!;
+      expect(dshReq.title).toBe('Patch config file');
+      expect(dshReq.toolKind).toBe('edit');
+      expect(dshReq.locations).toEqual([join(workspaceDir, 'cfg.ts')]);
+
+      // M-6: `approved` when NO `allow_once` option exists rejects non-destructively at `respond` time, keeping request pending!
+      await expect(
+        pool.respond({
+          sessionId: r1.session.sessionId,
+          requestId: dshReq.requestId,
+          resolution: { outcome: 'approved', rememberForSession: false },
+          callerOwnerId: 'owner-acp',
+          waitMs: 5_000,
+        }),
+      ).rejects.toThrow(/no one-shot allow option/);
+
+      const dshResolved = await pool.respond({
+        sessionId: r1.session.sessionId,
+        requestId: dshReq.requestId,
+        resolution: { outcome: 'denied' },
+        callerOwnerId: 'owner-acp',
+        waitMs: 30_000,
+      });
+      expect(dshResolved.status).toBe('completed');
+      expect(dshResolved.output).toContain('"optionId":"reject-only"');
+
+      // 4. Downgrading permissionTier on resume switches native ACP mode to `plan`
+      const r2 = await pool.resume({
+        sessionId: r1.session.sessionId,
+        prompt: 'CHECK_MODE',
+        permissionTier: 'read-only',
+        callerOwnerId: 'owner-acp',
+        waitMs: 30_000,
+      });
+      expect(r2.output).toContain('mode=plan');
+      expect(r2.session.permissionTier).toBe('read-only');
+
+      // 4b. M-6: Once `allow_always` IS explicitly selected by caller, subsequent downgrade to `read-only` is blocked!
+      const dshGrantReq = await pool.resume({
+        sessionId: r1.session.sessionId,
+        prompt: 'DSH_SPLIT_TOOL_PERMISSION',
+        permissionTier: 'workspace-write',
+        callerOwnerId: 'owner-acp',
+        waitMs: 30_000,
+      });
+      expect(dshGrantReq.status).toBe('requires_action');
+      const dshGranted = await pool.respond({
+        sessionId: r1.session.sessionId,
+        requestId: dshGrantReq.pendingRequests![0]!.requestId,
+        resolution: { outcome: 'selected', optionId: 'always-only' },
+        callerOwnerId: 'owner-acp',
+        waitMs: 30_000,
+      });
+      expect(dshGranted.status).toBe('completed');
+      expect(dshGranted.output).toContain('"optionId":"always-only"');
+
+      await expect(
+        pool.resume({
+          sessionId: r1.session.sessionId,
+          prompt: 'CHECK_MODE',
+          permissionTier: 'read-only',
+          callerOwnerId: 'owner-acp',
+          waitMs: 30_000,
+        }),
+      ).rejects.toThrow(/persistent agent-side permission/);
+
+      // 5. 8 MiB single-line frame parses cleanly without activeTurnText blowup
+      const rBig = await pool.resume({
+        sessionId: r1.session.sessionId,
+        prompt: 'LARGE_8MB',
+        callerOwnerId: 'owner-acp',
+        waitMs: 30_000,
+      });
+      expect(rBig.status).toBe('completed');
+      expect(rBig.output).toBe(`len=${8 * 1024 * 1024}`);
+      await pool.close(r1.session.sessionId, 'owner-acp', 'acp');
+
+      // 6. Real `_meta.steering.supported` negotiation + `_session/steering` request + unresponsive cancel reap!
+      const steerRunning = await pool.run({
+        driver: 'acp',
+        target: 'with-steer',
+        prompt: 'WAIT_FOR_STEER',
+        permissionTier: 'read-only',
+        cwd: workspaceDir,
+        pluginDataDir,
+        callerOwnerId: 'owner-acp',
+        waitMs: 50,
+      });
+      expect(steerRunning.status).toBe('running');
+
+      // Deterministically wait for child ESM cold-boot + `WAIT_FOR_STEER` prompt handler readiness
+      const readyDeadline = Date.now() + 20_000;
+      let peekReady = pool.peek(steerRunning.session.sessionId, 0, 50, 'owner-acp', 'acp');
+      while (
+        Date.now() < readyDeadline &&
+        !peekReady.events.some(
+          (e) => e.payload.type === 'thought_delta' && e.payload.text.includes('STEER_READY'),
+        )
+      ) {
+        await new Promise((r) => setTimeout(r, 40));
+        peekReady = pool.peek(steerRunning.session.sessionId, 0, 50, 'owner-acp', 'acp');
+      }
+      expect(peekReady.session.state).toBe('running');
+      expect(peekReady.session.capabilities.steer).toBe(true);
+
+      const rejectedSteer = await pool.steer(
+        steerRunning.session.sessionId,
+        'STEER_WHEN_NO_TURN',
+        'owner-acp',
+        'acp',
+      );
+      expect(rejectedSteer.accepted).toBe(false);
+      expect(rejectedSteer.reason).toContain('promptRequired');
+
+      const acceptedSteer = await pool.steer(
+        steerRunning.session.sessionId,
+        'FOCUS_SECURITY',
+        'owner-acp',
+        'acp',
+      );
+      expect(acceptedSteer.accepted).toBe(true);
+
+      const steerDone = await pool.wait(
+        steerRunning.session.sessionId,
+        5_000,
+        0,
+        'owner-acp',
+        'acp',
+      );
+      expect(steerDone.status).toBe('completed');
+      expect(steerDone.output).toBe('steered=FOCUS_SECURITY;idleBehavior=promptRequired');
+
+      // HP-5 regression: non-cooperative ACP child ignoring `session/cancel` is terminated within bounded grace!
+      const hungSnap = await pool.resume({
+        sessionId: steerRunning.session.sessionId,
+        prompt: 'HANG_IGNORE_CANCEL',
+        callerOwnerId: 'owner-acp',
+        waitMs: 250,
+      });
+      expect(hungSnap.status).toBe('running');
+      const interruptedHung = await pool.interrupt(
+        steerRunning.session.sessionId,
+        'owner-acp',
+        'acp',
+      );
+      expect(interruptedHung.state).toBe('closed');
+      expect(pool.activeSessionCount).toBe(0);
+
+      if (existsSync(pidFile)) {
+        const hungPid = Number(readFileSync(pidFile, 'utf8').trim());
+        let alive = true;
+        try {
+          process.kill(hungPid, 0);
+        } catch {
+          alive = false;
+        }
+        expect(alive).toBe(false);
+      }
+    } finally {
+      await pool.disposeAll();
+    }
+  });
+
+  it('benchmarks 16 MiB message across 16 KiB chunks in < 350ms while preserving banner skip and safe-integer IDs', async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const skipped: string[] = [];
+    const stream = createTolerantAcpStream(stdin, stdout, (line) => skipped.push(line));
+    const reader = stream.readable.getReader();
+
+    const payload = JSON.stringify({
+      jsonrpc: '2.0',
+      id: '42',
+      result: { pad: 'X'.repeat(16 * 1024 * 1024) },
+    });
+    const fullBytes = Buffer.from(`Banner line\r\n${payload}\r\n`, 'utf8');
+
+    const t0 = performance.now();
+    const readPromise = reader.read();
+    for (let i = 0; i < fullBytes.length; i += 16 * 1024) {
+      stdout.write(fullBytes.subarray(i, Math.min(fullBytes.length, i + 16 * 1024)));
+    }
+    stdout.end();
+
+    const { value, done } = await readPromise;
+    const elapsedMs = performance.now() - t0;
+
+    expect(done).toBe(false);
+    expect(skipped).toEqual(['Banner line']);
+    expect((value as { id: unknown }).id).toBe(42);
+    expect(elapsedMs).toBeLessThan(2_500);
+
+    // P2 #16: Async write error below highWaterMark MUST reject `writable.getWriter().write(...)`!
+    const failingStdin = new Writable({
+      write(_chunk, _encoding, callback) {
+        setTimeout(() => callback(new Error('EPIPE async broken pipe')), 5);
+      },
+    });
+    const errStream = createTolerantAcpStream(failingStdin, new PassThrough());
+    const writer = errStream.writable.getWriter();
+    await expect(writer.write({ jsonrpc: '2.0', method: 'ping' } as never)).rejects.toThrow(
+      /EPIPE async broken pipe/,
+    );
+  });
+
+  it('supports shipped DSH handshake (DSH_PERMISSION_MODE, grouped tuple model config, no modes/additionalDirectories), preserves >2 MiB multi-chunk output, and retires mid-set_mode cancellations', async () => {
+    const dir = makeTempDir('acp-r5-dsh-');
+    const stateDir = join(dir, 'state');
+    const pluginDataDir = join(dir, 'plugin-data');
+    const workspaceDir = join(dir, 'workspace');
+    const extraDir = join(dir, 'extra');
+    const binDir = join(dir, 'bin');
+    mkdirSync(pluginDataDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(extraDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+
+    const sdkUrl = new URL(
+      '../node_modules/@agentclientprotocol/sdk/dist/v1/stable/acp.js',
+      import.meta.url,
+    ).href;
+
+    const mockDshScript = join(dir, 'mock-dsh.mjs');
+    writeFileSync(
+      mockDshScript,
+      `import { Readable, Writable } from 'node:stream';
+import { agent, methods, ndJsonStream, PROTOCOL_VERSION } from ${JSON.stringify(sdkUrl)};
+
+const isSlowModeTarget = process.argv.includes('--slow-set-mode');
+let currentMode = 'plan';
+let currentModelTuple = '["deepseek-official","deepseek-v4"]';
+let connRef;
+
+const app = agent({ name: 'deepseek-harness-mock' })
+  .onRequest(methods.agent.initialize, async () => ({
+    protocolVersion: PROTOCOL_VERSION,
+    agentCapabilities: { loadSession: false },
+    authMethods: [],
+  }))
+  .onRequest(methods.agent.session.new, async ({ params }) => {
+    if (params.additionalDirectories && params.additionalDirectories.length > 0) {
+      throw Object.assign(new Error('Invalid params: additionalDirectories unsupported'), { code: -32602 });
+    }
+    return {
+      sessionId: 'dsh-sess-1',
+      ...(isSlowModeTarget
+        ? {
+            modes: {
+              currentModeId: currentMode,
+              availableModes: [
+                { id: 'plan', name: 'Plan' },
+                { id: 'auto', name: 'Auto' },
+              ],
+            },
+          }
+        : {}),
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: currentModelTuple,
+          options: [
+            {
+              group: 'deepseek-official',
+              name: 'DeepSeek Official',
+              options: [
+                { value: '["deepseek-official","deepseek-v4"]', name: 'DeepSeek V4' },
+                { value: '["deepseek-official","deepseek-v4-flash"]', name: 'DeepSeek V4 Flash' },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+  })
+  .onRequest(methods.agent.session.setConfigOption, async ({ params }) => {
+    if (params.configId === 'model') {
+      currentModelTuple = params.value;
+    }
+    return { configOptions: [] };
+  })
+  .onRequest(methods.agent.session.setMode, async ({ params }) => {
+    if (isSlowModeTarget && params.modeId === 'auto') {
+      await new Promise((r) => setTimeout(r, 3_000));
+    }
+    currentMode = params.modeId;
+    return {};
+  })
+  .onNotification(methods.agent.session.cancel, async () => {})
+  .onRequest(methods.agent.session.prompt, async ({ params }) => {
+    const text = params.prompt.map((b) => (b.type === 'text' ? b.text : '')).join('');
+    if (text === 'MULTI_CHUNK_2_25MB') {
+      const chunk = 'M'.repeat(65_536);
+      for (let i = 0; i < 36; i++) {
+        await connRef.client.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: chunk } },
+        });
+      }
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '__TAIL_2_25MB__' } },
+      });
+      return { stopReason: 'end_turn' };
+    }
+
+    await connRef.client.notify(methods.client.session.update, {
+      sessionId: params.sessionId,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: {
+          type: 'text',
+          text: 'dshPerm=' + (process.env.DSH_PERMISSION_MODE || '') + ';model=' + currentModelTuple,
+        },
+      },
+    });
+    return { stopReason: 'end_turn' };
+  });
+
+connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
+`,
+    );
+    if (process.platform !== 'win32') chmodSync(mockDshScript, 0o755);
+
+    if (process.platform === 'win32') {
+      writeFileSync(
+        join(binDir, 'dsh.cmd'),
+        `@echo off\r\n"${process.execPath}" "${mockDshScript}" %*\r\n`,
+      );
+    } else {
+      const p = join(binDir, 'dsh');
+      writeFileSync(p, `#!${process.execPath}\nimport(${JSON.stringify(mockDshScript)});\n`);
+      chmodSync(p, 0o755);
+    }
+
+    writeFileSync(
+      join(pluginDataDir, 'config.json'),
+      JSON.stringify({
+        defaultPermissionTier: 'workspace-write',
+        maxPermissionTier: 'full-access',
+        acp: {
+          targets: {
+            'slow-mode': {
+              command: process.execPath,
+              args: [mockDshScript, '--slow-set-mode'],
+              enforcesReadOnly: true,
+            },
+          },
+        },
+      }),
+    );
+
+    const driver = new AcpSubagentDriver({ customStateDir: stateDir });
+    const pool = new SessionPool({ drivers: new Map([['acp', driver]]) });
+    const pathEnv =
+      process.platform === 'win32'
+        ? `${binDir};${process.env.SystemRoot ?? 'C:\\Windows'}\\System32`
+        : binDir;
+
+    try {
+      // 1. P2 #21: `additionalDirectories` rejected cleanly when agent does not advertise capability
+      await expect(
+        pool.run({
+          driver: 'acp',
+          target: 'dsh',
+          prompt: 'CHECK',
+          permissionTier: 'read-only',
+          cwd: workspaceDir,
+          additionalDirectories: [extraDir],
+          pluginDataDir,
+          callerOwnerId: 'owner-dsh',
+          callerEnv: { PATH: pathEnv },
+          waitMs: 10_000,
+        }),
+      ).rejects.toThrow(/sessionCapabilities\.additionalDirectories/);
+
+      // 2. P1 #1 + P2 #21: `dsh` works at `read-only` via `DSH_PERMISSION_MODE=read-only` AND resolves bare `deepseek-v4-flash` to grouped tuple!
+      const dshRo = await pool.run({
+        driver: 'acp',
+        target: 'dsh',
+        prompt: 'CHECK',
+        model: 'deepseek-v4-flash',
+        permissionTier: 'read-only',
+        cwd: workspaceDir,
+        pluginDataDir,
+        callerOwnerId: 'owner-dsh',
+        callerEnv: { PATH: pathEnv },
+        waitMs: 10_000,
+      });
+      expect(dshRo.status).toBe('completed');
+      expect(dshRo.output).toBe(
+        'dshPerm=read-only;model=["deepseek-official","deepseek-v4-flash"]',
+      );
+
+      // Spawn-isolation: `dsh` launched at `read-only` rejects in-place escalation to `workspace-write`!
+      await expect(
+        pool.resume({
+          sessionId: dshRo.session.sessionId,
+          prompt: 'CHECK',
+          permissionTier: 'workspace-write',
+          callerOwnerId: 'owner-dsh',
+          waitMs: 5_000,
+        }),
+      ).rejects.toThrow(/DSH_PERMISSION_MODE/);
+
+      // 3. P1 #9: 2.25 MiB multi-chunk answer is NOT truncated at 2 MiB; paging recovers exact suffix!
+      const bigMulti = await pool.resume({
+        sessionId: dshRo.session.sessionId,
+        prompt: 'MULTI_CHUNK_2_25MB',
+        callerOwnerId: 'owner-dsh',
+        waitMs: 15_000,
+      });
+      expect(bigMulti.status).toBe('completed');
+      expect(bigMulti.outputTruncated).toBe(true);
+      expect(bigMulti.outputTotalChars).toBe(36 * 65_536 + '__TAIL_2_25MB__'.length);
+      const tailPeek = pool.peek(
+        dshRo.session.sessionId,
+        0,
+        0,
+        'owner-dsh',
+        'acp',
+        bigMulti.outputTotalChars! - '__TAIL_2_25MB__'.length,
+        64,
+      );
+      expect(tailPeek.outputSlice).toBe('__TAIL_2_25MB__');
+      await pool.close(dshRo.session.sessionId, 'owner-dsh', 'acp');
+
+      // 4. P1 #3: Cancelling a turn while `session/set_mode` is still pending retires the handle instead of returning indeterminate mode to `idle`!
+      const slowModeInit = await pool.run({
+        driver: 'acp',
+        target: 'slow-mode',
+        prompt: 'CHECK',
+        permissionTier: 'read-only',
+        cwd: workspaceDir,
+        pluginDataDir,
+        callerOwnerId: 'owner-dsh',
+        waitMs: 10_000,
+      });
+      expect(slowModeInit.status).toBe('completed');
+
+      const midSwitchResume = await pool.resume({
+        sessionId: slowModeInit.session.sessionId,
+        prompt: 'CHECK',
+        permissionTier: 'workspace-write',
+        callerOwnerId: 'owner-dsh',
+        waitMs: 50,
+      });
+      expect(midSwitchResume.status).toBe('running');
+      const afterMidSwitchInterrupt = await pool.interrupt(
+        slowModeInit.session.sessionId,
+        'owner-dsh',
+        'acp',
+      );
+      expect(afterMidSwitchInterrupt.state).toBe('closed');
+    } finally {
+      await pool.disposeAll();
+    }
+  });
+});

@@ -1,0 +1,262 @@
+import { homedir } from 'node:os';
+import { delimiter, isAbsolute } from 'node:path';
+import type { ResolvedRuntime } from '../types.js';
+import {
+  detectHostEnvironment,
+  mergeWslEnv,
+  type HostEnvironment,
+  type WslEnvEntry,
+} from '../wsl/interop.js';
+
+const SCRUBBED_EXACT_KEYS = new Set([
+  'CLAUDE_CONFIG_DIR',
+  'ELECTRON_RUN_AS_NODE',
+  'NODE_OPTIONS',
+  'LD_LIBRARY_PATH',
+  'DYLD_LIBRARY_PATH',
+]);
+
+/**
+ * User-owned target home directories under otherwise-scrubbed prefixes (`DSH_*`)
+ * that MUST pass through from the caller environment so child harnesses locate
+ * user credentials, profiles, and native session stores cleanly.
+ */
+const PRESERVED_EXACT_KEYS = new Set(['DSH_HOME', 'DSH_AGENTS_HOME']);
+
+const SCRUBBED_PREFIXES = [
+  'ANTIGRAVITY_',
+  'AGY_',
+  'DSH_',
+  'T3CODE_',
+  'T3_ACP_',
+  'ORCA_AGENT_',
+];
+
+const AUTO_BRIDGED_WSL_CALLER_KEYS = new Set([
+  'OPENAI_API_KEY',
+  'OPENAI_BASE_URL',
+  'OPENAI_ORG_ID',
+  'OPENAI_PROJECT_ID',
+  'CODEX_API_KEY',
+  'CODEX_HOME',
+  'DSH_HOME',
+  'DSH_AGENTS_HOME',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_BASE_URL',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'OPENROUTER_API_KEY',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'SSL_CERT_FILE',
+  'NODE_EXTRA_CA_CERTS',
+]);
+
+const DEFAULT_PATH_TYPED_KEYS = new Set([
+  'CODEX_HOME',
+  'DSH_HOME',
+  'DSH_AGENTS_HOME',
+  'SSL_CERT_FILE',
+  'NODE_EXTRA_CA_CERTS',
+]);
+
+function shouldScrubEnvironmentKey(key: string): boolean {
+  const upper = key.toUpperCase();
+  if (PRESERVED_EXACT_KEYS.has(upper)) return false;
+  if (SCRUBBED_EXACT_KEYS.has(upper)) return true;
+  return SCRUBBED_PREFIXES.some((prefix) => upper.startsWith(prefix));
+}
+
+export function getEnvCaseInsensitive(
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  targetKey: string,
+): string | undefined {
+  if (!env) return undefined;
+  const direct = env[targetKey];
+  if (direct !== undefined) return direct;
+  const upperTarget = targetKey.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined && k.toUpperCase() === upperTarget) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+export function resolveCallerHomeDir(
+  env?: Readonly<Record<string, string | undefined>>,
+): string {
+  if (env) {
+    const candidate =
+      process.platform === 'win32'
+        ? getEnvCaseInsensitive(env, 'USERPROFILE') ?? getEnvCaseInsensitive(env, 'HOME')
+        : getEnvCaseInsensitive(env, 'HOME') ?? getEnvCaseInsensitive(env, 'USERPROFILE');
+    if (candidate && candidate.trim().length > 0 && isAbsolute(candidate.trim())) {
+      return candidate.trim();
+    }
+  }
+  return homedir();
+}
+
+const MINIMAL_SYSTEM_ENV_KEYS = new Set([
+  'PATH',
+  'PATHEXT',
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
+  'HOME',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'PROGRAMDATA',
+  'PROGRAMFILES',
+  'PROGRAMFILES(X86)',
+  'SYSTEMDRIVE',
+  'XDG_RUNTIME_DIR',
+  'WSL_DISTRO_NAME',
+  'WSL_INTEROP',
+  'LANG',
+  'LC_ALL',
+  'TERM',
+  'HAGENCY_DISABLE_IMPLICIT_SEARCH_DIRS',
+]);
+
+const CONFIG_LOCATION_ENV_KEYS = new Set([
+  'XDG_CONFIG_HOME',
+  'HOME',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+]);
+
+export function captureSanitizedCallerEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const captured: Record<string, string> = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (typeof value !== 'string') continue;
+    if (shouldScrubEnvironmentKey(key)) continue;
+    captured[key] = value;
+  }
+  return captured;
+}
+
+/**
+ * Retains ONLY configuration-directory lookup keys (`XDG_CONFIG_HOME`, `HOME`, `USERPROFILE`)
+ * so `SessionPool` and `resume` RPCs never hold or retransmit caller API keys or tokens.
+ */
+export function captureCallerConfigEnv(
+  sourceEnv?: Readonly<Record<string, string | undefined>>,
+): Record<string, string> {
+  if (!sourceEnv) return {};
+  const captured: Record<string, string> = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (typeof value !== 'string') continue;
+    if (CONFIG_LOCATION_ENV_KEYS.has(key.toUpperCase())) {
+      captured[key] = value;
+    }
+  }
+  return captured;
+}
+
+/**
+ * Minimal credential-free OS environment for the shared detached daemon process itself
+ * and for short-lived `--version` discovery probes.
+ */
+export function buildMinimalSystemEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (typeof value !== 'string') continue;
+    if (MINIMAL_SYSTEM_ENV_KEYS.has(key.toUpperCase())) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+export interface BuildChildEnvOptions {
+  readonly baseEnv?: Readonly<Record<string, string | undefined>>;
+  readonly explicitEnv?: Readonly<Record<string, string>>;
+  readonly pathTypedKeys?: readonly string[];
+  readonly prependPathDirs?: readonly string[];
+  readonly targetRuntime: ResolvedRuntime;
+  readonly hostEnv?: HostEnvironment;
+}
+
+export function buildChildEnvironment(options: BuildChildEnvOptions): Record<string, string> {
+  const hostEnv = options.hostEnv ?? detectHostEnvironment();
+  const baseEnv = options.baseEnv ?? process.env;
+  const caseInsensitive = hostEnv.platform === 'win32' || options.targetRuntime === 'windows';
+  const result = new Map<string, { actualKey: string; value: string }>();
+
+  const setKey = (key: string, value: string): void => {
+    const lookup = caseInsensitive ? key.toUpperCase() : key;
+    const existing = result.get(lookup);
+    result.set(lookup, { actualKey: existing?.actualKey ?? key, value });
+  };
+
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (shouldScrubEnvironmentKey(key)) continue;
+    if (hostEnv.isWsl && options.targetRuntime === 'windows') {
+      const upper = key.toUpperCase();
+      if (upper === 'HOME' || upper.startsWith('XDG_')) continue;
+    }
+    setKey(key, value);
+  }
+
+  setKey('NO_BROWSER', '1');
+
+  if (options.prependPathDirs && options.prependPathDirs.length > 0) {
+    const currentPath = result.get('PATH')?.value ?? '';
+    const sep = hostEnv.platform === 'win32' ? ';' : delimiter;
+    const joined = [...options.prependPathDirs, ...(currentPath ? [currentPath] : [])].join(sep);
+    setKey('PATH', joined);
+  }
+
+  const pathKeySet = new Set<string>(DEFAULT_PATH_TYPED_KEYS);
+  for (const k of options.pathTypedKeys ?? []) {
+    pathKeySet.add(k.toUpperCase());
+  }
+
+  const wslEntries: WslEnvEntry[] = [{ key: 'NO_BROWSER', flag: 'w' }];
+
+  if (options.explicitEnv) {
+    for (const [key, value] of Object.entries(options.explicitEnv)) {
+      setKey(key, value);
+      wslEntries.push({
+        key: result.get(caseInsensitive ? key.toUpperCase() : key)?.actualKey ?? key,
+        flag: pathKeySet.has(key.toUpperCase()) ? 'p' : 'w',
+      });
+    }
+  }
+
+  if (hostEnv.isWsl && options.targetRuntime === 'windows') {
+    for (const [upperKey, entry] of result.entries()) {
+      if (AUTO_BRIDGED_WSL_CALLER_KEYS.has(upperKey) || pathKeySet.has(upperKey)) {
+        wslEntries.push({
+          key: entry.actualKey,
+          flag: pathKeySet.has(upperKey) ? 'p' : 'w',
+        });
+      }
+    }
+    const existingWslEnv = result.get('WSLENV')?.value;
+    setKey('WSLENV', mergeWslEnv(existingWslEnv, wslEntries));
+  }
+
+  const plain: Record<string, string> = {};
+  for (const { actualKey, value } of result.values()) {
+    plain[actualKey] = value;
+  }
+  return plain;
+}

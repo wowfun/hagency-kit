@@ -2,7 +2,7 @@
 
 Language: English | [简体中文](README.zh-CN.md)
 
-Reusable Agent skills, workflow profiles, prompt snippets, and the `hgc` CLI for AI-assisted software engineering and content workflows.
+Reusable Agent skills, workflow profiles, prompt snippets, cross-harness subagent plugins, and the `hgc` CLI for AI-assisted software engineering and content workflows.
 
 ## Repository layout
 
@@ -14,6 +14,7 @@ Reusable Agent skills, workflow profiles, prompt snippets, and the `hgc` CLI for
 | [`hagency-config.toml`](hagency-config.toml) | Workspace checkout defaults, shared tool declarations (`playwright`, `ffmpeg`, `markitdown`), and external Git skill sources. |
 | [`hagency-cleanup.toml`](hagency-cleanup.toml) | Repository cleanup policy (`clean.project_default`) for `hgc file clean`. |
 | [`tools/hagency-cli/`](tools/hagency-cli/README.md) | Python CLI (`hgc`) for workspace management, file sync, artifact cleanup, and local model proxying. |
+| [`tools/harness-plugins/`](tools/harness-plugins/README.md) | TypeScript runtime and host plugins (`agy-subagent-acp`, `agy-subagent-codex`) for invoking external coding harnesses as stateful, bidirectional subagents across Linux, macOS, Windows, and WSL. |
 
 ## Quick start (`hgc`)
 
@@ -60,3 +61,25 @@ Each profile under `profiles/<name>/config.toml` curates skill selectors from `w
 | `content` | [`profiles/content/config.toml`](profiles/content/config.toml) | Slide decks, architecture diagrams, concept explainers (`eli5`), writing, and product video workflows. |
 
 Sync a profile's external sources first (`hgc source sync --profile <name>`), then materialize its skills into a project's `.agents/skills` directory (`hgc profile apply <name> -d /path/to/project`, adding `-T` to ensure effective tools; see [Profiles](tools/hagency-cli/docs/workspace/profiles.md) and [Tools](tools/hagency-cli/docs/workspace/tools.md)).
+
+## Harness plugins (`tools/harness-plugins/`)
+
+Requires Node.js 22.12+ (or 20.19+) and `pnpm`. Build, validate, and install the Antigravity subagent plugins from `tools/harness-plugins`:
+
+```sh
+cd tools/harness-plugins
+pnpm install
+pnpm run build
+pnpm run validate:agy
+
+agy plugin install ./plugins/agy-subagent-acp
+agy plugin install ./plugins/agy-subagent-codex
+```
+
+| Plugin | Target harnesses | Capabilities |
+| --- | --- | --- |
+| [`agy-subagent-acp`](tools/harness-plugins/plugins/agy-subagent-acp/README.md) | ACP-compatible harnesses (`dsh`, `agy`, `opencode`, `codex-acp`, `gemini`, custom profiles) | Persistent multi-turn `SessionPool`, `_session/steering`, `requestPermission` & `elicitation` bridging, `subagent-acp` skill, and `acp-worker` agent. |
+| [`agy-subagent-codex`](tools/harness-plugins/plugins/agy-subagent-codex/README.md) | OpenAI Codex (`codex app-server --stdio`) | Native + WSL<->Windows discovery and `WSLENV` bridging, per-turn sandbox mirroring, live `turn/steer`, reverse approval/question RPCs, `subagent-codex` skill, and `codex-worker` agent. |
+
+- **WSL & Windows cross-environment priority**: Under `runtime="auto"`, WSL prefers same-environment WSL binaries and falls back automatically to current-user Windows installations (`codex.exe`, `.cmd` shims, `%USERPROFILE%\.codex`) with explicit overrides via `~/.config/hagency/subagents.json`.
+- **Full plugin reference**: See the [Harness Plugins guide](tools/harness-plugins/README.md#documentation) and [Architecture](tools/harness-plugins/docs/architecture.md).

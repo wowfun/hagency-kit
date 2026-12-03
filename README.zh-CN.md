@@ -2,7 +2,7 @@
 
 语言：简体中文 | [English](README.md)
 
-面向 AI 辅助软件工程与内容创作的可复用 Agent 技能、场景化 Profile、提示词片段与 `hgc` 命令行工具集。
+面向 AI 辅助软件工程与内容创作的可复用 Agent 技能、场景化 Profile、提示词片段、跨 Harness 子智能体插件与 `hgc` 命令行工具集。
 
 ## 仓库目录结构
 
@@ -14,6 +14,7 @@
 | [`hagency-config.toml`](hagency-config.toml) | 工作区默认检出参数、共享工具声明（`playwright`、`ffmpeg`、`markitdown`）及外部 Git 技能源注册表。 |
 | [`hagency-cleanup.toml`](hagency-cleanup.toml) | 仓库级清理规则策略（`clean.project_default`），供 `hgc file clean` 调用。 |
 | [`tools/hagency-cli/`](tools/hagency-cli/README.zh-CN.md) | `hgc` 命令行工具，覆盖工作区管理、在线/离线文件同步、产物与 Agent 清理及本地模型代理。 |
+| [`tools/harness-plugins/`](tools/harness-plugins/README.zh-CN.md) | 跨 Harness 有状态双向子智能体 TypeScript 运行时与宿主插件（提供 Antigravity 插件 `agy-subagent-acp` 与 `agy-subagent-codex`，支持 Linux、macOS、Windows 与 WSL 跨环境调用）。 |
 
 ## 快速开始（`hgc`）
 
@@ -60,3 +61,25 @@ hgc profile apply dev --dir /path/to/project --with-tools
 | `content` | [`profiles/content/config.toml`](profiles/content/config.toml) | 演示文稿、架构图生成、通俗讲解（`eli5`）、内容写作与产品视频制作流程。 |
 
 使用前先同步外部源（`hgc source sync --profile <name>`），再将技能物化到目标项目的 `.agents/skills` 容器（`hgc profile apply <name> -d /path/to/project`，加 `-T` 一并安装所需工具；详见 [Profiles 指南](tools/hagency-cli/docs/workspace/profiles.md) 与 [Tools 指南](tools/hagency-cli/docs/workspace/tools.md)）。
+
+## Harness 子智能体插件（`tools/harness-plugins/`）
+
+要求 Node.js 22.12+（或 20.19+）与 `pnpm`。在 `tools/harness-plugins` 目录下构建、校验并安装 Antigravity 子智能体插件：
+
+```sh
+cd tools/harness-plugins
+pnpm install
+pnpm run build
+pnpm run validate:agy
+
+agy plugin install ./plugins/agy-subagent-acp
+agy plugin install ./plugins/agy-subagent-codex
+```
+
+| 插件 | 目标 Harness | 核心能力 |
+| --- | --- | --- |
+| [`agy-subagent-acp`](tools/harness-plugins/plugins/agy-subagent-acp/README.md) | 原生支持 ACP 的 Harness（`dsh`、`agy`、`opencode`、`codex-acp`、`gemini` 及自定义配置） | 共享持久化多轮 `SessionPool`、运行中 `_session/steering` 引导、双向权限与表单（`requestPermission` / `elicitation`）桥接、`subagent-acp` 技能与 `acp-worker` 后台代理。 |
+| [`agy-subagent-codex`](tools/harness-plugins/plugins/agy-subagent-codex/README.md) | OpenAI Codex（`codex app-server --stdio`） | 原生与 WSL<->Windows 自动探测及 `WSLENV` 桥接、逐轮沙箱策略同步、实时 `turn/steer`、反向审批/提问 RPC 桥接、`subagent-codex` 技能与 `codex-worker` 后台代理。 |
+
+- **WSL 与 Windows 跨环境优先级**：默认 `runtime="auto"` 下优先调用同环境二进制（WSL 内优先使用 WSL 版），缺失时自动回退至当前 Windows 用户的安装版本（`codex.exe`、`.cmd` 包装脚本与 `%USERPROFILE%\.codex`），并可通过 `~/.config/hagency/subagents.json` 显式指定。
+- **完整参考手册**：见 [Harness Plugins 中文指南](tools/harness-plugins/README.zh-CN.md#文档导航) 与 [架构设计（英文）](tools/harness-plugins/docs/architecture.md)。

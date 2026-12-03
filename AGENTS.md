@@ -1,0 +1,1 @@
+- Follow the nearest AGENTS.md within each subtree (e.g. tools/AGENTS.md).

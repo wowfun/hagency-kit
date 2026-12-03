@@ -1,0 +1,26 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-subagent-acp",
+  "displayName": "Subagent ACP Bridge",
+  "version": "0.1.0",
+  "description": "Delegate tasks to ACP-compatible coding harnesses with persistent multi-turn sessions, live mid-turn steering, and bidirectional approvals.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "List available ACP subagent targets detected on this machine",
+    "Delegate a read-only architectural review of this repository to an ACP subagent",
+    "Start a persistent ACP subagent session and ask follow-up questions across turns"
+  ],
+  "author": {
+    "name": "Hagency Kit",
+    "url": "https://github.com/wowfun/hagency-kit"
+  },
+  "repository": "https://github.com/wowfun/hagency-kit",
+  "license": "MIT",
+  "keywords": [
+    "subagent",
+    "acp",
+    "harness",
+    "multi-agent",
+    "delegation"
+  ]
+}

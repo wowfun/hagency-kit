@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-subagent-codex",
+  "displayName": "Subagent Codex Bridge",
+  "version": "0.1.0",
+  "description": "Delegate coding, review, and debugging tasks to OpenAI Codex app-server across native OS environments and WSL-to-Windows fallback with persistent threads, live steering, and bidirectional approvals.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "List detected OpenAI Codex installations across WSL and Windows",
+    "Ask Codex to perform a read-only code review of recent changes in this workspace",
+    "Start a persistent Codex subagent thread to debug and fix a failing test"
+  ],
+  "author": {
+    "name": "Hagency Kit",
+    "url": "https://github.com/wowfun/hagency-kit"
+  },
+  "repository": "https://github.com/wowfun/hagency-kit",
+  "license": "MIT",
+  "keywords": [
+    "subagent",
+    "codex",
+    "openai",
+    "wsl",
+    "harness",
+    "delegation"
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "subagent-cancel-sync": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-stop.mjs --driver acp",
+        "timeout": 10
+      }
+    ]
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "acp": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/mcp-entry.mjs",
+        "--driver",
+        "acp",
+        "--shared",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

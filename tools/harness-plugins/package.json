@@ -1,0 +1,24 @@
+{
+  "name": "@hagency/harness-plugins-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Cross-harness subagent plugins and shared runtime for Antigravity, Codex, and DeepSeek Harness.",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
+  "scripts": {
+    "build:ts": "tsc -b",
+    "stage:agy": "node ./scripts/stage-agy-plugins.mjs",
+    "build": "pnpm run build:ts && pnpm run stage:agy",
+    "typecheck": "tsc -b --pretty",
+    "test": "pnpm run build:ts && vitest run",
+    "validate:agy": "node ./scripts/validate-agy-plugins.mjs",
+    "clean": "tsc -b --clean && node -e \"import('node:fs').then(fs => { for (const p of ['plugins/agy-subagent-acp/scripts/runtime', 'plugins/agy-subagent-codex/scripts/runtime']) fs.rmSync(p, { recursive: true, force: true }); })\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "~5.8.3",
+    "vitest": "^3.2.0"
+  }
+}

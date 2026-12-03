@@ -8,3 +8,9 @@ __pycache__/
 .venv/
 
 profiles/*/.agents/skills/
+
+# tools/harness-plugins build & staged artifacts
+tools/harness-plugins/**/node_modules/
+tools/harness-plugins/**/dist/
+tools/harness-plugins/**/*.tsbuildinfo
+tools/harness-plugins/plugins/*/scripts/

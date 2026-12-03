@@ -1,5 +1,7 @@
 # Hagency CLI (`hgc`)
 
+Language: English | [简体中文](README.zh-CN.md)
+
 `hgc` manages Hagency workspaces, skill sources, skills, profiles, CLI tools, online/offline project file transfers, artifact and Agent cleanup, and a local OpenAI-compatible model proxy. Every command supports `-h` / `--help` offline without network access or side effects, and `hgc --help` links directly to the online guides.
 
 Diagnostics go to `stderr` (yellow for warnings, red for errors on TTYs; set `NO_COLOR` or redirect `stderr` for plain text).

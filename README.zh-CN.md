@@ -13,7 +13,7 @@
 | [`snippets/`](snippets/) 与 [`agents/`](agents/) | 可复用的提示词片段（`dev`、`content`、`skill`）与专用 Agent 定义。 |
 | [`hagency-config.toml`](hagency-config.toml) | 工作区默认检出参数、共享工具声明（`playwright`、`ffmpeg`、`markitdown`）及外部 Git 技能源注册表。 |
 | [`hagency-cleanup.toml`](hagency-cleanup.toml) | 仓库级清理规则策略（`clean.project_default`），供 `hgc file clean` 调用。 |
-| [`tools/hagency-cli/`](tools/hagency-cli/README.md) | `hgc` 命令行工具，覆盖工作区管理、在线/离线文件同步、产物与 Agent 清理及本地模型代理。 |
+| [`tools/hagency-cli/`](tools/hagency-cli/README.zh-CN.md) | `hgc` 命令行工具，覆盖工作区管理、在线/离线文件同步、产物与 Agent 清理及本地模型代理。 |
 
 ## 快速开始（`hgc`）
 
@@ -36,7 +36,7 @@ hgc profile apply dev --dir /path/to/project --with-tools
 
 - **工作区定位顺序**：显式 `-r/--root` -> 当前目录向上查找最近的 `hagency-config.toml` -> `-e` 编辑态安装对应的本仓库根目录（非编辑态 wheel 在工作区外运行须传 `--root`）。
 - **命令行补全**：运行 `hgc --install-completion` 或 `hgc --show-completion bash`。
-- **完整英文参考手册**：见 [Hagency CLI 文档导航](tools/hagency-cli/README.md#documentation) 与 [架构设计](tools/hagency-cli/docs/architecture.md)。
+- **完整参考手册**：见 [Hagency CLI 中文指南](tools/hagency-cli/README.zh-CN.md#文档导航) 与 [架构设计（英文）](tools/hagency-cli/docs/architecture.md)。
 
 ## 内置技能（`skills/`）
 

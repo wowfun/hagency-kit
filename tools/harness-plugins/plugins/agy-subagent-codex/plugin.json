@@ -3,7 +3,7 @@
   "name": "agy-subagent-codex",
   "displayName": "Subagent Codex Bridge",
   "version": "0.1.0",
-  "description": "Delegate coding, review, and debugging tasks to OpenAI Codex app-server across native OS environments and WSL-to-Windows fallback with persistent threads, live steering, and bidirectional approvals.",
+  "description": "Delegate background coding, review, and debugging tasks to OpenAI Codex app-server across WSL and Windows with an interactive MCP App control panel, live side-pane transcript viewer, unattended Windows AppContainer sandboxing, and bidirectional checkpoints.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "List detected OpenAI Codex installations across WSL and Windows",

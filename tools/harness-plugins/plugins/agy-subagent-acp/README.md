@@ -1,10 +1,9 @@
 # Subagent ACP Bridge (`agy-subagent-acp`)
 
-Integrates any [Agent Client Protocol (ACP)](https://agentclientprotocol.com) compatible coding harness (such as DeepSeek Harness `dsh --profile acp`, Antigravity CLI `agy acp --stdio`, OpenCode `opencode acp`, `codex-acp`, or custom ACP servers) as a stateful, bidirectional subagent inside Antigravity.
+Integrates any [Agent Client Protocol (ACP)](https://agentclientprotocol.com) compatible coding harness (`dsh --profile acp`, `agy acp --stdio`, `opencode acp`, `codex-acp`, `gemini`, or custom profiles) as a stateful, bidirectional subagent inside Antigravity, with interactive MCP App cards, Side-Panel live transcripts, and a Model / Effort / Default Permission control panel.
 
 ## Features
 
-- **Shared Persistent Session Pool**: Backed by an on-demand local Session Daemon (`UDS` / `Named Pipe`) supporting multi-turn `resume`, live mid-turn `steer`, incremental event `peek`, `interrupt`, and automatic idle TTL cleanup.
-- **Bidirectional Requests**: Surfaces native ACP `session/request_permission` and `elicitation/create` prompts as structured `requires_action` states resolved via `respond`.
-- **Auto-Detected Presets & Custom Profiles**: Automatically discovers installed `agy`, `dsh`, `opencode`, `codex-acp`, and `gemini` binaries across WSL/Linux/macOS/Windows, and reads custom targets from `~/.config/hagency/subagents.json`.
-- **Dual Invocation**: Call MCP tools directly or delegate asynchronously via `invoke_subagent` (`acp-worker`).
+- **Native-Grade Subagent UX**: Delegate tasks via `invoke_subagent` (`acp-worker`) for clickable `[ ∷ Role ]` main-chat pills, zero parent-context bloat, settled `Message from <Role> ⌄` final answers, and Side-Panel live transcripts (`.acp-subagent`) with live Thoughts, Tool Calls, Approvals, Steer/Resume composer, and Stop controls.
+- **Shared Control Panel (`aux_pane` & `global`)**: Switch ACP targets, inspect and probe per-target models and reasoning efforts (`thought_level`), configure conversation and global defaults (`~/.config/hagency/harness-plugins.json`), and manage active sessions.
+- **Hardened Multi-Target ACP Runtime**: Live `config_option_update` synchronization, full-bridge Chooser Guard on multi-option prompts, scoped `agy` deferred-turn & executor-error handling, and per-turn `RetainedTranscriptStore` persistence across `close()`.

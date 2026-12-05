@@ -32,14 +32,12 @@ When the connecting MCP host advertises `io.modelcontextprotocol/ui` (for exampl
 
 On non-UI clients (`agy` CLI, Antigravity IDE, or any client omitting `io.modelcontextprotocol/ui`), `panel`, `view_transcript`, and all `app_*` tools are **omitted from `tools/list` and rejected in `tools/call`** so hidden app helpers are never exposed to the model.
 
-## Direct MCP vs. background worker subagents
+## Delegation workflows: background `invoke_subagent` vs. direct MCP
 
-Each plugin ships both an MCP server and a background bridge agent (`acp-worker` / `codex-worker`) plus a guiding skill (`subagent-acp` / `subagent-codex`):
-
-| Invocation pattern | When to choose | Behavior |
+| Workflow | When to choose | Completion & context behavior |
 | --- | --- | --- |
-| **Direct MCP tools** (`run`, `resume`, `peek`, `steer`, `respond`, `close`) | Focused second-opinion code reviews, interactive multi-turn Q&A, target inspection (`list_targets`), or coordinating multiple sessions directly. | Zero wrapper-subagent token overhead; parent agent controls `waitMs`, `steer`, and `respond` directly. |
-| **Background subagent** (`invoke_subagent` with `acp-worker` or `codex-worker`) | Long-running autonomous implementation or verification tasks executed alongside other local work. | Appears in the Antigravity Subagents panel, relays `requires_action` prompts to the parent via `send_message`, and calls `close` automatically once one-off tasks settle. |
+| **Background worker (`invoke_subagent` with `codex-worker` or `acp-worker`)** *(Default)* | Code/plan reviews (`intent: "review"`), research sweeps, multi-file debugging, and parallel implementation. | Renders Antigravity's clickable `[ ∷ Role ]` pill in the main chat, runs asynchronously in the background, wakes the parent agent on completion with `Message from <Role> ⌄` containing only the final Markdown answer + transcript link (`session-<uuid>.<driver>-subagent`), and keeps intermediate child steps out of automatic parent context. |
+| **Direct MCP tools (`list_targets`, `run`, `wait`, `resume`, `close`)** | Instant `list_targets` inspection, CLI-only environments without `invoke_subagent`, or tight caller-polled loops. | `run(waitMs: 0)` returns a pollable handle (`wait` / `list_sessions`); direct MCP calls do not push unsolicited completion wakeups to an idle parent turn. |
 
 ## Model-visible snapshot envelope and UTF-8 byte budgets
 

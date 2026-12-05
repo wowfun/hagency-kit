@@ -3,7 +3,7 @@
   "name": "agy-subagent-acp",
   "displayName": "Subagent ACP Bridge",
   "version": "0.1.0",
-  "description": "Delegate tasks to ACP-compatible coding harnesses with persistent multi-turn sessions, live mid-turn steering, and bidirectional approvals.",
+  "description": "Delegate background coding, research, and review tasks to ACP-compatible harnesses with an interactive MCP App control panel, live side-pane transcript viewer, persistent multi-turn sessions, live steering, and bidirectional checkpoints.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "List available ACP subagent targets detected on this machine",

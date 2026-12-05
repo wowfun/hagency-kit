@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
@@ -12,6 +13,43 @@ export interface DaemonPaths {
   readonly lockFile: string;
   readonly startupLogFile: string;
   readonly ledgerDir: string;
+}
+
+const tightenedWindowsDirs = new Set<string>();
+
+/**
+ * Best-effort user-only NTFS ACL tightening on Windows private state root directories (`SYSTEM`,
+ * `Administrators`, and current user with `(OI)(CI)F` inheritance so subdirectories inherit the
+ * DACL automatically without repeated `icacls.exe` spawns).
+ */
+export function tightenWindowsPrivateDirAcl(dirPath: string): void {
+  if (process.platform !== 'win32') return;
+  const key = resolve(dirPath).toLowerCase();
+  if (tightenedWindowsDirs.has(key)) return;
+  tightenedWindowsDirs.add(key);
+
+  try {
+    const info = userInfo();
+    const userSpec =
+      process.env.USERDOMAIN && info.username
+        ? `${process.env.USERDOMAIN}\\${info.username}`
+        : info.username;
+    if (!userSpec) return;
+    execFileSync(
+      'icacls.exe',
+      [
+        dirPath,
+        '/inheritance:r',
+        '/grant:r',
+        '*S-1-5-18:(OI)(CI)F',
+        '*S-1-5-32-544:(OI)(CI)F',
+        `${userSpec}:(OI)(CI)F`,
+      ],
+      { stdio: 'ignore', windowsHide: true, timeout: 3_000 },
+    );
+  } catch {
+    // Best-effort DACL hardening; never block startup on non-standard icacls environments
+  }
 }
 
 /**

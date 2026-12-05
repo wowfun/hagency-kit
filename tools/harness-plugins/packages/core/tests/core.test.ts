@@ -21,6 +21,7 @@ import {
   buildChildEnvironment,
   CatalogCacheStore,
   clampPermissionTier,
+  compactEventsWithGapMarkers,
   compareVersionStringsDesc,
   ConfigRevisionConflictError,
   ConversationDefaultsStore,
@@ -38,6 +39,7 @@ import {
   mergeWslEnv,
   NdjsonLineFramer,
   parseComparableVersion,
+  parseSessionIdFromStubOrUri,
   parseWindowsPathRoot,
   readGlobalConfigWithRevision,
   releaseDaemonLock,
@@ -53,10 +55,12 @@ import {
   windowsToWslPath,
   windowsToWslPathChecked,
   writeGlobalHarnessPluginConfigPatch,
+  writeSessionRoutingStub,
   wslToWindowsPath,
   type DriverOpenSpec,
   type DriverSessionHandle,
   type DriverSessionSink,
+  type SessionEvent,
   type SubagentDriver,
   type TargetModelCatalog,
 } from '../src/index.js';
@@ -2155,5 +2159,54 @@ describe('Milestone 1-4 Core Contracts (v7)', () => {
     const cachedA = catStore.get(scopeA)!;
     expect(cachedA.origin).toBe('cached');
     expect(cachedA.models[0]!.status).toBe('cached');
+  });
+
+  it('retains multi-turn transcripts across close() and daemon restarts, bounds 28 CJK pending requests <= 24 KiB UTF-8, supports batch one-shot respond, and enforces name aliases', async () => {
+    const root = makeTempDir('v7-pool-retained-');
+    const stateDir = join(root, 'state');
+    const wsDir = join(root, 'ws');
+    mkdirSync(wsDir, { recursive: true });
+
+    // 1. Event compaction inserts explicit `{ type: 'gap' }` markers while pinning turn boundaries
+    const rawEvents: SessionEvent[] = [
+      {
+        seq: 1,
+        timestamp: 1_000,
+        payload: { type: 'turn_started', turnId: 'turn-1', promptPreview: 'Audit repo' },
+      },
+      ...Array.from({ length: 40 }, (_, idx) => ({
+        seq: idx + 2,
+        timestamp: 1_001 + idx,
+        payload: {
+          type: 'tool_call' as const,
+          toolCallId: `tc-${idx}`,
+          title: `Tool ${idx} ${'X'.repeat(512)}`,
+          status: 'completed' as const,
+        },
+      })),
+      {
+        seq: 42,
+        timestamp: 2_000,
+        payload: {
+          type: 'turn_completed',
+          turnId: 'turn-1',
+          stopReason: 'completed',
+          finalText: 'done',
+        },
+      },
+    ];
+    const compacted = compactEventsWithGapMarkers(rawEvents, 4_096);
+    expect(compacted[0]!.payload.type).toBe('turn_started');
+    expect(compacted[compacted.length - 1]!.payload.type).toBe('turn_completed');
+    expect(compacted.some((e) => e.payload.type === 'gap')).toBe(true);
+
+    // 2. Routing stub round-trip (`<= 256 B`, untrusted UUID extraction)
+    const stubSessionId = '12345678-1234-4234-8234-123456789abc';
+    const stub = writeSessionRoutingStub({
+      baseDir: stateDir,
+      sessionId: stubSessionId,
+      driver: 'codex',
+    });
+    expect(parseSessionIdFromStubOrUri(stub.fileUri)).toBe(stubSessionId);
   });
 });

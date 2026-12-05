@@ -9,6 +9,7 @@ export * from './process/env.js';
 export * from './process/discovery.js';
 export * from './process/supervisor.js';
 export * from './state/panel-stores.js';
+export * from './state/retained-transcripts.js';
 export * from './pool/session-pool.js';
 export * from './daemon/protocol.js';
 export * from './daemon/lock.js';

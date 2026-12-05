@@ -47,9 +47,21 @@ export interface PendingActionQuestion {
   }>;
 }
 
+export interface ElicitationSchemaField {
+  readonly id: string;
+  readonly type: 'string' | 'number' | 'integer' | 'boolean' | 'string_array';
+  readonly title?: string;
+  readonly description?: string;
+  readonly required: boolean;
+  readonly enumValues?: readonly string[];
+  readonly itemEnumValues?: readonly string[];
+  readonly defaultValue?: ElicitationAnswerValue;
+}
+
 export interface PendingActionRequest {
   readonly requestId: string;
   readonly sessionId: string;
+  readonly turnId?: string;
   readonly kind: 'permission' | 'user_input' | 'elicitation';
   readonly title: string;
   readonly toolKind?: string;
@@ -62,6 +74,7 @@ export interface PendingActionRequest {
   readonly requiresExplicitSelection?: boolean;
   readonly locations?: readonly string[];
   readonly schemaSummary?: readonly string[];
+  readonly schemaFields?: readonly ElicitationSchemaField[];
   readonly detailsPreview?: string;
   readonly detailsTruncated?: boolean;
   readonly detailsTotalChars?: number;
@@ -69,6 +82,12 @@ export interface PendingActionRequest {
   readonly questions?: readonly PendingActionQuestion[];
   readonly options?: readonly PendingActionOption[];
   readonly createdAt: number;
+}
+
+export interface OmittedPendingRequestSummary {
+  readonly requestId: string;
+  readonly kind: PendingActionRequest['kind'];
+  readonly title: string;
 }
 
 export type PendingActionResolution =
@@ -79,7 +98,18 @@ export type PendingActionResolution =
   | { readonly outcome: 'cancelled' };
 
 export type SessionEventPayload =
-  | { readonly type: 'turn_started'; readonly turnId: string }
+  | {
+      readonly type: 'turn_started';
+      readonly turnId: string;
+      readonly origin?: 'parent' | 'worker' | 'user_resume';
+      readonly promptPreview?: string;
+    }
+  | {
+      readonly type: 'steer_injected';
+      readonly turnId: string;
+      readonly origin: 'parent' | 'ui';
+      readonly messagePreview: string;
+    }
   | { readonly type: 'text_delta'; readonly text: string }
   | { readonly type: 'thought_delta'; readonly text: string }
   | {
@@ -105,6 +135,16 @@ export type SessionEventPayload =
       readonly type: 'action_resolved';
       readonly requestId: string;
       readonly outcome: PendingActionResolution['outcome'];
+    }
+  | {
+      readonly type: 'action_revoked';
+      readonly requestId: string;
+      readonly reason: string;
+    }
+  | {
+      readonly type: 'gap';
+      readonly omittedEvents: number;
+      readonly beforeSeq: number;
     }
   | {
       readonly type: 'turn_completed';
@@ -282,14 +322,20 @@ export interface SubagentDriver {
 
 export interface SessionSummary {
   readonly sessionId: string;
+  readonly name?: string;
   readonly driver: string;
   readonly targetId: string;
   readonly nativeSessionId: string;
   readonly resolvedRuntime?: ResolvedRuntime;
   readonly cwd: string;
   readonly permissionTier: PermissionTier;
+  readonly model?: string;
+  readonly effort?: string;
   readonly label?: string;
   readonly ownerConversationId?: string;
+  readonly activeTurnId?: string;
+  readonly lastTurnId?: string;
+  readonly transcriptFileUri?: string;
   readonly state: SessionState;
   readonly capabilities: {
     readonly steer: boolean;
@@ -327,4 +373,47 @@ export interface ConversationOverrideState {
     Record<string, { readonly model?: string; readonly effort?: string }>
   >;
   readonly updatedAt: number;
+}
+
+export interface TranscriptTurnRecord {
+  readonly turnId: string;
+  readonly turnNumber: number;
+  readonly origin: 'parent' | 'worker' | 'user_resume';
+  readonly promptText: string;
+  readonly permissionTier: PermissionTier;
+  readonly model?: string;
+  readonly effort?: string;
+  readonly startedAt: number;
+  readonly completedAt?: number;
+  readonly stopReason?: StopReason;
+  readonly diagnostic?: string;
+  readonly outputPreview?: string;
+  readonly outputText?: string;
+  readonly outputTotalChars?: number;
+  readonly outputTruncated?: boolean;
+}
+
+export interface ReadTranscriptRequestOptions {
+  readonly scope?: 'card' | 'full';
+  readonly focusTurnId?: string;
+  readonly turnsLimit?: number;
+  readonly includeOutputForTurnId?: string;
+  readonly outputOffset?: number;
+  readonly outputLimit?: number;
+  readonly knownTurnsVersion?: string;
+}
+
+export interface ReadTranscriptResult {
+  readonly status: 'live' | 'retained' | 'expired';
+  readonly session?: SessionSummary;
+  readonly cursor: number;
+  readonly gapBeforeSeq?: number;
+  readonly events: readonly SessionEvent[];
+  readonly turns: readonly TranscriptTurnRecord[];
+  readonly totalTurns?: number;
+  readonly turnsHasMore?: boolean;
+  readonly turnsVersion?: string;
+  readonly turnsOmitted?: boolean;
+  readonly pendingRequests: readonly PendingActionRequest[];
+  readonly needsConversationWake?: boolean;
 }

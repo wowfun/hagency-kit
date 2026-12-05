@@ -813,7 +813,7 @@ rl.on('line', (line) => {
     expect(targetsText).toContain('— Excluded by configured runtime="native"');
 
     // 6. Round 6 Finding #17: Cold-started detached daemon receives `--global-config` derived from launcher's `XDG_CONFIG_HOME`
-    // so daemon-wide `maxActiveSessions` in `$XDG_CONFIG_HOME/hagency/subagents.json` is enforced!
+    // so daemon-wide `maxActiveSessions` in `$XDG_CONFIG_HOME/hagency/harness-plugins.json` is enforced!
     const customXdg = makeTempDir('host-mcp-xdg-cap-');
     const customState = makeTempDir('host-mcp-xdg-state-');
     const tinyCodexImpl = join(customXdg, 'tiny-codex.cjs');
@@ -845,7 +845,7 @@ rl.on('line', (l) => {
     }
     mkdirSync(join(customXdg, 'hagency'), { recursive: true });
     writeFileSync(
-      join(customXdg, 'hagency', 'subagents.json'),
+      join(customXdg, 'hagency', 'harness-plugins.json'),
       JSON.stringify({
         maxActiveSessions: 1,
         codex: {

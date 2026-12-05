@@ -421,7 +421,7 @@ export async function resolveAcpTargetSpecAsync(options: {
     const knownPreset = BUILTIN_ACP_PRESETS.some((p) => p.id === explicitTargetId);
     if (!knownCustom && !knownPreset) {
       throw new Error(
-        `Unknown ACP target "${explicitTargetId}". Call list_targets to inspect available presets or add it to ~/.config/hagency/subagents.json.`,
+        `Unknown ACP target "${explicitTargetId}". Call list_targets to inspect available presets or add it to ~/.config/hagency/harness-plugins.json.`,
       );
     }
     const exact = await tryResolveById(explicitTargetId);

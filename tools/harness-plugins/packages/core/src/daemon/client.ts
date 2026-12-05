@@ -1,25 +1,20 @@
-import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import {
   closeSync,
   existsSync,
   fstatSync,
   openSync,
-  readFileSync,
   readSync,
   rmSync,
-  statSync,
-  writeSync,
 } from 'node:fs';
 import { connect, type Socket } from 'node:net';
-import { resolveGlobalSubagentConfigPath } from '../config.js';
+import { resolveGlobalHarnessPluginConfigPath } from '../config.js';
 import { NdjsonLineFramer } from '../framing/ndjson-framer.js';
 import {
   buildMinimalSystemEnv,
   captureCallerConfigEnv,
   captureSanitizedCallerEnv,
 } from '../process/env.js';
-import { readLinuxProcStartToken } from '../process/supervisor.js';
 import {
   DEFAULT_HOST_WAIT_MS,
   type PeekSessionResult,
@@ -29,12 +24,20 @@ import {
 } from '../pool/session-pool.js';
 import type { SessionSummary, TargetDescriptor, WaitSnapshot } from '../types.js';
 import {
+  isLockHolderPidAlive,
+  releaseDaemonLock,
+  tryAcquireDaemonLock,
+  type AcquiredDaemonLock,
+} from './lock.js';
+import {
   DAEMON_PROTOCOL_VERSION,
   MAX_IPC_LINE_BYTES,
   resolveDaemonPaths,
   type DaemonPaths,
   type DaemonRpcResponse,
 } from './protocol.js';
+
+export { releaseDaemonLock, tryAcquireDaemonLock, type AcquiredDaemonLock };
 
 export interface DaemonClientOptions {
   readonly daemonEntryScript: string;
@@ -60,13 +63,6 @@ export interface PeekCallOptions extends DaemonCallOptions {
   readonly detailsLimit?: number;
 }
 
-export interface AcquiredDaemonLock {
-  readonly fd: number;
-  readonly token: string;
-  readonly dev: number;
-  readonly ino: number;
-}
-
 interface PendingRpc {
   readonly method: string;
   readonly timer: NodeJS.Timeout;
@@ -77,115 +73,6 @@ interface PendingRpc {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err: unknown) {
-    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
-  }
-}
-
-function acquireExclusiveLock(lockFile: string): AcquiredDaemonLock {
-  const fd = openSync(lockFile, 'wx', 0o600);
-  const token = randomUUID();
-  const startToken = readLinuxProcStartToken(process.pid);
-  try {
-    writeSync(
-      fd,
-      JSON.stringify({
-        token,
-        pid: process.pid,
-        ...(startToken ? { startToken } : {}),
-        createdAt: Date.now(),
-      }),
-    );
-  } catch {
-    // Best-effort metadata write
-  }
-  let dev = 0;
-  let ino = 0;
-  try {
-    const st = fstatSync(fd);
-    dev = st.dev;
-    ino = st.ino;
-  } catch {}
-  return { fd, token, dev, ino };
-}
-
-function isStaleOrDeadLauncherLock(lockFile: string, connectTimeoutMs = 8_000): boolean {
-  const maxLiveLeaseMs = Math.max(connectTimeoutMs * 4, 30_000);
-  try {
-    const st = statSync(lockFile);
-    const ageMs = Date.now() - st.mtimeMs;
-    // Allow 100ms for a fresh locker between `openSync('wx')` and `writeSync(pid)`
-    if (ageMs < 100) return false;
-    const raw = readFileSync(lockFile, 'utf8').trim();
-    if (!raw) return ageMs > 500;
-    const parsed = JSON.parse(raw) as { pid?: unknown; startToken?: unknown };
-    if (typeof parsed.pid === 'number') {
-      if (!isPidAlive(parsed.pid)) return true;
-      if (process.platform === 'linux' && typeof parsed.startToken === 'string') {
-        const liveStartToken = readLinuxProcStartToken(parsed.pid);
-        if (!liveStartToken || liveStartToken !== parsed.startToken) {
-          return true;
-        }
-      }
-      return ageMs > maxLiveLeaseMs;
-    }
-    return ageMs > 1_000;
-  } catch {
-    return false;
-  }
-}
-
-export function tryAcquireDaemonLock(
-  lockFile: string,
-  connectTimeoutMs = 8_000,
-): AcquiredDaemonLock | undefined {
-  try {
-    return acquireExclusiveLock(lockFile);
-  } catch {
-    if (isStaleOrDeadLauncherLock(lockFile, connectTimeoutMs)) {
-      try {
-        rmSync(lockFile, { force: true });
-        return acquireExclusiveLock(lockFile);
-      } catch {}
-    }
-    return undefined;
-  }
-}
-
-function isLockStillOwnedOnDisk(lock: AcquiredDaemonLock, lockFile: string): boolean {
-  try {
-    const st = statSync(lockFile);
-    if (lock.ino !== 0 && st.ino !== 0 && (st.dev !== lock.dev || st.ino !== lock.ino)) {
-      return false;
-    }
-    const raw = readFileSync(lockFile, 'utf8').trim();
-    if (!raw) return false;
-    const parsed = JSON.parse(raw) as { token?: unknown };
-    return parsed.token === lock.token;
-  } catch {
-    return false;
-  }
-}
-
-export function releaseDaemonLock(lock: AcquiredDaemonLock | undefined, lockFile: string): void {
-  if (!lock) return;
-  const ownedBeforeClose = isLockStillOwnedOnDisk(lock, lockFile);
-  try {
-    closeSync(lock.fd);
-  } catch {}
-  if (!ownedBeforeClose || !isLockStillOwnedOnDisk(lock, lockFile)) {
-    return;
-  }
-  try {
-    rmSync(lockFile, { force: true });
-  } catch {}
 }
 
 function waitRpcTimeout(waitMs: number | undefined, extraMs = 30_000): number {
@@ -641,7 +528,7 @@ export class DaemonClient {
           }
         }
 
-        if (spawnedPid !== undefined && !isPidAlive(spawnedPid)) {
+        if (spawnedPid !== undefined && !isLockHolderPidAlive(spawnedPid)) {
           const logTail = this.readStartupLogTail();
           throw new Error(
             `Subagent session daemon exited during startup${logTail ? `: ${logTail}` : ''}`,
@@ -706,7 +593,7 @@ export class DaemonClient {
     if (this.options.customStateDir) {
       args.push('--state-dir', this.options.customStateDir);
     }
-    const globalConfigPath = resolveGlobalSubagentConfigPath(process.env);
+    const globalConfigPath = resolveGlobalHarnessPluginConfigPath(process.env);
     args.push('--global-config', globalConfigPath);
 
     let errFd: number | 'ignore' = 'ignore';

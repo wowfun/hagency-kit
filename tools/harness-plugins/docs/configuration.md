@@ -4,35 +4,52 @@
 
 ## Persistence and runtime directories
 
-Configuration follows XDG conventions across Linux, macOS, WSL, and Windows, while ephemeral daemon IPC state lives on local OS-native filesystems (never on WSL `/mnt/*` DrvFs where `AF_UNIX` sockets are unsupported):
+Configuration follows XDG conventions across Linux, macOS, WSL, and Windows, while daemon IPC and retained turn transcripts live in user-private OS-native directories (never on WSL `/mnt/*` DrvFs where `AF_UNIX` sockets are unsupported):
 
 | Content | Path | Default / platform behavior |
 | --- | --- | --- |
-| Global trusted configuration | `$XDG_CONFIG_HOME/hagency/subagents.json` | `~/.config/hagency/subagents.json` resolved from the **calling client's** `XDG_CONFIG_HOME` / `HOME` (and passed via `--global-config` on daemon cold start for daemon-wide settings) |
+| Global trusted configuration | `$XDG_CONFIG_HOME/hagency/harness-plugins.json` | `~/.config/hagency/harness-plugins.json` resolved from the **calling client's** `XDG_CONFIG_HOME` / `HOME` (`USERPROFILE` on Windows) |
 | Plugin trusted configuration | `${PLUGIN_DATA}/config.json` | `~/.gemini/antigravity/plugins/<plugin-name>/config.json` in Antigravity |
-| Workspace untrusted overrides | `<workspace>/.agents/subagents.json` | Regular files `<= 256 KiB` only; **narrowing-only** |
+| Workspace untrusted overrides | `<workspace>/.agents/config/hagency/harness-plugins.json` | Regular files `<= 256 KiB` only; **narrowing-only** |
+| Retired legacy paths (hold) | `$XDG_CONFIG_HOME/hagency/subagents.json`, `<workspace>/.agents/subagents.json` | If present while the corresponding `harness-plugins.json` file is absent, configuration loading fails closed with `LegacyConfigHoldError` naming exact source and destination paths so restrictive ceilings or pinned binaries are never silently lost |
 | POSIX / WSL daemon state dir | `$XDG_RUNTIME_DIR/hagency-subagent/` | `/tmp/hagency-subagent-<uid>/` (`0700`, UID-verified; skips `/mnt/*`) |
-| Windows daemon state & pipe | `%TEMP%\hagency-subagent-<user>\` | Named pipe `\\.\pipe\hagency-subagent-<user>-v6` |
-| Daemon lock & rolling log | `<stateDir>/daemon-v6.lock`, `daemon-v6.startup.log` | Ownership-token lock + async bounded `64 KiB` rolling tail log (`<= 16 KiB` per entry) |
-| Process-group crash ledger | `<stateDir>/pids-v6/*.json` | Scoped per `DAEMON_PROTOCOL_VERSION` (`v6`) on POSIX/WSL (Windows uses kernel Job Objects) |
+| Windows daemon state & pipe | `%LOCALAPPDATA%\hagency\subagent-state\` (fallback `%TEMP%\hagency-subagent-<user>\`) | User-only NTFS ACL (`icacls`, applied once on the state root and inherited by child directories) + versioned named pipe `\\.\pipe\hagency-subagent-<id>-v7` |
+| Daemon lock & rolling log | `<stateDir>/daemon-v7.lock`, `daemon-v7.startup.log` | Ownership-token lock + async bounded `64 KiB` rolling tail log (`<= 16 KiB` per entry) |
+| Process-group crash ledger | `<stateDir>/pids-v7/*.json` | Scoped per `DAEMON_PROTOCOL_VERSION` (`v7`) on POSIX/WSL (Windows uses kernel Job Objects) |
+| Retained turn transcripts | `<stateDir>/transcripts-v7/<sessionId>/` | Enabled when effective `retainTranscripts` is `true` (default): owner-bound per-turn `meta.json` + immutable `output.txt` (`<= 2 MiB` UTF-8/turn) + compact `events.ndjson` (`<= 512 KiB` UTF-8/session); bounded per session (`<= 64` turns / `<= 16 MiB`) and globally (`<= 64` closed sessions, `<= 64 MiB` total, `24 h` TTL enforced both on access and background reap). Set `"retainTranscripts": false` to disable disk persistence and remove routing stubs upon `close()` |
+| Panel stores & UI routing stubs | `<stateDir>/{conversation-defaults-v7,catalog-cache-v7}.json`, `<pluginDataDir \|\| stateDir>/sessions/session-<uuid>.<driver>-subagent` | Conversation overrides (`LRU 256`, `7 d` TTL), caller-partitioned non-secret model catalogs (`LRU 64`, `<= 1 MiB`), and `<= 256 B` UUID routing stubs (deleted automatically when a session is unretained or evicted) |
 
-Active session state, `2 MiB` event rings, and settled outputs are held **in daemon memory only** — no wrapper chat transcripts are persisted to disk. Codex subagent threads start with `ephemeral: true`; native ACP harnesses (such as DeepSeek Harness under `$DSH_HOME`, default `~/.dsh`) own their own on-disk session storage independently of wrapper `close()`.
+## Security merge and six-layer choice precedence
 
-## Three-layer security merge order
+`loadSubagentConfig()` merges configuration layers in strict trust order (cached by file `size:mtimeMs`):
 
-`loadSubagentConfig()` merges three layers in strict trust order (cached by file `size:mtimeMs`):
-
-1. **Global trusted config** (`~/.config/hagency/subagents.json`) — owns daemon-wide `daemonIdleTtlMs` and `maxActiveSessions`, plus global defaults, custom ACP target commands, and Codex binary/env overrides.
-2. **Plugin trusted config** (`${PLUGIN_DATA}/config.json`) — overrides per-plugin defaults, `maxPermissionTier`, and target/command maps.
-3. **Workspace untrusted config** (`<workspace>/.agents/subagents.json`) — treated as **untrusted repository input**:
+1. **Global trusted config** (`~/.config/hagency/harness-plugins.json`) — resolved per RPC from the **caller's** `XDG_CONFIG_HOME` / `HOME` (`USERPROFILE` on Windows); owns `maxPermissionTier` (built-in default `"workspace-write"`), `defaultPermissionTier` (default `"workspace-write"`), `retainTranscripts`, global target/model/effort/runtime defaults, custom ACP target commands, and Codex binary/sandbox/env settings. Daemon-wide process pool settings (`daemonIdleTtlMs`, `maxActiveSessions`) are read once at daemon startup.
+2. **Plugin trusted config** (`${PLUGIN_DATA}/config.json`) — overrides per-plugin defaults, narrowing `maxPermissionTier`, and target/command maps.
+3. **Workspace untrusted config** (`<workspace>/.agents/config/hagency/harness-plugins.json`) — treated as **untrusted repository input**:
    - Must be a regular file `<= 256 KiB` (oversized or non-regular files are ignored).
-   - May **only narrow** `defaultPermissionTier` and `maxPermissionTier` (`minPermissionTier(trusted, workspace)` — a cloned repository can never widen permissions above user/plugin caps).
-   - May select `acp.runtime`, `acp.defaultTarget`, `codex.runtime`, and `codex.defaultModel` from already-trusted presets/profiles, but **cannot** define `acp.targets`, `codex.command(s)`, or `env` maps.
+   - May **only narrow** `defaultPermissionTier` and `maxPermissionTier` (`minPermissionTier(trusted, workspace)` — a repository file can never raise a `read-only` trusted default to `workspace-write` or widen `maxPermissionTier`).
+   - May select `acp.runtime`, `acp.defaultTarget`, `acp.targetDefaults.<id>.{defaultModel, defaultEffort}`, `codex.runtime`, `codex.defaultModel`, and `codex.defaultEffort` from already-trusted presets/profiles, but **cannot** define `acp.targets`, `codex.command(s)`, `codex.windowsSandbox`, or `env` maps.
+
+### Effective session choice resolution
+
+For every `run` and `resume` call, `resolveEffectiveSessionChoices()` computes:
+
+1. **Governing ceiling**: `effectiveMaxTier` starts from `global.maxPermissionTier` when explicitly configured (or `plugin.maxPermissionTier ?? "workspace-write"` when no global ceiling is set), and is narrowed by `plugin.maxPermissionTier` and `workspace.maxPermissionTier`. Neither `${PLUGIN_DATA}/config.json` nor workspace config can raise `effectiveMaxTier` above an explicit global ceiling.
+2. **Trusted default**: `trustedDefaultTier = minPermissionTier(targetDefaults?.defaultPermissionTier ?? plugin.defaultPermissionTier ?? global.defaultPermissionTier ?? "workspace-write", effectiveMaxTier)`.
+3. **Workspace-narrowed default**: `workspaceDefaultTier = workspace.defaultPermissionTier ? minPermissionTier(workspace.defaultPermissionTier, trustedDefaultTier) : trustedDefaultTier`.
+4. **Conversation override**: Owner-scoped choice in `conversation-defaults-v7.json`, clamped to `effectiveMaxTier`.
+5. **Explicit call / review entrypoint**: When `intent === "review"`, `effectiveTier` is hard-pinned to `"read-only"`. Otherwise `effectiveTier = minPermissionTier(explicitTier ?? conversationTier ?? workspaceDefaultTier, effectiveMaxTier)`.
+6. **Model -> effort compatibility (panel & `resume` switches)**: When switching `model` in the control panel or on `resume` without an explicit `effort`, an incompatible prior `effort` is reset to the newly selected model's default effort when a catalog is available.
+
+### CAS preference writes from UI panels
+
+- **`codex.command(s)`, `codex.windowsSandbox`, `codex.suppressNotify`, `acp.targets`, and `env` are strictly read-only over MCP.** Modifying executable paths or environment maps requires editing the trusted JSON file on disk.
+- `app_set_global_preferences` (`_meta.ui.visibility: ["app"]` on UI-negotiated transports; omitted and rejected on non-UI transports, with host enforcement of app-only visibility) resolves the target path from the **caller's** `XDG_CONFIG_HOME` / `HOME`, requires `expectedRevision` (`sha256` of raw file bytes or `"absent"`), serializes writers via `<targetPath>.lock`, rejects concurrent edits with `CONFIG_REVISION_CONFLICT`, and updates global preferences (`defaultPermissionTier`, `maxPermissionTier`, `retainTranscripts`, `runtime`, `defaultModel`, `defaultEffort`, trusted `defaultTarget`, `targetDefaults`) while preserving unknown keys and sibling sections. Raising `maxPermissionTier` above the current global ceiling is a distinct action requiring `confirmWidenCeiling: true` (never triggered implicitly by changing `defaultPermissionTier`). Model-facing tools (`run`, `resume`) remain strictly clamped to `effectiveMaxTier`.
 
 ### Validation failure semantics
 
-- **Malformed JSON or invalid known field values** (for example, `maxPermissionTier: "read_only"` instead of `"read-only"`) **fail closed** by throwing an explicit error in trusted configs so typos never silently widen permissions.
-- **Unknown keys** emit a once-per-key warning to `stderr` (`[hagency-subagent-config] Ignoring unknown configuration key ...`) and are ignored so newer config fields remain forward-compatible across versions.
+- **Malformed JSON, invalid field values, or unmigrated legacy `subagents.json`** fail closed by throwing an explicit error in trusted configs.
+- **Unknown keys** emit a once-per-key warning to `stderr` (`[hagency-subagent-config] Ignoring unknown configuration key ...`) and are preserved across panel preference patches.
 
 ## Configuration schema
 
@@ -40,12 +57,19 @@ Active session state, `2 MiB` event rings, and settled outputs are held **in dae
 {
   "defaultPermissionTier": "workspace-write",
   "maxPermissionTier": "workspace-write",
+  "retainTranscripts": true,
   "sessionIdleTtlMs": 1800000,
   "daemonIdleTtlMs": 600000,
   "maxActiveSessions": 16,
   "acp": {
     "runtime": "auto",
     "defaultTarget": "dsh",
+    "targetDefaults": {
+      "dsh": {
+        "defaultModel": "[\"deepseek-official\",\"deepseek-chat\"]",
+        "defaultEffort": "high"
+      }
+    },
     "targets": {
       "my-custom-acp": {
         "command": "/usr/local/bin/custom-acp",
@@ -58,11 +82,14 @@ Active session state, `2 MiB` event rings, and settled outputs are held **in dae
   },
   "codex": {
     "runtime": "auto",
+    "windowsSandbox": "auto",
+    "suppressNotify": true,
     "commands": {
       "posix": "/home/alice/.local/bin/codex",
       "windows": "C:\\Users\\alice\\scoop\\shims\\codex.exe"
     },
     "defaultModel": "gpt-5-codex",
+    "defaultEffort": "high",
     "env": {}
   }
 }
@@ -72,45 +99,48 @@ Active session state, `2 MiB` event rings, and settled outputs are held **in dae
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `defaultPermissionTier` | `PermissionTier` | `"workspace-write"` | Default tier when `run` omits `permissionTier` (automatically clamped to `maxPermissionTier`). |
-| `maxPermissionTier` | `PermissionTier` | `"workspace-write"` | Hard ceiling re-evaluated on every `run` and `resume` call. If a configuration edit narrows `maxPermissionTier` below an idle session's active tier and the handle cannot switch in-place, `resume` closes and retires that handle. |
-| `sessionIdleTtlMs` | `number` | `1800000` (`30 min`) | Inactivity timeout (`>= 5000` ms) before `idle` or abandoned `requires_action` sessions are closed automatically. |
+| `defaultPermissionTier` | `PermissionTier` | `"workspace-write"` | Default tier when `run` omits `permissionTier` and `intent !== "review"` (clamped to `effectiveMaxTier`). |
+| `maxPermissionTier` | `PermissionTier` | `"workspace-write"` | Hard ceiling re-evaluated on every `run` and `resume`. Model-facing tools cannot exceed it, and plugin/workspace configs can only narrow it. Widening above `"workspace-write"` requires explicit confirmation in the Global Defaults Safety Ceiling control (`confirmWidenCeiling: true`) or editing `~/.config/hagency/harness-plugins.json`. If tightened below an idle session's active tier and in-place downgrade is unsupported, `SessionPool` retires the handle and reports its retirement. |
+| `retainTranscripts` | `boolean` | `true` | Re-evaluated on turn persistence and `close()`. When `true`, persists closed turn outputs and compacted timeline events under `<stateDir>/transcripts-v7/` (`24 h` TTL enforced on read and reap, `<= 64` closed sessions / `<= 64 MiB` total). When set to `false` before `close()`, live sessions purge partial disk artifacts and delete routing stubs upon `close()`. |
+| `sessionIdleTtlMs` | `number` | `1800000` (`30 min`) | Inactivity timeout (`>= 5000` ms) before `idle` or abandoned `requires_action` child processes are closed automatically. |
 | `daemonIdleTtlMs` | `number` | `600000` (`10 min`) | Time (`>= 5000` ms, global config only) the shared daemon stays alive with `0` active sessions before exiting. |
-| `maxActiveSessions` | `number` | `16` | Daemon-wide active session cap (integer `>= 1`, global config only). |
+| `maxActiveSessions` | `number` | `16` | Daemon-wide active child process cap (integer `>= 1`, global config only). |
 
 ### `acp` section
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `acp.runtime` | `RuntimePreference` | Default target runtime preference (`"auto"`, `"native"`, `"wsl"`, `"windows"`). |
-| `acp.defaultTarget` | `string` | Preferred preset or custom target ID when `run` omits `target`. Throws an explicit error if configured to an unknown or unavailable target. |
-| `acp.targets.<id>` | `AcpTargetConfig` | Trusted custom ACP profile (`command`, optional `args`, `env`, `description`, and `enforcesReadOnly` indicating whether the binary natively enforces read-only sandboxing without mode negotiation). |
+| `acp.defaultTarget` | `string` | Preferred preset or custom target ID when `run` omits `target`. Fails fast if unknown or unavailable. |
+| `acp.targetDefaults.<id>` | `{ defaultModel?, defaultEffort?, defaultPermissionTier? }` | Optional per-target model, reasoning effort (`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$`), and permission defaults for built-in presets or custom targets. |
+| `acp.targets.<id>` | `AcpTargetConfig` | Trusted custom ACP profile (`command`, optional `args`, `env`, `description`, `enforcesReadOnly`). Read-only over MCP. |
 
 ### `codex` section
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `codex.runtime` | `RuntimePreference` | Default runtime preference (`"auto"`, `"native"`, `"wsl"`, `"windows"`). |
-| `codex.command` | `string` | Shorthand host-native binary path override (maps to `windows` on `win32` and `posix` elsewhere). |
-| `codex.commands.posix` | `string` | Explicit Linux / macOS / WSL `codex` binary path (`native` and legacy `wsl` remain accepted aliases). |
-| `codex.commands.windows` | `string` | Explicit Windows `codex.exe` / `.cmd` path. On WSL, `C:\...` paths are automatically translated to `/mnt/c/...`. |
-| `codex.defaultModel` | `string` | Default model identifier passed to `thread/start` when `run` omits `model`. |
-| `codex.env` | `Record<string, string>` | Trusted extra environment variables merged into child Codex processes (bridged via `WSLENV` on WSL->Windows launches). |
+| `codex.windowsSandbox` | `"auto" \| "mxc" \| "unelevated" \| "elevated" \| "inherit"` | Windows sandbox backend policy (default `"auto"`, read-only over MCP; see [Drivers](drivers.md)). |
+| `codex.suppressNotify` | `boolean` | When `true` (default), passes `-c notify=[]` so desktop notification helpers do not spawn popups during headless subagent runs. Read-only over MCP. |
+| `codex.command` / `codex.commands.{posix,windows}` | `string` | Explicit binary path overrides (`native` and `wsl` accepted as `posix` aliases). Read-only over MCP. |
+| `codex.defaultModel` | `string` | Default model identifier passed when `run` omits `model`. |
+| `codex.defaultEffort` | `string` | Default reasoning effort (`low`, `medium`, `high`, `xhigh`, etc.) passed on `turn/start` when `run` omits `effort`. |
+| `codex.env` | `Record<string, string>` | Trusted extra environment variables merged into child Codex processes. Read-only over MCP. |
 
 ## Permission tiers
 
-| Tier | Rank | Intended host mode | Behavior |
+| Tier | Rank | Intended use | Enforcement summary |
 | --- | --- | --- | --- |
-| `read-only` | `0` | `/plan`, architecture review, code audit, research | Codex runs inside its native `readOnly` sandbox (`networkAccess: false`); ACP targets launch/switch into native read-only/plan isolation (`DSH_PERMISSION_MODE=read-only`, `OPENCODE_PERMISSION`, or `plan` mode) and auto-approve client-side `read` permission prompts only when verified inside `cwd` + `additionalDirectories` (escalating out-of-workspace reads, all writes/deletes, and commands to `requires_action`). |
-| `workspace-write` | `1` | Standard feature/bugfix coding | Verified reads and file writes/moves inside `cwd` + `additionalDirectories` allowed; out-of-workspace reads/writes, shell execution, and unverified operations escalate to `requires_action`. |
-| `auto-review` | `2` | Autonomous workspace coding + non-destructive edits | Same client-side path containment as `workspace-write`, while selecting `accept-edits` / `agent` runtime modes on ACP targets that advertise them. |
-| `full-access` | `3` | Explicitly trusted sandboxes / containers | Auto-approves tool/command requests within child session (still clamped by `maxPermissionTier`, which defaults to `"workspace-write"`). |
+| `read-only` | `0` | `/plan`, code/plan review (`intent="review"`), research | Codex `readOnly` sandbox (`networkAccess: false`, `approvalsReviewer: "user"`); ACP native `plan`/`read-only` isolation + verified in-workspace `read` containment only. |
+| `workspace-write` | `1` | Standard coding with command approval | Verified reads and file writes/moves inside `cwd` + `additionalDirectories` allowed; shell commands and out-of-workspace operations escalate to `requires_action`. |
+| `auto-review` | `2` | Autonomous workspace coding | Codex delegates escalations to native Guardian (`approvalsReviewer: "auto_review"`); ACP selects `accept-edits` / `auto` / `agent` runtime modes where supported alongside workspace path containment. |
+| `full-access` | `3` | Explicitly opted-in unattended sandboxes | Codex `dangerFullAccess` + granular `approvalPolicy` (keeping `mcp_elicitations: true` and managed-network prompts active); ACP auto-allows single-option `allow_once` permissions while preserving multi-option Chooser Guard prompts. |
 
 ## Runtime selection (`runtime`)
 
 | Value | Behavior |
 | --- | --- |
-| `auto` *(default)* | Prefers same-environment installations first (for example, WSL `codex` when running inside WSL) and falls back automatically on WSL to Windows installations (`%USERPROFILE%`, Windows `PATH`, VS Code / Cursor extension binaries) with path and `WSLENV` bridging. |
-| `native` | Restricts selection strictly to the host OS environment (`wsl` on WSL, `linux` on Linux, `darwin` on macOS, `windows` on native Windows) with no cross-OS fallback. |
+| `auto` *(default)* | Prefers same-environment installations first and falls back on WSL to current-Windows-user binaries (`%USERPROFILE%`, Windows `PATH`, WinGet, IDE extension binaries) with path and filtered `WSLENV` bridging. |
+| `native` | Restricts selection strictly to the host OS environment (`wsl`, `linux`, `darwin`, or `windows`). |
 | `wsl` | Requires a Linux/WSL target binary (supported on WSL hosts). |
 | `windows` | Explicitly selects a Windows target binary (native `win32` or WSL -> Windows interop). |

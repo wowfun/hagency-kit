@@ -6,6 +6,10 @@ export type RuntimePreference = 'auto' | 'native' | 'wsl' | 'windows';
 
 export type ResolvedRuntime = 'wsl' | 'linux' | 'windows' | 'darwin';
 
+export type TurnIntent = 'review' | 'task';
+
+export type CodexWindowsSandboxMode = 'auto' | 'mxc' | 'unelevated' | 'elevated' | 'inherit';
+
 export type SessionState =
   | 'starting'
   | 'idle'
@@ -51,6 +55,11 @@ export interface PendingActionRequest {
   readonly toolKind?: string;
   readonly operation?: 'read' | 'write' | 'delete' | 'execute' | 'other';
   readonly scopeKey?: string;
+  /**
+   * Set when multiple `allow_once` options or `choice` options represent a human decision
+   * (`Chooser Guard`), forbidding generic `decision="approved"` across live and remembered paths.
+   */
+  readonly requiresExplicitSelection?: boolean;
   readonly locations?: readonly string[];
   readonly schemaSummary?: readonly string[];
   readonly detailsPreview?: string;
@@ -109,6 +118,66 @@ export interface SessionEvent {
   readonly seq: number;
   readonly timestamp: number;
   readonly payload: SessionEventPayload;
+}
+
+export interface EffortOptionDescriptor {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly isDefault?: boolean;
+  readonly isCustom?: boolean;
+}
+
+export interface ModelOptionDescriptor {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly group?: string;
+  readonly isDefault?: boolean;
+  readonly isCustom?: boolean;
+  readonly status?: 'active' | 'advertised' | 'cached' | 'custom';
+  readonly defaultEffort?: string;
+  readonly efforts: readonly EffortOptionDescriptor[];
+}
+
+export interface TargetModelCatalog {
+  readonly driver: string;
+  readonly targetId: string;
+  readonly origin: 'live-session' | 'probed' | 'cached' | 'unknown';
+  readonly fetchedAt?: number;
+  readonly defaultModel?: string;
+  readonly defaultEffort?: string;
+  readonly supportsModelSelection: boolean;
+  readonly supportsEffortSelection: boolean;
+  readonly models: readonly ModelOptionDescriptor[];
+  readonly standaloneEfforts?: readonly EffortOptionDescriptor[];
+  readonly diagnostic?: string;
+}
+
+export type ChoiceProvenance =
+  | 'review-enforced'
+  | 'explicit'
+  | 'conversation'
+  | 'workspace'
+  | 'plugin'
+  | 'global-target'
+  | 'global'
+  | 'built-in';
+
+export interface EffectiveSessionChoices {
+  readonly targetId?: string;
+  readonly targetProvenance?: ChoiceProvenance;
+  readonly runtime: RuntimePreference;
+  readonly runtimeProvenance: ChoiceProvenance;
+  readonly requestedTier?: PermissionTier;
+  readonly effectiveMaxTier: PermissionTier;
+  readonly maxTierProvenance: ChoiceProvenance;
+  readonly effectiveTier: PermissionTier;
+  readonly tierProvenance: ChoiceProvenance;
+  readonly model?: string;
+  readonly modelProvenance?: ChoiceProvenance;
+  readonly effort?: string;
+  readonly effortProvenance?: ChoiceProvenance;
 }
 
 export interface DriverOpenSpec {
@@ -248,4 +317,14 @@ export interface WaitSnapshot {
   readonly diagnostic?: string;
   readonly pendingRequests?: readonly PendingActionRequest[];
   readonly recentEvents: readonly SessionEvent[];
+}
+
+export interface ConversationOverrideState {
+  readonly defaultTarget?: string;
+  readonly runtime?: RuntimePreference;
+  readonly permissionTier?: PermissionTier;
+  readonly targetOverrides: Readonly<
+    Record<string, { readonly model?: string; readonly effort?: string }>
+  >;
+  readonly updatedAt: number;
 }

@@ -456,7 +456,7 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
     runProperties.target = {
       type: 'string',
       description:
-        'Named ACP target preset or profile ID (e.g. "agy", "dsh", "opencode", "codex-acp", "gemini", or custom ID from ~/.config/hagency/subagents.json). Omit for default.',
+        'Named ACP target preset or profile ID (e.g. "agy", "dsh", "opencode", "codex-acp", "gemini", or custom ID from ~/.config/hagency/harness-plugins.json). Omit for default.',
     };
   }
 

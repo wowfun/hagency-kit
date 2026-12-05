@@ -16,25 +16,35 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  augmentCatalogWithCustomChoices,
+  buildCatalogPartitionKey,
   buildChildEnvironment,
+  CatalogCacheStore,
   clampPermissionTier,
   compareVersionStringsDesc,
+  ConfigRevisionConflictError,
+  ConversationDefaultsStore,
   DaemonClient,
   DEFAULT_HOST_WAIT_MS,
+  DEFAULT_SUBAGENT_CONFIG,
   detectHostEnvironment,
   evaluatePermissionPolicy,
   findBinaryCandidatesAsync,
   getCachedExecutableVersion,
   getEnvCaseInsensitive,
   isPathWithinAllowedRoots,
+  loadHarnessPluginConfig,
   loadSubagentConfig,
   mergeWslEnv,
   NdjsonLineFramer,
   parseComparableVersion,
   parseWindowsPathRoot,
+  readGlobalConfigWithRevision,
   releaseDaemonLock,
   resolveDaemonPaths,
+  resolveEffectiveSessionChoices,
   resolveWindowsUserDirsAsync,
+  selectCompatibleEffortForModel,
   SessionPool,
   spawnSupervisedProcess,
   startDaemonServer,
@@ -42,11 +52,13 @@ import {
   tryAcquireDaemonLock,
   windowsToWslPath,
   windowsToWslPathChecked,
+  writeGlobalHarnessPluginConfigPatch,
   wslToWindowsPath,
   type DriverOpenSpec,
   type DriverSessionHandle,
   type DriverSessionSink,
   type SubagentDriver,
+  type TargetModelCatalog,
 } from '../src/index.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -278,7 +290,7 @@ describe('Permission engine, strict tier validation, symlink containment, & fail
     const root = makeTempDir('cfg-test-');
     const globalCfgPath = join(root, 'global.json');
     const workspaceDir = join(root, 'repo');
-    mkdirSync(join(workspaceDir, '.agents'), { recursive: true });
+    mkdirSync(join(workspaceDir, '.agents', 'config', 'hagency'), { recursive: true });
 
     writeFileSync(
       globalCfgPath,
@@ -289,7 +301,7 @@ describe('Permission engine, strict tier validation, symlink containment, & fail
     );
 
     writeFileSync(
-      join(workspaceDir, '.agents', 'subagents.json'),
+      join(workspaceDir, '.agents', 'config', 'hagency', 'harness-plugins.json'),
       JSON.stringify({
         defaultPermissionTier: 'workspace-write',
         maxPermissionTier: 'full-access',
@@ -1316,21 +1328,21 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
       const xdgRo = makeTempDir('xdg-ro-');
       mkdirSync(join(xdgRo, 'hagency'), { recursive: true });
       writeFileSync(
-        join(xdgRo, 'hagency', 'subagents.json'),
+        join(xdgRo, 'hagency', 'harness-plugins.json'),
         JSON.stringify({ maxPermissionTier: 'read-only' }),
       );
 
       const homeFallbackRo = makeTempDir('home-fallback-ro-');
       mkdirSync(join(homeFallbackRo, '.config', 'hagency'), { recursive: true });
       writeFileSync(
-        join(homeFallbackRo, '.config', 'hagency', 'subagents.json'),
+        join(homeFallbackRo, '.config', 'hagency', 'harness-plugins.json'),
         JSON.stringify({ maxPermissionTier: 'read-only' }),
       );
 
       const xdgDynamic = makeTempDir('xdg-dyn-');
       mkdirSync(join(xdgDynamic, 'hagency'), { recursive: true });
       writeFileSync(
-        join(xdgDynamic, 'hagency', 'subagents.json'),
+        join(xdgDynamic, 'hagency', 'harness-plugins.json'),
         JSON.stringify({ maxPermissionTier: 'full-access' }),
       );
 
@@ -1373,7 +1385,7 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
 
       // Tighten global `maxPermissionTier` to `read-only` -> `resume` re-clamps AND retires handle that refuses downgrade!
       writeFileSync(
-        join(xdgDynamic, 'hagency', 'subagents.json'),
+        join(xdgDynamic, 'hagency', 'harness-plugins.json'),
         JSON.stringify({ maxPermissionTier: 'read-only' }),
       );
       await expect(
@@ -1915,5 +1927,233 @@ process.stdout.write(${JSON.stringify(ver + '\n')});`,
     } finally {
       await pool.disposeAll();
     }
+  });
+});
+
+describe('Milestone 1-4 Core Contracts (v7)', () => {
+  it('resolves 6-layer session choices (review pinning, workspace narrowing, Orca effort reset, T3Code custom catalog) and CAS global preferences writer', async () => {
+    const root = makeTempDir('v7-choices-cas-');
+    const globalPath = join(root, 'hagency', 'harness-plugins.json');
+    const pluginDir = join(root, 'plugin-data');
+    const wsDir = join(root, 'ws');
+    mkdirSync(pluginDir, { recursive: true });
+    mkdirSync(join(wsDir, '.agents', 'config', 'hagency'), { recursive: true });
+
+    // Initial absent revision -> CAS write creates file atomically
+    const rev0 = readGlobalConfigWithRevision({ globalConfigPath: globalPath });
+    expect(rev0.revision).toBe('absent');
+
+    // Read-only fields MUST be rejected over MCP patch writer, while built-in `maxPermissionTier` defaults conservatively to `workspace-write`
+    expect(DEFAULT_SUBAGENT_CONFIG.defaultPermissionTier).toBe('workspace-write');
+    expect(DEFAULT_SUBAGENT_CONFIG.maxPermissionTier).toBe('workspace-write');
+    await expect(
+      writeGlobalHarnessPluginConfigPatch(
+        { maxPermissionTier: 'full-access' },
+        { expectedRevision: 'absent', globalConfigPath: globalPath },
+      ),
+    ).rejects.toThrow(/confirmWidenCeiling/);
+    await expect(
+      writeGlobalHarnessPluginConfigPatch(
+        { maxActiveSessions: 99 } as never,
+        { expectedRevision: 'absent', globalConfigPath: globalPath },
+      ),
+    ).rejects.toThrow(/read-only over MCP/);
+    await expect(
+      writeGlobalHarnessPluginConfigPatch(
+        { codex: { windowsSandbox: 'elevated' } } as never,
+        { expectedRevision: 'absent', globalConfigPath: globalPath },
+      ),
+    ).rejects.toThrow(/read-only over MCP/);
+    await expect(
+      writeGlobalHarnessPluginConfigPatch(
+        { acp: { targets: {} } } as never,
+        { expectedRevision: 'absent', globalConfigPath: globalPath },
+      ),
+    ).rejects.toThrow(/read-only over MCP/);
+
+    // Write user-edited base config with `maxPermissionTier: 'workspace-write'` and custom `commands`
+    mkdirSync(dirname(globalPath), { recursive: true });
+    writeFileSync(
+      globalPath,
+      JSON.stringify(
+        {
+          defaultPermissionTier: 'workspace-write',
+          maxPermissionTier: 'workspace-write',
+          codex: {
+            commands: { posix: '/opt/codex/bin/codex' },
+            windowsSandbox: 'mxc',
+          },
+          acp: {
+            targets: {
+              dsh: { command: 'dsh', args: ['acp'] },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    const rev1 = readGlobalConfigWithRevision({ globalConfigPath: globalPath });
+    expect(rev1.revision).not.toBe('absent');
+
+    // Stale `expectedRevision` fails with `ConfigRevisionConflictError`
+    await expect(
+      writeGlobalHarnessPluginConfigPatch(
+        { codex: { defaultModel: 'gpt-5.4' } },
+        { expectedRevision: 'stale-sha', globalConfigPath: globalPath },
+      ),
+    ).rejects.toThrow(ConfigRevisionConflictError);
+
+    // Valid CAS patch updates Codex preferences while preserving `maxPermissionTier`, `commands`, `windowsSandbox`, and `acp.targets`!
+    const rev2 = await writeGlobalHarnessPluginConfigPatch(
+      {
+        defaultPermissionTier: 'full-access', // clamped to ceiling `workspace-write`!
+        codex: { defaultModel: 'gpt-5.4', defaultEffort: 'xhigh' },
+        acp: {
+          defaultTarget: 'dsh',
+          targetDefaults: {
+            dsh: { defaultModel: 'deepseek-v4', defaultEffort: 'high', defaultPermissionTier: 'read-only' },
+          },
+        },
+      },
+      {
+        expectedRevision: rev1.revision,
+        globalConfigPath: globalPath,
+        allowedAcpTargetIds: new Set(['dsh', 'opencode']),
+      },
+    );
+    expect(rev2.config.defaultPermissionTier).toBe('workspace-write');
+    expect(rev2.config.maxPermissionTier).toBe('workspace-write');
+    expect(rev2.config.codex.commands.posix).toBe('/opt/codex/bin/codex');
+    expect(rev2.config.codex.windowsSandbox).toBe('mxc');
+    expect(rev2.config.codex.defaultModel).toBe('gpt-5.4');
+    expect(rev2.config.codex.defaultEffort).toBe('xhigh');
+    expect(rev2.config.acp.targetDefaults.dsh?.defaultModel).toBe('deepseek-v4');
+
+    // Plugin layer & workspace layer
+    writeFileSync(
+      join(pluginDir, 'config.json'),
+      JSON.stringify({ codex: { defaultEffort: 'high' } }),
+    );
+    writeFileSync(
+      join(wsDir, '.agents', 'config', 'hagency', 'harness-plugins.json'),
+      JSON.stringify({
+        defaultPermissionTier: 'full-access', // untrusted workspace trying to widen -> ignored!
+        codex: { defaultModel: 'gpt-5.4-mini' },
+      }),
+    );
+
+    const loaded = loadHarnessPluginConfig({
+      globalConfigPath: globalPath,
+      pluginDataDir: pluginDir,
+      cwd: wsDir,
+    });
+
+    const sampleCatalog: TargetModelCatalog = {
+      driver: 'codex',
+      targetId: 'codex',
+      origin: 'probed',
+      fetchedAt: Date.now(),
+      supportsModelSelection: true,
+      supportsEffortSelection: true,
+      defaultModel: 'gpt-5.4',
+      models: [
+        {
+          id: 'gpt-5.4',
+          label: 'GPT-5.4',
+          efforts: [
+            { id: 'medium', label: 'Medium' },
+            { id: 'high', label: 'High' },
+            { id: 'xhigh', label: 'X-High' },
+          ],
+          defaultEffort: 'high',
+        },
+        {
+          id: 'gpt-5.4-mini',
+          label: 'GPT-5.4 Mini',
+          efforts: [
+            { id: 'low', label: 'Low' },
+            { id: 'medium', label: 'Medium' },
+          ],
+          defaultEffort: 'medium',
+        },
+      ],
+    };
+
+    // `intent: 'review'` pins `effectiveTier = 'read-only'` even if explicit `permissionTier: 'full-access'` is passed!
+    const reviewChoices = resolveEffectiveSessionChoices({
+      driverId: 'codex',
+      loadedConfig: loaded,
+      explicit: { intent: 'review', permissionTier: 'full-access' },
+      catalog: sampleCatalog,
+    });
+    expect(reviewChoices.effectiveTier).toBe('read-only');
+    expect(reviewChoices.tierProvenance).toBe('review-enforced');
+    expect(reviewChoices.model).toBe('gpt-5.4-mini');
+    expect(reviewChoices.modelProvenance).toBe('workspace');
+
+    // Incompatible inherited `high` effort on `gpt-5.4-mini` resets cleanly to `medium` via `selectCompatibleEffortForModel`!
+    const compatReset = selectCompatibleEffortForModel(sampleCatalog, 'gpt-5.4-mini', 'high');
+    expect(compatReset).toEqual({ effort: 'medium', reset: true });
+    expect(selectCompatibleEffortForModel(sampleCatalog, 'gpt-5.4', 'high')).toEqual({
+      effort: 'high',
+      reset: false,
+    });
+
+    // `T3Code` rule: custom model/effort strings are preserved as `(Custom)` options
+    const augmented = augmentCatalogWithCustomChoices(
+      sampleCatalog,
+      'o4-internal-preview',
+      'ultra',
+    );
+    expect(augmented.models[0]).toMatchObject({
+      id: 'o4-internal-preview',
+      isCustom: true,
+      status: 'custom',
+    });
+    expect(augmented.models[0]!.efforts[0]).toMatchObject({
+      id: 'ultra',
+      isCustom: true,
+    });
+
+    // ConversationDefaultsStore + caller-partitioned CatalogCacheStore (zero secret env values in keys/disk)
+    const convStore = new ConversationDefaultsStore(join(root, 'conv-defaults.json'));
+    await convStore.patch('conv-1', 'codex', {
+      permissionTier: 'read-only',
+      targetOverrides: { codex: { model: 'gpt-5.4', effort: 'high' } },
+    });
+    expect(convStore.get('conv-1', 'codex')?.permissionTier).toBe('read-only');
+
+    const catFile = join(root, 'catalog-cache.json');
+    const catStore = new CatalogCacheStore(catFile);
+    const scopeA = buildCatalogPartitionKey({
+      driver: 'codex',
+      targetId: 'codex',
+      binaryPath: '/usr/bin/codex',
+      homeDir: '/home/alice/.codex',
+      envKeys: ['OPENAI_API_KEY', 'CODEX_HOME'],
+    });
+    const scopeAWithIrrelevantEnv = buildCatalogPartitionKey({
+      driver: 'codex',
+      targetId: 'codex',
+      binaryPath: '/usr/bin/codex',
+      homeDir: '/home/alice/.codex',
+      envKeys: ['CODEX_HOME', 'RANDOM_UNRELATED_VAR'],
+    });
+    expect(scopeA).toBe(scopeAWithIrrelevantEnv);
+    const scopeB = buildCatalogPartitionKey({
+      driver: 'codex',
+      targetId: 'codex',
+      binaryPath: '/usr/bin/codex',
+      homeDir: '/home/bob/.codex',
+      envKeys: ['OPENAI_API_KEY'],
+    });
+    expect(scopeA).not.toBe(scopeB);
+    await catStore.set(scopeA, sampleCatalog);
+    expect(catStore.get(scopeB)).toBeUndefined();
+    const cachedA = catStore.get(scopeA)!;
+    expect(cachedA.origin).toBe('cached');
+    expect(cachedA.models[0]!.status).toBe('cached');
   });
 });

@@ -390,7 +390,7 @@ export function selectCodexCandidate(
       );
     }
     throw new Error(
-      'No Codex binary (`codex` or `codex.exe`) was detected. Install `@openai/codex` / Codex CLI or configure `codex.commands` in ~/.config/hagency/subagents.json.',
+      'No Codex binary (`codex` or `codex.exe`) was detected. Install `@openai/codex` / Codex CLI or configure `codex.commands` in ~/.config/hagency/harness-plugins.json.',
     );
   }
 

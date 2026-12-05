@@ -1,83 +1,146 @@
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import {
+  assertCodexWindowsSandboxMode,
+  assertEffortIdentifier,
+  assertPermissionTier,
+  assertRuntimePreference,
+  assertTurnIntent,
+  clampPermissionTier,
+  CODEX_WINDOWS_SANDBOX_MODES,
+  isCodexWindowsSandboxMode,
+  isEffortIdentifier,
+  isPermissionTier,
+  isRuntimePreference,
+  isTurnIntent,
+  minPermissionTier,
+  PERMISSION_TIERS,
+  RUNTIME_PREFERENCES,
+  TIER_RANK,
+  tierRank,
+  TURN_INTENTS,
+} from '../pure/contracts.js';
 import type {
   ElicitationAnswerValue,
   PendingActionResolution,
   PermissionTier,
-  RuntimePreference,
 } from '../types.js';
 
-export const PERMISSION_TIERS: readonly PermissionTier[] = [
-  'read-only',
-  'workspace-write',
-  'auto-review',
-  'full-access',
-] as const;
-
-export const RUNTIME_PREFERENCES: readonly RuntimePreference[] = [
-  'auto',
-  'native',
-  'wsl',
-  'windows',
-] as const;
-
-export const TIER_RANK: Readonly<Record<PermissionTier, number>> = {
-  'read-only': 0,
-  'workspace-write': 1,
-  'auto-review': 2,
-  'full-access': 3,
+export {
+  assertCodexWindowsSandboxMode,
+  assertEffortIdentifier,
+  assertPermissionTier,
+  assertRuntimePreference,
+  assertTurnIntent,
+  clampPermissionTier,
+  CODEX_WINDOWS_SANDBOX_MODES,
+  isCodexWindowsSandboxMode,
+  isEffortIdentifier,
+  isPermissionTier,
+  isRuntimePreference,
+  isTurnIntent,
+  minPermissionTier,
+  PERMISSION_TIERS,
+  RUNTIME_PREFERENCES,
+  TIER_RANK,
+  tierRank,
+  TURN_INTENTS,
 };
 
-export function isPermissionTier(val: unknown): val is PermissionTier {
-  return typeof val === 'string' && Object.prototype.hasOwnProperty.call(TIER_RANK, val);
-}
+const SESSION_ALIAS_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 
-export function assertPermissionTier(val: unknown, label = 'permissionTier'): PermissionTier {
-  if (!isPermissionTier(val)) {
+export function assertSessionAliasName(val: unknown, label = 'name'): string {
+  if (typeof val !== 'string') {
+    throw new Error(`Invalid ${label}: expected a lowercase alias string.`);
+  }
+  const trimmed = val.trim();
+  if (!SESSION_ALIAS_PATTERN.test(trimmed)) {
     throw new Error(
-      `Invalid ${label} "${String(val)}": expected one of ${PERMISSION_TIERS.join(', ')}.`,
+      `Invalid ${label} "${trimmed}": expected 1-32 lowercase letters, digits, or hyphens starting with a letter.`,
     );
   }
-  return val;
-}
-
-export function isRuntimePreference(val: unknown): val is RuntimePreference {
-  return (
-    val === 'auto' || val === 'native' || val === 'wsl' || val === 'windows'
-  );
-}
-
-export function assertRuntimePreference(val: unknown, label = 'runtime'): RuntimePreference {
-  if (!isRuntimePreference(val)) {
+  if (trimmed === 'lead') {
     throw new Error(
-      `Invalid ${label} "${String(val)}": expected one of ${RUNTIME_PREFERENCES.join(', ')}.`,
+      `Invalid ${label} "${trimmed}": reserved identifier cannot be used as a session alias.`,
     );
   }
-  return val;
+  return trimmed;
 }
 
-export function minPermissionTier(...tiers: readonly PermissionTier[]): PermissionTier {
-  if (tiers.length === 0) return 'read-only';
-  let chosen: PermissionTier = assertPermissionTier(tiers[0]);
-  for (let i = 1; i < tiers.length; i++) {
-    const t = assertPermissionTier(tiers[i]);
-    if (TIER_RANK[t] < TIER_RANK[chosen]) {
-      chosen = t;
+/**
+ * Truncates `text` to at most `maxUtf8Bytes` UTF-8 bytes without splitting UTF-16 surrogate
+ * pairs so multi-byte CJK and astral emoji strings strictly obey byte caps.
+ */
+export function truncateUtf8Safe(
+  text: string,
+  maxUtf8Bytes: number,
+): { readonly slice: string; readonly byteLength: number; readonly truncated: boolean } {
+  if (maxUtf8Bytes <= 0 || text.length === 0) {
+    return { slice: '', byteLength: 0, truncated: text.length > 0 };
+  }
+  const totalBytes = Buffer.byteLength(text, 'utf8');
+  if (totalBytes <= maxUtf8Bytes) {
+    return { slice: text, byteLength: totalBytes, truncated: false };
+  }
+
+  let lo = 0;
+  let hi = Math.min(text.length, maxUtf8Bytes);
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    const splitsPair =
+      mid > 0 &&
+      mid < text.length &&
+      text.charCodeAt(mid - 1) >= 0xd800 &&
+      text.charCodeAt(mid - 1) <= 0xdbff &&
+      text.charCodeAt(mid) >= 0xdc00 &&
+      text.charCodeAt(mid) <= 0xdfff;
+
+    if (!splitsPair) {
+      if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxUtf8Bytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+      continue;
+    }
+
+    if (mid - 1 > lo) {
+      const beforePair = mid - 1;
+      if (Buffer.byteLength(text.slice(0, beforePair), 'utf8') <= maxUtf8Bytes) {
+        lo = beforePair;
+      } else {
+        hi = beforePair - 1;
+      }
+      continue;
+    }
+
+    // `mid - 1 === lo`: `[lo, lo + 1]` is a surrogate pair at the lower boundary.
+    if (hi < lo + 2) {
+      hi = lo;
+      break;
+    }
+    const afterPair = lo + 2;
+    if (Buffer.byteLength(text.slice(0, afterPair), 'utf8') <= maxUtf8Bytes) {
+      lo = afterPair;
+    } else {
+      hi = lo;
     }
   }
-  return chosen;
-}
 
-export function clampPermissionTier(
-  requested: PermissionTier | undefined,
-  defaultTier: PermissionTier,
-  maxTier: PermissionTier,
-): PermissionTier {
-  const validDefault = assertPermissionTier(defaultTier, 'defaultPermissionTier');
-  const validMax = assertPermissionTier(maxTier, 'maxPermissionTier');
-  const effective =
-    requested !== undefined ? assertPermissionTier(requested, 'permissionTier') : validDefault;
-  return minPermissionTier(effective, validMax);
+  if (lo > 0 && lo < text.length) {
+    const prev = text.charCodeAt(lo - 1);
+    const curr = text.charCodeAt(lo);
+    if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) {
+      lo -= 1;
+    }
+  }
+
+  const slice = text.slice(0, lo);
+  return {
+    slice,
+    byteLength: Buffer.byteLength(slice, 'utf8'),
+    truncated: true,
+  };
 }
 
 export function parseActionResolutionInput(
@@ -159,10 +222,11 @@ function stripWinDevicePrefix(raw: string): string {
 }
 
 /**
- * Single authoritative Windows path-root parser shared by syntax validation and
- * canonicalization so forward-slash UNC paths (`//server/share/...`), malformed UNC
- * prefixes (`///...`, `\\server`), drive-relative paths (`C:foo`), and root-relative
- * paths (`\foo`, `/foo`) can NEVER diverge between validation and resolution.
+ * Strict Windows root parser for workspace containment checks:
+ * - Accepts `C:\...` / `C:/...`, `\\?\C:\...`, `\\?\UNC\server\share\...`, and `\\server\share\...`
+ * - Rejects drive-relative (`C:foo`) and drive-less rooted (`\Windows\...`, `/foo`) paths where
+ *   Node's `path.win32.isAbsolute('/foo') === true` would otherwise resolve against the daemon's
+ *   current working drive rather than an explicit root.
  */
 export function parseWindowsPathRoot(
   rawPath: string,
@@ -230,13 +294,6 @@ function parseHostPathRoot(
     : splitPosixRootedPath(rawPath);
 }
 
-/**
- * Resolves `targetPath` left-to-right matching OS kernel path lookup semantics:
- * - Resolves live AND dangling symlinks component-by-component before applying `..`.
- * - Avoids redundant per-segment `realpathSync` calls on non-symlink entries (calling
- *   `realpathSync.native` at most once on `win32` to expand 8.3 short names).
- * - Accepts `precanonicalizedBaseCwd` so relative checks reuse precomputed canonical `cwd`.
- */
 export function canonicalizePathWithAncestor(
   targetPath: string,
   baseCwd?: string,
@@ -319,8 +376,8 @@ export function canonicalizePathWithAncestor(
     }
   }
 
-  // On Windows, expand 8.3 short names (`RUNNER~1`) once on the deepest existing directory/file.
   if (process.platform === 'win32') {
+    // Expand Windows 8.3 short filenames (`PROGRA~1`) and resolve NTFS junctions on the deepest existing ancestor
     try {
       current = stripWinDevicePrefix(realpathSync.native(current));
     } catch {}

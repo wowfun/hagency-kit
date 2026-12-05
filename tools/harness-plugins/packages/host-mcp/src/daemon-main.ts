@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
+  ensureDaemonStateDir,
   resolveDaemonPaths,
   startDaemonServer,
   type DriverOpenSpec,
@@ -11,6 +12,7 @@ import {
   type DriverSessionSink,
   type SubagentDriver,
   type TargetDescriptor,
+  type TargetModelCatalog,
 } from '@hagency/subagent-core';
 
 const MAX_LOG_BYTES = 64 * 1024;
@@ -172,6 +174,15 @@ function createLazyDriver(
     ): Promise<readonly TargetDescriptor[]> {
       return (await getDriver()).listTargets(cwd, pluginDataDir, callerEnv);
     },
+    async probeCatalog(options: {
+      readonly targetId?: string;
+      readonly cwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+      readonly force?: boolean;
+    }): Promise<TargetModelCatalog> {
+      return (await getDriver()).probeCatalog(options);
+    },
     async openSession(
       spec: DriverOpenSpec,
       sink: DriverSessionSink,
@@ -187,17 +198,17 @@ export async function runDaemonMain(argv: readonly string[] = process.argv.slice
     args: [...argv],
     options: {
       'state-dir': { type: 'string' },
-      'global-config': { type: 'string' },
+      'startup-config': { type: 'string' },
     },
     strict: false,
   });
 
   const customStateDir = typeof values['state-dir'] === 'string' ? values['state-dir'] : undefined;
-  const globalConfigPath =
-    typeof values['global-config'] === 'string' && values['global-config'].length > 0
-      ? values['global-config']
+  const startupConfigPath =
+    typeof values['startup-config'] === 'string' && values['startup-config'].length > 0
+      ? values['startup-config']
       : undefined;
-  const paths = resolveDaemonPaths(customStateDir);
+  const paths = ensureDaemonStateDir(resolveDaemonPaths(customStateDir));
 
   let daemon: Awaited<ReturnType<typeof startDaemonServer>> | undefined;
   let fatalExiting = false;
@@ -228,11 +239,19 @@ export async function runDaemonMain(argv: readonly string[] = process.argv.slice
 
   daemon = await startDaemonServer({
     customStateDir,
-    ...(globalConfigPath ? { globalConfigPath } : {}),
+    ...(startupConfigPath ? { startupConfigPath } : {}),
     drivers: [
       createLazyDriver(
         'acp',
-        (config) => ({ runtime: config.acp.runtime }),
+        (config, targetId) => {
+          const effTarget = targetId ?? config.acp.defaultTarget;
+          const td = effTarget ? config.acp.targetDefaults[effTarget] : undefined;
+          return {
+            runtime: config.acp.runtime,
+            ...(td?.defaultModel ? { model: td.defaultModel } : {}),
+            ...(td?.defaultEffort ? { effort: td.defaultEffort } : {}),
+          };
+        },
         async () => {
           const { AcpSubagentDriver } = await import('@hagency/subagent-driver-acp');
           return new AcpSubagentDriver({ customStateDir });
@@ -243,6 +262,7 @@ export async function runDaemonMain(argv: readonly string[] = process.argv.slice
         (config) => ({
           runtime: config.codex.runtime,
           ...(config.codex.defaultModel ? { model: config.codex.defaultModel } : {}),
+          ...(config.codex.defaultEffort ? { effort: config.codex.defaultEffort } : {}),
         }),
         async () => {
           const { CodexSubagentDriver } = await import('@hagency/subagent-driver-codex');

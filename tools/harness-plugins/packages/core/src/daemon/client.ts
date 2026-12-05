@@ -8,13 +8,8 @@ import {
   rmSync,
 } from 'node:fs';
 import { connect, type Socket } from 'node:net';
-import { resolveGlobalHarnessPluginConfigPath } from '../config.js';
+import { resolveGlobalHarnessPluginConfigPath, type GlobalPreferencesPatch } from '../config.js';
 import { NdjsonLineFramer } from '../framing/ndjson-framer.js';
-import {
-  buildMinimalSystemEnv,
-  captureCallerConfigEnv,
-  captureSanitizedCallerEnv,
-} from '../process/env.js';
 import {
   DEFAULT_HOST_WAIT_MS,
   type PeekSessionResult,
@@ -22,7 +17,21 @@ import {
   type ResumeSessionInput,
   type RunSessionInput,
 } from '../pool/session-pool.js';
-import type { SessionSummary, TargetDescriptor, WaitSnapshot } from '../types.js';
+import {
+  buildMinimalSystemEnv,
+  captureCallerConfigEnv,
+  captureSanitizedCallerEnv,
+} from '../process/env.js';
+import type { ConversationDefaultsPatch } from '../state/panel-stores.js';
+import type {
+  ConversationPanelSnapshot,
+  GlobalPanelSnapshot,
+  ReadTranscriptResult,
+  SessionSummary,
+  TargetDescriptor,
+  TargetModelCatalog,
+  WaitSnapshot,
+} from '../types.js';
 import {
   isLockHolderPidAlive,
   releaseDaemonLock,
@@ -31,6 +40,7 @@ import {
 } from './lock.js';
 import {
   DAEMON_PROTOCOL_VERSION,
+  ensureDaemonStateDir,
   MAX_IPC_LINE_BYTES,
   resolveDaemonPaths,
   type DaemonPaths,
@@ -56,6 +66,7 @@ export interface DaemonCallOptions {
 }
 
 export interface PeekCallOptions extends DaemonCallOptions {
+  readonly turnId?: string;
   readonly outputOffset?: number;
   readonly outputLimit?: number;
   readonly requestId?: string;
@@ -85,9 +96,27 @@ export class DaemonClient {
   private activeSocket: Socket | undefined;
   private connectingPromise: Promise<Socket> | undefined;
   private readonly pendingRpcs = new Map<number, PendingRpc>();
+  private cachedProcessCallerEnv: Readonly<Record<string, string>> | undefined;
+  private cachedProcessConfigEnv: Readonly<Record<string, string>> | undefined;
 
   constructor(private readonly options: DaemonClientOptions) {
     this.paths = resolveDaemonPaths(options.customStateDir);
+  }
+
+  private defaultCallerEnv(explicit?: Readonly<Record<string, string>>): Readonly<Record<string, string>> {
+    if (explicit) return explicit;
+    if (!this.cachedProcessCallerEnv) {
+      this.cachedProcessCallerEnv = captureSanitizedCallerEnv(process.env);
+    }
+    return this.cachedProcessCallerEnv;
+  }
+
+  private defaultConfigEnv(explicit?: Readonly<Record<string, string>>): Readonly<Record<string, string>> {
+    if (explicit) return captureCallerConfigEnv(explicit);
+    if (!this.cachedProcessConfigEnv) {
+      this.cachedProcessConfigEnv = captureCallerConfigEnv(process.env);
+    }
+    return this.cachedProcessConfigEnv;
   }
 
   private withSessionContext(
@@ -114,7 +143,7 @@ export class DaemonClient {
     pluginDataDir?: string,
     callOpts?: DaemonCallOptions,
   ): Promise<TargetDescriptor[]> {
-    const callerEnv = callOpts?.callerEnv ?? captureSanitizedCallerEnv(process.env);
+    const callerEnv = this.defaultCallerEnv(callOpts?.callerEnv);
     return (await this.call(
       'targets.list',
       {
@@ -154,7 +183,7 @@ export class DaemonClient {
     const { waitSignal, ...rest } = input;
     const payload = this.withSessionContext({
       ...rest,
-      callerEnv: input.callerEnv ?? captureSanitizedCallerEnv(process.env),
+      callerEnv: this.defaultCallerEnv(input.callerEnv),
     });
     return (await this.call(
       'sessions.run',
@@ -169,7 +198,7 @@ export class DaemonClient {
     const { waitSignal, callerEnv, configEnv, ...rest } = input;
     const payload = this.withSessionContext({
       ...(rest as unknown as Record<string, unknown>),
-      configEnv: configEnv ?? captureCallerConfigEnv(callerEnv ?? process.env),
+      configEnv: configEnv ?? this.defaultConfigEnv(callerEnv),
     });
     return (await this.call(
       'sessions.resume',
@@ -183,26 +212,59 @@ export class DaemonClient {
   async steer(
     sessionId: string,
     message: string,
-    callOpts?: DaemonCallOptions,
-  ): Promise<{ accepted: boolean; reason?: string; session: SessionSummary }> {
+    callOpts?: DaemonCallOptions & {
+      readonly expectedTurnId?: string;
+      readonly origin?: 'parent' | 'ui';
+    },
+  ): Promise<{
+    accepted: boolean;
+    reason?: string;
+    pendingRequestIds?: readonly string[];
+    session: SessionSummary;
+  }> {
     return (await this.call(
       'sessions.steer',
-      this.withSessionContext({ sessionId, message }, callOpts),
+      this.withSessionContext(
+        {
+          sessionId,
+          message,
+          ...(callOpts?.expectedTurnId ? { expectedTurnId: callOpts.expectedTurnId } : {}),
+          ...(callOpts?.origin ? { origin: callOpts.origin } : {}),
+        },
+        callOpts,
+      ),
       undefined,
       15_000,
       callOpts?.signal,
-    )) as { accepted: boolean; reason?: string; session: SessionSummary };
+    )) as {
+      accepted: boolean;
+      reason?: string;
+      pendingRequestIds?: readonly string[];
+      session: SessionSummary;
+    };
   }
 
   async wait(
     sessionId: string,
     waitMs?: number,
     afterSeq?: number,
-    callOpts?: DaemonCallOptions,
+    callOpts?: DaemonCallOptions & {
+      readonly turnId?: string;
+      readonly origin?: 'mcp' | 'ui';
+    },
   ): Promise<WaitSnapshot> {
     return (await this.call(
       'sessions.wait',
-      this.withSessionContext({ sessionId, waitMs, afterSeq }, callOpts),
+      this.withSessionContext(
+        {
+          sessionId,
+          waitMs,
+          afterSeq,
+          ...(callOpts?.turnId ? { turnId: callOpts.turnId } : {}),
+          ...(callOpts?.origin ? { origin: callOpts.origin } : {}),
+        },
+        callOpts,
+      ),
       undefined,
       waitRpcTimeout(waitMs),
       callOpts?.signal,
@@ -222,6 +284,7 @@ export class DaemonClient {
           sessionId,
           afterSeq,
           limit,
+          ...(callOpts?.turnId !== undefined ? { turnId: callOpts.turnId } : {}),
           ...(callOpts?.outputOffset !== undefined ? { outputOffset: callOpts.outputOffset } : {}),
           ...(callOpts?.outputLimit !== undefined ? { outputLimit: callOpts.outputLimit } : {}),
           ...(callOpts?.requestId !== undefined ? { requestId: callOpts.requestId } : {}),
@@ -236,6 +299,48 @@ export class DaemonClient {
       undefined,
       callOpts?.signal,
     )) as PeekSessionResult;
+  }
+
+  async readTranscript(
+    sessionId: string,
+    afterSeq?: number,
+    callOpts?: DaemonCallOptions & import('../types.js').ReadTranscriptRequestOptions,
+  ): Promise<ReadTranscriptResult> {
+    return (await this.call(
+      'sessions.readTranscript',
+      this.withSessionContext(
+        {
+          sessionId,
+          ...(afterSeq !== undefined ? { afterSeq } : {}),
+          ...(callOpts?.scope ? { scope: callOpts.scope } : {}),
+          ...(callOpts?.focusTurnId ? { focusTurnId: callOpts.focusTurnId } : {}),
+          ...(callOpts?.turnsLimit !== undefined ? { turnsLimit: callOpts.turnsLimit } : {}),
+          ...(callOpts?.includeOutputForTurnId
+            ? { includeOutputForTurnId: callOpts.includeOutputForTurnId }
+            : {}),
+          ...(callOpts?.knownTurnsVersion
+            ? { knownTurnsVersion: callOpts.knownTurnsVersion }
+            : {}),
+        },
+        callOpts,
+      ),
+      undefined,
+      15_000,
+      callOpts?.signal,
+    )) as ReadTranscriptResult;
+  }
+
+  async acknowledgeWake(
+    sessionId: string,
+    callOpts?: DaemonCallOptions,
+  ): Promise<{ ok: boolean }> {
+    return (await this.call(
+      'sessions.ackWake',
+      this.withSessionContext({ sessionId }, callOpts),
+      undefined,
+      10_000,
+      callOpts?.signal,
+    )) as { ok: boolean };
   }
 
   async respond(input: RespondSessionInput): Promise<WaitSnapshot> {
@@ -284,6 +389,146 @@ export class DaemonClient {
       15_000,
       callOpts?.signal,
     )) as SessionSummary;
+  }
+
+  async getGlobalPanelState(
+    driver: string,
+    options?: {
+      readonly pluginDataDir?: string;
+      readonly targetId?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<GlobalPanelSnapshot> {
+    const callerEnv = this.defaultCallerEnv(options?.callerEnv);
+    return (await this.call(
+      'panel.globalState',
+      {
+        driver,
+        ...(options?.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+        ...(options?.targetId ? { targetId: options.targetId } : {}),
+        callerEnv,
+      },
+      undefined,
+      20_000,
+      options?.signal,
+    )) as GlobalPanelSnapshot;
+  }
+
+  async getConversationPanelState(
+    driver: string,
+    options: {
+      readonly callerOwnerId: string;
+      readonly cwd?: string;
+      readonly pluginDataDir?: string;
+      readonly targetId?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<ConversationPanelSnapshot> {
+    const callerEnv = this.defaultCallerEnv(options.callerEnv);
+    return (await this.call(
+      'panel.conversationState',
+      {
+        driver,
+        callerOwnerId: options.callerOwnerId,
+        ...(options.cwd ? { cwd: options.cwd } : {}),
+        ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+        ...(options.targetId ? { targetId: options.targetId } : {}),
+        callerEnv,
+      },
+      undefined,
+      20_000,
+      options.signal,
+    )) as ConversationPanelSnapshot;
+  }
+
+  async setConversationDefaults(
+    driver: string,
+    patch: ConversationDefaultsPatch,
+    options: {
+      readonly callerOwnerId: string;
+      readonly cwd?: string;
+      readonly pluginDataDir?: string;
+      readonly targetId?: string;
+      readonly changingModel?: boolean;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<ConversationPanelSnapshot> {
+    const callerEnv = this.defaultCallerEnv(options.callerEnv);
+    return (await this.call(
+      'panel.setConversationDefaults',
+      {
+        driver,
+        callerOwnerId: options.callerOwnerId,
+        patch,
+        ...(options.cwd ? { cwd: options.cwd } : {}),
+        ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+        ...(options.targetId ? { targetId: options.targetId } : {}),
+        ...(options.changingModel ? { changingModel: true } : {}),
+        callerEnv,
+      },
+      undefined,
+      25_000,
+      options.signal,
+    )) as ConversationPanelSnapshot;
+  }
+
+  async setGlobalPreferences(
+    driver: string,
+    expectedRevision: string,
+    patch: GlobalPreferencesPatch,
+    options?: {
+      readonly pluginDataDir?: string;
+      readonly targetId?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<GlobalPanelSnapshot> {
+    const callerEnv = this.defaultCallerEnv(options?.callerEnv);
+    return (await this.call(
+      'panel.setGlobalPreferences',
+      {
+        driver,
+        expectedRevision,
+        patch,
+        ...(options?.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+        ...(options?.targetId ? { targetId: options.targetId } : {}),
+        callerEnv,
+      },
+      undefined,
+      25_000,
+      options?.signal,
+    )) as GlobalPanelSnapshot;
+  }
+
+  async probeCatalog(
+    driver: string,
+    options?: {
+      readonly targetId?: string;
+      readonly cwd?: string;
+      readonly pluginDataDir?: string;
+      readonly force?: boolean;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<TargetModelCatalog> {
+    const callerEnv = this.defaultCallerEnv(options?.callerEnv);
+    return (await this.call(
+      'panel.probeCatalog',
+      {
+        driver,
+        ...(options?.targetId ? { targetId: options.targetId } : {}),
+        ...(options?.cwd ? { cwd: options.cwd } : {}),
+        ...(options?.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+        ...(options?.force !== undefined ? { force: options.force } : {}),
+        callerEnv,
+      },
+      undefined,
+      45_000,
+      options?.signal,
+    )) as TargetModelCatalog;
   }
 
   async shutdownDaemon(force = true): Promise<void> {
@@ -500,6 +745,7 @@ export class DaemonClient {
     }
 
     const connectTimeoutMs = this.options.connectTimeoutMs ?? 8_000;
+    ensureDaemonStateDir(this.paths);
     let spawnedPid: number | undefined;
     let heldLock = tryAcquireDaemonLock(this.paths.lockFile, connectTimeoutMs);
     try {
@@ -518,7 +764,6 @@ export class DaemonClient {
         const sock = await this.tryConnectOnce();
         if (sock) return sock;
 
-        // If an earlier launcher exited before binding the socket, re-attempt acquiring the lock!
         if (heldLock === undefined) {
           heldLock = tryAcquireDaemonLock(this.paths.lockFile, connectTimeoutMs);
           if (heldLock !== undefined) {
@@ -593,8 +838,8 @@ export class DaemonClient {
     if (this.options.customStateDir) {
       args.push('--state-dir', this.options.customStateDir);
     }
-    const globalConfigPath = resolveGlobalHarnessPluginConfigPath(process.env);
-    args.push('--global-config', globalConfigPath);
+    const startupConfigPath = resolveGlobalHarnessPluginConfigPath(process.env);
+    args.push('--startup-config', startupConfigPath);
 
     let errFd: number | 'ignore' = 'ignore';
     try {

@@ -552,18 +552,26 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
 
       // Deterministically wait for child ESM cold-boot + `WAIT_FOR_STEER` prompt handler readiness
       const readyDeadline = Date.now() + 20_000;
-      let peekReady = pool.peek(steerRunning.session.sessionId, 0, 50, 'owner-acp', 'acp');
+      let trReady = pool.readTranscript({
+        sessionId: steerRunning.session.sessionId,
+        callerOwnerId: 'owner-acp',
+        expectedDriver: 'acp',
+      });
       while (
         Date.now() < readyDeadline &&
-        !peekReady.events.some(
+        !trReady.events.some(
           (e) => e.payload.type === 'thought_delta' && e.payload.text.includes('STEER_READY'),
         )
       ) {
         await new Promise((r) => setTimeout(r, 40));
-        peekReady = pool.peek(steerRunning.session.sessionId, 0, 50, 'owner-acp', 'acp');
+        trReady = pool.readTranscript({
+          sessionId: steerRunning.session.sessionId,
+          callerOwnerId: 'owner-acp',
+          expectedDriver: 'acp',
+        });
       }
-      expect(peekReady.session.state).toBe('running');
-      expect(peekReady.session.capabilities.steer).toBe(true);
+      expect(trReady.session!.state).toBe('running');
+      expect(trReady.session!.capabilities.steer).toBe(true);
 
       const rejectedSteer = await pool.steer(
         steerRunning.session.sessionId,
@@ -1229,7 +1237,7 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
     );
 
     const driver = new AcpSubagentDriver({ customStateDir: stateDir });
-    const pool = new SessionPool({ drivers: new Map([['acp', driver]]) });
+    const pool = new SessionPool({ drivers: new Map([['acp', driver]]), stateDir });
     const pathEnv =
       process.platform === 'win32'
         ? `${binDir};${process.env.SystemRoot ?? 'C:\\Windows'}\\System32`
@@ -1256,6 +1264,101 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       });
       expect(catalog.models.map((m) => m.id)).toEqual(['gemini-2.5-pro', 'gemini-2.5-flash']);
       expect(existsSync(sessionCloseMarker)).toBe(true);
+
+      // 2. Full-bridge Chooser Guard: even at `full-access` on a verified workspace path,
+      //    multiple `allow_once` choices MUST escalate, reject generic `approved`, and require `selected`!
+      const sChooser = await pool.run({
+        driver: 'acp',
+        target: 'agy',
+        prompt: 'CHOOSER_GUARD',
+        permissionTier: 'full-access',
+        cwd: workspaceDir,
+        pluginDataDir,
+        callerOwnerId: 'owner-v7',
+        callerEnv: { PATH: pathEnv },
+        waitMs: 10_000,
+      });
+      expect(sChooser.status).toBe('requires_action');
+      expect(sChooser.pendingRequests![0]!.requiresExplicitSelection).toBe(true);
+      await expect(
+        pool.respond({
+          sessionId: sChooser.session.sessionId,
+          requestId: sChooser.pendingRequests![0]!.requestId,
+          resolution: { outcome: 'approved', rememberForSession: true },
+          callerOwnerId: 'owner-v7',
+        }),
+      ).rejects.toThrow(/explicit option selection|optionId/i);
+
+      const sChosen = await pool.respond({
+        sessionId: sChooser.session.sessionId,
+        requestId: sChooser.pendingRequests![0]!.requestId,
+        resolution: { outcome: 'selected', optionId: 'slot_green' },
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(sChosen.output).toContain('"optionId":"slot_green"');
+
+      // 3. Live `config_option_update` sync: switching model to `gemini-2.5-flash` updates effort options (`low`) cleanly!
+      const sModelSwitch = await pool.resume({
+        sessionId: sChooser.session.sessionId,
+        prompt: 'CHECK_CONTROLS',
+        model: 'gemini-2.5-flash',
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(sModelSwitch.output).toBe('model=gemini-2.5-flash;effort=low');
+
+      // 4. Scoped `agy` >32 (`36`) concurrent `openNonDaemonToolIds` defers premature `end_turn` while ignoring `IsDaemon` & `schedule`!
+      const sDeferred = await pool.resume({
+        sessionId: sChooser.session.sessionId,
+        prompt: 'DEFERRED_36_TOOLS',
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(sDeferred.status).toBe('completed');
+      expect(sDeferred.output).toBe('all-36-settled;autoUpdateDisabled=true');
+
+      // 5. Scoped `agy` trailing executor error detection: fenced code block is `completed`, unquoted trailing error fails (`failed`)!
+      const sFencedOk = await pool.resume({
+        sessionId: sChooser.session.sessionId,
+        prompt: 'TRAILING_FENCED_ERROR_DOC',
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(sFencedOk.status).toBe('completed');
+
+      const sUnquotedErr = await pool.resume({
+        sessionId: sChooser.session.sessionId,
+        prompt: 'TRAILING_UNQUOTED_ERROR',
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(sUnquotedErr.status).toBe('failed');
+      expect(sUnquotedErr.stopReason).toBe('error');
+
+      // 6. Scoped OpenCode `q0` + `q0_custom` elicitation pairing: maps custom answer cleanly!
+      const sOc = await pool.run({
+        driver: 'acp',
+        target: 'opencode',
+        prompt: 'ASK_Q',
+        permissionTier: 'workspace-write',
+        cwd: workspaceDir,
+        pluginDataDir,
+        callerOwnerId: 'owner-v7',
+        callerEnv: { PATH: pathEnv },
+        waitMs: 10_000,
+      });
+      expect(sOc.status).toBe('requires_action');
+      expect(sOc.pendingRequests![0]!.kind).toBe('elicitation');
+      const sOcDone = await pool.respond({
+        sessionId: sOc.session.sessionId,
+        requestId: sOc.pendingRequests![0]!.requestId,
+        resolution: { outcome: 'answers', answers: { q0: 'Node test runner' } },
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(sOcDone.output).toContain('"q0":"Other (specify)"');
+      expect(sOcDone.output).toContain('"q0_custom":"Node test runner"');
 
       // 7. ACP `models` (`availableModels` + `currentModelId` preserved via `_meta.__acpRawModels`) builds selectable catalog!
       const legacyControls = inspectSessionControls({

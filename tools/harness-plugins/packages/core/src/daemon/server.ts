@@ -1,24 +1,33 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, rmSync } from 'node:fs';
 import { connect, createServer, type Server, type Socket } from 'node:net';
-import { DEFAULT_SUBAGENT_CONFIG, loadSubagentConfig } from '../config.js';
+import {
+  DEFAULT_SUBAGENT_CONFIG,
+  loadSubagentConfig,
+  type GlobalPreferencesPatch,
+} from '../config.js';
 import { NdjsonLineFramer } from '../framing/ndjson-framer.js';
 import {
+  assertEffortIdentifier,
   assertPermissionTier,
   assertRuntimePreference,
+  assertSessionAliasName,
+  assertTurnIntent,
   parseActionResolutionInput,
 } from '../permissions/policy.js';
-import { captureCallerConfigEnv } from '../process/env.js';
-import { sweepOrphanedProcesses } from '../process/supervisor.js';
 import {
   SessionPool,
   type RespondSessionInput,
   type ResumeSessionInput,
   type RunSessionInput,
 } from '../pool/session-pool.js';
+import { captureCallerConfigEnv } from '../process/env.js';
+import { sweepOrphanedProcesses } from '../process/supervisor.js';
+import type { ConversationDefaultsPatch } from '../state/panel-stores.js';
 import type { SubagentDriver } from '../types.js';
 import {
   DAEMON_PROTOCOL_VERSION,
+  ensureDaemonStateDir,
   MAX_IPC_LINE_BYTES,
   resolveDaemonPaths,
   type DaemonPaths,
@@ -32,7 +41,12 @@ export interface DaemonServerOptions {
   readonly drivers: readonly SubagentDriver[];
   readonly customStateDir?: string;
   readonly reaperIntervalMs?: number;
-  readonly globalConfigPath?: string;
+  /**
+   * Used exclusively at daemon startup to read daemon-wide pool parameters
+   * (`daemonIdleTtlMs`, `maxActiveSessions`). Per-RPC configuration always resolves
+   * from each caller's own environment (`XDG_CONFIG_HOME` / `HOME`).
+   */
+  readonly startupConfigPath?: string;
 }
 
 export interface RunningDaemonServer {
@@ -88,8 +102,15 @@ function validateRunRpc(
     p.permissionTier !== undefined
       ? assertPermissionTier(p.permissionTier, 'permissionTier')
       : undefined;
+  const intent = p.intent !== undefined ? assertTurnIntent(p.intent, 'intent') : undefined;
   const runtime =
     p.runtime !== undefined ? assertRuntimePreference(p.runtime, 'runtime') : undefined;
+  const effort =
+    p.effort !== undefined && p.effort !== ''
+      ? assertEffortIdentifier(p.effort, 'effort')
+      : undefined;
+  const name =
+    p.name !== undefined && p.name !== '' ? assertSessionAliasName(p.name, 'name') : undefined;
   const additionalDirectories = Array.isArray(p.additionalDirectories)
     ? p.additionalDirectories.filter((x): x is string => typeof x === 'string')
     : undefined;
@@ -108,7 +129,10 @@ function validateRunRpc(
     ...(typeof p.target === 'string' && p.target.length > 0 ? { target: p.target } : {}),
     ...(runtime ? { runtime } : {}),
     ...(permissionTier ? { permissionTier } : {}),
+    ...(intent ? { intent } : {}),
     ...(typeof p.model === 'string' && p.model.length > 0 ? { model: p.model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(name ? { name } : {}),
     ...(typeof p.label === 'string' && p.label.length > 0 ? { label: p.label } : {}),
     ...(callerEnv ? { callerEnv } : {}),
     ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
@@ -136,6 +160,15 @@ function validateResumeRpc(
     p.permissionTier !== undefined
       ? assertPermissionTier(p.permissionTier, 'permissionTier')
       : undefined;
+  const intent = p.intent !== undefined ? assertTurnIntent(p.intent, 'intent') : undefined;
+  const effort =
+    p.effort !== undefined && p.effort !== ''
+      ? assertEffortIdentifier(p.effort, 'effort')
+      : undefined;
+  const origin =
+    p.origin === 'parent' || p.origin === 'worker' || p.origin === 'user_resume'
+      ? p.origin
+      : undefined;
   const configEnv = captureCallerConfigEnv(
     parseCallerEnvParam(p.configEnv) ?? parseCallerEnvParam(p.callerEnv),
   );
@@ -150,6 +183,10 @@ function validateResumeRpc(
       : {}),
     ...(Object.keys(configEnv).length > 0 ? { configEnv } : {}),
     ...(permissionTier ? { permissionTier } : {}),
+    ...(intent ? { intent } : {}),
+    ...(typeof p.model === 'string' && p.model.length > 0 ? { model: p.model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(origin ? { origin } : {}),
     ...(typeof p.expectedDriver === 'string' && p.expectedDriver.length > 0
       ? { expectedDriver: p.expectedDriver }
       : {}),
@@ -165,13 +202,23 @@ function validateRespondRpc(
   if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) {
     throw new Error('sessions.respond requires sessionId');
   }
-  if (typeof p.requestId !== 'string' || p.requestId.length === 0) {
-    throw new Error('sessions.respond requires requestId');
+  const requestId =
+    typeof p.requestId === 'string' && p.requestId.trim().length > 0
+      ? p.requestId.trim()
+      : undefined;
+  const requestIds = Array.isArray(p.requestIds)
+    ? p.requestIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : undefined;
+  if (!requestId && (!requestIds || requestIds.length === 0)) {
+    throw new Error('sessions.respond requires requestId or non-empty requestIds');
   }
+
   return {
     sessionId: p.sessionId,
-    requestId: p.requestId,
+    ...(requestId ? { requestId } : {}),
+    ...(requestIds && requestIds.length > 0 ? { requestIds } : {}),
     resolution: parseActionResolutionInput(p.resolution, 'outcome'),
+    ...(p.origin === 'ui' || p.origin === 'mcp' ? { origin: p.origin } : {}),
     callerOwnerId,
     waitSignal,
     ...(typeof p.expectedDriver === 'string' && p.expectedDriver.length > 0
@@ -184,7 +231,7 @@ function validateRespondRpc(
 export async function startDaemonServer(
   options: DaemonServerOptions,
 ): Promise<RunningDaemonServer> {
-  const paths = resolveDaemonPaths(options.customStateDir);
+  const paths = ensureDaemonStateDir(resolveDaemonPaths(options.customStateDir));
 
   if (await isLiveDaemonListening(paths.socketPath)) {
     throw new Error(`A live subagent daemon is already listening on ${paths.socketPath}`);
@@ -199,7 +246,7 @@ export async function startDaemonServer(
   let daemonConfig = DEFAULT_SUBAGENT_CONFIG;
   try {
     daemonConfig = loadSubagentConfig(
-      options.globalConfigPath ? { globalConfigPath: options.globalConfigPath } : {},
+      options.startupConfigPath ? { globalConfigPath: options.startupConfigPath } : {},
     );
   } catch {
     // Keep safe defaults if global config will be surfaced per-run
@@ -219,7 +266,6 @@ export async function startDaemonServer(
   const close = (): Promise<void> => {
     if (closePromise) return closePromise;
     closing = true;
-    // Close listener admission BEFORE awaiting session disposal so no new socket can slip in!
     const serverClosed = new Promise<void>((resolve) => {
       try {
         server.close(() => resolve());
@@ -245,6 +291,7 @@ export async function startDaemonServer(
 
   const pool = new SessionPool({
     drivers: driverMap,
+    stateDir: paths.stateDir,
     reaperIntervalMs: options.reaperIntervalMs,
     daemonIdleTtlMs: daemonConfig.daemonIdleTtlMs,
     maxActiveSessions: daemonConfig.maxActiveSessions,
@@ -267,10 +314,11 @@ export async function startDaemonServer(
 
     const p =
       req.params && typeof req.params === 'object' && !Array.isArray(req.params) ? req.params : {};
-    const callerOwnerId =
-      typeof p.callerOwnerId === 'string' && p.callerOwnerId.length > 0
-        ? p.callerOwnerId
-        : connectionOwnerFallback;
+    const explicitOwnerId =
+      typeof p.callerOwnerId === 'string' && p.callerOwnerId.trim().length > 0
+        ? p.callerOwnerId.trim()
+        : undefined;
+    const callerOwnerId = explicitOwnerId ?? connectionOwnerFallback;
     const expectedDriver =
       typeof p.expectedDriver === 'string' && p.expectedDriver.length > 0
         ? p.expectedDriver
@@ -323,6 +371,8 @@ export async function startDaemonServer(
           String(p.message ?? ''),
           callerOwnerId,
           expectedDriver,
+          typeof p.expectedTurnId === 'string' && p.expectedTurnId ? p.expectedTurnId : undefined,
+          p.origin === 'ui' ? 'ui' : 'parent',
         );
       case 'sessions.wait':
         return pool.wait(
@@ -332,6 +382,8 @@ export async function startDaemonServer(
           callerOwnerId,
           expectedDriver,
           waitSignal,
+          typeof p.turnId === 'string' && p.turnId ? p.turnId : undefined,
+          p.origin === 'ui' ? 'ui' : 'mcp',
         );
       case 'sessions.peek':
         return pool.peek(
@@ -345,6 +397,33 @@ export async function startDaemonServer(
           typeof p.requestId === 'string' && p.requestId.length > 0 ? p.requestId : undefined,
           typeof p.detailsOffset === 'number' ? p.detailsOffset : undefined,
           typeof p.detailsLimit === 'number' ? p.detailsLimit : undefined,
+          typeof p.turnId === 'string' && p.turnId.length > 0 ? p.turnId : undefined,
+        );
+      case 'sessions.readTranscript':
+        return pool.readTranscript({
+          sessionId: String(p.sessionId ?? ''),
+          ...(typeof p.afterSeq === 'number' ? { afterSeq: p.afterSeq } : {}),
+          ...(p.scope === 'card' || p.scope === 'full' ? { scope: p.scope } : {}),
+          ...(typeof p.focusTurnId === 'string' && p.focusTurnId.length > 0
+            ? { focusTurnId: p.focusTurnId }
+            : {}),
+          ...(typeof p.turnsLimit === 'number' && Number.isFinite(p.turnsLimit)
+            ? { turnsLimit: p.turnsLimit }
+            : {}),
+          ...(typeof p.includeOutputForTurnId === 'string' && p.includeOutputForTurnId.length > 0
+            ? { includeOutputForTurnId: p.includeOutputForTurnId }
+            : {}),
+          ...(typeof p.knownTurnsVersion === 'string' && p.knownTurnsVersion.length > 0
+            ? { knownTurnsVersion: p.knownTurnsVersion }
+            : {}),
+          callerOwnerId,
+          expectedDriver,
+        });
+      case 'sessions.ackWake':
+        return pool.acknowledgeConversationWake(
+          String(p.sessionId ?? ''),
+          callerOwnerId,
+          expectedDriver,
         );
       case 'sessions.respond':
         return pool.respond(validateRespondRpc(p, callerOwnerId, waitSignal));
@@ -359,6 +438,69 @@ export async function startDaemonServer(
         };
       case 'sessions.close':
         return pool.close(String(p.sessionId ?? ''), callerOwnerId, expectedDriver);
+      case 'panel.globalState':
+        return pool.getGlobalPanelState({
+          driver: String(p.driver ?? expectedDriver ?? ''),
+          ...(typeof p.pluginDataDir === 'string' ? { pluginDataDir: p.pluginDataDir } : {}),
+          ...(typeof p.targetId === 'string' ? { targetId: p.targetId } : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+        });
+      case 'panel.conversationState': {
+        if (!explicitOwnerId) {
+          throw new Error('panel.conversationState requires explicit callerOwnerId.');
+        }
+        return pool.getConversationPanelState({
+          driver: String(p.driver ?? expectedDriver ?? ''),
+          callerOwnerId: explicitOwnerId,
+          ...(typeof p.cwd === 'string' ? { cwd: p.cwd } : {}),
+          ...(typeof p.pluginDataDir === 'string' ? { pluginDataDir: p.pluginDataDir } : {}),
+          ...(typeof p.targetId === 'string' ? { targetId: p.targetId } : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+        });
+      }
+      case 'panel.setConversationDefaults': {
+        if (!explicitOwnerId) {
+          throw new Error('panel.setConversationDefaults requires explicit callerOwnerId.');
+        }
+        if (!p.patch || typeof p.patch !== 'object' || Array.isArray(p.patch)) {
+          throw new Error('panel.setConversationDefaults requires a patch object.');
+        }
+        return pool.setConversationDefaults({
+          driver: String(p.driver ?? expectedDriver ?? ''),
+          callerOwnerId: explicitOwnerId,
+          patch: p.patch as ConversationDefaultsPatch,
+          ...(typeof p.cwd === 'string' ? { cwd: p.cwd } : {}),
+          ...(typeof p.pluginDataDir === 'string' ? { pluginDataDir: p.pluginDataDir } : {}),
+          ...(typeof p.targetId === 'string' ? { targetId: p.targetId } : {}),
+          ...(p.changingModel === true ? { changingModel: true } : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+        });
+      }
+      case 'panel.setGlobalPreferences': {
+        if (typeof p.expectedRevision !== 'string' || p.expectedRevision.trim().length === 0) {
+          throw new Error('panel.setGlobalPreferences requires expectedRevision.');
+        }
+        if (!p.patch || typeof p.patch !== 'object' || Array.isArray(p.patch)) {
+          throw new Error('panel.setGlobalPreferences requires a patch object.');
+        }
+        return pool.setGlobalPreferences({
+          driver: String(p.driver ?? expectedDriver ?? ''),
+          expectedRevision: p.expectedRevision,
+          patch: p.patch as GlobalPreferencesPatch,
+          ...(typeof p.pluginDataDir === 'string' ? { pluginDataDir: p.pluginDataDir } : {}),
+          ...(typeof p.targetId === 'string' ? { targetId: p.targetId } : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+        });
+      }
+      case 'panel.probeCatalog':
+        return pool.probeCatalog({
+          driver: String(p.driver ?? expectedDriver ?? ''),
+          ...(typeof p.targetId === 'string' ? { targetId: p.targetId } : {}),
+          ...(typeof p.cwd === 'string' ? { cwd: p.cwd } : {}),
+          ...(typeof p.pluginDataDir === 'string' ? { pluginDataDir: p.pluginDataDir } : {}),
+          ...(typeof p.force === 'boolean' ? { force: p.force } : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+        });
       default:
         throw new Error(`Unsupported daemon RPC method: ${req.method}`);
     }
@@ -385,7 +527,9 @@ export async function startDaemonServer(
           id: res.id ?? null,
           error: {
             code: -32603,
-            message: `Failed to serialize daemon response: ${err instanceof Error ? err.message : String(err)}`,
+            message: `Failed to serialize daemon response: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
           },
         })}\n`;
       }
@@ -451,7 +595,11 @@ export async function startDaemonServer(
           return;
         }
 
-        if (parsedUnknown === null || typeof parsedUnknown !== 'object' || Array.isArray(parsedUnknown)) {
+        if (
+          parsedUnknown === null ||
+          typeof parsedUnknown !== 'object' ||
+          Array.isArray(parsedUnknown)
+        ) {
           void sendWithBackpressure({
             jsonrpc: '2.0',
             id: null,
@@ -469,7 +617,8 @@ export async function startDaemonServer(
             id: reqId,
             error: {
               code: -32600,
-              message: 'Invalid Request: jsonrpc id (string|number) and non-empty method are required',
+              message:
+                'Invalid Request: jsonrpc id (string|number) and non-empty method are required',
             },
           });
           return;

@@ -6,6 +6,7 @@ import {
   buildChildEnvironment,
   compareComparableVersionsDesc,
   detectHostEnvironment,
+  ensureDaemonStateDir,
   getCachedExecutableVersion,
   getEnvCaseInsensitive,
   isWindowsPathMountInWsl,
@@ -676,7 +677,7 @@ export class CodexSubagentDriver implements SubagentDriver {
       spawnCwd = winUserDirs[0] ?? homedir();
     }
 
-    const daemonPaths = resolveDaemonPaths(this.options.customStateDir);
+    const daemonPaths = ensureDaemonStateDir(resolveDaemonPaths(this.options.customStateDir));
     const args = ['app-server', '--stdio', '-c', 'approval_policy="never"', '-c', 'features.plugins=false'];
     if (config.codex.suppressNotify !== false) {
       args.push('-c', 'notify=[]');
@@ -818,7 +819,7 @@ export class CodexSubagentDriver implements SubagentDriver {
       hostEnv: this.hostEnv,
     });
 
-    const daemonPaths = resolveDaemonPaths(this.options.customStateDir);
+    const daemonPaths = ensureDaemonStateDir(resolveDaemonPaths(this.options.customStateDir));
     const targetCwd = await translatePathForTargetAsync(spec.cwd, chosen.runtime, this.hostEnv);
     const targetExtraRoots = await Promise.all(
       spec.additionalDirectories.map((d) =>

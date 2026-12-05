@@ -10,12 +10,13 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { connect } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  assertSessionAliasName,
   augmentCatalogWithCustomChoices,
   buildCatalogPartitionKey,
   buildChildEnvironment,
@@ -26,14 +27,17 @@ import {
   ConfigRevisionConflictError,
   ConversationDefaultsStore,
   DaemonClient,
+  DAEMON_PROTOCOL_VERSION,
   DEFAULT_HOST_WAIT_MS,
   DEFAULT_SUBAGENT_CONFIG,
   detectHostEnvironment,
+  ensureDaemonStateDir,
   evaluatePermissionPolicy,
   findBinaryCandidatesAsync,
   getCachedExecutableVersion,
   getEnvCaseInsensitive,
   isPathWithinAllowedRoots,
+  LegacyConfigHoldError,
   loadHarnessPluginConfig,
   loadSubagentConfig,
   mergeWslEnv,
@@ -46,12 +50,15 @@ import {
   resolveDaemonPaths,
   resolveEffectiveSessionChoices,
   resolveWindowsUserDirsAsync,
+  RetainedTranscriptStore,
   selectCompatibleEffortForModel,
   SessionPool,
   spawnSupervisedProcess,
   startDaemonServer,
   translatePathFromTargetChecked,
+  truncateUtf8Safe,
   tryAcquireDaemonLock,
+  tryAcquireMutexLock,
   windowsToWslPath,
   windowsToWslPathChecked,
   writeGlobalHarnessPluginConfigPatch,
@@ -517,6 +524,16 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
       async listTargets() {
         return [];
       },
+      async probeCatalog(opts) {
+        return {
+          driver: 'mock',
+          targetId: opts.targetId ?? 'mock',
+          origin: 'unknown',
+          supportsModelSelection: true,
+          supportsEffortSelection: true,
+          models: [],
+        };
+      },
       async openSession(
         spec: DriverOpenSpec,
         sink: DriverSessionSink,
@@ -808,9 +825,11 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
         waitMs: 5_000,
       });
       expect(coalescedSnap.output).toBe('coalesced-ok');
-      const peekCoalesced = await clientA.peek(concSnap.session.sessionId, preCoalesceSeq);
-      expect(peekCoalesced.events.some((e) => e.payload.type === 'plan_updated')).toBe(true);
-      const cmdToolEvents = peekCoalesced.events.filter(
+      const modelSafePeek = await clientA.peek(concSnap.session.sessionId, preCoalesceSeq);
+      expect('events' in modelSafePeek).toBe(false);
+      const uiCoalesced = await clientA.readTranscript(concSnap.session.sessionId, preCoalesceSeq);
+      expect(uiCoalesced.events.some((e) => e.payload.type === 'plan_updated')).toBe(true);
+      const cmdToolEvents = uiCoalesced.events.filter(
         (e) => e.payload.type === 'tool_call' && e.payload.toolCallId === 'cmd-1',
       );
       expect(cmdToolEvents).toHaveLength(1);
@@ -819,7 +838,7 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
           ?.length,
       ).toBe(500);
 
-      // 4. Immutable peek cursor + single 4 MiB delta capped in event ring (< 1 MiB) while full output returned
+      // 4. Immutable readTranscript cursor + single 4 MiB delta capped in event ring (< 1 MiB) while full output returned
       const runningResumed = await clientA.resume({
         sessionId: concSnap.session.sessionId,
         prompt: 'STREAM_TWO_CHUNKS',
@@ -828,10 +847,10 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
       expect(runningResumed.status).toBe('running');
       expect(runningResumed.output).toBeUndefined();
 
-      const peek1 = await clientA.peek(concSnap.session.sessionId, 0);
+      const tr1 = await clientA.readTranscript(concSnap.session.sessionId, 0);
       await new Promise((r) => setTimeout(r, 70));
-      const peek2 = await clientA.peek(concSnap.session.sessionId, peek1.cursor);
-      const deltaTexts = peek2.events
+      const tr2 = await clientA.readTranscript(concSnap.session.sessionId, tr1.cursor);
+      const deltaTexts = tr2.events
         .filter((e) => e.payload.type === 'text_delta')
         .map((e) => (e.payload as { type: 'text_delta'; text: string }).text)
         .join('');
@@ -844,8 +863,8 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
         waitMs: 5_000,
       });
       expect(hugeTurn.output).toBe(`len=${4 * 1024 * 1024}`);
-      const peekHuge = await clientA.peek(concSnap.session.sessionId, 0);
-      const totalPeekJsonBytes = Buffer.byteLength(JSON.stringify(peekHuge.events), 'utf8');
+      const trHuge = await clientA.readTranscript(concSnap.session.sessionId, 0);
+      const totalPeekJsonBytes = Buffer.byteLength(JSON.stringify(trHuge.events), 'utf8');
       expect(totalPeekJsonBytes).toBeLessThan(2 * 1024 * 1024);
 
       // 5. Twenty failed turns release handles immediately + unforced daemon.shutdown refused while 1 active session exists
@@ -963,6 +982,16 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
       async listTargets() {
         return [];
       },
+      async probeCatalog(opts) {
+        return {
+          driver: 'lc',
+          targetId: opts.targetId ?? 'lc',
+          origin: 'unknown',
+          supportsModelSelection: true,
+          supportsEffortSelection: true,
+          models: [],
+        };
+      },
       async openSession(spec, sink) {
         return {
           nativeSessionId: 'lc-native-9',
@@ -1020,7 +1049,7 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
       expect(paged.status).toBe('completed');
       expect(paged.outputTruncated).toBe(true);
       expect(paged.outputTotalChars).toBe(320_000);
-      expect(paged.outputReturnedChars).toBe(262_144);
+      expect(paged.outputReturnedChars).toBe(16_384);
 
       const page2 = pool.peek(
         paged.session.sessionId,
@@ -1029,11 +1058,23 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
         'owner-1',
         'lc',
         paged.outputReturnedChars!,
+        320_000,
+      );
+      expect(page2.outputSlice?.length).toBe(262_144);
+      expect(page2.outputHasMore).toBe(true);
+
+      const page3 = pool.peek(
+        paged.session.sessionId,
+        0,
+        10,
+        'owner-1',
+        'lc',
+        paged.outputReturnedChars! + page2.outputSlice!.length,
         100_000,
       );
-      expect(page2.outputSlice?.length).toBe(320_000 - 262_144);
-      expect(page2.outputSlice?.endsWith('B')).toBe(true);
-      expect(page2.outputHasMore).toBe(false);
+      expect(page3.outputSlice?.length).toBe(320_000 - 16_384 - 262_144);
+      expect(page3.outputSlice?.endsWith('B')).toBe(true);
+      expect(page3.outputHasMore).toBe(false);
 
       // Verify internal ring evicted slots are `undefined` immediately (not holding 3.2 MiB of references!)
       const internalSession = (pool as unknown as { sessions: Map<string, { ring: Array<unknown>; ringHead: number }> }).sessions.get(
@@ -1124,7 +1165,7 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
 
     // P2 #27: Dead-PID launcher lock is reclaimed immediately without waiting for lease expiry!
     const lockDir = makeTempDir('dead-lock-');
-    const lockFile = join(lockDir, 'daemon-v6.lock');
+    const lockFile = join(lockDir, 'daemon-v7.lock');
     writeFileSync(lockFile, JSON.stringify({ pid: 99_999_999, createdAt: Date.now() - 500 }));
     const pastSec = (Date.now() - 500) / 1000;
     utimesSync(lockFile, pastSec, pastSec);
@@ -1140,6 +1181,16 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
       driverId: 'r5',
       async listTargets() {
         return [];
+      },
+      async probeCatalog(opts) {
+        return {
+          driver: 'r5',
+          targetId: opts.targetId ?? 'r5',
+          origin: 'unknown',
+          supportsModelSelection: true,
+          supportsEffortSelection: true,
+          models: [],
+        };
       },
       async openSession(spec, sink) {
         const key = spec.target ?? 'default';
@@ -1301,10 +1352,15 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
       });
       expect(elicDone.status).toBe('completed');
       expect(elicDone.pendingRequests).toBeUndefined();
-      const peekElic = pool2.peek(elicSnap.session.sessionId, 0, 50, 'owner-r5', 'r5');
-      expect(Buffer.byteLength(JSON.stringify(peekElic.events), 'utf8')).toBeLessThan(2_048);
+      const trElic = pool2.readTranscript({
+        sessionId: elicSnap.session.sessionId,
+        afterSeq: 0,
+        callerOwnerId: 'owner-r5',
+        expectedDriver: 'r5',
+      });
+      expect(Buffer.byteLength(JSON.stringify(trElic.events), 'utf8')).toBeLessThan(2_048);
 
-      // 4. P2 #11: Surrogate-pair paging at `outputLimit=1` advances cleanly and `limit=0` returns 0 events without consuming cursor!
+      // 4. P2 #11: Surrogate-pair paging at `outputLimit=1` advances cleanly and UI `readTranscript` retains events!
       const emojiSnap = await pool2.run({
         driver: 'r5',
         target: 'emoji',
@@ -1317,7 +1373,7 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
       let offset = 0;
       for (let guard = 0; guard < 10; guard++) {
         const page = pool2.peek(emojiSnap.session.sessionId, 0, 0, 'owner-r5', 'r5', offset, 1);
-        expect(page.events).toEqual([]);
+        expect('events' in page).toBe(false);
         expect(page.outputSlice!.length).toBeGreaterThan(0);
         pages.push(page.outputSlice!);
         offset += page.outputSlice!.length;
@@ -1325,7 +1381,12 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
       }
       expect(pages).toEqual(['😀', 'a', '🚀', 'b']);
       expect(pages.join('')).toBe('😀a🚀b');
-      const eventsStillAvailable = pool2.peek(emojiSnap.session.sessionId, 0, 10, 'owner-r5', 'r5');
+      const eventsStillAvailable = pool2.readTranscript({
+        sessionId: emojiSnap.session.sessionId,
+        afterSeq: 0,
+        callerOwnerId: 'owner-r5',
+        expectedDriver: 'r5',
+      });
       expect(eventsStillAvailable.events.length).toBeGreaterThan(0);
 
       // 5. P1 #10 & P2 #23: Per-caller `XDG_CONFIG_HOME` / `HOME` isolation AND tightened `maxPermissionTier` on `resume`!
@@ -1674,7 +1735,7 @@ process.stdout.write(${JSON.stringify(ver + '\n')});`,
     }
 
     // 3. Finding #11: Live lock at 7s (within 8s connectTimeout) is NOT stolen, and evicted lock cannot delete successor's lock!
-    const lockFile = join(root, 'daemon-v6.lock');
+    const lockFile = join(root, 'daemon-v7.lock');
     const lock1 = tryAcquireDaemonLock(lockFile, 8_000);
     expect(lock1).toBeDefined();
     const sevenSecAgo = (Date.now() - 7_000) / 1000;
@@ -1708,6 +1769,16 @@ process.stdout.write(${JSON.stringify(ver + '\n')});`,
       driverId: 'r6',
       async listTargets() {
         return [];
+      },
+      async probeCatalog(opts) {
+        return {
+          driver: 'r6',
+          targetId: opts.targetId ?? 'r6',
+          origin: 'unknown',
+          supportsModelSelection: true,
+          supportsEffortSelection: true,
+          models: [],
+        };
       },
       async openSession(spec: DriverOpenSpec, sink: DriverSessionSink): Promise<DriverSessionHandle> {
         const key = spec.target ?? 'main';
@@ -1935,6 +2006,86 @@ process.stdout.write(${JSON.stringify(ver + '\n')});`,
 });
 
 describe('Milestone 1-4 Core Contracts (v7)', () => {
+  it('enforces LegacyConfigHoldError cutover, protocol v7 custom Windows pipe versioning, and DaemonClient daemon.hello version handshake', async () => {
+    expect(DAEMON_PROTOCOL_VERSION).toBe(7);
+
+    // 1. Custom Windows pipe gets `-v7` suffix when customStateDir is provided
+    const customPaths = resolveDaemonPaths(makeTempDir('custom-paths-v7-'));
+    if (process.platform === 'win32') {
+      expect(customPaths.socketPath).toMatch(/-v7$/);
+    } else {
+      expect(customPaths.socketPath).toContain('daemon-v7.sock');
+    }
+
+    // 2. Global-only retired `subagents.json` throws LegacyConfigHoldError
+    const xdgDir = makeTempDir('legacy-xdg-');
+    const wsDir = makeTempDir('legacy-ws-');
+    mkdirSync(join(xdgDir, 'hagency'), { recursive: true });
+    writeFileSync(
+      join(xdgDir, 'hagency', 'subagents.json'),
+      JSON.stringify({ maxPermissionTier: 'read-only' }),
+    );
+    expect(() => loadHarnessPluginConfig({ env: { XDG_CONFIG_HOME: xdgDir }, cwd: wsDir })).toThrow(
+      LegacyConfigHoldError,
+    );
+
+    // Coexistence (`harness-plugins.json` + `subagents.json`) loads `harness-plugins.json` cleanly
+    writeFileSync(
+      join(xdgDir, 'hagency', 'harness-plugins.json'),
+      JSON.stringify({ maxPermissionTier: 'workspace-write' }),
+    );
+    const loadedGlobal = loadHarnessPluginConfig({ env: { XDG_CONFIG_HOME: xdgDir } });
+    expect(loadedGlobal.merged.maxPermissionTier).toBe('workspace-write');
+
+    // 3. Workspace-only retired `.agents/subagents.json` throws LegacyConfigHoldError
+    mkdirSync(join(wsDir, '.agents'), { recursive: true });
+    writeFileSync(
+      join(wsDir, '.agents', 'subagents.json'),
+      JSON.stringify({ maxPermissionTier: 'read-only' }),
+    );
+    expect(() => loadHarnessPluginConfig({ env: { XDG_CONFIG_HOME: xdgDir }, cwd: wsDir })).toThrow(
+      LegacyConfigHoldError,
+    );
+
+    // Workspace `.agents/config/hagency/harness-plugins.json` resolves hold & enforces narrowing-only defaultPermissionTier!
+    mkdirSync(join(wsDir, '.agents', 'config', 'hagency'), { recursive: true });
+    writeFileSync(
+      join(wsDir, '.agents', 'config', 'hagency', 'harness-plugins.json'),
+      JSON.stringify({ defaultPermissionTier: 'full-access' }),
+    );
+    writeFileSync(
+      join(xdgDir, 'hagency', 'harness-plugins.json'),
+      JSON.stringify({ defaultPermissionTier: 'read-only', maxPermissionTier: 'full-access' }),
+    );
+    const narrowedWs = loadHarnessPluginConfig({ env: { XDG_CONFIG_HOME: xdgDir }, cwd: wsDir });
+    expect(narrowedWs.merged.defaultPermissionTier).toBe('read-only');
+
+    // 4. Pure `resolveDaemonPaths` does not mutate disk until `ensureDaemonStateDir`, and version-scoped
+    //    `v7` `DaemonClient` never connects to an older `daemon-v6.sock` endpoint in the same state root!
+    const pureParent = makeTempDir('pure-daemon-paths-');
+    const uncreatedStateDir = join(pureParent, 'nested-state');
+    const purePaths = resolveDaemonPaths(uncreatedStateDir);
+    expect(existsSync(uncreatedStateDir)).toBe(false);
+    ensureDaemonStateDir(purePaths);
+    expect(existsSync(uncreatedStateDir)).toBe(true);
+
+    if (process.platform !== 'win32') {
+      const legacyV6Sock = join(uncreatedStateDir, 'daemon-v6.sock');
+      const mockV6Server = createServer((socket) => socket.end());
+      await new Promise<void>((res) => mockV6Server.listen(legacyV6Sock, () => res()));
+      try {
+        const client = new DaemonClient({
+          daemonEntryScript: join(__dirname, 'nonexistent-daemon.js'),
+          customStateDir: uncreatedStateDir,
+          autoStart: false,
+        });
+        await expect(client.listTargets('codex', wsDir)).rejects.toThrow(/not running/i);
+      } finally {
+        await new Promise<void>((res) => mockV6Server.close(() => res()));
+      }
+    }
+  });
+
   it('resolves 6-layer session choices (review pinning, workspace narrowing, Orca effort reset, T3Code custom catalog) and CAS global preferences writer', async () => {
     const root = makeTempDir('v7-choices-cas-');
     const globalPath = join(root, 'hagency', 'harness-plugins.json');
@@ -2208,5 +2359,964 @@ describe('Milestone 1-4 Core Contracts (v7)', () => {
       driver: 'codex',
     });
     expect(parseSessionIdFromStubOrUri(stub.fileUri)).toBe(stubSessionId);
+
+    // 3. SessionPool: 28 CJK pending requests (`<= 24,576 B` UTF-8), batch one-shot `respond`,
+    //    idempotent `resolvedRequests` + `needsConversationWake`, `name` aliases, and retained multi-turn transcripts!
+    const v7Driver: SubagentDriver = {
+      driverId: 'codex',
+      async listTargets() {
+        return [];
+      },
+      async probeCatalog(opts) {
+        return {
+          driver: 'codex',
+          targetId: opts.targetId ?? 'codex',
+          origin: 'unknown',
+          supportsModelSelection: true,
+          supportsEffortSelection: true,
+          models: [],
+        };
+      },
+      async openSession(spec, sink) {
+        let turnNum = 0;
+        return {
+          nativeSessionId: `nat-${spec.target ?? 'codex'}`,
+          resolvedRuntime: 'wsl',
+          targetId: spec.target ?? 'codex',
+          effectivePermissionTier: spec.permissionTier,
+          capabilities: { steer: false, resume: true },
+          async startTurn(prompt) {
+            turnNum += 1;
+            if (prompt === 'BURST_28_CJK') {
+              sink.emit({ type: 'thought_delta', text: 'PRIVATE_CHILD_THOUGHT_MUST_NOT_LEAK' });
+              sink.emit({
+                type: 'tool_call',
+                toolCallId: 'tc-secret',
+                title: 'PRIVATE_TOOL_TRACE_MUST_NOT_LEAK',
+                status: 'in_progress',
+              });
+              const cjkTitle = '审'.repeat(1_024);
+              const resolutions = await Promise.all(
+                Array.from({ length: 28 }, (_, i) =>
+                  sink.requestAction({
+                    kind: 'permission',
+                    title: `[#${i + 1}] ${cjkTitle}`,
+                    operation: 'execute',
+                  }),
+                ),
+              );
+              return {
+                stopReason: 'completed',
+                finalText: `resolved=${resolutions.filter((r) => r.outcome === 'approved').length}`,
+              };
+            }
+            if (prompt === 'SINGLE_IDLE_WAKE_CHECK') {
+              const res = await sink.requestAction({
+                kind: 'permission',
+                title: 'Approve build',
+                operation: 'execute',
+              });
+              await new Promise((r) => setTimeout(r, 40));
+              return { stopReason: 'completed', finalText: `wake=${res.outcome}` };
+            }
+            if (prompt === 'CHOOSER_BATCH_GUARD') {
+              const [r1, r2] = await Promise.all([
+                sink.requestAction({
+                  kind: 'permission',
+                  title: 'Simple exec',
+                  operation: 'execute',
+                }),
+                sink.requestAction({
+                  kind: 'permission',
+                  title: 'Multi-choice permission',
+                  operation: 'execute',
+                  options: [
+                    { optionId: 'opt-a', label: 'Allow read only', kind: 'allow_once' },
+                    { optionId: 'opt-b', label: 'Allow full write', kind: 'allow_once' },
+                  ],
+                }),
+              ]);
+              return {
+                stopReason: 'completed',
+                finalText: `${r1.outcome}:${r2.outcome === 'selected' ? r2.optionId : r2.outcome}`,
+              };
+            }
+            const out = `Turn-${turnNum}-🚀-${prompt}`;
+            sink.emit({ type: 'text_delta', text: out });
+            return { stopReason: 'completed', finalText: out };
+          },
+          async interruptTurn() {},
+          async close() {},
+        };
+      },
+    };
+
+    const pool1 = new SessionPool({
+      drivers: new Map([['codex', v7Driver]]),
+      stateDir,
+    });
+
+    let retainedSessionId = '';
+    try {
+      // Reserved name `lead` rejected; valid lowercase aliases accepted & resolve on `resume`!
+      await expect(
+        pool1.run({
+          driver: 'codex',
+          name: 'lead',
+          prompt: 'HI',
+          cwd: wsDir,
+          callerOwnerId: 'owner-v7',
+        }),
+      ).rejects.toThrow(/reserved/i);
+      expect(assertSessionAliasName('con')).toBe('con');
+
+      const sNamed = await pool1.run({
+        driver: 'codex',
+        name: 'codex-1',
+        prompt: 'FIRST',
+        cwd: wsDir,
+        callerOwnerId: 'owner-v7',
+        waitMs: 5_000,
+      });
+      retainedSessionId = sNamed.session.sessionId;
+      expect(sNamed.session.name).toBe('codex-1');
+      expect(sNamed.session.transcriptFileUri).toContain('.codex-subagent');
+
+      // Duplicate active name in same conversation+driver rejected
+      await expect(
+        pool1.run({
+          driver: 'codex',
+          name: 'codex-1',
+          prompt: 'DUP',
+          cwd: wsDir,
+          callerOwnerId: 'owner-v7',
+        }),
+      ).rejects.toThrow(/already in use/i);
+
+      // Resume by `name: 'codex-1'`!
+      const sTurn2 = await pool1.resume({
+        sessionId: 'codex-1',
+        prompt: 'SECOND',
+        callerOwnerId: 'owner-v7',
+        waitMs: 5_000,
+      });
+      expect(sTurn2.output).toBe('Turn-2-🚀-SECOND');
+
+      // 28 CJK pending requests -> pre-IPC UTF-8 byte cap <= 24,576 B, zero thought/tool leakage, ALL 28 IDs enumerated!
+      const burstSnap = await pool1.resume({
+        sessionId: 'codex-1',
+        prompt: 'BURST_28_CJK',
+        callerOwnerId: 'owner-v7',
+        waitMs: 5_000,
+      });
+      expect(burstSnap.status).toBe('requires_action');
+      const serializedBurst = JSON.stringify(burstSnap);
+      expect(Buffer.byteLength(serializedBurst, 'utf8')).toBeLessThanOrEqual(24_576);
+      expect(serializedBurst).not.toContain('PRIVATE_CHILD_THOUGHT_MUST_NOT_LEAK');
+      expect(serializedBurst).not.toContain('PRIVATE_TOOL_TRACE_MUST_NOT_LEAK');
+
+      const all28Ids = [
+        ...(burstSnap.pendingRequests ?? []).map((r) => r.requestId),
+        ...(burstSnap.omittedPendingRequests ?? []).map((r) => r.requestId),
+      ];
+      expect(all28Ids).toHaveLength(28);
+
+      // Batch one-shot `respond(requestIds)` resolves all 28 atomically!
+      const burstDone = await pool1.respond({
+        sessionId: retainedSessionId,
+        requestIds: all28Ids,
+        resolution: { outcome: 'approved' },
+        callerOwnerId: 'owner-v7',
+        waitMs: 5_000,
+      });
+      expect(burstDone.status).toBe('completed');
+      expect(burstDone.output).toBe('resolved=28');
+
+      // Batch `respond` atomic pre-commit rejection when batch includes a chooser-guarded request or `rememberForSession`!
+      const chooserSnap = await pool1.resume({
+        sessionId: retainedSessionId,
+        prompt: 'CHOOSER_BATCH_GUARD',
+        callerOwnerId: 'owner-v7',
+        waitMs: 5_000,
+      });
+      expect(chooserSnap.status).toBe('requires_action');
+      const chooserIds = chooserSnap.pendingRequests!.map((r) => r.requestId);
+      await expect(
+        pool1.respond({
+          sessionId: retainedSessionId,
+          requestIds: chooserIds,
+          resolution: { outcome: 'approved' },
+          callerOwnerId: 'owner-v7',
+        }),
+      ).rejects.toThrow(/chooser-guarded|decision="selected"/i);
+      // Pre-commit atomicity: NEITHER request was consumed!
+      const stillPending = await pool1.wait(retainedSessionId, 0, 0, 'owner-v7', 'codex');
+      expect(stillPending.pendingRequests).toHaveLength(2);
+      await pool1.respond({
+        sessionId: retainedSessionId,
+        requestId: chooserIds[0]!,
+        resolution: { outcome: 'approved' },
+        callerOwnerId: 'owner-v7',
+        waitMs: 20,
+      });
+      const chooserDone = await pool1.respond({
+        sessionId: retainedSessionId,
+        requestId: chooserIds[1]!,
+        resolution: { outcome: 'selected', optionId: 'opt-a' },
+        callerOwnerId: 'owner-v7',
+        waitMs: 5_000,
+      });
+      expect(chooserDone.output).toBe('approved:opt-a');
+
+      // UI resolves pending checkpoint while worker has NO active `wait()` -> sets `needsConversationWake: true` once turn settles,
+      // AND duplicate worker `respond()` returns idempotent `alreadyResolved: true` without throwing!
+      const wakeSnap = await pool1.resume({
+        sessionId: retainedSessionId,
+        prompt: 'SINGLE_IDLE_WAKE_CHECK',
+        callerOwnerId: 'owner-v7',
+        waitMs: 5_000,
+      });
+      const wakeReqId = wakeSnap.pendingRequests![0]!.requestId;
+      await pool1.respond({
+        sessionId: retainedSessionId,
+        requestId: wakeReqId,
+        resolution: { outcome: 'approved' },
+        callerOwnerId: 'owner-v7',
+        origin: 'ui',
+        waitMs: 5_000,
+      });
+      const wakeTr = pool1.readTranscript({
+        sessionId: retainedSessionId,
+        callerOwnerId: 'owner-v7',
+        expectedDriver: 'codex',
+      });
+      expect(wakeTr.needsConversationWake).toBe(true);
+
+      const dupWorkerRespond = await pool1.respond({
+        sessionId: retainedSessionId,
+        requestId: wakeReqId,
+        resolution: { outcome: 'approved' },
+        callerOwnerId: 'owner-v7',
+        origin: 'mcp',
+        waitMs: 5_000,
+      });
+      expect(dupWorkerRespond.alreadyResolved).toBe(true);
+      expect(dupWorkerRespond.status).toBe('completed');
+      expect(dupWorkerRespond.output).toBe('wake=approved');
+
+      // Close session -> BOTH `wait(..., turnId)` within the 60s retention window AND `peek` serve retained outputs!
+      await pool1.close(retainedSessionId, 'owner-v7', 'codex');
+      const waitTurn1AfterClose = await pool1.wait(
+        retainedSessionId,
+        0,
+        0,
+        'owner-v7',
+        'codex',
+        undefined,
+        'turn-1',
+      );
+      expect(waitTurn1AfterClose.status).toBe('closed');
+      expect(waitTurn1AfterClose.output).toBe('Turn-1-🚀-FIRST');
+
+      const turn1AfterClose = pool1.peek(
+        retainedSessionId,
+        0,
+        0,
+        'owner-v7',
+        'codex',
+        0,
+        64,
+        undefined,
+        undefined,
+        undefined,
+        'turn-1',
+      );
+      expect(turn1AfterClose.outputSlice).toBe('Turn-1-🚀-FIRST');
+      const turn2AfterClose = pool1.peek(
+        retainedSessionId,
+        0,
+        0,
+        'owner-v7',
+        'codex',
+        0,
+        64,
+        undefined,
+        undefined,
+        undefined,
+        'turn-2',
+      );
+      expect(turn2AfterClose.outputSlice).toBe('Turn-2-🚀-SECOND');
+    } finally {
+      await pool1.disposeAll();
+    }
+
+    // 4. Instantiate a BRAND NEW `SessionPool` on the same `stateDir` (daemon restart!) -> retained turns survive!
+    const poolRestarted = new SessionPool({
+      drivers: new Map([['codex', v7Driver]]),
+      stateDir,
+    });
+    try {
+      const survived = poolRestarted.readTranscript({
+        sessionId: retainedSessionId,
+        callerOwnerId: 'owner-v7',
+        expectedDriver: 'codex',
+      });
+      expect(survived.status).toBe('retained');
+      const turn1Rec = survived.turns.find((t) => t.turnId === 'turn-1')!;
+      expect(turn1Rec).toBeDefined();
+      // Multi-turn retained transcript omits historical turn bodies by default (P1.8), providing preview + on-demand load
+      expect(turn1Rec.outputText).toBeUndefined();
+      expect(turn1Rec.outputPreview).toBe('Turn-1-🚀-FIRST');
+      const survivedWithTurn1Body = poolRestarted.readTranscript({
+        sessionId: retainedSessionId,
+        callerOwnerId: 'owner-v7',
+        expectedDriver: 'codex',
+        includeOutputForTurnId: 'turn-1',
+      });
+      expect(
+        survivedWithTurn1Body.turns.find((t) => t.turnId === 'turn-1')?.outputText,
+      ).toBe('Turn-1-🚀-FIRST');
+
+      // Wrong conversation owner is still strictly rejected after restart
+      expect(() =>
+        poolRestarted.readTranscript({
+          sessionId: retainedSessionId,
+          callerOwnerId: 'foreign-owner',
+          expectedDriver: 'codex',
+        }),
+      ).toThrow(/different host conversation/);
+    } finally {
+      await poolRestarted.disposeAll();
+    }
+  });
+
+  it('preserves single pending request options on 256B preview shrink, compacts 1240 events in O(N), honors retainTranscripts=false, cleans startup/evicted routing stubs, and omits unchanged turns on knownTurnsVersion', async () => {
+    const root = makeTempDir('review-remediation-');
+    const stateDir = join(root, 'state');
+    const wsOk = join(root, 'ws-ok');
+    const wsNoRetain = join(root, 'ws-no-retain');
+    mkdirSync(wsOk, { recursive: true });
+    mkdirSync(join(wsNoRetain, '.agents', 'config', 'hagency'), { recursive: true });
+    writeFileSync(
+      join(wsNoRetain, '.agents', 'config', 'hagency', 'harness-plugins.json'),
+      JSON.stringify({ retainTranscripts: false }),
+    );
+
+    // 1. O(N) compaction of 1,240 events (~500 KB+) completes quickly while keeping turn boundaries & gap marker
+    const largeEventList: SessionEvent[] = [
+      {
+        seq: 1,
+        timestamp: 1_000,
+        payload: { type: 'turn_started', turnId: 'turn-1', promptPreview: 'Benchmark' },
+      },
+      ...Array.from({ length: 1_238 }, (_, i) => ({
+        seq: i + 2,
+        timestamp: 1_001 + i,
+        payload: {
+          type: 'tool_call' as const,
+          toolCallId: `tc-${i}`,
+          title: `Step ${i} ${'Y'.repeat(420)}`,
+          status: 'completed' as const,
+        },
+      })),
+      {
+        seq: 1_240,
+        timestamp: 3_000,
+        payload: {
+          type: 'turn_completed',
+          turnId: 'turn-1',
+          stopReason: 'completed',
+          finalText: 'settled',
+        },
+      },
+    ];
+    const t0 = performance.now();
+    const fastCompacted = compactEventsWithGapMarkers(largeEventList, 64 * 1024);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(150);
+    expect(fastCompacted[0]!.payload.type).toBe('turn_started');
+    expect(fastCompacted[fastCompacted.length - 1]!.payload.type).toBe('turn_completed');
+    expect(fastCompacted.some((e) => e.payload.type === 'gap')).toBe(true);
+
+    // 2. Single pending request with 4 KB detailsPreview + 16 KB prior turn output shrinks preview to <=256B while preserving options!
+    const driver: SubagentDriver = {
+      driverId: 'codex',
+      async listTargets() {
+        return [];
+      },
+      async probeCatalog() {
+        throw new Error('Authentication required');
+      },
+      async openSession(spec, sink) {
+        if (spec.target === 'fail-open') {
+          throw new Error('simulated startup crash');
+        }
+        return {
+          nativeSessionId: 'nat-1',
+          resolvedRuntime: 'linux',
+          targetId: 'codex',
+          effectivePermissionTier: spec.permissionTier,
+          capabilities: { steer: false, resume: true },
+          async startTurn(prompt) {
+            if (prompt === 'BIG_OUT') {
+              return { stopReason: 'completed', finalText: 'Z'.repeat(18_000) };
+            }
+            if (prompt === 'SINGLE_BIG_PREVIEW_OPTIONS') {
+              const res = await sink.requestAction({
+                kind: 'permission',
+                title: 'Choose execution mode',
+                operation: 'execute',
+                details: { payload: 'D'.repeat(6_000) },
+                options: [
+                  { optionId: 'allow_sandbox', label: 'Run in sandbox', kind: 'allow_once' },
+                  { optionId: 'deny_cmd', label: 'Deny', kind: 'reject_once' },
+                ],
+              });
+              return {
+                stopReason: 'completed',
+                finalText: res.outcome === 'selected' ? res.optionId : res.outcome,
+              };
+            }
+            return { stopReason: 'completed', finalText: `ok:${prompt}` };
+          },
+          async interruptTurn() {},
+          async close() {},
+        };
+      },
+    };
+
+    const pool = new SessionPool({ drivers: new Map([['codex', driver]]), stateDir });
+    try {
+      // Probe error surfaces cleanly in `catalog.diagnostic` instead of silent empty catalog
+      const failedProbe = await pool.probeCatalog({ driver: 'codex', force: true });
+      expect(failedProbe.origin).toBe('probed');
+      expect(failedProbe.models).toEqual([]);
+      expect(failedProbe.diagnostic).toContain('Authentication required');
+
+      // Startup failure (`turnCount === 0`) cleans up both retained record and `.codex-subagent` routing stub!
+      await expect(
+        pool.run({
+          driver: 'codex',
+          target: 'fail-open',
+          prompt: 'CRASH',
+          cwd: wsOk,
+          callerOwnerId: 'owner-1',
+          waitMs: 5_000,
+        }),
+      ).rejects.toThrow(/simulated startup crash/);
+      const sessionsStubDir = join(stateDir, 'sessions');
+      if (existsSync(sessionsStubDir)) {
+        const { readdirSync } = await import('node:fs');
+        expect(readdirSync(sessionsStubDir)).toEqual([]);
+      }
+
+      // Turn 1 produces 18 KB output; Turn 2 pauses on single request with 6 KB details + options
+      const sBig = await pool.run({
+        driver: 'codex',
+        prompt: 'BIG_OUT',
+        cwd: wsOk,
+        callerOwnerId: 'owner-1',
+        waitMs: 5_000,
+      });
+      // `currentTurnSettled` is false during turn-2, so also test `readTranscript` `knownTurnsVersion` first!
+      const trInitial = pool.readTranscript({
+        sessionId: sBig.session.sessionId,
+        callerOwnerId: 'owner-1',
+        expectedDriver: 'codex',
+      });
+      expect(trInitial.turns).toHaveLength(1);
+      expect(trInitial.turnsVersion).toBeTruthy();
+      const trIncremental = pool.readTranscript({
+        sessionId: sBig.session.sessionId,
+        afterSeq: trInitial.cursor,
+        knownTurnsVersion: trInitial.turnsVersion,
+        callerOwnerId: 'owner-1',
+        expectedDriver: 'codex',
+      });
+      expect(trIncremental.turnsOmitted).toBe(true);
+      expect(trIncremental.turns).toEqual([]);
+
+      // Trigger single pending request with 6 KB details + options, AND verify historical `turn-1` query stays isolated from `turn-2`!
+      const sPaused = await pool.resume({
+        sessionId: sBig.session.sessionId,
+        prompt: 'SINGLE_BIG_PREVIEW_OPTIONS',
+        callerOwnerId: 'owner-1',
+        waitMs: 5_000,
+      });
+      expect(Buffer.byteLength(JSON.stringify(sPaused), 'utf8')).toBeLessThanOrEqual(24_576);
+      expect(sPaused.pendingRequests).toHaveLength(1);
+      expect(sPaused.pendingRequests![0]!.detailsTruncated).toBe(true);
+      expect(sPaused.pendingRequests![0]!.options?.map((o) => o.optionId)).toEqual([
+        'allow_sandbox',
+        'deny_cmd',
+      ]);
+
+      const histTurn1Snap = await pool.wait(
+        sBig.session.sessionId,
+        0,
+        0,
+        'owner-1',
+        'codex',
+        undefined,
+        'turn-1',
+      );
+      expect(histTurn1Snap.status).toBe('completed');
+      expect(histTurn1Snap.turnId).toBe('turn-1');
+      expect(histTurn1Snap.outputByteLength).toBe(16 * 1024);
+      expect(histTurn1Snap.pendingRequests).toBeUndefined();
+      await expect(
+        pool.wait(sBig.session.sessionId, 0, 0, 'owner-1', 'codex', undefined, 'turn-999'),
+      ).rejects.toThrow(/Turn "turn-999" not found/);
+      expect(() =>
+        pool.peek(
+          sBig.session.sessionId,
+          0,
+          0,
+          'owner-1',
+          'codex',
+          0,
+          100,
+          undefined,
+          undefined,
+          undefined,
+          'turn-999',
+        ),
+      ).toThrow(/Turn "turn-999" not found/);
+
+      await pool.respond({
+        sessionId: sBig.session.sessionId,
+        requestId: sPaused.pendingRequests![0]!.requestId,
+        resolution: { outcome: 'selected', optionId: 'allow_sandbox' },
+        callerOwnerId: 'owner-1',
+        waitMs: 5_000,
+      });
+      await pool.close(sBig.session.sessionId, 'owner-1', 'codex');
+
+      // `retainTranscripts: false` workspace opt-out leaves zero retained directory and removes routing stub on close()!
+      const sNoRetain = await pool.run({
+        driver: 'codex',
+        prompt: 'EPHEMERAL',
+        cwd: wsNoRetain,
+        callerOwnerId: 'owner-1',
+        waitMs: 5_000,
+      });
+      const stubPath = fileURLToPath(sNoRetain.session.transcriptFileUri!);
+      expect(existsSync(stubPath)).toBe(true);
+      await pool.close(sNoRetain.session.sessionId, 'owner-1', 'codex');
+      expect(existsSync(stubPath)).toBe(false);
+      expect(
+        existsSync(join(resolveDaemonPaths(stateDir).transcriptsDir, sNoRetain.session.sessionId)),
+      ).toBe(false);
+
+      // Evicting retained closed session via `pruneClosedSessions` also unlinks its routing stub!
+      const retainedStubPath = fileURLToPath(sBig.session.transcriptFileUri!);
+      expect(existsSync(retainedStubPath)).toBe(true);
+      const store = new RetainedTranscriptStore(resolveDaemonPaths(stateDir).transcriptsDir);
+      const removed = store.pruneClosedSessions(new Set(), { maxClosedSessions: 0 });
+      expect(removed).toContain(sBig.session.sessionId);
+      expect(existsSync(retainedStubPath)).toBe(false);
+    } finally {
+      await pool.disposeAll();
+    }
+  });
+
+  it('covers review regressions: surrogate-pair UTF-8 truncation, corrupt/live mutex locks, shared-daemon XDG profile & catalog isolation, ACP target default resolution, delayed-write close() readability, 600-request 24KiB cap, dynamic retainTranscripts & TTL expiry on read, and non-destructive idle model errors', async () => {
+    // 1. P1.1: `truncateUtf8Safe("中a😀中bcdef", 9)` previously hung in an infinite loop!
+    const tricky = truncateUtf8Safe('中a😀中bcdef', 9);
+    expect(tricky).toEqual({ slice: '中a😀', byteLength: 8, truncated: true });
+    const mixed = 'aé中😀🚀b中😀x';
+    for (let cap = 0; cap <= Buffer.byteLength(mixed, 'utf8') + 2; cap++) {
+      const res = truncateUtf8Safe(mixed, cap);
+      expect(res.byteLength).toBeLessThanOrEqual(cap);
+      expect(res.slice).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    }
+
+    // 2. P2.8: Corrupt non-empty lock file (> 1s old) is recovered, while live-PID lock is never stolen!
+    const root = makeTempDir('v7-review-core-');
+    const corruptLock = join(root, 'corrupt.lock');
+    writeFileSync(corruptLock, '{truncated-json');
+    const pastSec = new Date(Date.now() - 3_000);
+    const { utimesSync, readFileSync: readFsSync } = await import('node:fs');
+    utimesSync(corruptLock, pastSec, pastSec);
+    const acquiredAfterCorrupt = tryAcquireMutexLock(corruptLock);
+    expect(acquiredAfterCorrupt).toBeDefined();
+    // Simulate an aged lock still held by LIVE `process.pid` -> must NOT be stolen!
+    utimesSync(corruptLock, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+    expect(tryAcquireMutexLock(corruptLock)).toBeUndefined();
+    releaseDaemonLock(acquiredAfterCorrupt, corruptLock);
+
+    // 3. P1.3 + P2.5: Shared daemon isolates per-caller `XDG_CONFIG_HOME` for reads, writes, AND catalogs!
+    const daemonStateDir = join(root, 'daemon-state');
+    const xdgA = join(root, 'xdg-A');
+    const xdgB = join(root, 'xdg-B');
+    const cfgPathA = join(xdgA, 'hagency', 'harness-plugins.json');
+    const cfgPathB = join(xdgB, 'hagency', 'harness-plugins.json');
+    mkdirSync(dirname(cfgPathA), { recursive: true });
+    mkdirSync(dirname(cfgPathB), { recursive: true });
+    writeFileSync(cfgPathA, JSON.stringify({ codex: { defaultModel: 'model-profile-A' } }));
+    writeFileSync(cfgPathB, JSON.stringify({ codex: { defaultModel: 'model-profile-B' } }));
+
+    const profileDriver: SubagentDriver = {
+      driverId: 'codex',
+      async listTargets(_cwd, _dataDir, callerEnv) {
+        const xdg = callerEnv?.XDG_CONFIG_HOME ?? '';
+        return [
+          {
+            id: 'linux:PATH',
+            driver: 'codex',
+            label: 'Codex',
+            available: true,
+            runtime: 'linux',
+            binaryPath: '/usr/bin/codex',
+            homeDir: join(xdg, '.codex'),
+            isDefault: true,
+          },
+        ];
+      },
+      async probeCatalog(opts) {
+        const tag = opts.callerEnv?.XDG_CONFIG_HOME?.endsWith('xdg-B') ? 'B' : 'A';
+        return {
+          driver: 'codex',
+          targetId: 'codex',
+          origin: 'probed',
+          fetchedAt: Date.now(),
+          supportsModelSelection: true,
+          supportsEffortSelection: true,
+          models: [{ id: `probed-${tag}`, label: `probed-${tag}`, efforts: [] }],
+        };
+      },
+      async openSession() {
+        throw new Error('unused');
+      },
+    };
+
+    const daemon = await startDaemonServer({
+      customStateDir: daemonStateDir,
+      startupConfigPath: cfgPathA, // Started under profile A!
+      drivers: [profileDriver],
+    });
+    const clientA = new DaemonClient({
+      daemonEntryScript: 'unused',
+      customStateDir: daemonStateDir,
+      autoStart: false,
+    });
+    const clientB = new DaemonClient({
+      daemonEntryScript: 'unused',
+      customStateDir: daemonStateDir,
+      autoStart: false,
+    });
+    try {
+      const envA = { XDG_CONFIG_HOME: xdgA, HOME: join(root, 'home-A') };
+      const envB = { XDG_CONFIG_HOME: xdgB, HOME: join(root, 'home-B') };
+
+      const snapA = await clientA.getGlobalPanelState('codex', { callerEnv: envA });
+      const snapB = await clientB.getGlobalPanelState('codex', { callerEnv: envB });
+      expect(snapA.globalConfigPath).toBe(cfgPathA);
+      expect(snapA.defaultModel).toBe('model-profile-A');
+      expect(snapB.globalConfigPath).toBe(cfgPathB);
+      expect(snapB.defaultModel).toBe('model-profile-B');
+
+      // Profile B saves preferences -> writes ONLY to `cfgPathB`, leaving `cfgPathA` untouched!
+      await clientB.setGlobalPreferences(
+        'codex',
+        snapB.configRevision,
+        { codex: { defaultModel: 'updated-only-in-B' } },
+        { callerEnv: envB },
+      );
+      expect(JSON.parse(readFsSync(cfgPathA, 'utf8')).codex.defaultModel).toBe('model-profile-A');
+      expect(JSON.parse(readFsSync(cfgPathB, 'utf8')).codex.defaultModel).toBe('updated-only-in-B');
+
+      // Catalog probes for A and B do not leak across profiles in RAM or disk!
+      const catA = await clientA.probeCatalog('codex', { force: true, callerEnv: envA });
+      expect(catA.models.map((m) => m.id)).toEqual(['probed-A']);
+      const passiveBBeforeProbe = await clientB.probeCatalog('codex', {
+        force: false,
+        callerEnv: envB,
+      });
+      expect(passiveBBeforeProbe.origin).toBe('unknown');
+      const catB = await clientB.probeCatalog('codex', { force: true, callerEnv: envB });
+      expect(catB.models.map((m) => m.id)).toEqual(['probed-B']);
+    } finally {
+      clientA.disconnect();
+      clientB.disconnect();
+      await daemon.close();
+    }
+
+    // 4. P1.6 + P1.7 + P1.8 + P2.3 + P2.7 + C.3: ACP auto-discovered target defaults, delayed save close() race,
+    //    600-request <= 24 KiB cap, dynamic retainTranscripts toggle before close(), TTL read expiry, and non-destructive model error!
+    const poolStateDir = join(root, 'pool-state');
+    const wsDir = join(root, 'ws');
+    const xdgPool = join(root, 'xdg-pool');
+    const poolGlobalCfg = join(xdgPool, 'hagency', 'harness-plugins.json');
+    mkdirSync(wsDir, { recursive: true });
+    mkdirSync(dirname(poolGlobalCfg), { recursive: true });
+    writeFileSync(
+      poolGlobalCfg,
+      JSON.stringify({
+        defaultPermissionTier: 'workspace-write',
+        maxPermissionTier: 'workspace-write',
+        acp: {
+          targetDefaults: {
+            opencode: {
+              defaultPermissionTier: 'read-only',
+              defaultModel: 'deepseek/deepseek-v4',
+            },
+          },
+        },
+      }),
+    );
+    const poolCallerEnv = { XDG_CONFIG_HOME: xdgPool, HOME: join(root, 'home-pool') };
+
+    const acpMock: SubagentDriver = {
+      driverId: 'acp',
+      async listTargets() {
+        return [
+          {
+            id: 'opencode',
+            driver: 'acp',
+            label: 'OpenCode',
+            available: true,
+            runtime: 'linux',
+            isDefault: true,
+          },
+        ];
+      },
+      async probeCatalog() {
+        return {
+          driver: 'acp',
+          targetId: 'opencode',
+          origin: 'probed',
+          supportsModelSelection: true,
+          supportsEffortSelection: true,
+          models: [],
+        };
+      },
+      async openSession(spec, sink) {
+        let currentTier = spec.permissionTier;
+        let currentModel = spec.model;
+        return {
+          nativeSessionId: 'acp-sess-1',
+          resolvedRuntime: 'linux',
+          targetId: spec.target ?? 'opencode',
+          get effectivePermissionTier() {
+            return currentTier;
+          },
+          get currentModel() {
+            return currentModel;
+          },
+          capabilities: { steer: true, resume: true },
+          async applySessionDefaults(patch) {
+            if (patch.model === 'unsupported-bogus-model') {
+              throw new Error('Model "unsupported-bogus-model" is not advertised');
+            }
+            if (patch.permissionTier) currentTier = patch.permissionTier;
+            if (patch.model !== undefined) currentModel = patch.model ?? undefined;
+          },
+          async startTurn(prompt) {
+            if (prompt === 'BURST_600') {
+              const all = await Promise.all(
+                Array.from({ length: 600 }, (_, i) =>
+                  sink.requestAction({
+                    kind: 'permission',
+                    title: `Request #${i + 1} ${'路径'.repeat(30)}`,
+                    operation: 'execute',
+                  }),
+                ),
+              );
+              return { stopReason: 'completed', finalText: `count=${all.length}` };
+            }
+            return {
+              stopReason: 'completed',
+              finalText: `tier=${currentTier},model=${currentModel ?? 'none'},target=${spec.target ?? 'none'}`,
+            };
+          },
+          async interruptTurn() {},
+          async close() {},
+        };
+      },
+    };
+
+    const pool = new SessionPool({
+      drivers: new Map([['acp', acpMock]]),
+      stateDir: poolStateDir,
+    });
+    // Inject a 120ms async delay into `saveTurnCompleted` to test the P1.7 `run` -> `close()` -> `peek` race!
+    const internalRetained = (
+      pool as unknown as { retainedStore: RetainedTranscriptStore }
+    ).retainedStore;
+    const origSaveTurnCompleted = internalRetained.saveTurnCompleted.bind(internalRetained);
+    internalRetained.saveTurnCompleted = async (...args) => {
+      await new Promise((r) => setTimeout(r, 120));
+      return origSaveTurnCompleted(...args);
+    };
+
+    try {
+      // P1.6: With no explicit `target` or `acp.defaultTarget`, `run()` discovers `opencode` and honors its `read-only` + model defaults!
+      const sAutoTarget = await pool.run({
+        driver: 'acp',
+        prompt: 'CHECK_DEFAULTS',
+        cwd: wsDir,
+        callerOwnerId: 'conv-acp',
+        callerEnv: poolCallerEnv,
+        waitMs: 5_000,
+      });
+      expect(sAutoTarget.session.targetId).toBe('opencode');
+      expect(sAutoTarget.session.permissionTier).toBe('read-only');
+      expect(sAutoTarget.output).toBe(
+        'tier=read-only,model=deepseek/deepseek-v4,target=opencode',
+      );
+
+      // C.3: Rejected model change on idle session preserves the session alive (`state === 'idle'`) and returns `applyWarning`!
+      const badModelSnap = await pool.setConversationDefaults({
+        driver: 'acp',
+        callerOwnerId: 'conv-acp',
+        cwd: wsDir,
+        callerEnv: poolCallerEnv,
+        patch: {
+          targetOverrides: { opencode: { model: 'unsupported-bogus-model' } },
+        },
+      });
+      expect(badModelSnap.applyWarning).toContain('unsupported-bogus-model');
+      const liveAfterReject = pool.listSessions(false, 'conv-acp', 'acp');
+      expect(liveAfterReject).toHaveLength(1);
+      expect(liveAfterReject[0]!.state).toBe('idle');
+
+      // P2.7: 600 pending requests stay strictly <= 24,576 UTF-8 bytes with `omittedPendingTotalCount`!
+      const s600 = await pool.resume({
+        sessionId: sAutoTarget.session.sessionId,
+        prompt: 'BURST_600',
+        callerOwnerId: 'conv-acp',
+        callerEnv: poolCallerEnv,
+        waitMs: 5_000,
+      });
+      expect(Buffer.byteLength(JSON.stringify(s600), 'utf8')).toBeLessThanOrEqual(24_576);
+      expect(
+        (s600.pendingRequests?.length ?? 0) + (s600.omittedPendingTotalCount ?? 0),
+      ).toBe(600);
+
+      // P1.7: Immediate `close()` right after turn completion waits for delayed `saveTurnCompleted` so `peek` reads full output!
+      const sDelayed = await pool.run({
+        driver: 'acp',
+        prompt: 'DELAYED_PERSIST_CHECK',
+        cwd: wsDir,
+        callerOwnerId: 'conv-acp',
+        callerEnv: poolCallerEnv,
+        waitMs: 5_000,
+      });
+      await pool.close(sDelayed.session.sessionId, 'conv-acp', 'acp');
+      const peekImmediatelyAfterClose = pool.peek(
+        sDelayed.session.sessionId,
+        0,
+        0,
+        'conv-acp',
+        'acp',
+        0,
+        1_000,
+      );
+      expect(peekImmediatelyAfterClose.outputSlice).toContain('target=opencode');
+
+      // P2.3a: Unchecking `retainTranscripts` BEFORE closing an existing live session purges its disk artifacts and omits dead `transcriptFileUri`!
+      const gBefore = await pool.getGlobalPanelState({
+        driver: 'acp',
+        callerEnv: poolCallerEnv,
+      });
+      await pool.setGlobalPreferences({
+        driver: 'acp',
+        expectedRevision: gBefore.configRevision,
+        patch: { retainTranscripts: false },
+        callerEnv: poolCallerEnv,
+      });
+      const closedUnretained = await pool.close(
+        sAutoTarget.session.sessionId,
+        'conv-acp',
+        'acp',
+      );
+      expect(closedUnretained.transcriptFileUri).toBeUndefined();
+      expect(
+        existsSync(
+          join(resolveDaemonPaths(poolStateDir).transcriptsDir, sAutoTarget.session.sessionId),
+        ),
+      ).toBe(false);
+
+      // P2.3b: Expired retained record on disk (`closedAt` > 24h ago) is evicted lazily on access before any reaper sweep!
+      const freshStore = new RetainedTranscriptStore(
+        resolveDaemonPaths(poolStateDir).transcriptsDir,
+      );
+      const staleRec = freshStore.readSessionRecord(sDelayed.session.sessionId, {
+        enforceTtl: false,
+      })!;
+      await freshStore.saveSessionRecord({
+        ...staleRec,
+        closedAt: Date.now() - 25 * 60 * 60_000,
+        updatedAt: Date.now() - 25 * 60 * 60_000,
+      });
+      const restartedStore = new RetainedTranscriptStore(
+        resolveDaemonPaths(poolStateDir).transcriptsDir,
+      );
+      const expiredRes = restartedStore.readAuthorizedRetainedTranscript({
+        sessionId: sDelayed.session.sessionId,
+        callerOwnerId: 'conv-acp',
+        expectedDriver: 'acp',
+      });
+      expect(expiredRes.status).toBe('expired');
+
+      // P1.8 + P2.1 + P2.2: Twenty 1 MiB turns enforce the <= 16 MiB per-session budget (evicting t-1..t-4),
+      // stay bounded well below the 32 MiB IPC limit on `readTranscript`, and load individual turn bodies in O(1)!
+      const bigStoreDir = join(root, 'paged-transcripts');
+      const bigStore = new RetainedTranscriptStore(bigStoreDir);
+      const oneMib = 'A'.repeat(1024 * 1024);
+      const twentyTurnIds: string[] = [];
+      for (let idx = 1; idx <= 20; idx++) {
+        twentyTurnIds.push(`t-${idx}`);
+      }
+      const nowRecent = Date.now();
+      await bigStore.saveSessionRecord({
+        schemaVersion: 1,
+        sessionId: 'sess-20m',
+        driver: 'codex',
+        targetId: 'codex',
+        ownerConversationId: 'conv-20m',
+        cwd: wsDir,
+        permissionTier: 'workspace-write',
+        state: 'closed',
+        createdAt: nowRecent - 10_000,
+        updatedAt: nowRecent,
+        closedAt: nowRecent,
+        turnIds: twentyTurnIds,
+        lastTurnId: 't-20',
+      });
+      for (let idx = 1; idx <= 20; idx++) {
+        await bigStore.saveTurnCompleted(
+          'sess-20m',
+          {
+            turnId: `t-${idx}`,
+            turnNumber: idx,
+            promptPreview: `prompt-${idx}`,
+            status: 'completed',
+            startedAt: nowRecent - 5_000 + idx,
+            completedAt: nowRecent - 1_000 + idx,
+            outputTotalChars: oneMib.length,
+          },
+          oneMib,
+        );
+      }
+      const pagedRetained = bigStore.readAuthorizedRetainedTranscript({
+        sessionId: 'sess-20m',
+        callerOwnerId: 'conv-20m',
+        expectedDriver: 'codex',
+      });
+      expect(pagedRetained.status).toBe('retained');
+      // Oldest 4 x 1 MiB turns (`t-1..t-4`) were evicted to stay <= 16 MiB per session (P2.2)
+      expect(pagedRetained.turns.some((t) => t.turnId === 't-1')).toBe(false);
+      expect(pagedRetained.turns.some((t) => t.turnId === 't-6')).toBe(true);
+      // 15+ MiB of retained answers produces < 250 KiB wire payload (only latest turn capped to <= 64 KiB inline)
+      expect(Buffer.byteLength(JSON.stringify(pagedRetained), 'utf8')).toBeLessThan(250_000);
+      expect(pagedRetained.turns.find((t) => t.turnId === 't-6')?.outputText).toBeUndefined();
+      // `readSingleTurnRecord` reads only 1 turn's files without scanning the other turns!
+      const singleRec = bigStore.readSingleTurnRecord('sess-20m', 't-6', 2 * 1024 * 1024)!;
+      expect(singleRec.outputText?.length).toBe(oneMib.length);
+    } finally {
+      await pool.disposeAll();
+    }
   });
 });

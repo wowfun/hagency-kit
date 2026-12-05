@@ -1312,5 +1312,343 @@ rl.on('line', (line) => {
     expect(catalog.defaultModel).toBe('gpt-5.4');
     const { readFileSync } = await import('node:fs');
     expect(readFileSync(threadStartCountFile, 'utf8')).toBe('0');
+
+    const pool = new SessionPool({ drivers: new Map([['codex', driver]]), stateDir });
+    try {
+      // 2. Pre-ack `turn/completed` + `turn.id` correlation + `commentary` excluded from `finalText` + `fileChange` locations!
+      const s1 = await pool.run({
+        driver: 'codex',
+        prompt: 'PRE_ACK_AND_COMMENTARY',
+        cwd: workspaceDir,
+        permissionTier: 'full-access',
+        pluginDataDir,
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(s1.status).toBe('completed');
+      expect(s1.output).toBe('CLEAN_FINAL_ANSWER');
+      const tr1 = pool.readTranscript({
+        sessionId: s1.session.sessionId,
+        callerOwnerId: 'owner-v7',
+        expectedDriver: 'codex',
+      });
+      expect(
+        tr1.events.some(
+          (e) =>
+            e.payload.type === 'thought_delta' &&
+            e.payload.text.includes('Checking files first...'),
+        ),
+      ).toBe(true);
+      expect(
+        tr1.events.some(
+          (e) =>
+            e.payload.type === 'tool_call' &&
+            e.payload.locations?.includes(join(workspaceDir, 'patched.ts')),
+        ),
+      ).toBe(true);
+
+      // 3. `serverRequest/resolved` revokes pending request automatically and settles turn without `respond()`!
+      const sRevoked = await pool.resume({
+        sessionId: s1.session.sessionId,
+        prompt: 'REVOKED_REQUEST',
+        permissionTier: 'workspace-write',
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      if (sRevoked.status === 'requires_action') {
+        await new Promise((r) => setTimeout(r, 120));
+        const sRevokedSettled = await pool.wait(
+          s1.session.sessionId,
+          5_000,
+          0,
+          'owner-v7',
+          'codex',
+        );
+        expect(sRevokedSettled.status).toBe('completed');
+        expect(sRevokedSettled.output).toBe('revoked-cleanly');
+      } else {
+        expect(sRevoked.status).toBe('completed');
+        expect(sRevoked.output).toBe('revoked-cleanly');
+      }
+
+      // 4. `mcpServer/elicitation/request` with `mode: 'url'` auto-cancels cleanly
+      const sUrlElic = await pool.resume({
+        sessionId: s1.session.sessionId,
+        prompt: 'URL_ELICITATION',
+        permissionTier: 'workspace-write',
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(JSON.parse(sUrlElic.output!.slice('elicRes='.length))).toMatchObject({
+        action: 'cancel',
+      });
+
+      // 5. `item/tool/call` returns deterministic failure object instead of hanging
+      const sDynTool = await pool.resume({
+        sessionId: s1.session.sessionId,
+        prompt: 'DYNAMIC_TOOL_CALL',
+        permissionTier: 'workspace-write',
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(sDynTool.output).toContain('"success":false');
+
+      // 6. `full-access` auto-accept guard: `networkApprovalContext` escalates instead of auto-accepting!
+      const sFullNet = await pool.resume({
+        sessionId: s1.session.sessionId,
+        prompt: 'FULL_ACCESS_NET_GUARD',
+        permissionTier: 'full-access',
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(sFullNet.status).toBe('requires_action');
+      const sFullNetDone = await pool.respond({
+        sessionId: s1.session.sessionId,
+        requestId: sFullNet.pendingRequests![0]!.requestId,
+        resolution: { outcome: 'denied' },
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(sFullNetDone.output).toBe('fullEsc="decline"');
+
+      // 7. Amendment polarity (`allow` -> `allow_always`, `deny` -> `reject_always`) + `hasAgentSidePersistentGrant` blocks `read-only` downgrade!
+      const sAmend = await pool.resume({
+        sessionId: s1.session.sessionId,
+        prompt: 'AMENDMENT_POLARITY',
+        permissionTier: 'workspace-write',
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(sAmend.status).toBe('requires_action');
+      const opts = sAmend.pendingRequests![0]!.options!;
+      const allowAmend = opts.find((o) =>
+        o.optionId.startsWith('applyNetworkPolicyAmendment:allow:'),
+      )!;
+      const denyAmend = opts.find((o) =>
+        o.optionId.startsWith('applyNetworkPolicyAmendment:deny:'),
+      )!;
+      expect(allowAmend.kind).toBe('allow_always');
+      expect(denyAmend.kind).toBe('reject_always');
+
+      const sAmendDone = await pool.respond({
+        sessionId: s1.session.sessionId,
+        requestId: sAmend.pendingRequests![0]!.requestId,
+        resolution: { outcome: 'selected', optionId: allowAmend.optionId },
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(sAmendDone.output).toContain('"action":"allow"');
+
+      // Because an agent-side persistent amendment was granted, in-place downgrade to `read-only` MUST be rejected!
+      await expect(
+        pool.resume({
+          sessionId: s1.session.sessionId,
+          prompt: 'EOF_DRAIN_EXIT',
+          permissionTier: 'read-only',
+          callerOwnerId: 'owner-v7',
+        }),
+      ).rejects.toThrow(/persistent grant|downgrade/i);
+
+      // 8. `250 ms` stdout EOF drain: `turn/completed` flushed right before `process.exit(0)` settles `completed` cleanly!
+      const sDrain = await pool.resume({
+        sessionId: s1.session.sessionId,
+        prompt: 'EOF_DRAIN_EXIT',
+        permissionTier: 'workspace-write',
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(sDrain.status).toBe('completed');
+      expect(sDrain.output).toBe('drained-before-exit');
+    } finally {
+      await pool.disposeAll();
+    }
+  });
+
+  it('enforces managed configRequirements across item/permissions/requestApproval under full-access, keeps targetId="codex" so conversation overrides apply on resume, and preserves requested first-turn effort', async () => {
+    const root = makeTempDir('codex-managed-and-resume-');
+    const workspaceDir = join(root, 'ws');
+    const pluginDataDir = join(root, 'plugin-data');
+    const stateDir = join(root, 'state');
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(pluginDataDir, { recursive: true });
+
+    const mockCodexBin = createPortableMockExecutable(
+      root,
+      'codex',
+      `
+const readline = require('node:readline');
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const pendingReqs = new Map();
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\\n'); }
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === undefined) {
+    const cb = pendingReqs.get(msg.id);
+    if (cb) {
+      pendingReqs.delete(msg.id);
+      cb(msg.result);
+    }
+    return;
+  }
+  if (!msg.method) return;
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'codex-managed-mock' } });
+    return;
+  }
+  if (msg.method === 'config/read') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { config: {} } });
+    return;
+  }
+  if (msg.method === 'configRequirements/read') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        requirements: {
+          allowedApprovalPolicies: ['on-request'],
+        },
+      },
+    });
+    return;
+  }
+  if (msg.method === 'thread/start') {
+    // Advertise native default reasoningEffort='low' to ensure explicit 'high' is NOT clobbered!
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        thread: { id: 'thr-managed-1' },
+        model: 'gpt-default',
+        reasoningEffort: 'low',
+      },
+    });
+    return;
+  }
+  if (msg.method === 'turn/start') {
+    const p = msg.params || {};
+    const text = p.input?.[0]?.text ?? '';
+    const tid = 'turn-' + Date.now();
+    send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: tid, status: 'inProgress' } } });
+    send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: 'thr-managed-1', turn: { id: tid } } });
+
+    if (text === 'MANAGED_PERM_CHECK') {
+      pendingReqs.set(501, (res) => {
+        const granted = Object.keys(res?.permissions ?? {}).length > 0;
+        send({
+          jsonrpc: '2.0',
+          method: 'item/completed',
+          params: {
+            threadId: 'thr-managed-1',
+            turnId: tid,
+            item: {
+              id: 'm1',
+              type: 'agentMessage',
+              phase: 'final_answer',
+              text: \`granted=\${granted},model=\${p.model ?? 'none'},effort=\${p.effort ?? 'none'}\`,
+            },
+          },
+        });
+        send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-managed-1', turn: { id: tid, status: 'completed' } } });
+      });
+      send({
+        jsonrpc: '2.0',
+        id: 501,
+        method: 'item/permissions/requestApproval',
+        params: {
+          threadId: 'thr-managed-1',
+          turnId: tid,
+          cwd: ${JSON.stringify(workspaceDir)},
+          reason: 'Managed org policy check',
+          permissions: { network: { enabled: true } },
+        },
+      });
+      return;
+    }
+
+    send({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: {
+        threadId: 'thr-managed-1',
+        turnId: tid,
+        item: {
+          id: 'm2',
+          type: 'agentMessage',
+          phase: 'final_answer',
+          text: \`resumed:model=\${p.model ?? 'none'},effort=\${p.effort ?? 'none'}\`,
+        },
+      },
+    });
+    send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-managed-1', turn: { id: tid, status: 'completed' } } });
+  }
+});
+`,
+    );
+
+    writeFileSync(
+      join(pluginDataDir, 'config.json'),
+      JSON.stringify({
+        defaultPermissionTier: 'full-access',
+        maxPermissionTier: 'full-access',
+        codex: {
+          runtime: 'native',
+          commands: { posix: mockCodexBin, wsl: mockCodexBin, windows: mockCodexBin },
+        },
+      }),
+    );
+
+    const driver = new CodexSubagentDriver({ customStateDir: stateDir });
+    const pool = new SessionPool({ drivers: new Map([['codex', driver]]), stateDir });
+    try {
+      // 1. Even under `full-access`, `hasManagedPolicyOverride` prevents `evaluateAccess` fallback from auto-approving!
+      //    And explicit `effort: 'high'` survives `thread/start`'s `reasoningEffort: 'low'`, with `targetId === 'codex'`!
+      const s1 = await pool.run({
+        driver: 'codex',
+        prompt: 'MANAGED_PERM_CHECK',
+        cwd: workspaceDir,
+        permissionTier: 'full-access',
+        effort: 'high',
+        pluginDataDir,
+        callerOwnerId: 'owner-managed',
+        waitMs: 10_000,
+      });
+      expect(s1.session.targetId).toBe('codex');
+      expect(s1.status).toBe('requires_action');
+      const s1Settled = await pool.respond({
+        sessionId: s1.session.sessionId,
+        requestId: s1.pendingRequests![0]!.requestId,
+        resolution: { outcome: 'selected', optionId: 'deny' },
+        callerOwnerId: 'owner-managed',
+        waitMs: 10_000,
+      });
+      expect(s1Settled.output).toBe('granted=false,model=gpt-default,effort=high');
+
+      // 2. Conversation override stored under `codex` applies on `resume` because `session.targetId` remains `'codex'`!
+      await pool.setConversationDefaults({
+        driver: 'codex',
+        callerOwnerId: 'owner-managed',
+        cwd: workspaceDir,
+        pluginDataDir,
+        patch: {
+          targetOverrides: {
+            codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
+          },
+        },
+      });
+
+      const s2 = await pool.resume({
+        sessionId: s1.session.sessionId,
+        prompt: 'RESUME_WITH_OVERRIDE',
+        callerOwnerId: 'owner-managed',
+        waitMs: 10_000,
+      });
+      expect(s2.status).toBe('completed');
+      expect(s2.output).toBe('resumed:model=gpt-6.2-sol,effort=xhigh');
+    } finally {
+      await pool.disposeAll();
+    }
   });
 });

@@ -2,9 +2,9 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 
-export const DAEMON_PROTOCOL_VERSION = 6;
+export const DAEMON_PROTOCOL_VERSION = 7;
 export const MAX_IPC_LINE_BYTES = 32 * 1024 * 1024;
 
 export interface DaemonPaths {
@@ -13,9 +13,13 @@ export interface DaemonPaths {
   readonly lockFile: string;
   readonly startupLogFile: string;
   readonly ledgerDir: string;
+  readonly transcriptsDir: string;
+  readonly conversationDefaultsFile: string;
+  readonly catalogCacheFile: string;
 }
 
 const tightenedWindowsDirs = new Set<string>();
+const verifiedPosixStateDirs = new Set<string>();
 
 /**
  * Best-effort user-only NTFS ACL tightening on Windows private state root directories (`SYSTEM`,
@@ -53,29 +57,37 @@ export function tightenWindowsPrivateDirAcl(dirPath: string): void {
 }
 
 /**
- * Resolves a local user-private runtime directory on native OS tmpfs/ext4
- * (`$XDG_RUNTIME_DIR` or `/tmp` on POSIX, Named Pipe on Windows) — never on
- * WSL `/mnt/*` DrvFs where POSIX AF_UNIX sockets are unsupported.
+ * Pure path resolver for the local user-private daemon state directory
+ * (`$XDG_RUNTIME_DIR` or `/tmp` on POSIX, `%LOCALAPPDATA%\hagency\subagent-state` on Windows;
+ * never WSL `/mnt/*` DrvFs where POSIX `AF_UNIX` sockets are unsupported).
  *
- * Scopes `ledgerDir` per `DAEMON_PROTOCOL_VERSION` so a newer daemon never sweeps
- * child processes owned by a concurrently running older daemon protocol version.
+ * Performs zero filesystem mutations or subprocess spawns; call `ensureDaemonStateDir(paths)`
+ * before creating sockets, locks, or files inside `paths.stateDir`.
  */
 export function resolveDaemonPaths(customStateDir?: string): DaemonPaths {
+  const v = DAEMON_PROTOCOL_VERSION;
+
   if (process.platform === 'win32') {
     const username = userInfo().username.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const stateDir = customStateDir
-      ? resolve(customStateDir)
-      : join(tmpdir(), `hagency-subagent-${username}`);
-    mkdirSync(stateDir, { recursive: true });
-    const pipeSuffix = customStateDir
-      ? createHash('sha256').update(stateDir.toLowerCase()).digest('hex').slice(0, 32)
-      : `${username}-v${DAEMON_PROTOCOL_VERSION}`;
+    const localAppData = process.env.LOCALAPPDATA?.trim();
+    const defaultWinDir =
+      localAppData && isAbsolute(localAppData)
+        ? join(localAppData, 'hagency', 'subagent-state')
+        : join(tmpdir(), `hagency-subagent-${username}`);
+    const stateDir = customStateDir ? resolve(customStateDir) : defaultWinDir;
+    const pipeBase = customStateDir
+      ? createHash('sha256').update(stateDir.toLowerCase()).digest('hex').slice(0, 28)
+      : username;
+
     return {
       stateDir,
-      socketPath: `\\\\.\\pipe\\hagency-subagent-${pipeSuffix}`,
-      lockFile: join(stateDir, `daemon-v${DAEMON_PROTOCOL_VERSION}.lock`),
-      startupLogFile: join(stateDir, `daemon-v${DAEMON_PROTOCOL_VERSION}.startup.log`),
-      ledgerDir: join(stateDir, `pids-v${DAEMON_PROTOCOL_VERSION}`),
+      socketPath: `\\\\.\\pipe\\hagency-subagent-${pipeBase}-v${v}`,
+      lockFile: join(stateDir, `daemon-v${v}.lock`),
+      startupLogFile: join(stateDir, `daemon-v${v}.startup.log`),
+      ledgerDir: join(stateDir, `pids-v${v}`),
+      transcriptsDir: join(stateDir, `transcripts-v${v}`),
+      conversationDefaultsFile: join(stateDir, `conversation-defaults-v${v}.json`),
+      catalogCacheFile: join(stateDir, `catalog-cache-v${v}.json`),
     };
   }
 
@@ -85,10 +97,34 @@ export function resolveDaemonPaths(customStateDir?: string): DaemonPaths {
     xdgRuntime && !xdgRuntime.startsWith('/mnt/')
       ? join(xdgRuntime, 'hagency-subagent')
       : join('/tmp', `hagency-subagent-${uid}`);
-
   const stateDir = customStateDir ? resolve(customStateDir) : defaultBase;
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
 
+  return {
+    stateDir,
+    socketPath: join(stateDir, `daemon-v${v}.sock`),
+    lockFile: join(stateDir, `daemon-v${v}.lock`),
+    startupLogFile: join(stateDir, `daemon-v${v}.startup.log`),
+    ledgerDir: join(stateDir, `pids-v${v}`),
+    transcriptsDir: join(stateDir, `transcripts-v${v}`),
+    conversationDefaultsFile: join(stateDir, `conversation-defaults-v${v}.json`),
+    catalogCacheFile: join(stateDir, `catalog-cache-v${v}.json`),
+  };
+}
+
+/**
+ * Ensures `paths.stateDir` exists as a private user-owned directory (`0700` on POSIX,
+ * `(OI)(CI)F` user DACL on Windows). Memoizes root ACL/mode tightening per process.
+ */
+export function ensureDaemonStateDir(paths: DaemonPaths): DaemonPaths {
+  const { stateDir } = paths;
+  if (process.platform === 'win32') {
+    mkdirSync(stateDir, { recursive: true });
+    tightenWindowsPrivateDirAcl(stateDir);
+    return paths;
+  }
+
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const uid = typeof process.getuid === 'function' ? process.getuid() : userInfo().uid;
   const st = lstatSync(stateDir);
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new Error(`Refusing to use non-directory or symlink daemon state path: ${stateDir}`);
@@ -98,19 +134,15 @@ export function resolveDaemonPaths(customStateDir?: string): DaemonPaths {
       `Refusing to use daemon state directory "${stateDir}" owned by uid ${st.uid} (expected ${uid}).`,
     );
   }
-  try {
-    chmodSync(stateDir, 0o700);
-  } catch {
-    // Best-effort permission tightening
+  if (!verifiedPosixStateDirs.has(stateDir)) {
+    verifiedPosixStateDirs.add(stateDir);
+    try {
+      chmodSync(stateDir, 0o700);
+    } catch {
+      // Best-effort permission tightening
+    }
   }
-
-  return {
-    stateDir,
-    socketPath: join(stateDir, `daemon-v${DAEMON_PROTOCOL_VERSION}.sock`),
-    lockFile: join(stateDir, `daemon-v${DAEMON_PROTOCOL_VERSION}.lock`),
-    startupLogFile: join(stateDir, `daemon-v${DAEMON_PROTOCOL_VERSION}.startup.log`),
-    ledgerDir: join(stateDir, `pids-v${DAEMON_PROTOCOL_VERSION}`),
-  };
+  return paths;
 }
 
 export interface DaemonRpcRequest {

@@ -4,17 +4,22 @@ import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
+  assertEffortIdentifier,
   assertPermissionTier,
   assertRuntimePreference,
+  assertSessionAliasName,
+  assertTurnIntent,
   DaemonClient,
   DEFAULT_HOST_WAIT_MS,
   extractElicitationSchemaLines,
+  isChooserGuardRequest,
   MAX_HOST_WAIT_MS,
   MAX_IPC_LINE_BYTES,
   NdjsonLineFramer,
   parseActionResolutionInput,
   PERMISSION_TIERS,
   RUNTIME_PREFERENCES,
+  TURN_INTENTS,
   type PeekSessionResult,
   type PendingActionRequest,
   type SessionSummary,
@@ -24,7 +29,6 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MAX_DETAILS_RENDER_CHARS = 4_096;
-const MAX_PEEK_TOOL_DELTA_CHARS = 2_048;
 const SUPPORTED_MCP_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
 const DEFAULT_MCP_VERSION = '2025-03-26';
 
@@ -73,6 +77,9 @@ function redirectConsoleToStderr(): void {
 
 function respondHintForKind(req: PendingActionRequest): string {
   if (req.kind === 'permission') {
+    if (isChooserGuardRequest(req)) {
+      return 'respond hint: pass decision="selected" with an explicit optionId, or decision="denied".';
+    }
     if (req.options && req.options.length > 0) {
       const hasAllowOnce = req.options.some((o) => o.kind === 'allow_once');
       return hasAllowOnce
@@ -92,6 +99,9 @@ export function renderPendingRequestBlock(req: PendingActionRequest): string[] {
   ];
   if (req.toolKind) {
     lines.push(`toolKind: ${req.toolKind}`);
+  }
+  if (req.requiresExplicitSelection) {
+    lines.push('requiresExplicitSelection: true');
   }
   if (req.locations && req.locations.length > 0) {
     lines.push(`locations: ${req.locations.join(', ')}`);
@@ -123,7 +133,7 @@ export function renderPendingRequestBlock(req: PendingActionRequest): string[] {
 
   if (req.detailsPreview !== undefined && req.detailsPreview.length > 0) {
     const truncSuffix = req.detailsTruncated
-      ? `\n... (truncated at ${req.detailsPreview.length}/${req.detailsTotalChars ?? req.detailsPreview.length} chars — call peek(sessionId="${req.sessionId}", limit=0, requestId="${req.requestId}", detailsOffset=${req.detailsPreview.length}, detailsLimit=16384) to inspect more)`
+      ? `\n... (truncated at ${req.detailsPreview.length}/${req.detailsTotalChars ?? req.detailsPreview.length} chars — call peek(sessionId="${req.sessionId}", requestId="${req.requestId}", detailsOffset=${req.detailsPreview.length}, detailsLimit=16384) to inspect more)`
       : '';
     lines.push(`details: ${req.detailsPreview}${truncSuffix}`);
   } else if (req.details && Object.keys(req.details).length > 0) {
@@ -145,14 +155,24 @@ export function formatSnapshotText(snapshot: WaitSnapshot): string {
   const lines: string[] = [
     `status: ${snapshot.status}`,
     `sessionId: ${snapshot.session.sessionId}`,
+    ...(snapshot.session.name ? [`name: ${snapshot.session.name}`] : []),
+    ...(snapshot.turnId ? [`turnId: ${snapshot.turnId}`] : []),
     ...(snapshot.session.nativeSessionId
       ? [`nativeSessionId: ${snapshot.session.nativeSessionId}`]
       : []),
     ...(snapshot.session.label ? [`label: ${snapshot.session.label}`] : []),
-    `target: ${snapshot.session.targetId} (runtime: ${runtimeLabel}, permissionTier: ${snapshot.session.permissionTier})`,
+    ...(snapshot.session.transcriptFileUri
+      ? [`transcriptFileUri: ${snapshot.session.transcriptFileUri}`]
+      : []),
+    `target: ${snapshot.session.targetId} (runtime: ${runtimeLabel}, permissionTier: ${snapshot.session.permissionTier}${
+      snapshot.session.model ? `, model: ${snapshot.session.model}` : ''
+    }${snapshot.session.effort ? `, effort: ${snapshot.session.effort}` : ''})`,
     `cursor: ${snapshot.cursor}`,
   ];
 
+  if (snapshot.alreadyResolved) {
+    lines.push('alreadyResolved: true');
+  }
   if (snapshot.stopReason) {
     lines.push(`stopReason: ${snapshot.stopReason}`);
   }
@@ -161,49 +181,52 @@ export function formatSnapshotText(snapshot: WaitSnapshot): string {
   }
 
   const pendingList = snapshot.pendingRequests ?? [];
+  const omittedPending = snapshot.omittedPendingRequests ?? [];
+  const totalOmitted = snapshot.omittedPendingTotalCount ?? omittedPending.length;
+  const totalPendingCount = pendingList.length + totalOmitted;
 
-  if (snapshot.status === 'requires_action' && pendingList.length > 0) {
+  if (snapshot.status === 'requires_action' && totalPendingCount > 0) {
     lines.push('');
     lines.push(
-      `=== ACTION REQUIRED FROM PARENT (${pendingList.length} pending request${
-        pendingList.length > 1 ? 's' : ''
+      `=== ACTION REQUIRED FROM PARENT (${totalPendingCount} pending request${
+        totalPendingCount > 1 ? 's' : ''
       }) ===`,
     );
     for (let i = 0; i < pendingList.length; i++) {
       if (i > 0) lines.push('---');
       lines.push(...renderPendingRequestBlock(pendingList[i]!));
     }
+    if (omittedPending.length > 0 || totalOmitted > 0) {
+      lines.push('---');
+      lines.push(`Additional pending requests (${totalOmitted}):`);
+      for (const om of omittedPending) {
+        lines.push(`- ${om.requestId} [${om.kind}]: ${om.title}`);
+      }
+      if (totalOmitted > omittedPending.length) {
+        lines.push(`... and ${totalOmitted - omittedPending.length} more pending request(s).`);
+      }
+    }
+    if (totalPendingCount > 1) {
+      lines.push(
+        'batch hint: pass requestIds=["<id1>", "<id2>", ...] with decision="approved" | "denied" | "cancelled" for compatible one-shot permission prompts.',
+      );
+    }
   }
 
   if (snapshot.status === 'running') {
-    const recentTools: string[] = [];
-    let latestStreamed = '';
-    for (const ev of snapshot.recentEvents) {
-      if (ev.payload.type === 'tool_call') {
-        recentTools.push(`${ev.payload.title} [${ev.payload.status}]`);
-      } else if (ev.payload.type === 'text_delta') {
-        latestStreamed += ev.payload.text;
-      }
-    }
-    if (recentTools.length > 0) {
-      lines.push(`recentTools: ${recentTools.slice(-5).join(', ')}`);
-    }
-    if (latestStreamed.trim().length > 0) {
-      const tail = latestStreamed.trim().slice(-300);
-      lines.push(`streamPreview: ${tail}`);
-    }
     lines.push('');
     lines.push(
-      'Turn is actively running in the session pool. Call `wait` (passing `afterSeq: cursor`) to continue waiting, `peek` for live events, or `steer` to inject guidance.',
+      'Turn is actively running in the session pool. Call `wait` to continue waiting for completion or `requires_action`, or `steer` to inject mid-turn guidance.',
     );
   } else if (snapshot.output !== undefined && snapshot.output.length > 0) {
     lines.push('');
     lines.push('=== SUBAGENT OUTPUT ===');
     lines.push(snapshot.output);
     if (snapshot.outputTruncated) {
+      const turnParam = snapshot.turnId ? `, turnId="${snapshot.turnId}"` : '';
       lines.push('');
       lines.push(
-        `[Output paged at ${snapshot.outputReturnedChars}/${snapshot.outputTotalChars} chars — call peek(sessionId="${snapshot.session.sessionId}", limit=0, outputOffset=${snapshot.outputReturnedChars}, outputLimit=200000) to read the next page.]`,
+        `[Output paged at ${snapshot.outputReturnedChars}/${snapshot.outputTotalChars} chars — call peek(sessionId="${snapshot.session.sessionId}"${turnParam}, outputOffset=${snapshot.outputReturnedChars}, outputLimit=200000) to read the next page.]`,
       );
     }
   }
@@ -233,62 +256,34 @@ function formatSessionsText(sessions: readonly SessionSummary[]): string {
   if (sessions.length === 0) return 'No active sessions for this conversation.';
   return sessions
     .map((s) => {
+      const aliasPart = s.name ? ` [${s.name}]` : '';
       const labelPart = s.label ? ` "${s.label}"` : '';
       const runtimePart = s.resolvedRuntime ?? 'pending';
       const nativePart = s.nativeSessionId ? `, nativeId=${s.nativeSessionId}` : '';
+      const turnPart = s.activeTurnId
+        ? `, activeTurn=${s.activeTurnId}`
+        : s.lastTurnId
+          ? `, lastTurn=${s.lastTurnId}`
+          : '';
       const pendingPart = s.pendingRequestCount > 0 ? `, pending=${s.pendingRequestCount}` : '';
-      return `- ${s.sessionId}${labelPart}: state=${s.state}, target=${s.targetId}, runtime=${runtimePart}, tier=${s.permissionTier}, turns=${s.turnCount}, seq=${s.latestSeq}${nativePart}${pendingPart}`;
+      return `- ${s.sessionId}${aliasPart}${labelPart}: state=${s.state}, target=${s.targetId}, runtime=${runtimePart}, tier=${s.permissionTier}, turns=${s.turnCount}${turnPart}, seq=${s.latestSeq}${nativePart}${pendingPart}`;
     })
     .join('\n');
 }
 
 export function formatPeekText(peeked: PeekSessionResult): string {
   const lines = [
-    `sessionId: ${peeked.session.sessionId}${peeked.session.label ? ` ("${peeked.session.label}")` : ''} (state: ${peeked.session.state}, runtime: ${peeked.session.resolvedRuntime ?? 'pending'}, cursor: ${peeked.cursor}, events: ${peeked.events.length})`,
+    `sessionId: ${peeked.session.sessionId}${peeked.session.name ? ` [${peeked.session.name}]` : ''}${
+      peeked.session.label ? ` ("${peeked.session.label}")` : ''
+    } (state: ${peeked.session.state}, runtime: ${peeked.session.resolvedRuntime ?? 'pending'}${
+      peeked.turnId ? `, turnId: ${peeked.turnId}` : ''
+    }, cursor: ${peeked.cursor})`,
   ];
-  for (const ev of peeked.events) {
-    switch (ev.payload.type) {
-      case 'text_delta':
-        lines.push(`[#${ev.seq} text] ${ev.payload.text}`);
-        break;
-      case 'thought_delta':
-        lines.push(`[#${ev.seq} thought] ${ev.payload.text}`);
-        break;
-      case 'tool_call': {
-        lines.push(
-          `[#${ev.seq} tool:${ev.payload.status} id=${ev.payload.toolCallId}] ${ev.payload.title}`,
-        );
-        if (ev.payload.outputDelta && ev.payload.outputDelta.length > 0) {
-          const out =
-            ev.payload.outputDelta.length <= MAX_PEEK_TOOL_DELTA_CHARS
-              ? ev.payload.outputDelta
-              : `... [truncated] ${ev.payload.outputDelta.slice(-MAX_PEEK_TOOL_DELTA_CHARS)}`;
-          lines.push(`  output: ${out}`);
-        }
-        break;
-      }
-      case 'turn_started':
-        lines.push(`[#${ev.seq} turn_started] ${ev.payload.turnId}`);
-        break;
-      case 'turn_completed':
-        lines.push(`[#${ev.seq} turn_completed] stopReason=${ev.payload.stopReason}`);
-        break;
-      case 'action_required':
-        lines.push(
-          `[#${ev.seq} action_required] ${ev.payload.requestId} (${ev.payload.kind}): ${ev.payload.title}`,
-        );
-        break;
-      case 'action_resolved':
-        lines.push(`[#${ev.seq} action_resolved] ${ev.payload.requestId}: ${ev.payload.outcome}`);
-        break;
-      case 'plan_updated':
-        lines.push(`[#${ev.seq} plan] ${ev.payload.entries.map((e) => `${e.content}(${e.status})`).join('; ')}`);
-        break;
-    }
-  }
+
   if (peeked.outputSlice !== undefined) {
     const start = peeked.outputOffset ?? 0;
     const end = start + peeked.outputSlice.length;
+    const turnArg = peeked.turnId ? `, turnId="${peeked.turnId}"` : '';
     lines.push('');
     lines.push(
       `=== OUTPUT PAGE [${start}..${end} of ${peeked.outputTotalChars ?? end}, hasMore=${Boolean(peeked.outputHasMore)}] ===`,
@@ -297,7 +292,7 @@ export function formatPeekText(peeked: PeekSessionResult): string {
     if (peeked.outputHasMore) {
       lines.push('');
       lines.push(
-        `[Next page: peek(sessionId="${peeked.session.sessionId}", limit=0, outputOffset=${end}, outputLimit=200000)]`,
+        `[Next page: peek(sessionId="${peeked.session.sessionId}"${turnArg}, outputOffset=${end}, outputLimit=200000)]`,
       );
     }
   }
@@ -311,9 +306,7 @@ export function formatPeekText(peeked: PeekSessionResult): string {
     lines.push(peeked.detailsSlice);
     if (peeked.detailsHasMore) {
       lines.push('');
-      lines.push(
-        `[Next details page: pass detailsOffset=${end} with the same requestId and limit=0]`,
-      );
+      lines.push(`[Next details page: pass detailsOffset=${end} with the same requestId]`);
     }
   }
   return lines.join('\n');
@@ -421,6 +414,17 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
       description:
         'Absolute working directory of the target workspace for the subagent session.',
     },
+    name: {
+      type: 'string',
+      description:
+        'Optional lowercase session alias (e.g. "plan-reviewer", "codex-1") unique within this conversation.',
+    },
+    intent: {
+      type: 'string',
+      enum: [...TURN_INTENTS],
+      description:
+        'Pass "review" for code/plan reviews and read-only research (enforces permissionTier="read-only" regardless of defaults), or "task" for general work.',
+    },
     additionalDirectories: {
       type: 'array',
       items: { type: 'string' },
@@ -441,6 +445,10 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
     model: {
       type: 'string',
       description: 'Optional native model identifier override.',
+    },
+    effort: {
+      type: 'string',
+      description: 'Optional reasoning/thought effort level (e.g. "low", "medium", "high", "xhigh").',
     },
     label: {
       type: 'string',
@@ -479,20 +487,20 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
     },
     {
       name: 'list_sessions',
-      description: `List active (and optionally closed) ${label} subagent sessions owned by this conversation.`,
+      description: `List active (and optionally retained closed) ${label} subagent sessions owned by this conversation.`,
       inputSchema: {
         type: 'object',
         properties: {
           includeClosed: {
             type: 'boolean',
-            description: 'Include closed sessions still retained before TTL pruning.',
+            description: 'Include closed sessions retained in RetainedTranscriptStore.',
           },
         },
       },
     },
     {
       name: 'run',
-      description: `Open a persistent ${label} subagent session in the shared pool and start its first turn.`,
+      description: `Open a persistent ${label} subagent session in the shared pool and start turn-1.`,
       inputSchema: {
         type: 'object',
         properties: runProperties,
@@ -505,14 +513,24 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
       inputSchema: {
         type: 'object',
         properties: {
-          sessionId: { type: 'string', description: 'Target sessionId returned by run.' },
+          sessionId: {
+            type: 'string',
+            description: 'Target sessionId UUID or conversation alias name.',
+          },
           prompt: { type: 'string', description: 'Follow-up prompt for the next turn.' },
+          intent: {
+            type: 'string',
+            enum: [...TURN_INTENTS],
+            description: 'Optional turn intent ("review" enforces read-only).',
+          },
           permissionTier: {
             type: 'string',
             enum: [...PERMISSION_TIERS],
             description:
-              'Optional updated permission tier for this turn (enforced natively on the peer and clamped by maxPermissionTier).',
+              'Optional updated permission tier for this turn (clamped by maxPermissionTier).',
           },
+          model: { type: 'string', description: 'Optional model override for this turn.' },
+          effort: { type: 'string', description: 'Optional reasoning effort override.' },
           waitMs: {
             type: 'number',
             description: `Bounded wait in milliseconds (default ${DEFAULT_HOST_WAIT_MS}, max ${MAX_HOST_WAIT_MS}).`,
@@ -527,8 +545,12 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
       inputSchema: {
         type: 'object',
         properties: {
-          sessionId: { type: 'string', description: 'Running sessionId.' },
+          sessionId: { type: 'string', description: 'Running sessionId or alias.' },
           message: { type: 'string', description: 'Mid-turn steering instruction.' },
+          expectedTurnId: {
+            type: 'string',
+            description: 'Optional active turnId guard (e.g. "turn-1").',
+          },
         },
         required: ['sessionId', 'message'],
       },
@@ -539,31 +561,26 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
       inputSchema: {
         type: 'object',
         properties: {
-          sessionId: { type: 'string', description: 'Target sessionId.' },
+          sessionId: { type: 'string', description: 'Target sessionId or alias.' },
+          turnId: { type: 'string', description: 'Optional turnId to observe.' },
           waitMs: {
             type: 'number',
             description: `Wait duration in milliseconds (default ${DEFAULT_HOST_WAIT_MS}, max ${MAX_HOST_WAIT_MS}).`,
           },
-          afterSeq: { type: 'number', description: 'Optional event sequence cursor.' },
         },
         required: ['sessionId'],
       },
     },
     {
       name: 'peek',
-      description: `Non-blocking incremental read of live ${label} subagent thoughts, tool calls (with command output excerpts), and zero-event (limit=0) paged settled outputs or pending request details.`,
+      description: `Model-safe non-blocking paging of settled per-turn ${label} outputs (retained across close()) or truncated pending request details.`,
       inputSchema: {
         type: 'object',
         properties: {
-          sessionId: { type: 'string', description: 'Target sessionId.' },
-          afterSeq: {
-            type: 'number',
-            description: 'Return events strictly after this immutable seq cursor (default 0).',
-          },
-          limit: {
-            type: 'number',
-            description:
-              'Maximum events to return (default 200; pass 0 when reading output or request details pages only).',
+          sessionId: { type: 'string', description: 'Target sessionId or alias.' },
+          turnId: {
+            type: 'string',
+            description: 'Optional immutable turnId (e.g. "turn-1") when paging settled output.',
           },
           outputOffset: {
             type: 'number',
@@ -594,12 +611,21 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
     },
     {
       name: 'respond',
-      description: `Respond to a pending bidirectional approval, user_input question, or elicitation form on a ${label} session in state="requires_action".`,
+      description: `Idempotently respond to one (requestId) or multiple compatible one-shot (requestIds) pending actions on a ${label} session in state="requires_action".`,
       inputSchema: {
         type: 'object',
         properties: {
-          sessionId: { type: 'string', description: 'Target sessionId.' },
-          requestId: { type: 'string', description: 'Pending requestId from requires_action.' },
+          sessionId: { type: 'string', description: 'Target sessionId or alias.' },
+          requestId: {
+            type: 'string',
+            description: 'Single pending requestId from requires_action.',
+          },
+          requestIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description:
+              'Batch of compatible one-shot permission requestIds (decision="approved" | "denied" | "cancelled" only).',
+          },
           decision: {
             type: 'string',
             enum: ['approved', 'denied', 'cancelled', 'selected', 'answers'],
@@ -612,7 +638,7 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
           rememberForSession: {
             type: 'boolean',
             description:
-              'When decision="approved", remember approval in the bridge strictly for the same directional resource/command and permissionTier (cleared automatically on tier downgrade).',
+              'When decision="approved" on a single requestId, remember approval in the bridge strictly for the same directional resource/command and permissionTier.',
           },
           answers: {
             type: 'object',
@@ -632,27 +658,27 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
             description: `Bounded wait in milliseconds after unblocking the turn (default ${DEFAULT_HOST_WAIT_MS}, max ${MAX_HOST_WAIT_MS}).`,
           },
         },
-        required: ['sessionId', 'requestId', 'decision'],
+        required: ['sessionId', 'decision'],
       },
     },
     {
       name: 'interrupt',
-      description: `Interrupt the active turn of a ${label} session while keeping cooperative sessions warm for future resume calls.`,
+      description: `Interrupt the active turn of a ${label} session (retiring unresponsive handles so split-brain turns never survive).`,
       inputSchema: {
         type: 'object',
         properties: {
-          sessionId: { type: 'string', description: 'Target sessionId.' },
+          sessionId: { type: 'string', description: 'Target sessionId or alias.' },
         },
         required: ['sessionId'],
       },
     },
     {
       name: 'close',
-      description: `Close a ${label} session and terminate its underlying subprocess group immediately.`,
+      description: `Close a ${label} session and terminate its subprocess group immediately while retaining turn outputs in RetainedTranscriptStore.`,
       inputSchema: {
         type: 'object',
         properties: {
-          sessionId: { type: 'string', description: 'Target sessionId.' },
+          sessionId: { type: 'string', description: 'Target sessionId or alias.' },
         },
         required: ['sessionId'],
       },
@@ -685,6 +711,24 @@ export async function createAndStartMcpServer(
   const serverName = options.driver === 'acp' ? 'agy-subagent-acp' : 'agy-subagent-codex';
   const tools = buildToolDefinitions(options.driver);
   const inFlightToolCalls = new Map<string, AbortController>();
+
+  const parseRequestIdTargets = (
+    rawArgs: Record<string, unknown>,
+  ): { readonly requestId?: string; readonly requestIds?: readonly string[] } => {
+    const requestId =
+      typeof rawArgs.requestId === 'string' && rawArgs.requestId.trim().length > 0
+        ? rawArgs.requestId.trim()
+        : undefined;
+    const requestIds = Array.isArray(rawArgs.requestIds)
+      ? rawArgs.requestIds
+          .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          .map((x) => x.trim())
+      : undefined;
+    return {
+      ...(requestId ? { requestId } : {}),
+      ...(requestIds && requestIds.length > 0 ? { requestIds } : {}),
+    };
+  };
 
   const handleCallTool = async (
     toolName: string,
@@ -744,6 +788,16 @@ export async function createAndStartMcpServer(
             args.permissionTier !== undefined
               ? assertPermissionTier(args.permissionTier, 'permissionTier')
               : undefined;
+          const intent =
+            args.intent !== undefined ? assertTurnIntent(args.intent, 'intent') : undefined;
+          const effort =
+            args.effort !== undefined && args.effort !== ''
+              ? assertEffortIdentifier(args.effort, 'effort')
+              : undefined;
+          const name =
+            args.name !== undefined && args.name !== ''
+              ? assertSessionAliasName(args.name, 'name')
+              : undefined;
           if (args.target !== undefined && typeof args.target !== 'string') {
             throw new Error('target must be a string when provided.');
           }
@@ -767,8 +821,15 @@ export async function createAndStartMcpServer(
               : {}),
             ...(runtime ? { runtime } : {}),
             ...(permissionTier ? { permissionTier } : {}),
-            ...(typeof args.model === 'string' && args.model.length > 0 ? { model: args.model } : {}),
-            ...(typeof args.label === 'string' && args.label.length > 0 ? { label: args.label } : {}),
+            ...(intent ? { intent } : {}),
+            ...(typeof args.model === 'string' && args.model.length > 0
+              ? { model: args.model }
+              : {}),
+            ...(effort ? { effort } : {}),
+            ...(name ? { name } : {}),
+            ...(typeof args.label === 'string' && args.label.length > 0
+              ? { label: args.label }
+              : {}),
             ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
             ...(typeof args.waitMs === 'number' && Number.isFinite(args.waitMs)
               ? { waitMs: args.waitMs }
@@ -788,6 +849,12 @@ export async function createAndStartMcpServer(
             args.permissionTier !== undefined
               ? assertPermissionTier(args.permissionTier, 'permissionTier')
               : undefined;
+          const intent =
+            args.intent !== undefined ? assertTurnIntent(args.intent, 'intent') : undefined;
+          const effort =
+            args.effort !== undefined && args.effort !== ''
+              ? assertEffortIdentifier(args.effort, 'effort')
+              : undefined;
           const snapshot = await daemonClient.resume({
             sessionId,
             prompt,
@@ -795,6 +862,11 @@ export async function createAndStartMcpServer(
             ...(identity.workerId ? { workerConversationId: identity.workerId } : {}),
             waitSignal: callSignal,
             ...(permissionTier ? { permissionTier } : {}),
+            ...(intent ? { intent } : {}),
+            ...(typeof args.model === 'string' && args.model.length > 0
+              ? { model: args.model }
+              : {}),
+            ...(effort ? { effort } : {}),
             expectedDriver: options.driver,
             ...(typeof args.waitMs === 'number' && Number.isFinite(args.waitMs)
               ? { waitMs: args.waitMs }
@@ -809,14 +881,23 @@ export async function createAndStartMcpServer(
         case 'steer': {
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const message = requireNonEmptyString(args.message, 'message');
-          const result = await daemonClient.steer(
-            sessionId,
-            message,
-            { callerOwnerId, signal: callSignal },
-          );
+          const result = await daemonClient.steer(sessionId, message, {
+            callerOwnerId,
+            signal: callSignal,
+            ...(typeof args.expectedTurnId === 'string' && args.expectedTurnId.trim()
+              ? { expectedTurnId: args.expectedTurnId.trim() }
+              : {}),
+            origin: 'parent',
+          });
+          const pendingSuffix =
+            result.pendingRequestIds && result.pendingRequestIds.length > 0
+              ? ` [pendingRequestIds: ${result.pendingRequestIds.join(', ')}]`
+              : '';
           const summaryText = result.accepted
             ? `Steer accepted on session ${result.session.sessionId} (state=${result.session.state}).`
-            : `Steer not accepted on session ${result.session.sessionId}: ${result.reason ?? 'unsupported'}`;
+            : `Steer not accepted on session ${result.session.sessionId}: ${
+                result.reason ?? 'unsupported'
+              }${pendingSuffix}`;
           return {
             content: [{ type: 'text', text: summaryText }],
             ...(!result.accepted ? { isError: true } : {}),
@@ -830,10 +911,15 @@ export async function createAndStartMcpServer(
             typeof args.waitMs === 'number' && Number.isFinite(args.waitMs)
               ? args.waitMs
               : undefined,
-            typeof args.afterSeq === 'number' && Number.isFinite(args.afterSeq)
-              ? args.afterSeq
-              : undefined,
-            { callerOwnerId, signal: callSignal },
+            undefined,
+            {
+              callerOwnerId,
+              signal: callSignal,
+              ...(typeof args.turnId === 'string' && args.turnId.trim()
+                ? { turnId: args.turnId.trim() }
+                : {}),
+              origin: 'mcp',
+            },
           );
           return {
             content: [{ type: 'text', text: formatSnapshotText(snapshot) }],
@@ -843,34 +929,28 @@ export async function createAndStartMcpServer(
 
         case 'peek': {
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
-          const peeked = await daemonClient.peek(
-            sessionId,
-            typeof args.afterSeq === 'number' && Number.isFinite(args.afterSeq)
-              ? args.afterSeq
-              : undefined,
-            typeof args.limit === 'number' && Number.isFinite(args.limit)
-              ? args.limit
-              : undefined,
-            {
-              callerOwnerId,
-              signal: callSignal,
-              ...(typeof args.outputOffset === 'number' && Number.isFinite(args.outputOffset)
-                ? { outputOffset: args.outputOffset }
-                : {}),
-              ...(typeof args.outputLimit === 'number' && Number.isFinite(args.outputLimit)
-                ? { outputLimit: args.outputLimit }
-                : {}),
-              ...(typeof args.requestId === 'string' && args.requestId.trim().length > 0
-                ? { requestId: args.requestId.trim() }
-                : {}),
-              ...(typeof args.detailsOffset === 'number' && Number.isFinite(args.detailsOffset)
-                ? { detailsOffset: args.detailsOffset }
-                : {}),
-              ...(typeof args.detailsLimit === 'number' && Number.isFinite(args.detailsLimit)
-                ? { detailsLimit: args.detailsLimit }
-                : {}),
-            },
-          );
+          const peeked = await daemonClient.peek(sessionId, 0, 0, {
+            callerOwnerId,
+            signal: callSignal,
+            ...(typeof args.turnId === 'string' && args.turnId.trim()
+              ? { turnId: args.turnId.trim() }
+              : {}),
+            ...(typeof args.outputOffset === 'number' && Number.isFinite(args.outputOffset)
+              ? { outputOffset: args.outputOffset }
+              : {}),
+            ...(typeof args.outputLimit === 'number' && Number.isFinite(args.outputLimit)
+              ? { outputLimit: args.outputLimit }
+              : {}),
+            ...(typeof args.requestId === 'string' && args.requestId.trim().length > 0
+              ? { requestId: args.requestId.trim() }
+              : {}),
+            ...(typeof args.detailsOffset === 'number' && Number.isFinite(args.detailsOffset)
+              ? { detailsOffset: args.detailsOffset }
+              : {}),
+            ...(typeof args.detailsLimit === 'number' && Number.isFinite(args.detailsLimit)
+              ? { detailsLimit: args.detailsLimit }
+              : {}),
+          });
           return {
             content: [{ type: 'text', text: formatPeekText(peeked) }],
           };
@@ -878,12 +958,16 @@ export async function createAndStartMcpServer(
 
         case 'respond': {
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
-          const requestId = requireNonEmptyString(args.requestId, 'requestId').trim();
+          const idTargets = parseRequestIdTargets(args);
+          if (!idTargets.requestId && !idTargets.requestIds) {
+            throw new Error('respond requires requestId or a non-empty requestIds array.');
+          }
           const resolution = parseActionResolutionInput(args, 'decision');
           const snapshot = await daemonClient.respond({
             sessionId,
-            requestId,
+            ...idTargets,
             resolution,
+            origin: 'mcp',
             callerOwnerId,
             waitSignal: callSignal,
             expectedDriver: options.driver,

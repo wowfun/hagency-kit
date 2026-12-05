@@ -1,21 +1,59 @@
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_SUBAGENT_CONFIG, loadSubagentConfig } from '../config.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { resolveEffectiveSessionChoices } from '../catalog/choice-resolver.js';
 import {
+  DEFAULT_SUBAGENT_CONFIG,
+  loadHarnessPluginConfig,
+  type GlobalPreferencesPatch,
+} from '../config.js';
+import { ensureDaemonStateDir, resolveDaemonPaths } from '../daemon/protocol.js';
+import {
+  assertEffortIdentifier,
+  assertPermissionTier,
   assertRuntimePreference,
+  assertSessionAliasName,
+  assertTurnIntent,
   canonicalizeAllowedRoots,
   canonicalizePathWithAncestor,
-  clampPermissionTier,
   evaluatePermissionPolicy,
   TIER_RANK,
+  truncateUtf8Safe,
 } from '../permissions/policy.js';
+import {
+  isChooserGuardRequest,
+  parseSessionIdFromStubOrUri,
+  slicePreservingSurrogates,
+} from '../pure/contracts.js';
 import { captureCallerConfigEnv } from '../process/env.js';
+import {
+  CatalogCacheStore,
+  ConversationDefaultsStore,
+  type ConversationDefaultsPatch,
+} from '../state/panel-stores.js';
+import {
+  DEFAULT_TRANSCRIPT_TURNS_LIMIT,
+  MAX_INLINE_TRANSCRIPT_TURN_OUTPUT_BYTES,
+  RetainedTranscriptStore,
+  unlinkSessionRoutingStub,
+  writeSessionRoutingStub,
+  type RetainedSessionRecord,
+} from '../state/retained-transcripts.js';
 import type {
+  ConversationPanelSnapshot,
   DriverOpenSpec,
   DriverSessionHandle,
   DriverSessionSink,
+  ElicitationAnswerValue,
+  ElicitationSchemaField,
+  GlobalPanelSnapshot,
+  OmittedPendingRequestSummary,
   PendingActionRequest,
   PendingActionResolution,
   PermissionTier,
+  ReadTranscriptRequestOptions,
+  ReadTranscriptResult,
   ResolvedRuntime,
   RuntimePreference,
   SessionEvent,
@@ -25,24 +63,46 @@ import type {
   StopReason,
   SubagentDriver,
   TargetDescriptor,
+  TargetModelCatalog,
+  TranscriptTurnRecord,
+  TurnIntent,
   WaitSnapshot,
 } from '../types.js';
+import {
+  PanelStateService,
+  resolveCallerScopedConfigPath,
+  resolveDefaultTargetFromList,
+  type IdleDefaultsApplyOutcome,
+} from './panel-state-service.js';
+
+export { isChooserGuardRequest };
 
 export const DEFAULT_HOST_WAIT_MS = 45_000;
+export const DEFAULT_UI_FIRST_WAIT_MS = 2_500;
 export const MAX_HOST_WAIT_MS = 150_000;
 export const MAX_INLINE_OUTPUT_CHARS = 262_144;
+export const MAX_INLINE_OUTPUT_BYTES = 16 * 1024;
+export const MAX_SNAPSHOT_IPC_BYTES = 24 * 1024;
+export const MAX_DETAILED_PENDING_REQUESTS = 8;
+const MAX_OMITTED_PENDING_DIRECTORY = 48;
+const MAX_STORED_PROMPT_BYTES = 32 * 1024;
+const MAX_LIVE_TURN_HISTORY = 64;
+const MAX_UNRETAINED_LIVE_OUTPUT_TURNS = 8;
+const MAX_UNRETAINED_LIVE_OUTPUT_BYTES = 4 * 1024 * 1024;
 
 const MAX_EVENT_RING_SIZE = 2_000;
 const MAX_EVENT_RING_BYTES = 2 * 1024 * 1024;
 const MAX_SINGLE_DELTA_RING_CHARS = 256 * 1024;
 const MAX_TOOL_OUTPUT_DELTA_RING_CHARS = 8 * 1024;
 const MAX_DETAILS_PREVIEW_CHARS = 4_096;
+const MAX_MULTI_PENDING_DETAILS_BYTES = 1_024;
 const MAX_STORED_RAW_DETAILS_CHARS = 4 * 1024 * 1024;
 const RING_COMPACT_THRESHOLD = 256;
 const DELTA_COALESCE_WINDOW_MS = 50;
 const PREVIEW_MAX_CHARS = 200;
 const LIVE_STREAM_TAIL_CHARS = 512;
 const CLOSED_RETENTION_MS = 60_000;
+const MAX_RESOLVED_REQUEST_LEDGER = 256;
 
 interface Deferred<T> {
   readonly promise: Promise<T>;
@@ -80,41 +140,6 @@ function isHighSurrogate(code: number): boolean {
 
 function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
-}
-
-/**
- * Slices UTF-16 `text` without splitting surrogate pairs AND guarantees monotonic progress
- * (`chunk.length >= 1` code point whenever `start < text.length && maxLen >= 1`), preventing
- * `outputLimit: 1` from stalling at offset 0 on astral characters such as emoji.
- */
-function slicePreservingSurrogates(text: string, start: number, maxLen: number): string {
-  if (start >= text.length || maxLen <= 0) return '';
-  let actualStart = Math.max(0, start);
-  if (
-    actualStart > 0 &&
-    actualStart < text.length &&
-    isLowSurrogate(text.charCodeAt(actualStart)) &&
-    isHighSurrogate(text.charCodeAt(actualStart - 1))
-  ) {
-    actualStart += 1;
-    if (actualStart >= text.length) return '';
-  }
-
-  let end = Math.min(text.length, actualStart + maxLen);
-  if (
-    end < text.length &&
-    end > actualStart &&
-    isHighSurrogate(text.charCodeAt(end - 1)) &&
-    isLowSurrogate(text.charCodeAt(end))
-  ) {
-    if (end - 1 > actualStart) {
-      end -= 1;
-    } else {
-      // `maxLen === 1` landed on an astral character: emit the complete 2-unit code point so paging advances!
-      end += 1;
-    }
-  }
-  return text.slice(actualStart, end);
 }
 
 function summarizeSchemaProperty(
@@ -190,6 +215,104 @@ function summarizeSchemaProperty(
   return `field [${fieldId}] (${constraints.join(', ')})${label ? `: ${label}` : ''}`;
 }
 
+export function extractElicitationSchemaFields(
+  details: Record<string, unknown> | undefined,
+): ElicitationSchemaField[] {
+  if (!details) return [];
+  const candidate = details.requestedSchema ?? details.schema;
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return [];
+  const schema = candidate as Record<string, unknown>;
+  const props =
+    schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)
+      ? (schema.properties as Record<string, unknown>)
+      : undefined;
+  if (!props) return [];
+
+  const requiredSet = new Set<string>(
+    Array.isArray(schema.required)
+      ? schema.required.filter((x): x is string => typeof x === 'string')
+      : [],
+  );
+
+  const entries = Object.entries(props);
+  entries.sort(([a], [b]) => Number(requiredSet.has(b)) - Number(requiredSet.has(a)));
+
+  return entries.map(([fieldId, propRaw]): ElicitationSchemaField => {
+    const prop =
+      propRaw && typeof propRaw === 'object' && !Array.isArray(propRaw)
+        ? (propRaw as Record<string, unknown>)
+        : {};
+    const rawType = typeof prop.type === 'string' ? prop.type : '';
+    const isStringArray =
+      rawType === 'array' &&
+      prop.items &&
+      typeof prop.items === 'object' &&
+      (prop.items as { type?: unknown }).type === 'string';
+
+    const type: ElicitationSchemaField['type'] =
+      rawType === 'boolean'
+        ? 'boolean'
+        : rawType === 'integer'
+          ? 'integer'
+          : rawType === 'number'
+            ? 'number'
+            : isStringArray
+              ? 'string_array'
+              : 'string';
+
+    let enumValues: string[] | undefined;
+    if (Array.isArray(prop.enum) && prop.enum.length > 0) {
+      enumValues = prop.enum.map((x) => String(x));
+    } else if (Array.isArray(prop.oneOf) && prop.oneOf.length > 0) {
+      const choices = prop.oneOf
+        .map((entry: unknown) => {
+          if (!entry || typeof entry !== 'object') return undefined;
+          const rec = entry as Record<string, unknown>;
+          return rec.const !== undefined ? String(rec.const) : undefined;
+        })
+        .filter((x): x is string => x !== undefined);
+      if (choices.length > 0) enumValues = choices;
+    }
+
+    let itemEnumValues: string[] | undefined;
+    if (
+      prop.items &&
+      typeof prop.items === 'object' &&
+      Array.isArray((prop.items as { enum?: unknown }).enum)
+    ) {
+      itemEnumValues = (prop.items as { enum: unknown[] }).enum.map((x) => String(x));
+    }
+
+    let defaultValue: ElicitationAnswerValue | undefined;
+    const def = prop.default;
+    if (typeof def === 'string' || typeof def === 'number' || typeof def === 'boolean') {
+      defaultValue = def;
+    } else if (Array.isArray(def) && def.every((x) => typeof x === 'string')) {
+      defaultValue = [...def];
+    }
+
+    const title =
+      typeof prop.title === 'string' && prop.title.trim().length > 0
+        ? prop.title.trim()
+        : undefined;
+    const description =
+      typeof prop.description === 'string' && prop.description.trim().length > 0
+        ? prop.description.replace(/\s+/g, ' ').trim().slice(0, 160)
+        : undefined;
+
+    return {
+      id: fieldId,
+      type,
+      ...(title ? { title } : {}),
+      ...(description ? { description } : {}),
+      required: requiredSet.has(fieldId),
+      ...(enumValues ? { enumValues } : {}),
+      ...(itemEnumValues ? { itemEnumValues } : {}),
+      ...(defaultValue !== undefined ? { defaultValue } : {}),
+    };
+  });
+}
+
 export function extractElicitationSchemaLines(
   details: Record<string, unknown> | undefined,
 ): string[] {
@@ -209,8 +332,6 @@ export function extractElicitationSchemaLines(
       : [],
   );
 
-  // Render required fields FIRST, followed by optional fields so every required field ID,
-  // enum choice, and constraint is visible regardless of prose description length!
   const entries = Object.entries(props);
   entries.sort(([a], [b]) => Number(requiredSet.has(b)) - Number(requiredSet.has(a)));
   return entries.map(([fieldId, propRaw]) =>
@@ -220,6 +341,7 @@ export function extractElicitationSchemaLines(
 
 function formatBoundedActionDetails(details: Record<string, unknown> | undefined): {
   readonly schemaSummary?: readonly string[];
+  readonly schemaFields?: readonly ElicitationSchemaField[];
   readonly detailsPreview?: string;
   readonly detailsTruncated?: boolean;
   readonly detailsTotalChars?: number;
@@ -229,6 +351,7 @@ function formatBoundedActionDetails(details: Record<string, unknown> | undefined
     return {};
   }
   const schemaSummary = extractElicitationSchemaLines(details);
+  const schemaFields = extractElicitationSchemaFields(details);
   let serialized = '';
   try {
     serialized = JSON.stringify(details, null, 2);
@@ -236,7 +359,10 @@ function formatBoundedActionDetails(details: Record<string, unknown> | undefined
     serialized = String(details);
   }
   if (!serialized) {
-    return schemaSummary.length > 0 ? { schemaSummary } : {};
+    return {
+      ...(schemaSummary.length > 0 ? { schemaSummary } : {}),
+      ...(schemaFields.length > 0 ? { schemaFields } : {}),
+    };
   }
   const totalChars = serialized.length;
   const storedRaw =
@@ -250,6 +376,7 @@ function formatBoundedActionDetails(details: Record<string, unknown> | undefined
   const truncated = preview.length < totalChars;
   return {
     ...(schemaSummary.length > 0 ? { schemaSummary } : {}),
+    ...(schemaFields.length > 0 ? { schemaFields } : {}),
     detailsPreview: preview,
     ...(truncated ? { detailsTruncated: true } : {}),
     detailsTotalChars: totalChars,
@@ -260,6 +387,7 @@ function formatBoundedActionDetails(details: Record<string, unknown> | undefined
 interface PendingActionEntry {
   readonly request: PendingActionRequest;
   readonly deferred: Deferred<PendingActionResolution>;
+  readonly providerRequestKey?: string;
   readonly rawDetailsJson?: string;
   readonly verifyPaths?: readonly string[];
 }
@@ -271,16 +399,23 @@ interface RingSlot {
 
 interface ManagedSession {
   readonly sessionId: string;
+  readonly name: string;
   readonly driver: SubagentDriver;
   readonly cwd: string;
   readonly additionalDirectories: readonly string[];
   readonly canonicalRoots: readonly string[];
   permissionTier: PermissionTier;
   maxPermissionTier: PermissionTier;
+  currentModel?: string;
+  currentEffort?: string;
   readonly idleTtlMs: number;
+  retainTranscripts: boolean;
   readonly label?: string;
   readonly ownerConversationId?: string;
+  transcriptFileUri?: string;
   activeTurnWorkerId?: string;
+  activeTurnId?: string;
+  lastTurnId?: string;
   readonly pluginDataDir?: string;
   configEnv: Readonly<Record<string, string>>;
   targetId: string;
@@ -299,9 +434,16 @@ interface ManagedSession {
   lastObservedSeq: number;
   lastCoalescedAt: number;
   readonly pendingRequests: Map<string, PendingActionEntry>;
+  readonly resolvedRequestIds: Set<string>;
   readonly rememberedScopes: Set<string>;
+  readonly turnHistory: Map<string, TranscriptTurnRecord>;
+  readonly turnOutputs: Map<string, string>;
+  readonly persistedTurnIds: Set<string>;
   activeTurnAbort?: AbortController;
   currentTurnSettled: boolean;
+  uiResolvedCurrentTurn: boolean;
+  needsConversationWake: boolean;
+  activeMcpWaiters: number;
   liveStreamTail: string;
   currentTurnOutput?: string;
   currentTurnStopReason?: StopReason;
@@ -312,6 +454,7 @@ interface ManagedSession {
   readonly createdAt: number;
   updatedAt: number;
   lifecycleTail: Promise<void>;
+  persistenceTail: Promise<void>;
   closePromise?: Promise<SessionSummary>;
   readonly waiters: Set<() => void>;
 }
@@ -324,7 +467,10 @@ export interface RunSessionInput {
   readonly target?: string;
   readonly runtime?: RuntimePreference;
   readonly permissionTier?: PermissionTier;
+  readonly intent?: TurnIntent;
   readonly model?: string;
+  readonly effort?: string;
+  readonly name?: string;
   readonly label?: string;
   readonly callerOwnerId?: string;
   readonly workerConversationId?: string;
@@ -339,6 +485,10 @@ export interface ResumeSessionInput {
   readonly sessionId: string;
   readonly prompt: string;
   readonly permissionTier?: PermissionTier;
+  readonly intent?: TurnIntent;
+  readonly model?: string;
+  readonly effort?: string;
+  readonly origin?: 'parent' | 'worker' | 'user_resume';
   readonly callerOwnerId?: string;
   readonly workerConversationId?: string;
   readonly configEnv?: Readonly<Record<string, string>>;
@@ -350,8 +500,10 @@ export interface ResumeSessionInput {
 
 export interface RespondSessionInput {
   readonly sessionId: string;
-  readonly requestId: string;
+  readonly requestId?: string;
+  readonly requestIds?: readonly string[];
   readonly resolution: PendingActionResolution;
+  readonly origin?: 'mcp' | 'ui';
   readonly callerOwnerId?: string;
   readonly expectedDriver?: string;
   readonly waitMs?: number;
@@ -360,8 +512,8 @@ export interface RespondSessionInput {
 
 export interface PeekSessionResult {
   readonly session: SessionSummary;
+  readonly turnId?: string;
   readonly cursor: number;
-  readonly events: readonly SessionEvent[];
   readonly outputSlice?: string;
   readonly outputOffset?: number;
   readonly outputTotalChars?: number;
@@ -374,6 +526,8 @@ export interface PeekSessionResult {
 
 export interface SessionPoolOptions {
   readonly drivers: ReadonlyMap<string, SubagentDriver>;
+  readonly stateDir?: string;
+  readonly globalConfigPath?: string;
   readonly onIdleEmpty?: () => void;
   readonly reaperIntervalMs?: number;
   readonly sessionIdleTtlMs?: number;
@@ -387,7 +541,11 @@ function estimateEventBytes(payload: SessionEventPayload): number {
     case 'thought_delta':
       return payload.text.length * 2 + 48;
     case 'turn_completed':
-      return payload.finalText.length * 2 + (payload.diagnostic ? payload.diagnostic.length * 2 : 0) + 80;
+      return (
+        payload.finalText.length * 2 +
+        (payload.diagnostic ? payload.diagnostic.length * 2 : 0) +
+        80
+      );
     case 'tool_call':
       return (
         payload.title.length * 2 +
@@ -398,16 +556,14 @@ function estimateEventBytes(payload: SessionEventPayload): number {
     case 'action_required':
       return (payload.requestId.length + payload.kind.length + payload.title.length) * 2 + 64;
     case 'plan_updated':
-      return payload.entries.reduce((n, e) => n + e.content.length * 2 + e.status.length + 16, 0) + 64;
+      return (
+        payload.entries.reduce((n, e) => n + e.content.length * 2 + e.status.length + 16, 0) + 64
+      );
     default:
       return 96;
   }
 }
 
-/**
- * Truncates oversized deltas at UTF-16 surrogate boundaries (`D-9`) so multi-byte
- * characters are NEVER split into replacement characters (`U+FFFD`).
- */
 function capDeltaPayloadForRing(payload: SessionEventPayload): SessionEventPayload {
   if (payload.type === 'text_delta' || payload.type === 'thought_delta') {
     if (payload.text.length <= MAX_SINGLE_DELTA_RING_CHARS) {
@@ -435,11 +591,6 @@ function capDeltaPayloadForRing(payload: SessionEventPayload): SessionEventPaylo
   return payload;
 }
 
-/**
- * Linear O(PREVIEW_MAX_CHARS) whitespace-normalizing preview builder: stops scanning as soon
- * as `PREVIEW_MAX_CHARS + 1` characters are collected so multi-megabyte outputs never allocate
- * a full normalized duplicate string on the daemon thread.
- */
 function makePreview(text: string | undefined): string | undefined {
   if (!text) return undefined;
   let out = '';
@@ -467,7 +618,6 @@ function makePreview(text: string | undefined): string | undefined {
 
     if (isHighSurrogate(c) && i + 1 < len && isLowSurrogate(text.charCodeAt(i + 1))) {
       if (out.length + 2 > PREVIEW_MAX_CHARS) {
-        // Check if there is any further non-whitespace character or if this pair itself overflows
         return `${slicePreservingSurrogates(out, 0, PREVIEW_MAX_CHARS)}...`;
       }
       out += text.slice(i, i + 2);
@@ -512,16 +662,23 @@ function validateResolutionForPendingRequest(
               .join(', ')}.`,
           );
         }
-      } else if (resolution.outcome === 'approved' && offered.length > 0) {
-        // M-6: Never silently substitute reject or persistent agent-side `allow_always` when
-        // `allow_once` is absent! Require an explicit `decision="selected"` with `optionId`.
-        const hasAllowOnce = offered.some((o) => o.kind === 'allow_once');
-        if (!hasAllowOnce) {
+      } else if (resolution.outcome === 'approved') {
+        if (isChooserGuardRequest(request)) {
           throw new Error(
-            `Pending permission request "${request.requestId}" has no one-shot allow option (offered: ${offered
+            `Pending permission request "${request.requestId}" requires explicit option selection (offered: ${offered
               .map((o) => `${o.optionId}[${o.kind}]`)
-              .join(', ')}); pass decision="selected" with an explicit optionId or decision="denied".`,
+              .join(', ')}); pass decision="selected" with optionId or decision="denied".`,
           );
+        }
+        if (offered.length > 0) {
+          const hasAllowOnce = offered.some((o) => o.kind === 'allow_once');
+          if (!hasAllowOnce) {
+            throw new Error(
+              `Pending permission request "${request.requestId}" has no one-shot allow option (offered: ${offered
+                .map((o) => `${o.optionId}[${o.kind}]`)
+                .join(', ')}); pass decision="selected" with an explicit optionId or decision="denied".`,
+            );
+          }
         }
       }
       return;
@@ -569,9 +726,47 @@ function findFirstSlotIndexAfterSeq(
   return lo;
 }
 
+function compactPendingRequestForMultiSnapshot(req: PendingActionRequest): PendingActionRequest {
+  const truncatedTitle = truncateUtf8Safe(req.title, 256);
+  const truncatedDetails =
+    req.detailsPreview !== undefined
+      ? truncateUtf8Safe(req.detailsPreview, MAX_MULTI_PENDING_DETAILS_BYTES)
+      : undefined;
+  const boundedSchema =
+    req.schemaSummary && req.schemaSummary.length > 0
+      ? req.schemaSummary.slice(0, 8).map((line) => truncateUtf8Safe(line, 180).slice)
+      : undefined;
+
+  const boundedFields =
+    req.schemaFields && req.schemaFields.length > 0 ? req.schemaFields.slice(0, 8) : undefined;
+
+  return {
+    ...req,
+    title: truncatedTitle.truncated ? `${truncatedTitle.slice}...` : truncatedTitle.slice,
+    ...(boundedSchema ? { schemaSummary: boundedSchema } : {}),
+    ...(boundedFields ? { schemaFields: boundedFields } : {}),
+    ...(truncatedDetails !== undefined
+      ? {
+          detailsPreview: truncatedDetails.slice,
+          ...(req.detailsTruncated || truncatedDetails.truncated
+            ? { detailsTruncated: true }
+            : {}),
+        }
+      : {}),
+  };
+}
+
 export class SessionPool {
   private readonly drivers: ReadonlyMap<string, SubagentDriver>;
   private readonly sessions = new Map<string, ManagedSession>();
+  private readonly aliasTables = new Map<string, Map<string, string>>();
+  private readonly aliasCounters = new Map<string, number>();
+  private readonly ephemeralStateDir?: string;
+  private readonly stateDir: string;
+  private readonly retainedStore: RetainedTranscriptStore;
+  private readonly conversationStore: ConversationDefaultsStore;
+  private readonly catalogCacheStore: CatalogCacheStore;
+  private readonly panelStateService: PanelStateService;
   private readonly reaperTimer: NodeJS.Timeout;
   private readonly daemonIdleTtlMs: number;
   private readonly poolMaxActiveSessions: number;
@@ -581,6 +776,58 @@ export class SessionPool {
 
   constructor(private readonly options: SessionPoolOptions) {
     this.drivers = options.drivers;
+    if (options.stateDir) {
+      const paths = ensureDaemonStateDir(resolveDaemonPaths(options.stateDir));
+      this.stateDir = paths.stateDir;
+      this.retainedStore = new RetainedTranscriptStore(paths.transcriptsDir);
+      this.conversationStore = new ConversationDefaultsStore(paths.conversationDefaultsFile);
+      this.catalogCacheStore = new CatalogCacheStore(paths.catalogCacheFile);
+    } else {
+      const tmp = mkdtempSync(join(tmpdir(), 'hagency-pool-state-'));
+      this.ephemeralStateDir = tmp;
+      this.stateDir = tmp;
+      this.retainedStore = new RetainedTranscriptStore(join(tmp, 'transcripts-v7'));
+      this.conversationStore = new ConversationDefaultsStore(
+        join(tmp, 'conversation-defaults-v7.json'),
+      );
+      this.catalogCacheStore = new CatalogCacheStore(join(tmp, 'catalog-cache-v7.json'));
+    }
+
+    this.panelStateService = new PanelStateService({
+      drivers: this.drivers,
+      ...(options.globalConfigPath ? { globalConfigPath: options.globalConfigPath } : {}),
+      conversationStore: this.conversationStore,
+      catalogCacheStore: this.catalogCacheStore,
+      requireDriver: (id) => this.requireDriver(id),
+      listConversationSessions: (ownerId, driverId) => this.listSessions(true, ownerId, driverId),
+      assertProbeCapacity: () => {
+        if (
+          this.activeSessionCount + this.panelStateService.activeProbeCount >=
+            this.poolMaxActiveSessions ||
+          this.panelStateService.activeProbeCount >= 4
+        ) {
+          throw new Error(
+            `SessionPool capacity reached (${this.poolMaxActiveSessions} active slots). Close an active session or wait for in-flight catalog probes to finish.`,
+          );
+        }
+      },
+      onGlobalConfigUpdated: async (updatedCfg, updatedPath) => {
+        if (updatedCfg.retainTranscripts === false) {
+          for (const s of this.sessions.values()) {
+            const sessCfgPath = resolveCallerScopedConfigPath(
+              s.configEnv,
+              this.options.globalConfigPath,
+            );
+            if (sessCfgPath === updatedPath) {
+              s.retainTranscripts = false;
+            }
+          }
+        }
+      },
+      applyIdleConversationDefaults: (ownerId, driverId, updatedOverrides) =>
+        this.applyIdleConversationDefaults(ownerId, driverId, updatedOverrides),
+    });
+
     this.daemonIdleTtlMs = options.daemonIdleTtlMs ?? DEFAULT_SUBAGENT_CONFIG.daemonIdleTtlMs;
     this.poolMaxActiveSessions =
       options.maxActiveSessions ?? DEFAULT_SUBAGENT_CONFIG.maxActiveSessions;
@@ -609,6 +856,129 @@ export class SessionPool {
     this.lastActivityAt = Date.now();
   }
 
+  private aliasScopeKey(ownerConversationId: string | undefined, driverId: string): string {
+    return `${ownerConversationId ?? '__unowned__'}::${driverId}`;
+  }
+
+  private cleanupAliasesForSessionIds(sessionIds: Iterable<string>): void {
+    const targets = new Set(sessionIds);
+    if (targets.size === 0) return;
+    for (const [scopeKey, table] of [...this.aliasTables.entries()]) {
+      for (const [alias, mappedId] of [...table.entries()]) {
+        if (
+          targets.has(mappedId) &&
+          !this.sessions.has(mappedId) &&
+          !this.retainedStore.readSessionRecord(mappedId, { enforceTtl: true })
+        ) {
+          table.delete(alias);
+        }
+      }
+      if (table.size === 0) {
+        this.aliasTables.delete(scopeKey);
+        this.aliasCounters.delete(scopeKey);
+      }
+    }
+  }
+
+  private resolveCurrentRetainTranscripts(session: ManagedSession): boolean {
+    if (!session.retainTranscripts) return false;
+    try {
+      const cfgPath = resolveCallerScopedConfigPath(
+        session.configEnv,
+        this.options.globalConfigPath,
+      );
+      const loaded = loadHarnessPluginConfig({
+        cwd: session.cwd,
+        pluginDataDir: session.pluginDataDir,
+        globalConfigPath: cfgPath,
+        ...(Object.keys(session.configEnv).length > 0 ? { env: session.configEnv } : {}),
+      });
+      return loaded.merged.retainTranscripts;
+    } catch {
+      return session.retainTranscripts;
+    }
+  }
+
+  private allocateSessionAlias(
+    ownerConversationId: string | undefined,
+    driverId: string,
+    sessionId: string,
+    requestedName?: string,
+  ): string {
+    const scopeKey = this.aliasScopeKey(ownerConversationId, driverId);
+    let table = this.aliasTables.get(scopeKey);
+    if (!table) {
+      table = new Map();
+      this.aliasTables.set(scopeKey, table);
+    }
+
+    if (requestedName !== undefined) {
+      const valid = assertSessionAliasName(requestedName, 'name');
+      const existingId = table.get(valid);
+      if (existingId && existingId !== sessionId) {
+        const existingSession = this.sessions.get(existingId);
+        if (
+          existingSession &&
+          existingSession.state !== 'closed' &&
+          existingSession.state !== 'failed'
+        ) {
+          throw new Error(
+            `Session alias "${valid}" is already in use by active session ${existingId}; choose another name or close it first.`,
+          );
+        }
+      }
+      table.set(valid, sessionId);
+      return valid;
+    }
+
+    const prefix = driverId.replace(/[^a-z0-9-]/gi, '').toLowerCase() || 'agent';
+    let counter = (this.aliasCounters.get(scopeKey) ?? 0) + 1;
+    while (true) {
+      const candidate = `${prefix}-${counter}`;
+      const existingId = table.get(candidate);
+      const existingSession = existingId ? this.sessions.get(existingId) : undefined;
+      if (
+        !existingSession ||
+        existingSession.state === 'closed' ||
+        existingSession.state === 'failed'
+      ) {
+        this.aliasCounters.set(scopeKey, counter);
+        table.set(candidate, sessionId);
+        return candidate;
+      }
+      counter += 1;
+    }
+  }
+
+  resolveSessionIdentifier(
+    idOrAlias: string,
+    callerOwnerId?: string,
+    expectedDriver?: string,
+  ): string {
+    const trimmed = idOrAlias.trim();
+    if (!trimmed) return trimmed;
+    if (this.sessions.has(trimmed)) return trimmed;
+
+    const fromStub = parseSessionIdFromStubOrUri(trimmed);
+    if (fromStub && (this.sessions.has(fromStub) || this.retainedStore.readSessionRecord(fromStub))) {
+      return fromStub;
+    }
+
+    if (expectedDriver) {
+      const table = this.aliasTables.get(this.aliasScopeKey(callerOwnerId, expectedDriver));
+      const mapped = table?.get(trimmed);
+      if (mapped) return mapped;
+    } else {
+      for (const driverId of this.drivers.keys()) {
+        const table = this.aliasTables.get(this.aliasScopeKey(callerOwnerId, driverId));
+        const mapped = table?.get(trimmed);
+        if (mapped) return mapped;
+      }
+    }
+
+    return fromStub ?? trimmed;
+  }
+
   async listTargets(
     driverId: string,
     cwd?: string,
@@ -627,21 +997,37 @@ export class SessionPool {
   ): SessionSummary[] {
     this.touch();
     const list: SessionSummary[] = [];
+    const seenIds = new Set<string>();
     for (const session of this.sessions.values()) {
       if (!includeClosed && session.state === 'closed') continue;
       if (driverFilter && session.driver.driverId !== driverFilter) continue;
       if (session.ownerConversationId !== callerOwnerId) {
         continue;
       }
+      seenIds.add(session.sessionId);
       list.push(this.toSummary(session));
     }
+
+    if (includeClosed) {
+      const retained = this.retainedStore.listAuthorizedRetainedSummaries(
+        callerOwnerId,
+        driverFilter,
+        seenIds,
+      );
+      list.push(...retained);
+    }
+
     return list.sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
+  /**
+   * Model-safe status, final-answer output pager, and pending-request detail pager.
+   * Never returns `thought_delta`, `tool_call`, or `text_delta` events; serves retained turns across `close()`.
+   */
   peek(
     sessionId: string,
-    afterSeq = 0,
-    limit = 200,
+    _afterSeq = 0,
+    _limit = 0,
     callerOwnerId?: string,
     expectedDriver?: string,
     outputOffset?: number,
@@ -649,21 +1035,119 @@ export class SessionPool {
     requestId?: string,
     detailsOffset?: number,
     detailsLimit?: number,
+    turnId?: string,
   ): PeekSessionResult {
     this.touch();
-    const session = this.requireAuthorizedSession(sessionId, callerOwnerId, expectedDriver);
-    const startIdx = findFirstSlotIndexAfterSeq(session.ring, session.ringHead, afterSeq);
-    const endIdx =
-      limit >= 0 ? Math.min(session.ring.length, startIdx + limit) : session.ring.length;
-    const sliced: SessionEvent[] = [];
-    for (let i = startIdx; i < endIdx; i++) {
-      const slot = session.ring[i];
-      if (slot) sliced.push(slot.event);
+    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
+    const liveSession = this.sessions.get(resolvedId);
+
+    if (liveSession && liveSession.state !== 'closed') {
+      const session = this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver);
+      const cursor = session.nextSeq - 1;
+      const effectiveTurnId = turnId ?? session.lastTurnId ?? session.activeTurnId;
+
+      if (turnId !== undefined) {
+        const existsLive =
+          session.activeTurnId === turnId || session.turnHistory.has(turnId);
+        const existsDisk =
+          !existsLive && session.retainTranscripts
+            ? Boolean(this.retainedStore.readTurnMeta(session.sessionId, turnId))
+            : false;
+        if (!existsLive && !existsDisk) {
+          throw new Error(
+            `Turn "${turnId}" not found on session ${resolvedId} (latest turn: ${
+              session.lastTurnId ?? 'none'
+            }).`,
+          );
+        }
+      }
+
+      if (outputOffset !== undefined) {
+        session.needsConversationWake = false;
+      }
+
+      let outputFields: {
+        outputSlice?: string;
+        outputOffset?: number;
+        outputTotalChars?: number;
+        outputHasMore?: boolean;
+      } = {};
+      if (outputOffset !== undefined && effectiveTurnId) {
+        const full =
+          session.turnOutputs.get(effectiveTurnId) ??
+          (session.retainTranscripts
+            ? this.retainedStore.readTurnOutput(session.sessionId, effectiveTurnId)
+            : undefined) ??
+          (turnId === undefined && effectiveTurnId === session.lastTurnId
+            ? session.currentTurnOutput
+            : undefined);
+        if (full !== undefined) {
+          outputFields = this.sliceOutputForPeek(full, outputOffset, outputLimit);
+        }
+      }
+
+      let detailsFields: {
+        detailsSlice?: string;
+        detailsOffset?: number;
+        detailsTotalChars?: number;
+        detailsHasMore?: boolean;
+      } = {};
+      if (requestId !== undefined) {
+        const pendingEntry = session.pendingRequests.get(requestId);
+        if (!pendingEntry) {
+          throw new Error(
+            `No pending action request "${requestId}" found on session ${resolvedId} (pending: ${session.pendingRequests.size}).`,
+          );
+        }
+        const fullDetails = pendingEntry.rawDetailsJson ?? '';
+        detailsFields = this.sliceDetailsForPeek(fullDetails, detailsOffset, detailsLimit);
+      }
+
+      return {
+        session: this.toSummary(session),
+        ...(effectiveTurnId ? { turnId: effectiveTurnId } : {}),
+        cursor,
+        ...outputFields,
+        ...detailsFields,
+      };
     }
-    const cursor = sliced.length > 0 ? sliced[sliced.length - 1]!.seq : session.nextSeq - 1;
-    const effectiveCursor = Math.max(afterSeq, cursor);
-    if (limit !== 0 && effectiveCursor > session.lastObservedSeq) {
-      session.lastObservedSeq = effectiveCursor;
+
+    // Serve from RetainedTranscriptStore (or transient closed RAM copy if unretained) without scanning all turns/events
+    if (liveSession && liveSession.state === 'closed' && !liveSession.retainTranscripts) {
+      const session = this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver);
+      if (requestId !== undefined) {
+        throw new Error(
+          `No pending action request "${requestId}" found on closed session ${resolvedId} (pending: 0).`,
+        );
+      }
+      throw new Error(
+        `Session "${resolvedId}" was closed with retainTranscripts=false; retained turn outputs are unavailable after close().`,
+      );
+    }
+
+    const auth = this.retainedStore.readAuthorizedSessionRecord({
+      sessionId: resolvedId,
+      callerOwnerId,
+      expectedDriver,
+    });
+    if (auth.status === 'expired') {
+      throw new Error(
+        `Session "${resolvedId}" transcript has expired or been evicted from retention.`,
+      );
+    }
+    if (requestId !== undefined) {
+      throw new Error(
+        `No pending action request "${requestId}" found on closed session ${resolvedId} (pending: 0).`,
+      );
+    }
+
+    const effectiveTurnId = turnId ?? auth.record.lastTurnId;
+    if (turnId !== undefined && !this.retainedStore.readTurnMeta(resolvedId, turnId)) {
+      throw new Error(
+        `Turn "${turnId}" not found on session ${resolvedId} (latest turn: ${
+          auth.record.lastTurnId ?? 'none'
+        }).`,
+      );
     }
 
     let outputFields: {
@@ -672,82 +1156,288 @@ export class SessionPool {
       outputTotalChars?: number;
       outputHasMore?: boolean;
     } = {};
-    if (outputOffset !== undefined && session.currentTurnOutput !== undefined) {
-      const full = session.currentTurnOutput;
-      let actualOffset = Math.max(0, Math.floor(outputOffset));
-      if (
-        actualOffset > 0 &&
-        actualOffset < full.length &&
-        isLowSurrogate(full.charCodeAt(actualOffset)) &&
-        isHighSurrogate(full.charCodeAt(actualOffset - 1))
-      ) {
-        actualOffset += 1;
+    if (outputOffset !== undefined && effectiveTurnId) {
+      const full = this.retainedStore.readTurnOutput(resolvedId, effectiveTurnId);
+      if (full !== undefined) {
+        outputFields = this.sliceOutputForPeek(full, outputOffset, outputLimit);
       }
-      const safeLimit = Math.max(
-        1,
-        Math.min(
-          outputLimit !== undefined ? Math.floor(outputLimit) : MAX_INLINE_OUTPUT_CHARS,
-          MAX_INLINE_OUTPUT_CHARS,
-        ),
-      );
-      const chunk = slicePreservingSurrogates(full, actualOffset, safeLimit);
-      outputFields = {
-        outputSlice: chunk,
-        outputOffset: actualOffset,
-        outputTotalChars: full.length,
-        outputHasMore: actualOffset + chunk.length < full.length,
-      };
-    }
-
-    let detailsFields: {
-      detailsSlice?: string;
-      detailsOffset?: number;
-      detailsTotalChars?: number;
-      detailsHasMore?: boolean;
-    } = {};
-    if (requestId !== undefined) {
-      const pendingEntry = session.pendingRequests.get(requestId);
-      if (!pendingEntry) {
-        throw new Error(
-          `No pending action request "${requestId}" found on session ${sessionId} (pending: ${session.pendingRequests.size}).`,
-        );
-      }
-      const fullDetails = pendingEntry.rawDetailsJson ?? '';
-      let actualDetailsOffset = Math.max(0, Math.floor(detailsOffset ?? 0));
-      if (
-        actualDetailsOffset > 0 &&
-        actualDetailsOffset < fullDetails.length &&
-        isLowSurrogate(fullDetails.charCodeAt(actualDetailsOffset)) &&
-        isHighSurrogate(fullDetails.charCodeAt(actualDetailsOffset - 1))
-      ) {
-        actualDetailsOffset += 1;
-      }
-      const safeDetailsLimit = Math.max(
-        1,
-        Math.min(
-          detailsLimit !== undefined ? Math.floor(detailsLimit) : 16_384,
-          MAX_INLINE_OUTPUT_CHARS,
-        ),
-      );
-      const detailsChunk = slicePreservingSurrogates(
-        fullDetails,
-        actualDetailsOffset,
-        safeDetailsLimit,
-      );
-      detailsFields = {
-        detailsSlice: detailsChunk,
-        detailsOffset: actualDetailsOffset,
-        detailsTotalChars: fullDetails.length,
-        detailsHasMore: actualDetailsOffset + detailsChunk.length < fullDetails.length,
-      };
     }
 
     return {
-      session: this.toSummary(session),
-      cursor: effectiveCursor,
-      events: sliced,
+      session: auth.session,
+      ...(effectiveTurnId ? { turnId: effectiveTurnId } : {}),
+      cursor: auth.record.latestSeq,
       ...outputFields,
-      ...detailsFields,
+    };
+  }
+
+  /**
+   * Owner-authorized live & retained transcript stream (`app_read_transcript`),
+   * strictly bounded per response (`<= 64 KiB` inline output per turn, paged turns)
+   * so multi-turn transcripts never approach IPC frame limits.
+   */
+  readTranscript(
+    params: {
+      readonly sessionId: string;
+      readonly afterSeq?: number;
+      readonly callerOwnerId?: string;
+      readonly expectedDriver?: string;
+    } & ReadTranscriptRequestOptions,
+  ): ReadTranscriptResult {
+    this.touch();
+    const resolvedId = this.resolveSessionIdentifier(
+      params.sessionId,
+      params.callerOwnerId,
+      params.expectedDriver,
+    );
+    const afterSeq = Math.max(0, Math.floor(params.afterSeq ?? 0));
+    const live = this.sessions.get(resolvedId);
+
+    if (live && live.state !== 'closed') {
+      const session = this.requireAuthorizedSession(
+        resolvedId,
+        params.callerOwnerId,
+        params.expectedDriver,
+      );
+      const cursor = session.nextSeq - 1;
+      const isCardScope = params.scope === 'card';
+      const sortedMeta = [...session.turnHistory.values()].sort(
+        (a, b) => a.turnNumber - b.turnNumber,
+      );
+      const totalTurns = sortedMeta.length;
+      const lastTurn = sortedMeta[sortedMeta.length - 1];
+      const targetCardTurnId =
+        params.focusTurnId ??
+        params.includeOutputForTurnId ??
+        session.activeTurnId ??
+        session.lastTurnId;
+
+      const buildBoundedLiveTurn = (
+        t: TranscriptTurnRecord,
+        includeBody: boolean,
+      ): TranscriptTurnRecord => {
+        const rawOut =
+          session.turnOutputs.get(t.turnId) ??
+          (session.retainTranscripts
+            ? this.retainedStore.readTurnOutput(session.sessionId, t.turnId)
+            : undefined) ??
+          t.outputText;
+        if (!includeBody || rawOut === undefined) {
+          const { outputText: _drop, ...metaOnly } = t;
+          return {
+            ...metaOnly,
+            ...(rawOut !== undefined && metaOnly.outputTotalChars === undefined
+              ? { outputTotalChars: rawOut.length }
+              : {}),
+          };
+        }
+        const bounded = truncateUtf8Safe(rawOut, MAX_INLINE_TRANSCRIPT_TURN_OUTPUT_BYTES);
+        return {
+          ...t,
+          outputText: bounded.slice,
+          outputTotalChars: rawOut.length,
+          ...(t.outputTruncated || bounded.truncated ? { outputTruncated: true } : {}),
+        };
+      };
+
+      const pendingRequests = [...session.pendingRequests.values()]
+        .slice(0, MAX_DETAILED_PENDING_REQUESTS)
+        .map((e) => e.request);
+
+      if (isCardScope) {
+        const cardTurnMeta = targetCardTurnId
+          ? (session.turnHistory.get(targetCardTurnId) ??
+            (session.retainTranscripts
+              ? this.retainedStore.readSingleTurnRecord(session.sessionId, targetCardTurnId)
+              : undefined))
+          : lastTurn;
+        const turnsVersion = `live-card:${session.turnCount}:${cardTurnMeta?.completedAt ?? 0}:${
+          session.currentTurnSettled ? 1 : 0
+        }:${targetCardTurnId ?? ''}`;
+        const turnsOmitted = params.knownTurnsVersion === turnsVersion;
+        const turns =
+          !turnsOmitted && cardTurnMeta ? [buildBoundedLiveTurn(cardTurnMeta, true)] : [];
+        return {
+          status: 'live',
+          session: this.toSummary(session),
+          cursor,
+          events: [],
+          turns,
+          totalTurns,
+          turnsVersion,
+          ...(turnsOmitted ? { turnsOmitted: true } : {}),
+          pendingRequests,
+          ...(session.needsConversationWake ? { needsConversationWake: true } : {}),
+        };
+      }
+
+      const firstLiveSeq = session.ring[session.ringHead]?.event.seq;
+      const gapBeforeSeq =
+        afterSeq > 0 && firstLiveSeq !== undefined && firstLiveSeq > afterSeq + 1
+          ? firstLiveSeq
+          : undefined;
+      const startIdx = findFirstSlotIndexAfterSeq(session.ring, session.ringHead, afterSeq);
+      const events: SessionEvent[] = [];
+      for (let i = startIdx; i < session.ring.length; i++) {
+        const slot = session.ring[i];
+        if (slot) events.push(slot.event);
+      }
+      if (cursor > session.lastObservedSeq) {
+        session.lastObservedSeq = cursor;
+      }
+
+      const limit = Math.max(1, Math.min(params.turnsLimit ?? DEFAULT_TRANSCRIPT_TURNS_LIMIT, 64));
+      let selectedMeta = sortedMeta.length > limit ? sortedMeta.slice(-limit) : sortedMeta;
+      if (params.focusTurnId && !selectedMeta.some((t) => t.turnId === params.focusTurnId)) {
+        const focused = sortedMeta.find((t) => t.turnId === params.focusTurnId);
+        if (focused) {
+          selectedMeta = [focused, ...selectedMeta.slice(-(limit - 1))].sort(
+            (a, b) => a.turnNumber - b.turnNumber,
+          );
+        }
+      }
+
+      const extraOutputId = params.includeOutputForTurnId ?? '';
+      const turnsVersion = `live:${session.turnCount}:${lastTurn?.completedAt ?? 0}:${
+        session.currentTurnSettled ? 1 : 0
+      }:${limit}:${extraOutputId}`;
+      const turnsOmitted = params.knownTurnsVersion === turnsVersion && !extraOutputId;
+      const inlineBodyIds = new Set<string>([
+        ...(lastTurn ? [lastTurn.turnId] : []),
+        ...(params.focusTurnId ? [params.focusTurnId] : []),
+        ...(params.includeOutputForTurnId ? [params.includeOutputForTurnId] : []),
+      ]);
+      const turns: TranscriptTurnRecord[] = turnsOmitted
+        ? []
+        : selectedMeta.map((t) => buildBoundedLiveTurn(t, inlineBodyIds.has(t.turnId)));
+
+      return {
+        status: 'live',
+        session: this.toSummary(session),
+        cursor,
+        ...(gapBeforeSeq !== undefined ? { gapBeforeSeq } : {}),
+        events,
+        turns,
+        totalTurns,
+        ...(totalTurns > selectedMeta.length ? { turnsHasMore: true } : {}),
+        turnsVersion,
+        ...(turnsOmitted ? { turnsOmitted: true } : {}),
+        pendingRequests,
+        ...(session.needsConversationWake ? { needsConversationWake: true } : {}),
+      };
+    }
+
+    if (live && live.state === 'closed' && !live.retainTranscripts) {
+      this.requireAuthorizedSession(resolvedId, params.callerOwnerId, params.expectedDriver);
+      return {
+        status: 'expired',
+        cursor: 0,
+        events: [],
+        turns: [],
+        pendingRequests: [],
+      };
+    }
+
+    return this.retainedStore.readAuthorizedRetainedTranscript({
+      sessionId: resolvedId,
+      afterSeq,
+      callerOwnerId: params.callerOwnerId,
+      expectedDriver: params.expectedDriver,
+      ...(params.scope ? { scope: params.scope } : {}),
+      ...(params.focusTurnId ? { focusTurnId: params.focusTurnId } : {}),
+      ...(params.turnsLimit !== undefined ? { turnsLimit: params.turnsLimit } : {}),
+      ...(params.includeOutputForTurnId
+        ? { includeOutputForTurnId: params.includeOutputForTurnId }
+        : {}),
+      ...(params.knownTurnsVersion ? { knownTurnsVersion: params.knownTurnsVersion } : {}),
+    });
+  }
+
+  acknowledgeConversationWake(
+    sessionId: string,
+    callerOwnerId?: string,
+    expectedDriver?: string,
+  ): { readonly ok: boolean } {
+    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
+    const session = this.sessions.get(resolvedId);
+    if (session) {
+      this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver);
+      session.needsConversationWake = false;
+    }
+    return { ok: true };
+  }
+
+  private sliceOutputForPeek(
+    full: string,
+    outputOffset: number,
+    outputLimit?: number,
+  ): {
+    outputSlice: string;
+    outputOffset: number;
+    outputTotalChars: number;
+    outputHasMore: boolean;
+  } {
+    let actualOffset = Math.max(0, Math.floor(outputOffset));
+    if (
+      actualOffset > 0 &&
+      actualOffset < full.length &&
+      isLowSurrogate(full.charCodeAt(actualOffset)) &&
+      isHighSurrogate(full.charCodeAt(actualOffset - 1))
+    ) {
+      actualOffset += 1;
+    }
+    const safeLimit = Math.max(
+      1,
+      Math.min(
+        outputLimit !== undefined ? Math.floor(outputLimit) : MAX_INLINE_OUTPUT_CHARS,
+        MAX_INLINE_OUTPUT_CHARS,
+      ),
+    );
+    const chunk = slicePreservingSurrogates(full, actualOffset, safeLimit);
+    return {
+      outputSlice: chunk,
+      outputOffset: actualOffset,
+      outputTotalChars: full.length,
+      outputHasMore: actualOffset + chunk.length < full.length,
+    };
+  }
+
+  private sliceDetailsForPeek(
+    fullDetails: string,
+    detailsOffset?: number,
+    detailsLimit?: number,
+  ): {
+    detailsSlice: string;
+    detailsOffset: number;
+    detailsTotalChars: number;
+    detailsHasMore: boolean;
+  } {
+    let actualDetailsOffset = Math.max(0, Math.floor(detailsOffset ?? 0));
+    if (
+      actualDetailsOffset > 0 &&
+      actualDetailsOffset < fullDetails.length &&
+      isLowSurrogate(fullDetails.charCodeAt(actualDetailsOffset)) &&
+      isHighSurrogate(fullDetails.charCodeAt(actualDetailsOffset - 1))
+    ) {
+      actualDetailsOffset += 1;
+    }
+    const safeDetailsLimit = Math.max(
+      1,
+      Math.min(
+        detailsLimit !== undefined ? Math.floor(detailsLimit) : 16_384,
+        MAX_INLINE_OUTPUT_CHARS,
+      ),
+    );
+    const detailsChunk = slicePreservingSurrogates(
+      fullDetails,
+      actualDetailsOffset,
+      safeDetailsLimit,
+    );
+    return {
+      detailsSlice: detailsChunk,
+      detailsOffset: actualDetailsOffset,
+      detailsTotalChars: fullDetails.length,
+      detailsHasMore: actualDetailsOffset + detailsChunk.length < fullDetails.length,
     };
   }
 
@@ -764,29 +1454,75 @@ export class SessionPool {
     }
 
     const driver = this.requireDriver(input.driver);
-    const config = loadSubagentConfig({
+    const callerConfigPath = resolveCallerScopedConfigPath(
+      input.callerEnv,
+      this.options.globalConfigPath,
+    );
+    const loadedConfig = loadHarnessPluginConfig({
       cwd: input.cwd,
       pluginDataDir: input.pluginDataDir,
+      globalConfigPath: callerConfigPath,
       ...(input.callerEnv ? { env: input.callerEnv } : {}),
     });
+    const config = loadedConfig.merged;
 
-    // P-2: Daemon-wide `maxActiveSessions` has a single owner (`this.poolMaxActiveSessions`).
     if (this.activeSessionCount >= this.poolMaxActiveSessions) {
       throw new Error(
         `SessionPool capacity reached (${this.poolMaxActiveSessions} active sessions). Close an idle session before starting another.`,
       );
     }
 
-    const permissionTier = clampPermissionTier(
-      input.permissionTier,
-      config.defaultPermissionTier,
-      config.maxPermissionTier,
-    );
-    const openDefaults = driver.resolveOpenDefaults?.(config);
+    const convOverrides = input.callerOwnerId
+      ? this.conversationStore.get(input.callerOwnerId, driver.driverId)
+      : undefined;
+
+    let discoveredTargets: readonly TargetDescriptor[] | undefined;
+    let discoveredDefaultTarget = driver.driverId === 'codex' ? 'codex' : undefined;
+    if (
+      driver.driverId === 'acp' &&
+      !input.target &&
+      !convOverrides?.defaultTarget &&
+      !loadedConfig.workspaceLayer.acpDefaultTarget &&
+      !loadedConfig.pluginLayer.acpDefaultTarget &&
+      !loadedConfig.globalLayer.acpDefaultTarget
+    ) {
+      discoveredTargets = await driver.listTargets(
+        input.cwd,
+        input.pluginDataDir,
+        input.callerEnv,
+      );
+      discoveredDefaultTarget = resolveDefaultTargetFromList(
+        driver.driverId,
+        undefined,
+        discoveredTargets,
+      );
+    }
+
+    const intent = input.intent !== undefined ? assertTurnIntent(input.intent) : undefined;
+    const effective = resolveEffectiveSessionChoices({
+      driverId: driver.driverId,
+      loadedConfig,
+      conversationOverrides: convOverrides,
+      explicit: {
+        ...(input.target ? { target: input.target } : {}),
+        ...(input.runtime ? { runtime: input.runtime } : {}),
+        ...(input.permissionTier ? { permissionTier: input.permissionTier } : {}),
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.effort ? { effort: input.effort } : {}),
+        ...(intent ? { intent } : {}),
+      },
+      defaultTargetFallback: discoveredDefaultTarget ?? input.target ?? driver.driverId,
+    });
+
+    const resolvedTargetId = effective.targetId ?? driver.driverId;
+    const openDefaults = driver.resolveOpenDefaults?.(config, resolvedTargetId);
+    const permissionTier = effective.effectiveTier;
     const runtimePreference = assertRuntimePreference(
-      input.runtime ?? openDefaults?.runtime ?? 'auto',
+      effective.runtime ?? openDefaults?.runtime ?? 'auto',
       'runtime',
     );
+    const effectiveModel = effective.model ?? openDefaults?.model;
+    const effectiveEffort = effective.effort ?? openDefaults?.effort;
 
     const extraDirs = input.additionalDirectories ?? [];
     let canonicalRoots: readonly string[] = [];
@@ -797,24 +1533,48 @@ export class SessionPool {
     }
 
     const sessionId = randomUUID();
+    const aliasName = this.allocateSessionAlias(
+      input.callerOwnerId,
+      driver.driverId,
+      sessionId,
+      input.name,
+    );
+
+    let transcriptFileUri: string | undefined;
+    try {
+      const stub = writeSessionRoutingStub({
+        baseDir: input.pluginDataDir || this.stateDir,
+        sessionId,
+        driver: driver.driverId,
+      });
+      transcriptFileUri = stub.fileUri;
+    } catch {
+      transcriptFileUri = undefined;
+    }
+
     const now = Date.now();
     const startupAbort = new AbortController();
 
     const session: ManagedSession = {
       sessionId,
+      name: aliasName,
       driver,
       cwd: input.cwd,
       additionalDirectories: extraDirs,
       canonicalRoots,
       permissionTier,
-      maxPermissionTier: config.maxPermissionTier,
+      maxPermissionTier: effective.effectiveMaxTier,
+      ...(effectiveModel ? { currentModel: effectiveModel } : {}),
+      ...(effectiveEffort ? { currentEffort: effectiveEffort } : {}),
       idleTtlMs: this.options.sessionIdleTtlMs ?? config.sessionIdleTtlMs,
+      retainTranscripts: config.retainTranscripts,
       ...(input.label ? { label: input.label } : {}),
       ...(input.callerOwnerId ? { ownerConversationId: input.callerOwnerId } : {}),
+      ...(transcriptFileUri ? { transcriptFileUri } : {}),
       ...(input.workerConversationId ? { activeTurnWorkerId: input.workerConversationId } : {}),
       ...(input.pluginDataDir ? { pluginDataDir: input.pluginDataDir } : {}),
       configEnv: captureCallerConfigEnv(input.callerEnv),
-      targetId: input.target ?? driver.driverId,
+      targetId: resolvedTargetId,
       nativeSessionId: '',
       capabilities: { steer: false, resume: false },
       startupAbort,
@@ -828,19 +1588,29 @@ export class SessionPool {
       lastObservedSeq: 0,
       lastCoalescedAt: 0,
       pendingRequests: new Map(),
+      resolvedRequestIds: new Set(),
       rememberedScopes: new Set(),
+      turnHistory: new Map(),
+      turnOutputs: new Map(),
+      persistedTurnIds: new Set(),
       currentTurnSettled: false,
+      uiResolvedCurrentTurn: false,
+      needsConversationWake: false,
+      activeMcpWaiters: 0,
       liveStreamTail: '',
       createdAt: now,
       updatedAt: now,
       lifecycleTail: Promise.resolve(),
+      persistenceTail: Promise.resolve(),
       waiters: new Set(),
     };
 
     this.sessions.set(sessionId, session);
+    if (session.retainTranscripts) {
+      void this.persistRetainedSessionSnapshot(session).catch(() => {});
+    }
 
     const sink = this.createSink(session);
-    const effectiveModel = input.model ?? openDefaults?.model;
     const openSpec: DriverOpenSpec = {
       sessionId,
       cwd: session.cwd,
@@ -849,11 +1619,25 @@ export class SessionPool {
       maxPermissionTier: session.maxPermissionTier,
       runtimePreference,
       config,
-      ...(input.target ? { target: input.target } : {}),
+      ...(resolvedTargetId && resolvedTargetId !== driver.driverId
+        ? { target: resolvedTargetId }
+        : input.target
+          ? { target: input.target }
+          : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
+      ...(effectiveEffort ? { effort: effectiveEffort } : {}),
       ...(input.pluginDataDir ? { pluginDataDir: input.pluginDataDir } : {}),
       ...(input.callerEnv ? { callerEnv: input.callerEnv } : {}),
       ...(input.startupTimeoutMs ? { startupTimeoutMs: input.startupTimeoutMs } : {}),
+      onCatalogObserved: (catalog) => {
+        this.panelStateService.recordObservedCatalog(
+          driver.driverId,
+          catalog,
+          input.callerEnv,
+          discoveredTargets,
+          session.resolvedRuntime ? { runtime: session.resolvedRuntime } : undefined,
+        );
+      },
     };
 
     const startSeq = 0;
@@ -879,6 +1663,9 @@ export class SessionPool {
           session.currentTurnStopReason = 'cancelled';
           session.updatedAt = Date.now();
           this.notifyWaiters(session);
+          await this.retainedStore
+            .deleteSession(session.sessionId, session.transcriptFileUri)
+            .catch(() => {});
           return;
         }
         session.state = 'failed';
@@ -889,6 +1676,9 @@ export class SessionPool {
         session.currentTurnDiagnostic = session.lastDiagnostic;
         session.updatedAt = Date.now();
         this.notifyWaiters(session);
+        await this.retainedStore
+          .deleteSession(session.sessionId, session.transcriptFileUri)
+          .catch(() => {});
         return;
       }
 
@@ -896,6 +1686,12 @@ export class SessionPool {
       session.targetId = openedHandle.targetId;
       session.nativeSessionId = openedHandle.nativeSessionId;
       session.resolvedRuntime = openedHandle.resolvedRuntime;
+      if (openedHandle.currentModel) {
+        session.currentModel = openedHandle.currentModel;
+      }
+      if (openedHandle.currentEffort) {
+        session.currentEffort = openedHandle.currentEffort;
+      }
 
       if (
         session.state === 'closing' ||
@@ -913,18 +1709,23 @@ export class SessionPool {
           session.updatedAt = Date.now();
           this.notifyWaiters(session);
         }
+        await this.retainedStore
+          .deleteSession(session.sessionId, session.transcriptFileUri)
+          .catch(() => {});
         return;
       }
 
       session.handle = openedHandle;
       session.capabilities = openedHandle.capabilities;
       session.permissionTier = openedHandle.effectivePermissionTier;
-      this.enqueueTurn(
-        session,
-        input.prompt,
-        session.permissionTier,
-        input.workerConversationId,
-      );
+      this.enqueueTurn(session, {
+        prompt: input.prompt,
+        requestedTier: session.permissionTier,
+        origin: input.workerConversationId ? 'worker' : 'parent',
+        workerConversationId: input.workerConversationId,
+        model: session.currentModel,
+        effort: session.currentEffort,
+      });
     })();
 
     session.lifecycleTail = startupTask.catch(() => {});
@@ -940,11 +1741,16 @@ export class SessionPool {
       input.callerOwnerId,
       input.driver,
       input.waitSignal,
+      undefined,
+      'mcp',
     );
 
     if (session.turnCount === 0 && session.state === 'failed') {
       const diag = session.lastDiagnostic ?? 'Subagent startup failed';
       this.sessions.delete(sessionId);
+      await this.retainedStore
+        .deleteSession(sessionId, session.transcriptFileUri)
+        .catch(() => {});
       throw new Error(diag);
     }
 
@@ -960,65 +1766,111 @@ export class SessionPool {
       throw new Error('Prompt must not be empty');
     }
 
-    const session = this.requireAuthorizedSession(
+    const resolvedId = this.resolveSessionIdentifier(
       input.sessionId,
+      input.callerOwnerId,
+      input.expectedDriver,
+    );
+    const session = this.requireAuthorizedSession(
+      resolvedId,
       input.callerOwnerId,
       input.expectedDriver,
     );
 
     if (session.state === 'closed' || session.state === 'closing') {
-      throw new Error(`Session ${input.sessionId} is already closed.`);
+      throw new Error(`Session ${resolvedId} is already closed.`);
     }
     if (session.state === 'failed') {
       throw new Error(
-        `Session ${input.sessionId} has failed${
+        `Session ${resolvedId} has failed${
           session.lastDiagnostic ? ` (${session.lastDiagnostic})` : ''
         } and cannot be resumed. Start a new session with run.`,
       );
     }
     if (session.state === 'running' || session.state === 'starting') {
       throw new Error(
-        `Session ${input.sessionId} is currently running. Use steer to inject instructions mid-turn, or wait/interrupt first.`,
+        `Session ${resolvedId} is currently running. Use steer to inject instructions mid-turn, or wait/interrupt first.`,
       );
     }
     if (session.state === 'requires_action') {
       const firstId = session.pendingRequests.keys().next().value;
       throw new Error(
-        `Session ${input.sessionId} is waiting for action (${String(firstId)}). Call respond or interrupt first.`,
+        `Session ${resolvedId} is waiting for action (${String(firstId)}). Call respond or interrupt first.`,
       );
     }
     if (session.state !== 'idle') {
-      throw new Error(`Session ${input.sessionId} cannot be resumed from state "${session.state}".`);
+      throw new Error(`Session ${resolvedId} cannot be resumed from state "${session.state}".`);
     }
     if (!session.handle || !session.handle.capabilities.resume) {
-      throw new Error(`Session ${input.sessionId} does not support multi-turn resume.`);
+      throw new Error(`Session ${resolvedId} does not support multi-turn resume.`);
     }
 
     if (input.configEnv || input.callerEnv) {
       session.configEnv = captureCallerConfigEnv(input.configEnv ?? input.callerEnv);
     }
-    const latestConfig = loadSubagentConfig({
+    const resumeConfigPath = resolveCallerScopedConfigPath(
+      session.configEnv,
+      this.options.globalConfigPath,
+    );
+    const loadedConfig = loadHarnessPluginConfig({
       cwd: session.cwd,
       pluginDataDir: session.pluginDataDir,
+      globalConfigPath: resumeConfigPath,
       ...(Object.keys(session.configEnv).length > 0 ? { env: session.configEnv } : {}),
     });
-    const prevMaxTier = session.maxPermissionTier;
-    session.maxPermissionTier = latestConfig.maxPermissionTier;
+    const convOverrides = session.ownerConversationId
+      ? this.conversationStore.get(session.ownerConversationId, session.driver.driverId)
+      : undefined;
+    const intent = input.intent !== undefined ? assertTurnIntent(input.intent) : undefined;
+    const effective = resolveEffectiveSessionChoices({
+      driverId: session.driver.driverId,
+      loadedConfig,
+      conversationOverrides: convOverrides,
+      explicit: {
+        target: session.targetId,
+        ...(input.permissionTier ? { permissionTier: input.permissionTier } : {}),
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.effort ? { effort: input.effort } : {}),
+        ...(intent ? { intent } : {}),
+      },
+      defaultTargetFallback: session.targetId,
+    });
 
-    const nextTier = clampPermissionTier(
-      input.permissionTier,
-      session.permissionTier,
-      session.maxPermissionTier,
-    );
+    const prevMaxTier = session.maxPermissionTier;
+    session.maxPermissionTier = effective.effectiveMaxTier;
+
+    const nextTier =
+      intent === 'review'
+        ? 'read-only'
+        : input.permissionTier !== undefined || convOverrides?.permissionTier !== undefined
+          ? effective.effectiveTier
+          : TIER_RANK[session.permissionTier] <= TIER_RANK[session.maxPermissionTier]
+            ? session.permissionTier
+            : session.maxPermissionTier;
+
+    const nextModel = input.model ?? effective.model ?? session.currentModel;
+    const isModelSwitchWithoutExplicitEffort =
+      nextModel !== session.currentModel && input.effort === undefined;
+    const nextEffort =
+      input.effort !== undefined
+        ? assertEffortIdentifier(input.effort, 'effort')
+        : isModelSwitchWithoutExplicitEffort
+          ? effective.effort
+          : effective.effort ?? session.currentEffort;
 
     if (nextTier !== session.permissionTier) {
       try {
         session.handle.validateTierChange?.(nextTier);
       } catch (err: unknown) {
-        // If configuration narrowed `maxPermissionTier` below the session's active tier and the
-        // handle cannot switch in-place, retire the session immediately so it cannot run above ceiling!
-        if (TIER_RANK[session.maxPermissionTier] < TIER_RANK[prevMaxTier] && TIER_RANK[session.maxPermissionTier] < TIER_RANK[session.permissionTier]) {
-          await this.close(session.sessionId, session.ownerConversationId, session.driver.driverId);
+        if (
+          TIER_RANK[session.maxPermissionTier] < TIER_RANK[prevMaxTier] &&
+          TIER_RANK[session.maxPermissionTier] < TIER_RANK[session.permissionTier]
+        ) {
+          await this.close(
+            session.sessionId,
+            session.ownerConversationId,
+            session.driver.driverId,
+          );
           throw new Error(
             `Session ${session.sessionId} was closed because maxPermissionTier was tightened to "${session.maxPermissionTier}" and the active handle cannot downgrade in-place: ${
               err instanceof Error ? err.message : String(err)
@@ -1032,8 +1884,18 @@ export class SessionPool {
       }
     }
 
+    session.currentModel = nextModel;
+    session.currentEffort = nextEffort;
+
     const startSeq = session.nextSeq - 1;
-    this.enqueueTurn(session, input.prompt, nextTier, input.workerConversationId);
+    this.enqueueTurn(session, {
+      prompt: input.prompt,
+      requestedTier: nextTier,
+      origin: input.origin ?? (input.workerConversationId ? 'worker' : 'parent'),
+      workerConversationId: input.workerConversationId,
+      model: nextModel,
+      effort: nextEffort,
+    });
     return this.wait(
       session.sessionId,
       input.waitMs ?? DEFAULT_HOST_WAIT_MS,
@@ -1041,6 +1903,8 @@ export class SessionPool {
       input.callerOwnerId,
       input.expectedDriver,
       input.waitSignal,
+      undefined,
+      input.origin === 'user_resume' ? 'ui' : 'mcp',
     );
   }
 
@@ -1049,9 +1913,28 @@ export class SessionPool {
     message: string,
     callerOwnerId?: string,
     expectedDriver?: string,
-  ): Promise<{ readonly accepted: boolean; readonly reason?: string; readonly session: SessionSummary }> {
+    expectedTurnId?: string,
+    origin: 'parent' | 'ui' = 'parent',
+  ): Promise<{
+    readonly accepted: boolean;
+    readonly reason?: string;
+    readonly pendingRequestIds?: readonly string[];
+    readonly session: SessionSummary;
+  }> {
     this.touch();
-    const session = this.requireAuthorizedSession(sessionId, callerOwnerId, expectedDriver);
+    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
+    const session = this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver);
+
+    if (session.state === 'requires_action') {
+      const pendingIds = [...session.pendingRequests.keys()];
+      return {
+        accepted: false,
+        reason: `Session is paused waiting for action (${pendingIds.join(', ')}). Resolve pending request(s) with respond before steering.`,
+        pendingRequestIds: pendingIds,
+        session: this.toSummary(session),
+      };
+    }
+
     if (session.state !== 'running' || !session.handle) {
       return {
         accepted: false,
@@ -1059,14 +1942,31 @@ export class SessionPool {
         session: this.toSummary(session),
       };
     }
-    if (!session.handle.steerTurn || !session.handle.capabilities.steer) {
+    if (expectedTurnId && session.activeTurnId && expectedTurnId !== session.activeTurnId) {
       return {
         accepted: false,
-        reason: 'Underlying harness target does not advertise mid-turn steering; wait or interrupt first.',
+        reason: `Turn "${expectedTurnId}" is no longer active (active turn: "${session.activeTurnId}").`,
         session: this.toSummary(session),
       };
     }
+    if (!session.handle.steerTurn || !session.handle.capabilities.steer) {
+      return {
+        accepted: false,
+        reason:
+          'Underlying harness target does not advertise mid-turn steering; wait or interrupt first.',
+        session: this.toSummary(session),
+      };
+    }
+
     const res = await session.handle.steerTurn(message);
+    if (res.accepted && session.activeTurnId) {
+      this.appendEvent(session, {
+        type: 'steer_injected',
+        turnId: session.activeTurnId,
+        origin,
+        messagePreview: makePreview(message) ?? message.slice(0, 200),
+      });
+    }
     session.updatedAt = Date.now();
     return {
       ...res,
@@ -1076,42 +1976,135 @@ export class SessionPool {
 
   async respond(input: RespondSessionInput): Promise<WaitSnapshot> {
     this.touch();
-    const session = this.requireAuthorizedSession(
+    const resolvedId = this.resolveSessionIdentifier(
       input.sessionId,
       input.callerOwnerId,
       input.expectedDriver,
     );
-    const pending = session.pendingRequests.get(input.requestId);
-    if (!pending) {
-      throw new Error(
-        `No matching pending action request "${input.requestId}" on session ${input.sessionId} (current state: ${session.state}, pending: ${session.pendingRequests.size}).`,
-      );
+    const session = this.requireAuthorizedSession(
+      resolvedId,
+      input.callerOwnerId,
+      input.expectedDriver,
+    );
+    const origin = input.origin ?? 'mcp';
+
+    const isBatch = Array.isArray(input.requestIds) && input.requestIds.length > 0;
+    const rawIds = isBatch
+      ? [...new Set(input.requestIds!.map((id) => id.trim()).filter(Boolean))]
+      : input.requestId
+        ? [input.requestId.trim()]
+        : [];
+
+    if (rawIds.length === 0) {
+      throw new Error('respond requires requestId or a non-empty requestIds array.');
     }
 
-    validateResolutionForPendingRequest(pending.request, input.resolution);
-
-    if (
-      input.resolution.outcome === 'approved' &&
-      input.resolution.rememberForSession &&
-      pending.request.operation &&
-      pending.request.scopeKey &&
-      pending.request.operation !== 'delete'
-    ) {
-      const liveCanonicalPaths = this.canonicalizeLivePaths(session, pending.verifyPaths);
-      if (liveCanonicalPaths !== undefined) {
-        session.rememberedScopes.add(
-          this.makeScopeGrantKey(
-            session.permissionTier,
-            pending.request.operation,
-            pending.request.scopeKey,
-            liveCanonicalPaths,
-          ),
+    if (isBatch) {
+      const outcome = input.resolution.outcome;
+      if (
+        (outcome !== 'approved' && outcome !== 'denied' && outcome !== 'cancelled') ||
+        (outcome === 'approved' && input.resolution.rememberForSession)
+      ) {
+        throw new Error(
+          'Batch respond(requestIds) only supports one-shot decision="approved" (without rememberForSession), "denied", or "cancelled".',
         );
       }
     }
 
+    // Phase 1: Pre-validate 100% of requested IDs BEFORE mutating any state
+    const liveTargets: PendingActionEntry[] = [];
+    let allAlreadyResolved = true;
+
+    for (const id of rawIds) {
+      const pending = session.pendingRequests.get(id);
+      if (!pending) {
+        if (session.resolvedRequestIds.has(id)) {
+          continue;
+        }
+        throw new Error(
+          `No matching pending action request "${id}" on session ${resolvedId} (current state: ${session.state}, pending: ${session.pendingRequests.size}).`,
+        );
+      }
+      allAlreadyResolved = false;
+
+      if (isBatch) {
+        if (pending.request.kind !== 'permission') {
+          throw new Error(
+            `Batch respond cannot include non-permission request "${id}" (kind="${pending.request.kind}").`,
+          );
+        }
+        if (isChooserGuardRequest(pending.request)) {
+          throw new Error(
+            `Batch respond cannot include chooser-guarded request "${id}"; resolve it individually with decision="selected".`,
+          );
+        }
+      }
+      validateResolutionForPendingRequest(pending.request, input.resolution);
+      liveTargets.push(pending);
+    }
+
+    // Idempotent path: request(s) were already settled (e.g. via Side-Panel UI)
+    if (allAlreadyResolved) {
+      if (origin === 'mcp') {
+        session.needsConversationWake = false;
+      }
+      const snapshot = await this.wait(
+        session.sessionId,
+        input.waitMs ?? DEFAULT_HOST_WAIT_MS,
+        session.nextSeq - 1,
+        input.callerOwnerId,
+        input.expectedDriver,
+        input.waitSignal,
+        undefined,
+        origin,
+      );
+      return {
+        ...snapshot,
+        alreadyResolved: true,
+      };
+    }
+
     const cursorBefore = session.nextSeq - 1;
-    session.pendingRequests.delete(input.requestId);
+    const now = Date.now();
+    if (origin === 'ui') {
+      session.uiResolvedCurrentTurn = true;
+    } else {
+      session.needsConversationWake = false;
+    }
+
+    for (const pending of liveTargets) {
+      if (
+        !isBatch &&
+        input.resolution.outcome === 'approved' &&
+        input.resolution.rememberForSession &&
+        !isChooserGuardRequest(pending.request) &&
+        pending.request.operation &&
+        pending.request.scopeKey &&
+        pending.request.operation !== 'delete'
+      ) {
+        const liveCanonicalPaths = this.canonicalizeLivePaths(session, pending.verifyPaths);
+        if (liveCanonicalPaths !== undefined) {
+          session.rememberedScopes.add(
+            this.makeScopeGrantKey(
+              session.permissionTier,
+              pending.request.operation,
+              pending.request.scopeKey,
+              liveCanonicalPaths,
+            ),
+          );
+        }
+      }
+
+      session.pendingRequests.delete(pending.request.requestId);
+      this.recordResolvedRequest(session, pending.request.requestId);
+      this.appendEvent(session, {
+        type: 'action_resolved',
+        requestId: pending.request.requestId,
+        outcome: input.resolution.outcome,
+      });
+      pending.deferred.resolve(input.resolution);
+    }
+
     if (session.pendingRequests.size === 0 && session.state === 'requires_action') {
       if (session.activeTurnAbort) {
         session.state = 'running';
@@ -1121,13 +2114,7 @@ export class SessionPool {
         session.state = 'idle';
       }
     }
-    session.updatedAt = Date.now();
-    this.appendEvent(session, {
-      type: 'action_resolved',
-      requestId: input.requestId,
-      outcome: input.resolution.outcome,
-    });
-    pending.deferred.resolve(input.resolution);
+    session.updatedAt = now;
     this.notifyWaiters(session);
 
     return this.wait(
@@ -1137,6 +2124,8 @@ export class SessionPool {
       input.callerOwnerId,
       input.expectedDriver,
       input.waitSignal,
+      undefined,
+      origin,
     );
   }
 
@@ -1147,44 +2136,108 @@ export class SessionPool {
     callerOwnerId?: string,
     expectedDriver?: string,
     waitSignal?: AbortSignal,
+    turnId?: string,
+    origin: 'mcp' | 'ui' = 'mcp',
   ): Promise<WaitSnapshot> {
     this.touch();
-    const session = this.requireAuthorizedSession(sessionId, callerOwnerId, expectedDriver);
-    const boundedWait = Math.max(0, Math.min(waitMs, MAX_HOST_WAIT_MS));
-
-    if (
-      boundedWait > 0 &&
-      !waitSignal?.aborted &&
-      (session.state === 'running' || session.state === 'starting')
-    ) {
-      await new Promise<void>((resolve) => {
-        const cleanup = (): void => {
-          clearTimeout(timer);
-          session.waiters.delete(onWake);
-          waitSignal?.removeEventListener('abort', onAbort);
-        };
-        const onWake = (): void => {
-          if (session.state !== 'running' && session.state !== 'starting') {
-            cleanup();
-            resolve();
-          }
-        };
-        const onAbort = (): void => {
-          cleanup();
-          resolve();
-        };
-        const timer = setTimeout(() => {
-          cleanup();
-          resolve();
-        }, boundedWait);
-
-        session.waiters.add(onWake);
-        waitSignal?.addEventListener('abort', onAbort, { once: true });
-        onWake();
+    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
+    const live = this.sessions.get(resolvedId);
+    if (!live || live.state === 'closed') {
+      if (live) {
+        this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver);
+      }
+      if (!turnId && live) {
+        return this.buildSnapshot(live, afterSeq);
+      }
+      const auth = this.retainedStore.readAuthorizedSessionRecord({
+        sessionId: resolvedId,
+        callerOwnerId,
+        expectedDriver,
+      });
+      if (auth.status === 'expired') {
+        throw new Error(
+          `Session "${resolvedId}" transcript has expired or been evicted from retention.`,
+        );
+      }
+      const effectiveTurnId = turnId ?? auth.record.lastTurnId;
+      const matchedTurn = effectiveTurnId
+        ? this.retainedStore.readSingleTurnRecord(
+            resolvedId,
+            effectiveTurnId,
+            MAX_INLINE_OUTPUT_BYTES,
+          )
+        : undefined;
+      if (turnId && !matchedTurn) {
+        throw new Error(
+          `Turn "${turnId}" not found on closed session ${resolvedId} (latest turn: ${
+            auth.record.lastTurnId ?? 'none'
+          }).`,
+        );
+      }
+      return this.boundSnapshotForIpc({
+        status: matchedTurn?.stopReason === 'error' || auth.session.state === 'failed'
+          ? 'failed'
+          : 'closed',
+        session: auth.session,
+        ...(effectiveTurnId ? { turnId: effectiveTurnId } : {}),
+        cursor: auth.record.latestSeq,
+        ...(matchedTurn?.outputText !== undefined ? { output: matchedTurn.outputText } : {}),
+        ...(matchedTurn?.stopReason ? { stopReason: matchedTurn.stopReason } : {}),
+        ...(matchedTurn?.diagnostic ? { diagnostic: matchedTurn.diagnostic } : {}),
       });
     }
 
-    return this.buildSnapshot(session, afterSeq);
+    const session = this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver);
+    const boundedWait = Math.max(0, Math.min(waitMs, MAX_HOST_WAIT_MS));
+
+    if (origin === 'mcp') {
+      session.activeMcpWaiters += 1;
+    }
+
+    try {
+      if (
+        boundedWait > 0 &&
+        !waitSignal?.aborted &&
+        (session.state === 'running' || session.state === 'starting') &&
+        (!turnId || !session.activeTurnId || session.activeTurnId === turnId)
+      ) {
+        await new Promise<void>((resolve) => {
+          const cleanup = (): void => {
+            clearTimeout(timer);
+            session.waiters.delete(onWake);
+            waitSignal?.removeEventListener('abort', onAbort);
+          };
+          const onWake = (): void => {
+            if (session.state !== 'running' && session.state !== 'starting') {
+              cleanup();
+              resolve();
+            }
+          };
+          const onAbort = (): void => {
+            cleanup();
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            cleanup();
+            resolve();
+          }, boundedWait);
+
+          session.waiters.add(onWake);
+          waitSignal?.addEventListener('abort', onAbort, { once: true });
+          onWake();
+        });
+      }
+
+      if (origin === 'mcp' && session.currentTurnSettled) {
+        session.needsConversationWake = false;
+      }
+
+      return this.buildSnapshot(session, afterSeq, turnId);
+    } finally {
+      if (origin === 'mcp') {
+        session.activeMcpWaiters = Math.max(0, session.activeMcpWaiters - 1);
+      }
+    }
   }
 
   async interrupt(
@@ -1193,12 +2246,16 @@ export class SessionPool {
     expectedDriver?: string,
   ): Promise<SessionSummary> {
     this.touch();
-    const session = this.requireAuthorizedSession(sessionId, callerOwnerId, expectedDriver);
+    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
+    const session = this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver);
 
     if (session.state === 'starting') {
       session.startupInterrupted = true;
       session.startupAbort?.abort(new Error('Interrupted during startup'));
       await waitOnPromiseBounded(session.lifecycleTail, 4_000);
+      if (session.state === 'starting') {
+        return this.close(session.sessionId, callerOwnerId, expectedDriver);
+      }
       this.notifyWaiters(session);
       return this.toSummary(session);
     }
@@ -1213,6 +2270,16 @@ export class SessionPool {
       await session.handle.interruptTurn().catch(() => {});
     }
     await waitOnPromiseBounded(session.lifecycleTail, 5_000);
+
+    // Never leave a split-brain running handle alive if cooperative interrupt timed out!
+    if (
+      session.activeTurnAbort !== undefined ||
+      session.state === 'running' ||
+      session.state === 'requires_action'
+    ) {
+      return this.close(session.sessionId, callerOwnerId, expectedDriver);
+    }
+
     return this.toSummary(session);
   }
 
@@ -1255,13 +2322,12 @@ export class SessionPool {
     expectedDriver?: string,
   ): Promise<SessionSummary> {
     this.touch();
-    const session = this.requireAuthorizedSession(sessionId, callerOwnerId, expectedDriver);
+    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
+    const session = this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver);
     if (session.state === 'closed') return this.toSummary(session);
     if (session.closePromise) return session.closePromise;
 
     session.closePromise = (async () => {
-      const wasStarting = session.state === 'starting';
-      const wasClosing = session.state === 'closing';
       session.state = 'closing';
       session.capabilities = { steer: false, resume: false };
       session.startupInterrupted = true;
@@ -1272,31 +2338,218 @@ export class SessionPool {
       const handle = session.handle;
       try {
         await handle?.close();
-        if (wasStarting || wasClosing) {
-          // Hold capacity slot until `startupTask` / `onClosed` / `enqueueTurn` finishes teardown!
-          await waitOnPromiseBounded(session.lifecycleTail, 5_000);
-        }
+        await waitOnPromiseBounded(session.lifecycleTail, 5_000);
+        await waitOnPromiseBounded(session.persistenceTail, 5_000);
       } catch {
         // Ignore teardown errors after process group kill
       } finally {
         session.handle = undefined;
       }
 
+      const shouldRetain = this.resolveCurrentRetainTranscripts(session);
+      session.retainTranscripts = shouldRetain;
+      const liveEvents = this.collectLiveEvents(session);
       session.state = 'closed';
       session.activeTurnWorkerId = undefined;
+      session.activeTurnId = undefined;
+      session.needsConversationWake = false;
       session.configEnv = {};
+      session.updatedAt = Date.now();
+
+      if (shouldRetain && session.turnCount > 0) {
+        let allTurnsSaved = true;
+        for (const t of session.turnHistory.values()) {
+          if (t.completedAt !== undefined && !session.persistedTurnIds.has(t.turnId)) {
+            const outText = session.turnOutputs.get(t.turnId) ?? t.outputText ?? '';
+            const { outputText: _omitOut, ...metaForDisk } = t;
+            try {
+              await this.retainedStore.saveTurnCompleted(session.sessionId, metaForDisk, outText);
+              session.persistedTurnIds.add(t.turnId);
+            } catch {
+              allTurnsSaved = false;
+            }
+          }
+        }
+        await this.retainedStore
+          .saveCompactedEvents(session.sessionId, liveEvents)
+          .catch(() => {});
+        await this.persistRetainedSessionSnapshot(session, session.updatedAt).catch(() => {
+          allTurnsSaved = false;
+        });
+        this.pruneRetainedSessionsSync();
+        if (allTurnsSaved) {
+          session.turnOutputs.clear();
+          session.turnHistory.clear();
+          session.currentTurnOutput = undefined;
+        }
+      } else {
+        const oldStubUri = session.transcriptFileUri;
+        session.transcriptFileUri = undefined;
+        await this.retainedStore.deleteSession(session.sessionId, oldStubUri).catch(() => {});
+        unlinkSessionRoutingStub(oldStubUri);
+        session.turnOutputs.clear();
+        session.turnHistory.clear();
+        session.currentTurnOutput = undefined;
+      }
+
       session.ring = [];
       session.ringHead = 0;
       session.eventBytes = 0;
       session.rememberedScopes.clear();
-      session.currentTurnOutput = undefined;
       session.liveStreamTail = '';
-      session.updatedAt = Date.now();
       this.notifyWaiters(session);
       return this.toSummary(session);
     })();
 
     return session.closePromise;
+  }
+
+  async getGlobalPanelState(params: {
+    readonly driver: string;
+    readonly pluginDataDir?: string;
+    readonly callerEnv?: Readonly<Record<string, string>>;
+    readonly targetId?: string;
+  }): Promise<GlobalPanelSnapshot> {
+    this.touch();
+    return this.panelStateService.getGlobalPanelState(params);
+  }
+
+  async getConversationPanelState(params: {
+    readonly driver: string;
+    readonly callerOwnerId: string;
+    readonly cwd?: string;
+    readonly pluginDataDir?: string;
+    readonly callerEnv?: Readonly<Record<string, string>>;
+    readonly targetId?: string;
+  }): Promise<ConversationPanelSnapshot> {
+    this.touch();
+    return this.panelStateService.getConversationPanelState(params);
+  }
+
+  async setConversationDefaults(params: {
+    readonly driver: string;
+    readonly callerOwnerId: string;
+    readonly patch: ConversationDefaultsPatch;
+    readonly cwd?: string;
+    readonly pluginDataDir?: string;
+    readonly callerEnv?: Readonly<Record<string, string>>;
+    readonly targetId?: string;
+    readonly changingModel?: boolean;
+  }): Promise<ConversationPanelSnapshot> {
+    this.touch();
+    return this.panelStateService.setConversationDefaults(params);
+  }
+
+  async setGlobalPreferences(params: {
+    readonly driver: string;
+    readonly expectedRevision: string;
+    readonly patch: GlobalPreferencesPatch;
+    readonly pluginDataDir?: string;
+    readonly callerEnv?: Readonly<Record<string, string>>;
+    readonly targetId?: string;
+  }): Promise<GlobalPanelSnapshot> {
+    this.touch();
+    return this.panelStateService.setGlobalPreferences(params);
+  }
+
+  async probeCatalog(params: {
+    readonly driver: string;
+    readonly targetId?: string;
+    readonly cwd?: string;
+    readonly pluginDataDir?: string;
+    readonly callerEnv?: Readonly<Record<string, string>>;
+    readonly force?: boolean;
+  }): Promise<TargetModelCatalog> {
+    this.touch();
+    return this.panelStateService.probeCatalog(params);
+  }
+
+  private async applyIdleConversationDefaults(
+    callerOwnerId: string,
+    driverId: string,
+    updatedOverrides: import('../types.js').ConversationOverrideState | undefined,
+  ): Promise<IdleDefaultsApplyOutcome> {
+    const applyTasks: Promise<void>[] = [];
+    const warnings: string[] = [];
+    const retiredSessionIds: string[] = [];
+
+    for (const session of this.sessions.values()) {
+      if (
+        session.ownerConversationId !== callerOwnerId ||
+        session.driver.driverId !== driverId ||
+        session.state !== 'idle' ||
+        !session.handle
+      ) {
+        continue;
+      }
+
+      const task = session.lifecycleTail
+        .catch(() => {})
+        .then(async () => {
+          if (session.state !== 'idle' || !session.handle) return;
+          const cfgPath = resolveCallerScopedConfigPath(
+            session.configEnv,
+            this.options.globalConfigPath,
+          );
+          const loaded = loadHarnessPluginConfig({
+            cwd: session.cwd,
+            pluginDataDir: session.pluginDataDir,
+            globalConfigPath: cfgPath,
+            ...(Object.keys(session.configEnv).length > 0 ? { env: session.configEnv } : {}),
+          });
+          const eff = resolveEffectiveSessionChoices({
+            driverId,
+            loadedConfig: loaded,
+            conversationOverrides: updatedOverrides,
+            explicit: { target: session.targetId },
+            defaultTargetFallback: session.targetId,
+          });
+          session.maxPermissionTier = eff.effectiveMaxTier;
+          const nextTier = eff.effectiveTier;
+
+          if (nextTier !== session.permissionTier) {
+            try {
+              session.handle.validateTierChange?.(nextTier);
+            } catch {
+              retiredSessionIds.push(session.sessionId);
+              await this.close(
+                session.sessionId,
+                session.ownerConversationId,
+                session.driver.driverId,
+              ).catch(() => {});
+              return;
+            }
+          }
+
+          try {
+            await session.handle.applySessionDefaults?.({
+              permissionTier: nextTier,
+              model: eff.model ?? null,
+              effort: eff.effort ?? null,
+            });
+            if (TIER_RANK[nextTier] < TIER_RANK[session.permissionTier]) {
+              session.rememberedScopes.clear();
+            }
+            session.permissionTier = session.handle.effectivePermissionTier ?? nextTier;
+            session.currentModel = session.handle.currentModel ?? eff.model;
+            session.currentEffort = session.handle.currentEffort ?? eff.effort;
+            session.updatedAt = Date.now();
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err);
+            warnings.push(
+              `Idle session ${session.name || session.sessionId.slice(0, 8)} rejected live update (${msg}); kept existing session settings.`,
+            );
+          }
+        });
+
+      session.lifecycleTail = task;
+      applyTasks.push(task);
+    }
+    await Promise.all(applyTasks);
+    return {
+      ...(warnings.length > 0 ? { applyWarning: warnings.join(' ') } : {}),
+      retiredSessionIds,
+    };
   }
 
   async disposeAll(): Promise<void> {
@@ -1307,12 +2560,19 @@ export class SessionPool {
       const tasks: Promise<unknown>[] = [];
       for (const session of this.sessions.values()) {
         tasks.push(
-          this.close(session.sessionId, session.ownerConversationId, session.driver.driverId).catch(
-            () => {},
-          ),
+          this.close(
+            session.sessionId,
+            session.ownerConversationId,
+            session.driver.driverId,
+          ).catch(() => {}),
         );
       }
       await Promise.all(tasks);
+      if (this.ephemeralStateDir) {
+        try {
+          rmSync(this.ephemeralStateDir, { recursive: true, force: true });
+        } catch {}
+      }
     })();
     return this.disposePromise;
   }
@@ -1334,6 +2594,19 @@ export class SessionPool {
     return false;
   }
 
+  private pruneRetainedSessionsSync(): void {
+    const pinned = new Set<string>();
+    for (const s of this.sessions.values()) {
+      if (s.state !== 'closed') {
+        pinned.add(s.sessionId);
+      }
+    }
+    const evicted = this.retainedStore.pruneClosedSessions(pinned);
+    if (evicted.length > 0) {
+      this.cleanupAliasesForSessionIds(evicted);
+    }
+  }
+
   async reapIdleSessions(): Promise<void> {
     if (this.disposed) return;
     try {
@@ -1347,52 +2620,170 @@ export class SessionPool {
       }
 
       for (const s of candidates) {
-        // Re-verify state & expiry synchronously right before teardown so a session resumed
-        // while an earlier neighbor was closing is NEVER closed!
         if (!this.disposed && this.isSessionEligibleForReap(s, Date.now())) {
           await this.close(s.sessionId, s.ownerConversationId, s.driver.driverId).catch(() => {});
         }
       }
 
       const pruneNow = Date.now();
+      const deletedClosedIds: string[] = [];
       for (const [id, session] of this.sessions.entries()) {
         if (
           session.state === 'closed' &&
           pruneNow - session.updatedAt >= Math.min(session.idleTtlMs, CLOSED_RETENTION_MS)
         ) {
           this.sessions.delete(id);
+          deletedClosedIds.push(id);
         }
       }
 
+      this.pruneRetainedSessionsSync();
+      if (deletedClosedIds.length > 0) {
+        this.cleanupAliasesForSessionIds(deletedClosedIds);
+      }
       this.checkIdleDaemonExpiry();
     } catch {
-      // Never allow background reaper exceptions to escape as unhandled rejections
+      // Never allow background reaper exceptions to escape
     }
+  }
+
+  private trimLiveTurnMemory(session: ManagedSession, protectTurnId: string): void {
+    while (session.turnHistory.size > MAX_LIVE_TURN_HISTORY) {
+      const oldest = [...session.turnHistory.keys()].find((id) => id !== protectTurnId);
+      if (!oldest) break;
+      session.turnHistory.delete(oldest);
+      if (session.persistedTurnIds.has(oldest) || !session.retainTranscripts) {
+        session.turnOutputs.delete(oldest);
+      }
+    }
+
+    if (session.retainTranscripts) {
+      for (const k of [...session.turnOutputs.keys()]) {
+        if (k !== protectTurnId && session.persistedTurnIds.has(k)) {
+          session.turnOutputs.delete(k);
+        }
+      }
+      return;
+    }
+
+    let totalOutBytes = 0;
+    for (const val of session.turnOutputs.values()) {
+      totalOutBytes += val.length * 2;
+    }
+    while (
+      session.turnOutputs.size > MAX_UNRETAINED_LIVE_OUTPUT_TURNS ||
+      (session.turnOutputs.size > 1 && totalOutBytes > MAX_UNRETAINED_LIVE_OUTPUT_BYTES)
+    ) {
+      const oldest = [...session.turnOutputs.keys()].find((id) => id !== protectTurnId);
+      if (!oldest) break;
+      const dropped = session.turnOutputs.get(oldest);
+      session.turnOutputs.delete(oldest);
+      if (dropped) {
+        totalOutBytes = Math.max(0, totalOutBytes - dropped.length * 2);
+      }
+      const existingMeta = session.turnHistory.get(oldest);
+      if (existingMeta && existingMeta.outputText !== undefined) {
+        const { outputText: _drop, ...metaWithoutBody } = existingMeta;
+        session.turnHistory.set(oldest, metaWithoutBody);
+      }
+    }
+  }
+
+  private queueSettledTurnPersistence(
+    session: ManagedSession,
+    turnId: string,
+    settledMeta: TranscriptTurnRecord,
+    finalText: string,
+  ): Promise<void> {
+    const step = session.persistenceTail
+      .catch(() => {})
+      .then(async () => {
+        if ((session.state as SessionState) === 'closed') return;
+        const shouldRetain = this.resolveCurrentRetainTranscripts(session);
+        session.retainTranscripts = shouldRetain;
+        if (!shouldRetain) {
+          this.trimLiveTurnMemory(session, turnId);
+          return;
+        }
+        const { outputText: _omitOut, ...metaForDisk } = settledMeta;
+        await this.retainedStore.saveTurnCompleted(session.sessionId, metaForDisk, finalText);
+        session.persistedTurnIds.add(turnId);
+        this.trimLiveTurnMemory(session, turnId);
+        await this.retainedStore
+          .saveCompactedEvents(session.sessionId, this.collectLiveEvents(session))
+          .catch(() => {});
+        await this.persistRetainedSessionSnapshot(session).catch(() => {});
+      })
+      .catch(() => {
+        // Keep RAM copy intact when disk write fails so callers can still read the answer
+      });
+    session.persistenceTail = step;
+    return step;
   }
 
   private enqueueTurn(
     session: ManagedSession,
-    prompt: string,
-    requestedTier: PermissionTier = session.permissionTier,
-    workerConversationId?: string,
+    params: {
+      readonly prompt: string;
+      readonly requestedTier: PermissionTier;
+      readonly origin: 'parent' | 'worker' | 'user_resume';
+      readonly workerConversationId?: string;
+      readonly model?: string;
+      readonly effort?: string;
+    },
   ): void {
-    const turnId = `turn-${session.turnCount + 1}`;
+    const turnNumber = session.turnCount + 1;
+    const turnId = `turn-${turnNumber}`;
     const abortController = new AbortController();
+    const startedAt = Date.now();
 
-    // H-1: Apply `requestedTier` IMMEDIATELY before `startTurn` runs so `sink.evaluateAccess`,
-    // `sink.requestAction`, and `rememberedScopes` enforce the new tier throughout the turn!
-    session.permissionTier = requestedTier;
-    session.activeTurnWorkerId = workerConversationId;
+    session.permissionTier = params.requestedTier;
+    session.activeTurnWorkerId = params.workerConversationId;
+    session.activeTurnId = turnId;
+    session.lastTurnId = turnId;
     session.activeTurnAbort = abortController;
     session.state = 'running';
-    session.turnCount += 1;
+    session.turnCount = turnNumber;
     session.currentTurnSettled = false;
+    session.uiResolvedCurrentTurn = false;
+    session.needsConversationWake = false;
     session.liveStreamTail = '';
     session.currentTurnOutput = undefined;
     session.currentTurnStopReason = undefined;
     session.currentTurnDiagnostic = undefined;
-    session.updatedAt = Date.now();
-    this.appendEvent(session, { type: 'turn_started', turnId });
+    session.updatedAt = startedAt;
+
+    session.retainTranscripts = this.resolveCurrentRetainTranscripts(session);
+    this.trimLiveTurnMemory(session, turnId);
+
+    const boundedPrompt = truncateUtf8Safe(params.prompt, MAX_STORED_PROMPT_BYTES).slice;
+    const turnMeta: TranscriptTurnRecord = {
+      turnId,
+      turnNumber,
+      origin: params.origin,
+      promptText: boundedPrompt,
+      permissionTier: params.requestedTier,
+      ...(params.model ? { model: params.model } : {}),
+      ...(params.effort ? { effort: params.effort } : {}),
+      startedAt,
+    };
+    session.turnHistory.set(turnId, turnMeta);
+    if (session.retainTranscripts) {
+      session.persistenceTail = session.persistenceTail
+        .catch(() => {})
+        .then(async () => {
+          if ((session.state as SessionState) === 'closed') return;
+          await this.retainedStore.saveTurnStarted(session.sessionId, turnMeta).catch(() => {});
+          await this.persistRetainedSessionSnapshot(session).catch(() => {});
+        });
+    }
+
+    this.appendEvent(session, {
+      type: 'turn_started',
+      turnId,
+      origin: params.origin,
+      promptPreview: makePreview(params.prompt),
+    });
     this.notifyWaiters(session);
     const turnStartSeq = session.nextSeq - 1;
 
@@ -1404,7 +2795,15 @@ export class SessionPool {
           return;
         }
         try {
-          const res = await handle.startTurn(prompt, requestedTier, abortController.signal);
+          const res = await handle.startTurn(
+            params.prompt,
+            params.requestedTier,
+            abortController.signal,
+            {
+              ...(params.model ? { model: params.model } : {}),
+              ...(params.effort ? { effort: params.effort } : {}),
+            },
+          );
           if (
             (session.state as SessionState) === 'closing' ||
             (session.state as SessionState) === 'closed'
@@ -1413,13 +2812,15 @@ export class SessionPool {
           }
 
           session.permissionTier = handle.effectivePermissionTier;
+          if (handle.currentModel) session.currentModel = handle.currentModel;
+          if (handle.currentEffort) session.currentEffort = handle.currentEffort;
           session.currentTurnSettled = true;
           session.liveStreamTail = '';
           session.currentTurnOutput = res.finalText;
+          session.turnOutputs.set(turnId, res.finalText);
           session.currentTurnStopReason = res.stopReason;
           session.currentTurnDiagnostic = res.diagnostic;
 
-          // S-5: Drop settled turn's `text_delta` entries from the ring now that `currentTurnOutput` owns the final text.
           this.pruneTurnTextDeltas(session, turnStartSeq);
 
           const preview = makePreview(res.finalText);
@@ -1446,7 +2847,22 @@ export class SessionPool {
             session.state = 'idle';
           }
 
-          session.updatedAt = Date.now();
+          const completedAt = Date.now();
+          session.updatedAt = completedAt;
+          if (session.uiResolvedCurrentTurn && session.activeMcpWaiters === 0) {
+            session.needsConversationWake = true;
+          }
+
+          const settledMeta: TranscriptTurnRecord = {
+            ...turnMeta,
+            completedAt,
+            stopReason: res.stopReason,
+            ...(res.diagnostic ? { diagnostic: res.diagnostic } : {}),
+            ...(preview ? { outputPreview: preview } : {}),
+            outputTotalChars: res.finalText.length,
+          };
+          session.turnHistory.set(turnId, settledMeta);
+
           this.appendEvent(session, {
             type: 'turn_completed',
             turnId,
@@ -1454,6 +2870,21 @@ export class SessionPool {
             finalText: preview ?? '',
             ...(res.diagnostic ? { diagnostic: res.diagnostic } : {}),
           });
+
+          const persistPromise = this.queueSettledTurnPersistence(
+            session,
+            turnId,
+            settledMeta,
+            res.finalText,
+          );
+          if (session.activeTurnAbort === abortController) {
+            session.activeTurnAbort = undefined;
+            session.activeTurnWorkerId = undefined;
+            session.activeTurnId = undefined;
+          }
+          this.cancelAllPendingActions(session);
+          this.notifyWaiters(session);
+          await persistPromise;
         } catch (err: unknown) {
           if (
             (session.state as SessionState) === 'closing' ||
@@ -1472,6 +2903,7 @@ export class SessionPool {
           session.currentTurnSettled = true;
           session.liveStreamTail = '';
           session.currentTurnOutput = partialCurrentText;
+          session.turnOutputs.set(turnId, partialCurrentText);
           session.currentTurnStopReason = stopReason;
           session.currentTurnDiagnostic = aborted ? undefined : diag;
 
@@ -1496,7 +2928,18 @@ export class SessionPool {
             }
           }
 
-          session.updatedAt = Date.now();
+          const completedAt = Date.now();
+          session.updatedAt = completedAt;
+          const settledMeta: TranscriptTurnRecord = {
+            ...turnMeta,
+            completedAt,
+            stopReason,
+            ...(aborted ? {} : { diagnostic: diag }),
+            ...(preview ? { outputPreview: preview } : {}),
+            outputTotalChars: partialCurrentText.length,
+          };
+          session.turnHistory.set(turnId, settledMeta);
+
           this.appendEvent(session, {
             type: 'turn_completed',
             turnId,
@@ -1504,10 +2947,26 @@ export class SessionPool {
             finalText: preview ?? '',
             ...(aborted ? {} : { diagnostic: diag }),
           });
+
+          const persistPromise = this.queueSettledTurnPersistence(
+            session,
+            turnId,
+            settledMeta,
+            partialCurrentText,
+          );
+          if (session.activeTurnAbort === abortController) {
+            session.activeTurnAbort = undefined;
+            session.activeTurnWorkerId = undefined;
+            session.activeTurnId = undefined;
+          }
+          this.cancelAllPendingActions(session);
+          this.notifyWaiters(session);
+          await persistPromise;
         } finally {
           if (session.activeTurnAbort === abortController) {
             session.activeTurnAbort = undefined;
             session.activeTurnWorkerId = undefined;
+            session.activeTurnId = undefined;
           }
           this.cancelAllPendingActions(session);
           this.notifyWaiters(session);
@@ -1515,6 +2974,58 @@ export class SessionPool {
       });
 
     session.lifecycleTail = next;
+  }
+
+  private collectLiveEvents(session: ManagedSession): SessionEvent[] {
+    const out: SessionEvent[] = [];
+    for (let i = session.ringHead; i < session.ring.length; i++) {
+      const slot = session.ring[i];
+      if (slot) out.push(slot.event);
+    }
+    return out;
+  }
+
+  private async persistRetainedSessionSnapshot(
+    session: ManagedSession,
+    closedAt?: number,
+  ): Promise<void> {
+    const record: RetainedSessionRecord = {
+      version: 1,
+      sessionId: session.sessionId,
+      name: session.name,
+      ...(session.ownerConversationId ? { ownerConversationId: session.ownerConversationId } : {}),
+      driver: session.driver.driverId,
+      targetId: session.targetId,
+      nativeSessionId: session.nativeSessionId,
+      ...(session.resolvedRuntime ? { resolvedRuntime: session.resolvedRuntime } : {}),
+      cwd: session.cwd,
+      permissionTier: session.permissionTier,
+      ...(session.currentModel ? { model: session.currentModel } : {}),
+      ...(session.currentEffort ? { effort: session.currentEffort } : {}),
+      ...(session.label ? { label: session.label } : {}),
+      ...(session.activeTurnId ? { activeTurnId: session.activeTurnId } : {}),
+      ...(session.lastTurnId ? { lastTurnId: session.lastTurnId } : {}),
+      ...(session.transcriptFileUri ? { transcriptFileUri: session.transcriptFileUri } : {}),
+      state: session.state,
+      turnCount: session.turnCount,
+      latestSeq: session.nextSeq - 1,
+      ...(session.lastOutputPreview ? { lastOutputPreview: session.lastOutputPreview } : {}),
+      ...(session.lastStopReason ? { lastStopReason: session.lastStopReason } : {}),
+      ...(session.lastDiagnostic ? { lastDiagnostic: session.lastDiagnostic } : {}),
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+      ...(closedAt !== undefined ? { closedAt } : {}),
+    };
+    await this.retainedStore.saveSessionRecord(record);
+  }
+
+  private recordResolvedRequest(session: ManagedSession, requestId: string): void {
+    session.resolvedRequestIds.delete(requestId);
+    session.resolvedRequestIds.add(requestId);
+    if (session.resolvedRequestIds.size > MAX_RESOLVED_REQUEST_LEDGER) {
+      const first = session.resolvedRequestIds.values().next().value;
+      if (first) session.resolvedRequestIds.delete(first);
+    }
   }
 
   private pruneTurnTextDeltas(session: ManagedSession, fromSeq: number): void {
@@ -1531,7 +3042,6 @@ export class SessionPool {
         keptCount += 1;
       }
     }
-    // Compact holes so binary search invariants (`slot !== undefined` in active range) hold!
     if (keptCount < session.ring.length - startIdx) {
       const compacted: Array<RingSlot | undefined> = session.ring.slice(0, startIdx);
       for (let i = startIdx; i < session.ring.length; i++) {
@@ -1596,7 +3106,6 @@ export class SessionPool {
         ) {
           return;
         }
-        // If a turn is actively running (`activeTurnAbort` set), `enqueueTurn`'s catch/result path owns teardown.
         if (session.activeTurnAbort) return;
 
         const handle = session.handle;
@@ -1622,6 +3131,19 @@ export class SessionPool {
               session.state = diagnostic ? 'failed' : 'closed';
             }
             session.updatedAt = Date.now();
+            const shouldRetain = this.resolveCurrentRetainTranscripts(session);
+            session.retainTranscripts = shouldRetain;
+            if (shouldRetain && session.turnCount > 0) {
+              await this.retainedStore
+                .saveCompactedEvents(session.sessionId, this.collectLiveEvents(session))
+                .catch(() => {});
+              await this.persistRetainedSessionSnapshot(session, session.updatedAt).catch(() => {});
+            } else {
+              const oldStubUri = session.transcriptFileUri;
+              session.transcriptFileUri = undefined;
+              await this.retainedStore.deleteSession(session.sessionId, oldStubUri).catch(() => {});
+              unlinkSessionRoutingStub(oldStubUri);
+            }
             this.notifyWaiters(session);
           }
         })();
@@ -1654,6 +3176,30 @@ export class SessionPool {
           allowEmptyPaths,
         });
       },
+      revokeActionByProviderKey: (providerRequestKey, reason) => {
+        if (!providerRequestKey) return false;
+        let revokedAny = false;
+        for (const [reqId, entry] of [...session.pendingRequests.entries()]) {
+          if (entry.providerRequestKey !== providerRequestKey) continue;
+          revokedAny = true;
+          session.pendingRequests.delete(reqId);
+          this.recordResolvedRequest(session, reqId);
+          this.appendEvent(session, {
+            type: 'action_revoked',
+            requestId: reqId,
+            reason: reason ?? 'Resolved on provider',
+          });
+          entry.deferred.resolve({ outcome: 'cancelled' });
+        }
+        if (revokedAny) {
+          if (session.pendingRequests.size === 0 && session.state === 'requires_action') {
+            session.state = session.activeTurnAbort ? 'running' : 'idle';
+          }
+          session.updatedAt = Date.now();
+          this.notifyWaiters(session);
+        }
+        return revokedAny;
+      },
       requestAction: async (reqInput) => {
         if (
           session.state === 'closing' ||
@@ -1663,8 +3209,11 @@ export class SessionPool {
           return { outcome: 'cancelled' };
         }
         const effectiveVerifyPaths = reqInput.paths ?? reqInput.locations;
+        const chooserGuarded = isChooserGuardRequest(reqInput);
+
         if (
           reqInput.kind === 'permission' &&
+          !chooserGuarded &&
           reqInput.operation &&
           reqInput.scopeKey &&
           reqInput.operation !== 'delete'
@@ -1691,12 +3240,22 @@ export class SessionPool {
           }
         }
 
-        const { details: rawDetails, paths: _verifyPaths, ...restReq } = reqInput;
+        const {
+          details: rawDetails,
+          paths: _verifyPaths,
+          providerRequestKey,
+          ...restReq
+        } = reqInput;
         const formattedDetails = formatBoundedActionDetails(rawDetails);
         const request: PendingActionRequest = {
           ...restReq,
+          ...(session.activeTurnId ? { turnId: session.activeTurnId } : {}),
+          ...(chooserGuarded ? { requiresExplicitSelection: true } : {}),
           ...(formattedDetails.schemaSummary
             ? { schemaSummary: formattedDetails.schemaSummary }
+            : {}),
+          ...(formattedDetails.schemaFields
+            ? { schemaFields: formattedDetails.schemaFields }
             : {}),
           ...(formattedDetails.detailsPreview !== undefined
             ? { detailsPreview: formattedDetails.detailsPreview }
@@ -1713,6 +3272,7 @@ export class SessionPool {
         session.pendingRequests.set(request.requestId, {
           request,
           deferred,
+          ...(providerRequestKey ? { providerRequestKey } : {}),
           ...(formattedDetails.rawDetailsJson !== undefined
             ? { rawDetailsJson: formattedDetails.rawDetailsJson }
             : {}),
@@ -1747,8 +3307,6 @@ export class SessionPool {
       const lastIdx = session.ring.length - 1;
       const lastSlot = session.ring[lastIdx];
 
-      // M-7: Coalesce consecutive streaming `outputDelta` chunks for the same `toolCallId`
-      // so noisy commands (`npm install`, `cargo test`) occupy 1 bounded slot instead of 2,000!
       if (
         payload.type === 'tool_call' &&
         payload.status === 'in_progress' &&
@@ -1832,6 +3390,7 @@ export class SessionPool {
   }
 
   private trimEventRing(session: ManagedSession): void {
+    let omittedCount = 0;
     while (
       this.activeRingLength(session) > MAX_EVENT_RING_SIZE ||
       (this.activeRingLength(session) > 0 && session.eventBytes > MAX_EVENT_RING_BYTES)
@@ -1841,6 +3400,46 @@ export class SessionPool {
       session.ringHead += 1;
       if (removed) {
         session.eventBytes = Math.max(0, session.eventBytes - removed.bytes);
+        if (removed.event.payload.type === 'gap') {
+          omittedCount += removed.event.payload.omittedEvents;
+        } else {
+          omittedCount += 1;
+        }
+      }
+    }
+
+    if (omittedCount > 0 && session.ringHead < session.ring.length) {
+      const survivor = session.ring[session.ringHead];
+      if (survivor) {
+        const gapPayload: SessionEventPayload =
+          survivor.event.payload.type === 'gap'
+            ? {
+                type: 'gap',
+                omittedEvents: survivor.event.payload.omittedEvents + omittedCount,
+                beforeSeq: survivor.event.payload.beforeSeq,
+              }
+            : {
+                type: 'gap',
+                omittedEvents: omittedCount,
+                beforeSeq: survivor.event.seq,
+              };
+        if (survivor.event.payload.type === 'gap') {
+          session.ring[session.ringHead] = {
+            event: { ...survivor.event, payload: gapPayload },
+            bytes: 96,
+          };
+        } else if (session.ringHead > 0) {
+          session.ringHead -= 1;
+          session.ring[session.ringHead] = {
+            event: {
+              seq: Math.max(1, survivor.event.seq - 1),
+              timestamp: survivor.event.timestamp,
+              payload: gapPayload,
+            },
+            bytes: 96,
+          };
+          session.eventBytes += 96;
+        }
       }
     }
 
@@ -1855,6 +3454,7 @@ export class SessionPool {
     const entries = [...session.pendingRequests.values()];
     session.pendingRequests.clear();
     for (const entry of entries) {
+      this.recordResolvedRequest(session, entry.request.requestId);
       entry.deferred.resolve({ outcome: 'cancelled' });
     }
   }
@@ -1865,14 +3465,64 @@ export class SessionPool {
     }
   }
 
-  private buildSnapshot(session: ManagedSession, afterSeq: number): WaitSnapshot {
+  private buildSnapshot(
+    session: ManagedSession,
+    _afterSeq: number,
+    requestedTurnId?: string,
+  ): WaitSnapshot {
     const cursor = session.nextSeq - 1;
-    if (cursor > session.lastObservedSeq) {
-      session.lastObservedSeq = cursor;
+    const summary = this.toSummary(session);
+
+    // Authoritative historical turn resolution when `requestedTurnId` differs from the active turn
+    if (requestedTurnId !== undefined && requestedTurnId !== session.activeTurnId) {
+      const memTurn = session.turnHistory.get(requestedTurnId);
+      const diskTurn =
+        !memTurn && session.retainTranscripts
+          ? this.retainedStore.readSingleTurnRecord(
+              session.sessionId,
+              requestedTurnId,
+              MAX_INLINE_OUTPUT_BYTES,
+            )
+          : undefined;
+      const targetTurn = memTurn ?? diskTurn;
+      if (!targetTurn) {
+        throw new Error(
+          `Turn "${requestedTurnId}" not found on session ${session.sessionId} (latest turn: ${
+            session.lastTurnId ?? 'none'
+          }).`,
+        );
+      }
+
+      const rawHistOutput =
+        session.turnOutputs.get(requestedTurnId) ??
+        diskTurn?.outputText ??
+        (session.retainTranscripts
+          ? this.retainedStore.readTurnOutput(session.sessionId, requestedTurnId)
+          : undefined) ??
+        targetTurn.outputText;
+
+      const histStatus: WaitSnapshot['status'] =
+        targetTurn.stopReason === 'error'
+          ? 'failed'
+          : session.state === 'closed' || session.state === 'closing'
+            ? 'closed'
+            : targetTurn.stopReason === 'completed'
+              ? 'completed'
+              : 'idle';
+
+      return this.boundSnapshotForIpc({
+        status: histStatus,
+        session: summary,
+        turnId: requestedTurnId,
+        cursor,
+        ...(rawHistOutput !== undefined ? { output: rawHistOutput } : {}),
+        ...(targetTurn.stopReason !== undefined ? { stopReason: targetTurn.stopReason } : {}),
+        ...(targetTurn.diagnostic !== undefined ? { diagnostic: targetTurn.diagnostic } : {}),
+      });
     }
 
-    const summary = this.toSummary(session);
     const allPending = [...session.pendingRequests.values()].map((e) => e.request);
+    const effectiveTurnId = requestedTurnId ?? session.activeTurnId ?? session.lastTurnId;
 
     let status: WaitSnapshot['status'];
     switch (session.state) {
@@ -1898,63 +3548,21 @@ export class SessionPool {
         break;
     }
 
-    // H-2: Keep `recentEvents` only as a lightweight live progress preview while `status === 'running'`
-    // (capping individual text fields to 512 chars); callers wanting full event logs call `peek`.
-    const recentEvents: SessionEvent[] = [];
-    if (status === 'running') {
-      const startIdx = findFirstSlotIndexAfterSeq(session.ring, session.ringHead, afterSeq);
-      const sliceFrom = Math.max(startIdx, session.ring.length - 15);
-      for (let i = sliceFrom; i < session.ring.length; i++) {
-        const slot = session.ring[i];
-        if (!slot) continue;
-        const p = slot.event.payload;
-        if (p.type === 'thought_delta' && p.text.length > 512) {
-          recentEvents.push({
-            ...slot.event,
-            payload: { type: 'thought_delta', text: slicePreservingSurrogates(p.text, p.text.length - 512, 512) },
-          });
-        } else if (p.type === 'text_delta' && p.text.length > 512) {
-          recentEvents.push({
-            ...slot.event,
-            payload: { type: 'text_delta', text: slicePreservingSurrogates(p.text, p.text.length - 512, 512) },
-          });
-        } else if (p.type === 'tool_call' && p.outputDelta && p.outputDelta.length > 512) {
-          recentEvents.push({
-            ...slot.event,
-            payload: { ...p, outputDelta: slicePreservingSurrogates(p.outputDelta, p.outputDelta.length - 512, 512) },
-          });
-        } else {
-          recentEvents.push(slot.event);
-        }
-      }
-    }
+    const rawTurnOutput =
+      (session.currentTurnSettled ? session.currentTurnOutput : undefined) ??
+      (effectiveTurnId ? session.turnOutputs.get(effectiveTurnId) : undefined) ??
+      (effectiveTurnId &&
+      (session.state === 'closed' || session.state === 'closing') &&
+      session.retainTranscripts
+        ? this.retainedStore.readTurnOutput(session.sessionId, effectiveTurnId)
+        : undefined);
 
-    let outputFields: {
-      output?: string;
-      outputTruncated?: boolean;
-      outputTotalChars?: number;
-      outputReturnedChars?: number;
-    } = {};
-    if (session.currentTurnSettled && session.currentTurnOutput !== undefined) {
-      const fullOut = session.currentTurnOutput;
-      if (fullOut.length <= MAX_INLINE_OUTPUT_CHARS) {
-        outputFields = { output: fullOut };
-      } else {
-        const inlineSlice = slicePreservingSurrogates(fullOut, 0, MAX_INLINE_OUTPUT_CHARS);
-        outputFields = {
-          output: inlineSlice,
-          outputTruncated: true,
-          outputTotalChars: fullOut.length,
-          outputReturnedChars: inlineSlice.length,
-        };
-      }
-    }
-
-    return {
+    return this.boundSnapshotForIpc({
       status,
       session: summary,
+      ...(effectiveTurnId ? { turnId: effectiveTurnId } : {}),
       cursor,
-      ...outputFields,
+      ...(rawTurnOutput !== undefined ? { output: rawTurnOutput } : {}),
       ...(session.currentTurnSettled && session.currentTurnStopReason !== undefined
         ? { stopReason: session.currentTurnStopReason }
         : {}),
@@ -1962,29 +3570,213 @@ export class SessionPool {
         ? { diagnostic: session.currentTurnDiagnostic }
         : {}),
       ...(allPending.length > 0 ? { pendingRequests: allPending } : {}),
-      recentEvents,
+    });
+  }
+
+  /**
+   * Enforces strict pre-IPC UTF-8 byte caps (`<= 16 KiB` default inline output,
+   * `<= 24 KiB` serialized `WaitSnapshot` envelope) as a hard invariant.
+   */
+  private boundSnapshotForIpc(raw: {
+    readonly status: WaitSnapshot['status'];
+    readonly session: SessionSummary;
+    readonly turnId?: string;
+    readonly cursor: number;
+    readonly output?: string;
+    readonly stopReason?: StopReason;
+    readonly diagnostic?: string;
+    readonly pendingRequests?: readonly PendingActionRequest[];
+  }): WaitSnapshot {
+    let outputFields: {
+      output?: string;
+      outputTruncated?: boolean;
+      outputTotalChars?: number;
+      outputReturnedChars?: number;
+      outputByteLength?: number;
+    } = {};
+
+    if (raw.output !== undefined) {
+      const boundedOut = truncateUtf8Safe(raw.output, MAX_INLINE_OUTPUT_BYTES);
+      outputFields = {
+        output: boundedOut.slice,
+        outputByteLength: boundedOut.byteLength,
+        ...(boundedOut.truncated
+          ? {
+              outputTruncated: true,
+              outputTotalChars: raw.output.length,
+              outputReturnedChars: boundedOut.slice.length,
+            }
+          : {}),
+      };
+    }
+
+    const boundedDiag =
+      raw.diagnostic !== undefined ? truncateUtf8Safe(raw.diagnostic, 2_048).slice : undefined;
+
+    const allPending = raw.pendingRequests ?? [];
+    if (allPending.length === 0) {
+      let candidate: WaitSnapshot = {
+        status: raw.status,
+        session: raw.session,
+        ...(raw.turnId ? { turnId: raw.turnId } : {}),
+        cursor: raw.cursor,
+        ...outputFields,
+        ...(raw.stopReason !== undefined ? { stopReason: raw.stopReason } : {}),
+        ...(boundedDiag !== undefined ? { diagnostic: boundedDiag } : {}),
+      };
+      const serializedBytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8');
+      if (serializedBytes > MAX_SNAPSHOT_IPC_BYTES && candidate.output !== undefined) {
+        const shrinkBudget = Math.max(
+          512,
+          MAX_INLINE_OUTPUT_BYTES - (serializedBytes - MAX_SNAPSHOT_IPC_BYTES) - 512,
+        );
+        const reshrunk = truncateUtf8Safe(raw.output!, shrinkBudget);
+        candidate = {
+          ...candidate,
+          output: reshrunk.slice,
+          outputByteLength: reshrunk.byteLength,
+          outputTruncated: true,
+          outputTotalChars: raw.output!.length,
+          outputReturnedChars: reshrunk.slice.length,
+        };
+      }
+      return candidate;
+    }
+
+    // Prepare details ONLY for the `<= 8` candidates that can ever be rendered inline
+    let detailedCount = Math.min(allPending.length, MAX_DETAILED_PENDING_REQUESTS);
+    const preparedHead =
+      allPending.length > 1
+        ? allPending
+            .slice(0, detailedCount)
+            .map((r) => compactPendingRequestForMultiSnapshot(r))
+        : allPending.slice(0, 1).map((r) => {
+            if (!r.detailsPreview) return r;
+            const b = truncateUtf8Safe(r.detailsPreview, 8_192);
+            return b.truncated
+              ? { ...r, detailsPreview: b.slice, detailsTruncated: true }
+              : r;
+          });
+
+    const makeOmittedSummary = (
+      req: PendingActionRequest,
+      titleBytes: number,
+    ): OmittedPendingRequestSummary => {
+      const t = truncateUtf8Safe(req.title, titleBytes);
+      const id = truncateUtf8Safe(req.requestId, 80).slice;
+      return {
+        requestId: id,
+        kind: req.kind,
+        title: t.truncated ? `${t.slice}...` : t.slice,
+      };
     };
+
+    let titleCapBytes = 120;
+    let omittedCapCount = Math.min(allPending.length, MAX_OMITTED_PENDING_DIRECTORY);
+    let shrankSinglePreview = false;
+    let droppedInlineOutput = false;
+
+    while (true) {
+      const detailed = preparedHead.slice(0, detailedCount);
+      const totalOmitted = allPending.length - detailedCount;
+      const omittedSliceCount = Math.min(totalOmitted, omittedCapCount);
+      const omitted =
+        omittedSliceCount > 0
+          ? allPending
+              .slice(detailedCount, detailedCount + omittedSliceCount)
+              .map((r) => makeOmittedSummary(r, titleCapBytes))
+          : undefined;
+
+      const snapshot: WaitSnapshot = {
+        status: raw.status,
+        session: raw.session,
+        ...(raw.turnId ? { turnId: raw.turnId } : {}),
+        cursor: raw.cursor,
+        ...(droppedInlineOutput ? {} : outputFields),
+        ...(raw.stopReason !== undefined ? { stopReason: raw.stopReason } : {}),
+        ...(boundedDiag !== undefined ? { diagnostic: boundedDiag } : {}),
+        ...(detailed.length > 0 ? { pendingRequests: detailed } : {}),
+        ...(omitted && omitted.length > 0 ? { omittedPendingRequests: omitted } : {}),
+        ...(totalOmitted > 0 ? { omittedPendingTotalCount: totalOmitted } : {}),
+      };
+
+      if (Buffer.byteLength(JSON.stringify(snapshot), 'utf8') <= MAX_SNAPSHOT_IPC_BYTES) {
+        return snapshot;
+      }
+
+      if (!droppedInlineOutput && outputFields.output !== undefined) {
+        droppedInlineOutput = true;
+        continue;
+      }
+      if (detailedCount > 1) {
+        detailedCount -= 1;
+        continue;
+      }
+      if (detailedCount === 1) {
+        if (!shrankSinglePreview && preparedHead[0]?.detailsPreview) {
+          preparedHead[0] = {
+            ...preparedHead[0],
+            detailsPreview: truncateUtf8Safe(preparedHead[0].detailsPreview, 256).slice,
+            detailsTruncated: true,
+          };
+          shrankSinglePreview = true;
+          continue;
+        }
+        detailedCount = 0;
+        continue;
+      }
+      if (titleCapBytes > 24) {
+        titleCapBytes = Math.max(24, Math.floor(titleCapBytes / 2));
+        continue;
+      }
+      if (omittedCapCount > 8) {
+        omittedCapCount = Math.max(8, Math.floor(omittedCapCount / 2));
+        continue;
+      }
+      if (omittedCapCount > 0) {
+        omittedCapCount = 0;
+        continue;
+      }
+      return snapshot;
+    }
   }
 
   private toSummary(session: ManagedSession): SessionSummary {
+    const boundedLabel = session.label
+      ? truncateUtf8Safe(session.label, 128).slice
+      : undefined;
+    const boundedPreview = session.lastOutputPreview
+      ? truncateUtf8Safe(session.lastOutputPreview, 256).slice
+      : undefined;
+    const boundedDiag =
+      session.lastDiagnostic !== undefined
+        ? truncateUtf8Safe(session.lastDiagnostic, 512).slice
+        : undefined;
+
     return {
       sessionId: session.sessionId,
+      name: session.name,
       driver: session.driver.driverId,
       targetId: session.targetId,
       nativeSessionId: session.nativeSessionId,
       ...(session.resolvedRuntime ? { resolvedRuntime: session.resolvedRuntime } : {}),
       cwd: session.cwd,
       permissionTier: session.permissionTier,
-      ...(session.label ? { label: session.label } : {}),
+      ...(session.currentModel ? { model: session.currentModel } : {}),
+      ...(session.currentEffort ? { effort: session.currentEffort } : {}),
+      ...(boundedLabel ? { label: boundedLabel } : {}),
       ...(session.ownerConversationId ? { ownerConversationId: session.ownerConversationId } : {}),
+      ...(session.activeTurnId ? { activeTurnId: session.activeTurnId } : {}),
+      ...(session.lastTurnId ? { lastTurnId: session.lastTurnId } : {}),
+      ...(session.transcriptFileUri ? { transcriptFileUri: session.transcriptFileUri } : {}),
       state: session.state,
       capabilities: session.capabilities,
       turnCount: session.turnCount,
       latestSeq: session.nextSeq - 1,
       pendingRequestCount: session.pendingRequests.size,
-      ...(session.lastOutputPreview ? { lastOutputPreview: session.lastOutputPreview } : {}),
+      ...(boundedPreview ? { lastOutputPreview: boundedPreview } : {}),
       ...(session.lastStopReason !== undefined ? { lastStopReason: session.lastStopReason } : {}),
-      ...(session.lastDiagnostic !== undefined ? { lastDiagnostic: session.lastDiagnostic } : {}),
+      ...(boundedDiag !== undefined ? { lastDiagnostic: boundedDiag } : {}),
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
     };
@@ -2003,7 +3795,8 @@ export class SessionPool {
     callerOwnerId?: string,
     expectedDriver?: string,
   ): ManagedSession {
-    const session = this.sessions.get(sessionId);
+    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
+    const session = this.sessions.get(resolvedId);
     if (!session) {
       throw new Error(
         `Session "${sessionId}" not found in active pool (it may have expired or been closed).`,

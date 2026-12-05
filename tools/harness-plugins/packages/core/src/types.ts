@@ -330,6 +330,13 @@ export interface SubagentDriver {
     pluginDataDir?: string,
     callerEnv?: Readonly<Record<string, string>>,
   ): Promise<readonly TargetDescriptor[]>;
+  probeCatalog(options: {
+    readonly targetId?: string;
+    readonly cwd?: string;
+    readonly pluginDataDir?: string;
+    readonly callerEnv?: Readonly<Record<string, string>>;
+    readonly force?: boolean;
+  }): Promise<TargetModelCatalog>;
   openSession(
     spec: DriverOpenSpec,
     sink: DriverSessionSink,
@@ -371,15 +378,49 @@ export interface SessionSummary {
 export interface WaitSnapshot {
   readonly status: 'completed' | 'running' | 'requires_action' | 'idle' | 'failed' | 'closed';
   readonly session: SessionSummary;
+  readonly turnId?: string;
   readonly cursor: number;
   readonly output?: string;
   readonly outputTruncated?: boolean;
   readonly outputTotalChars?: number;
   readonly outputReturnedChars?: number;
+  readonly outputByteLength?: number;
   readonly stopReason?: StopReason;
   readonly diagnostic?: string;
   readonly pendingRequests?: readonly PendingActionRequest[];
-  readonly recentEvents: readonly SessionEvent[];
+  readonly omittedPendingRequests?: readonly OmittedPendingRequestSummary[];
+  readonly omittedPendingTotalCount?: number;
+  readonly alreadyResolved?: boolean;
+}
+
+export interface GlobalPanelSnapshot {
+  readonly scopeMode: 'global';
+  readonly driver: string;
+  readonly globalConfigPath: string;
+  readonly globalConfigFileUri: string;
+  readonly configRevision: string;
+  readonly configError?: string;
+  readonly defaultPermissionTier: PermissionTier;
+  readonly maxPermissionTier: PermissionTier;
+  readonly globalMaxPermissionTier: PermissionTier;
+  readonly retainTranscripts: boolean;
+  readonly runtime: RuntimePreference;
+  readonly defaultTarget?: string;
+  readonly defaultModel?: string;
+  readonly defaultEffort?: string;
+  readonly targetDefaults?: Readonly<
+    Record<
+      string,
+      {
+        readonly defaultModel?: string;
+        readonly defaultEffort?: string;
+        readonly defaultPermissionTier?: PermissionTier;
+      }
+    >
+  >;
+  readonly targets: readonly TargetDescriptor[];
+  readonly activeTargetId: string;
+  readonly catalog: TargetModelCatalog;
 }
 
 export interface ConversationOverrideState {
@@ -391,6 +432,19 @@ export interface ConversationOverrideState {
   >;
   readonly updatedAt: number;
 }
+
+export interface ConversationPanelSnapshot extends Omit<GlobalPanelSnapshot, 'scopeMode'> {
+  readonly scopeMode: 'conversation';
+  readonly ownerConversationId: string;
+  readonly cwd?: string;
+  readonly conversationOverrides?: ConversationOverrideState;
+  readonly effective: EffectiveSessionChoices;
+  readonly sessions: readonly SessionSummary[];
+  readonly applyWarning?: string;
+  readonly retiredSessionIds?: readonly string[];
+}
+
+export type PanelSnapshot = GlobalPanelSnapshot | ConversationPanelSnapshot;
 
 export interface TranscriptTurnRecord {
   readonly turnId: string;

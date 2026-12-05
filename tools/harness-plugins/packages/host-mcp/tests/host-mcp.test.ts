@@ -329,7 +329,7 @@ rl.on('line', (line) => {
           'Invalid permissionTier',
         );
         // Daemon socket MUST NOT even have been created yet after rejected malformed calls!
-        expect(existsSync(join(stateDir, 'daemon-v6.sock'))).toBe(false);
+        expect(existsSync(join(stateDir, 'daemon-v7.sock'))).toBe(false);
 
         // Conversely, a dedicated transport (without `--shared`) allows mixing `_meta` and un-annotated calls!
         const dedWithMeta = await dedicatedClient.callTool({
@@ -757,44 +757,40 @@ rl.on('line', (line) => {
     );
     expect(renderedReq).toContain('field [optional_notes] (string, optional):');
 
-    // 5. P2 #11, #12, #19: `formatPeekText` shows tool `id=`, `output:`, and `limit=0`; `formatTargetsText` shows `homeDir` & `notes`!
+    // 5. Model-safe zero-event `formatPeekText` renders `turnId`, output paging, and request details paging; `formatTargetsText` shows `homeDir` & `notes`!
     const peekText = formatPeekText({
       session: {
         sessionId: 's-1',
+        name: 'acp-1',
         driver: 'acp',
         targetId: 'dsh',
+        nativeSessionId: 'nat-1',
         state: 'idle',
         permissionTier: 'read-only',
         cwd: dir,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        turnCount: 1,
-        latestSeq: 2,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        turnCount: 2,
+        latestSeq: 5,
         pendingRequestCount: 0,
         capabilities: { steer: false, resume: true },
       },
-      cursor: 2,
-      events: [
-        {
-          seq: 1,
-          timestamp: new Date().toISOString(),
-          payload: {
-            type: 'tool_call',
-            toolCallId: 'tc-build-7',
-            title: 'pnpm build',
-            status: 'failed',
-            outputDelta: 'TS2322: Type string is not assignable to number',
-          },
-        },
-      ],
+      turnId: 'turn-2',
+      cursor: 5,
+      events: [],
       outputSlice: 'page-1',
       outputOffset: 0,
       outputTotalChars: 20,
       outputHasMore: true,
+      detailsSlice: '{"schema":true}',
+      detailsOffset: 0,
+      detailsTotalChars: 64,
+      detailsHasMore: true,
     });
-    expect(peekText).toContain('[#1 tool:failed id=tc-build-7] pnpm build');
-    expect(peekText).toContain('output: TS2322: Type string is not assignable to number');
-    expect(peekText).toContain('limit=0, outputOffset=6');
+    expect(peekText).toContain('[acp-1]');
+    expect(peekText).toContain('turnId: turn-2');
+    expect(peekText).toContain('turnId="turn-2", outputOffset=6');
+    expect(peekText).toContain('REQUEST DETAILS PAGE [0..15 of 64, hasMore=true]');
 
     const targetsText = formatTargetsText([
       {

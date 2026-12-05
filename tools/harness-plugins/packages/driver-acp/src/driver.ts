@@ -11,6 +11,7 @@ import {
   awaitCancelSettleOrDispose,
   buildChildEnvironment,
   detectHostEnvironment,
+  ensureDaemonStateDir,
   getEnvCaseInsensitive,
   isWindowsPathMountInWsl,
   raceStartupHandshake,
@@ -905,7 +906,7 @@ export class AcpSubagentDriver implements SubagentDriver {
       spawnCwd = winUserDirs[0] ?? homedir();
     }
 
-    const daemonPaths = resolveDaemonPaths(this.options.customStateDir);
+    const daemonPaths = ensureDaemonStateDir(resolveDaemonPaths(this.options.customStateDir));
     const proc = spawnSupervisedProcess({
       command: launch.command,
       args: launch.args,
@@ -1003,7 +1004,7 @@ export class AcpSubagentDriver implements SubagentDriver {
       throw new Error('ACP session startup aborted by caller');
     }
 
-    const daemonPaths = resolveDaemonPaths(this.options.customStateDir);
+    const daemonPaths = ensureDaemonStateDir(resolveDaemonPaths(this.options.customStateDir));
     let spawnCwd = spec.cwd;
     if (
       this.hostEnv.isWsl &&

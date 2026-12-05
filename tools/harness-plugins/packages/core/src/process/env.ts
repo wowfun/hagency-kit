@@ -32,6 +32,8 @@ const SCRUBBED_PREFIXES = [
   'ORCA_AGENT_',
 ];
 
+const PROXY_VALUE_KEYS = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']);
+
 const AUTO_BRIDGED_WSL_CALLER_KEYS = new Set([
   'OPENAI_API_KEY',
   'OPENAI_BASE_URL',
@@ -68,6 +70,55 @@ function shouldScrubEnvironmentKey(key: string): boolean {
   if (PRESERVED_EXACT_KEYS.has(upper)) return false;
   if (SCRUBBED_EXACT_KEYS.has(upper)) return true;
   return SCRUBBED_PREFIXES.some((prefix) => upper.startsWith(prefix));
+}
+
+/**
+ * Detects loopback proxy endpoints (`127.0.0.1`, `localhost`, `::1`, `[::1]`) across
+ * URL and bare `host:port` forms: inherited WSL loopback proxies break Windows
+ * NAT routing and invalidate Codex elevated Windows firewall markers, whereas non-loopback
+ * corporate proxies (`http://proxy.corp.example:8080`) and `NO_PROXY` bypass lists are preserved.
+ */
+export function isLoopbackProxyValue(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+
+  const checkHost = (host: string): boolean => {
+    const clean = host.replace(/^\[|\]$/g, '').toLowerCase();
+    return (
+      clean === 'localhost' ||
+      clean === '::1' ||
+      clean === '0:0:0:0:0:0:0:1' ||
+      clean === '127.0.0.1' ||
+      /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)
+    );
+  };
+
+  try {
+    const parsed = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`);
+    return checkHost(parsed.hostname);
+  } catch {
+    const bracketMatch = /^\[([^\]]+)\](?::\d+)?(?:\/.*)?$/.exec(trimmed);
+    if (bracketMatch?.[1]) return checkHost(bracketMatch[1]);
+    const hostPart = trimmed.split(/[/:]/)[0] ?? '';
+    return checkHost(hostPart);
+  }
+}
+
+function stripRemovedKeysFromWslEnv(
+  rawWslEnv: string | undefined,
+  removedUpperKeys: ReadonlySet<string>,
+): string | undefined {
+  if (!rawWslEnv || removedUpperKeys.size === 0) return rawWslEnv;
+  const kept = rawWslEnv
+    .split(':')
+    .map((part) => part.trim())
+    .filter((part) => {
+      if (!part) return false;
+      const slashIdx = part.indexOf('/');
+      const key = (slashIdx >= 0 ? part.slice(0, slashIdx) : part).toUpperCase();
+      return !removedUpperKeys.has(key);
+    });
+  return kept.join(':');
 }
 
 export function getEnvCaseInsensitive(
@@ -120,6 +171,8 @@ const MINIMAL_SYSTEM_ENV_KEYS = new Set([
   'PROGRAMFILES',
   'PROGRAMFILES(X86)',
   'SYSTEMDRIVE',
+  'USERDOMAIN',
+  'USERNAME',
   'XDG_RUNTIME_DIR',
   'WSL_DISTRO_NAME',
   'WSL_INTEROP',
@@ -198,6 +251,10 @@ export function buildChildEnvironment(options: BuildChildEnvOptions): Record<str
   const baseEnv = options.baseEnv ?? process.env;
   const caseInsensitive = hostEnv.platform === 'win32' || options.targetRuntime === 'windows';
   const result = new Map<string, { actualKey: string; value: string }>();
+  const strippedCrossOsKeys = new Set<string>();
+  const explicitUpperKeys = new Set(
+    Object.keys(options.explicitEnv ?? {}).map((k) => k.toUpperCase()),
+  );
 
   const setKey = (key: string, value: string): void => {
     const lookup = caseInsensitive ? key.toUpperCase() : key;
@@ -210,7 +267,18 @@ export function buildChildEnvironment(options: BuildChildEnvOptions): Record<str
     if (shouldScrubEnvironmentKey(key)) continue;
     if (hostEnv.isWsl && options.targetRuntime === 'windows') {
       const upper = key.toUpperCase();
-      if (upper === 'HOME' || upper.startsWith('XDG_')) continue;
+      if (upper === 'HOME' || upper.startsWith('XDG_')) {
+        strippedCrossOsKeys.add(upper);
+        continue;
+      }
+      if (
+        PROXY_VALUE_KEYS.has(upper) &&
+        !explicitUpperKeys.has(upper) &&
+        isLoopbackProxyValue(value)
+      ) {
+        strippedCrossOsKeys.add(upper);
+        continue;
+      }
     }
     setKey(key, value);
   }
@@ -233,10 +301,12 @@ export function buildChildEnvironment(options: BuildChildEnvOptions): Record<str
 
   if (options.explicitEnv) {
     for (const [key, value] of Object.entries(options.explicitEnv)) {
+      const upper = key.toUpperCase();
+      strippedCrossOsKeys.delete(upper);
       setKey(key, value);
       wslEntries.push({
-        key: result.get(caseInsensitive ? key.toUpperCase() : key)?.actualKey ?? key,
-        flag: pathKeySet.has(key.toUpperCase()) ? 'p' : 'w',
+        key: result.get(caseInsensitive ? upper : key)?.actualKey ?? key,
+        flag: pathKeySet.has(upper) ? 'p' : 'w',
       });
     }
   }
@@ -250,7 +320,10 @@ export function buildChildEnvironment(options: BuildChildEnvOptions): Record<str
         });
       }
     }
-    const existingWslEnv = result.get('WSLENV')?.value;
+    const existingWslEnv = stripRemovedKeysFromWslEnv(
+      result.get('WSLENV')?.value,
+      strippedCrossOsKeys,
+    );
     setKey('WSLENV', mergeWslEnv(existingWslEnv, wslEntries));
   }
 

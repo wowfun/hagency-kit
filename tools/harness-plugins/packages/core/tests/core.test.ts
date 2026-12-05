@@ -117,7 +117,8 @@ describe('WSL <-> Windows interop, UNC distro verification, & callerEnv hygiene'
       ]),
     ).toBe('WT_SESSION:foo/p:OPENAI_API_KEY/w');
 
-    // Verify `baseEnv` (`callerEnv`) credentials & CODEX_HOME are exported into WSLENV even when explicitEnv is empty!
+    // Verify `baseEnv` (`callerEnv`) credentials & CODEX_HOME are exported into WSLENV,
+    // while inherited WSL loopback proxies (`127.0.0.1`) are stripped (`P2 #16`) and corporate proxies + NO_PROXY pass through!
     const env = buildChildEnvironment({
       baseEnv: {
         Path: '/usr/bin',
@@ -126,7 +127,10 @@ describe('WSL <-> Windows interop, UNC distro verification, & callerEnv hygiene'
         CODEX_HOME: '/mnt/c/Users/alice/.codex',
         DSH_HOME: '/mnt/c/Users/alice/.dsh',
         DSH_AGENTS_HOME: '/mnt/c/Users/alice/.agents',
-        HTTPS_PROXY: 'http://127.0.0.1:7890',
+        HTTPS_PROXY: 'http://127.0.0.1:7897',
+        HTTP_PROXY: 'http://proxy.corp.example:8080',
+        NO_PROXY: 'localhost,127.0.0.1,.corp.example',
+        WSLENV: 'WT_SESSION:HTTPS_PROXY/w',
         ANTIGRAVITY_CSRF_TOKEN: 'secret-csrf',
         AGY_ACCOUNT: 'work',
         DSH_SECRET: '123',
@@ -144,6 +148,9 @@ describe('WSL <-> Windows interop, UNC distro verification, & callerEnv hygiene'
     expect(env.DSH_SECRET).toBeUndefined();
     expect(env.NODE_OPTIONS).toBeUndefined();
     expect(env.HOME).toBeUndefined();
+    expect(env.HTTPS_PROXY).toBeUndefined();
+    expect(env.HTTP_PROXY).toBe('http://proxy.corp.example:8080');
+    expect(env.NO_PROXY).toBe('localhost,127.0.0.1,.corp.example');
     expect(env.DSH_HOME).toBe('/mnt/c/Users/alice/.dsh');
     expect(env.DSH_AGENTS_HOME).toBe('/mnt/c/Users/alice/.agents');
     expect(env.NO_BROWSER).toBe('1');
@@ -151,7 +158,9 @@ describe('WSL <-> Windows interop, UNC distro verification, & callerEnv hygiene'
     expect(env.WSLENV).toContain('DSH_HOME/p');
     expect(env.WSLENV).toContain('DSH_AGENTS_HOME/p');
     expect(env.WSLENV).toContain('OPENAI_API_KEY/w');
-    expect(env.WSLENV).toContain('HTTPS_PROXY/w');
+    expect(env.WSLENV).not.toContain('HTTPS_PROXY');
+    expect(env.WSLENV).toContain('HTTP_PROXY/w');
+    expect(env.WSLENV).toContain('NO_PROXY/w');
     expect(env.WSLENV).toContain('HAGENCY_TEST_VAR/w');
     expect(env.WSLENV).toContain('NO_BROWSER/w');
 

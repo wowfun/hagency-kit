@@ -8,27 +8,25 @@
 
 ### Built-in target presets
 
-`list_targets` probes all presets and custom `acp.targets` concurrently (cached for `2 min` per environment). When multiple same-named executables for a preset exist across `PATH` and user install roots in the same runtime environment, discovery compares `--version` concurrently within a `3 s` budget and prefers the highest version (falling back to the first matching executable on timeout, version tie, or unparseable output):
+`list_targets` probes all presets and custom `acp.targets` concurrently (cached for `2 min` per environment, preferring the highest `--version` within a `3 s` budget when multiple executables exist in the same runtime):
 
-| Preset ID | Launch command | Static spawn isolation | Notes |
-| --- | --- | --- | --- |
-| `agy` | `agy acp --stdio` | `full-access` adds `--dangerously-skip-permissions`; lower tiers pass `--sandbox` (terminal restrictions) | Antigravity CLI native ACP server. Requires advertised ACP `plan`/`read-only` mode at `read-only`; cross-bucket `resume` transitions (`full-access` <-> lower tiers) require a new session. |
-| `dsh` | `dsh --profile acp` | Injects `DSH_PERMISSION_MODE` per tier (`read-only`, `workspace-write`, `danger-full-access`); preserves `$DSH_HOME` & `$DSH_AGENTS_HOME` | DeepSeek Harness ACP profile. Cross-bucket `resume` transitions require a new session; joins split `session/update` (`tool_call`) metadata with bare `toolCallId` permission prompts and resolves advertised `model` config choices. |
-| `opencode` | `opencode acp` | Injects `OPENCODE_PERMISSION` JSON per tier (`read-only`, `workspace`, `full-access`) | OpenCode CLI (native POSIX or WSL->Windows `opencode.cmd` via `WSLENV`). Cross-bucket `resume` transitions are rejected cleanly without killing the session. |
-| `codex-acp` | `codex-acp` | Dynamic mode negotiation | Optional community ACP wrapper around Codex; supports `_session/steering`. |
-| `gemini` | `gemini --experimental-acp` | Dynamic mode negotiation | Gemini CLI experimental ACP mode (`--acp` on newer builds via custom profile if needed). |
+| Preset ID | Launch command | Static spawn isolation & target behavior |
+| --- | --- | --- |
+| `agy` | `agy acp --stdio` | Injects `AGY_CLI_DISABLE_AUTO_UPDATE=true`; `full-access` adds `--dangerously-skip-permissions`, lower tiers pass `--sandbox`. Maps modes `'plan'`/`'read-only'`, `'default'`, `'accept-edits'`, and `'auto'`. Defers turn completion while non-daemon tools remain open (`15 s` quiet-stream cap, ignoring `IsDaemon` & `schedule`) and promotes unquoted trailing `⚠ agent executor error`, `failed to construct executor`, `Agent execution error`, or `Fatal error executing turn` CLI diagnostics to failed turns. |
+| `dsh` | `dsh --profile acp` | Injects `DSH_PERMISSION_MODE` per tier (`read-only`, `workspace-write`, `danger-full-access`); preserves `$DSH_HOME` & `$DSH_AGENTS_HOME`. Joins split `session/update` (`tool_call`) metadata with bare `toolCallId` permission prompts and resolves grouped JSON-tuple `model` and dynamic `reasoning_effort` (`thought_level`) options. |
+| `opencode` | `opencode acp` | Injects `OPENCODE_PERMISSION` JSON per tier (`read-only`, `ask`, `full-access`). Pairs `qN` + `qN_custom` free-text elicitation fields when round-trip lossless. |
+| `codex-acp` | `codex-acp` | Dynamic mode negotiation (`read-only`, `workspace-write`, `agent`, `agent-full-access`); supports `_session/steering`. |
+| `gemini` | `gemini --experimental-acp` | Dynamic mode negotiation (`plan`, `default`, `auto_edit`, `yolo`). |
 
-Custom targets defined under `acp.targets.<id>` in `~/.config/hagency/subagents.json` or `${PLUGIN_DATA}/config.json` participate alongside built-in presets.
+Custom targets defined under `acp.targets.<id>` in [harness-plugins.json](configuration.md) or `${PLUGIN_DATA}/config.json` participate alongside built-in presets.
 
-### Wire tolerance and runtime mode enforcement
+### Wire tolerance, live option sync, and permission guards
 
-- **Tolerant NDJSON stream (`createTolerantAcpStream`)**: Strips non-JSON startup banners or log lines before `{`, handles `\r\n` framing across WSL->Windows pipes, and normalizes safe-integer string JSON-RPC IDs (`"42"` -> `42`) expected by `@agentclientprotocol/sdk`.
-- **Negotiated setup capabilities & model resolution**: Checks `agentCapabilities.sessionCapabilities?.additionalDirectories` before forwarding `additionalDirectories` to `session/new` (failing fast with a precise diagnostic when unsupported), and resolves `model` against advertised `configOptions` choices by exact opaque `value`, unambiguous `provider/model`, or unambiguous display `name`.
-- **Fail-closed `read-only` & cancellation safety**: On `session/new` and per-turn `resume` tier changes, `driver-acp` switches native ACP modes via `session/set_mode` or `session/set_config_option` (`10 s` timeout). If a turn is cancelled while a mode switch RPC is still pending, the handle waits for a known mode outcome within the cancel grace window or retires the subprocess so an indeterminate mode state is never reused.
-- **Bounded `16 MiB` turn output capture**: Streams up to `16 MiB` of answer text into `SessionPool` for full paging; if an agent exceeds `16 MiB` in a single turn, `driver-acp` records an explicit truncation `diagnostic` and marker rather than silently reporting a partial answer as complete.
-- **Verified `rawInput` permission evaluation**: When a peer sends `session/request_permission`, `extractVerifiedTargetScope` inspects structured `rawInput` fields — rejecting ambiguous command/patch keys even if `kind === "think"` — preserves directional `source -> destination` roles on `move` grants, and checks every path + display `locations` entry against allowed workspace roots after checked WSL/Windows path translation. Auto-approval selects **only** `allow_once` options.
-- **Advisory vs. kernel boundary**: Unless the child ACP harness enforces its own OS sandbox or native `plan` mode, client-side `requestPermission` filtering acts as defense-in-depth over structured tool metadata rather than an OS kernel sandbox.
-- **Live steering (`_session/steering`)**: Enabled only when `initialize` advertises `_meta.steering.supported === true` (top-level or under `agentCapabilities._meta`). Sends `_session/steering` with `_meta: { steering: { idleBehavior: "promptRequired" } }` so late steers never accidentally start an unintended turn after completion.
+- **Tolerant NDJSON stream (`createTolerantAcpStream`)**: Strips non-JSON startup banners before `{`, handles `\r\n` framing across WSL->Windows pipes, and normalizes safe-integer string JSON-RPC IDs (`"42"` -> `42`).
+- **Live `configOptions` synchronization**: Refreshes `controls` (`mode`, `model`, `thought_level`) from `session/new`, every `session/set_config_option` response, and unsolicited `sessionUpdate: "config_option_update"` notifications. Multi-option changes apply transactionally (`mode` -> refresh -> `model` -> refresh -> validate & apply `effort`); if a narrower mode cannot be confirmed, the handle is retired before admitting work.
+- **Full-bridge Chooser Guard**: Whenever an ACP permission request offers multiple `allow_once` options or any `choice` option, `requiresExplicitSelection: true` is enforced across auto-approval, generic `approved`, and `rememberedScopes`, requiring an explicit `decision="selected"` with `optionId`.
+- **Verified `rawInput` containment & cooperative close**: `extractVerifiedTargetScope` validates structured `rawInput` + `locations` against canonical workspace roots. When `sessionCapabilities.close` is advertised, `close()` sends a bounded `session/close` (`1.5 s`) before `proc.dispose()` reaps the process tree.
+- **Catalog discovery (`probeCatalog`)**: Passively records observed `configOptions` into `CatalogCacheStore` (partitioned by non-secret target/profile/home hash) on real session opens, and executes bounded active `session/new` -> `close` probes **only** when explicitly requested via `app_probe_catalog`.
 
 ## Codex driver (`@hagency/subagent-driver-codex`)
 

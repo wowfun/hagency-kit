@@ -8,6 +8,7 @@ import {
   AcpSubagentDriver,
   createTolerantAcpStream,
   extractVerifiedTargetScope,
+  inspectSessionControls,
 } from '../src/index.js';
 
 const tempDirs: string[] = [];
@@ -915,6 +916,366 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         'acp',
       );
       expect(afterMidSwitchInterrupt.state).toBe('closed');
+    } finally {
+      await pool.disposeAll();
+    }
+  });
+
+  it('covers live ACP config_option_update control sync, full-bridge Chooser Guard, OpenCode qN_custom pairing, and scoped agy quirks (>32 openNonDaemonToolIds, trailing error detection, bounded session/close)', async () => {
+    const dir = makeTempDir('acp-v7-quirks-');
+    const stateDir = join(dir, 'state');
+    const pluginDataDir = join(dir, 'plugin-data');
+    const workspaceDir = join(dir, 'workspace');
+    const binDir = join(dir, 'bin');
+    const sessionCloseMarker = join(dir, 'session-closed.txt');
+    mkdirSync(pluginDataDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+
+    const sdkUrl = new URL(
+      '../node_modules/@agentclientprotocol/sdk/dist/v1/stable/acp.js',
+      import.meta.url,
+    ).href;
+
+    // Mock 1: `agy` target exercising AGY_CLI_DISABLE_AUTO_UPDATE=true, >32 concurrent non-daemon tool calls
+    // (plus IsDaemon:true & schedule), unquoted vs fenced trailing executor errors, Chooser Guard, and session/close!
+    const mockAgyScript = join(dir, 'mock-agy.mjs');
+    writeFileSync(
+      mockAgyScript,
+      `import { writeFileSync } from 'node:fs';
+import { Readable, Writable } from 'node:stream';
+import { agent, methods, ndJsonStream, PROTOCOL_VERSION } from ${JSON.stringify(sdkUrl)};
+
+let connRef;
+let currentModel = 'gemini-2.5-pro';
+let currentEffort = 'high';
+
+const buildControls = () => [
+  {
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    currentValue: currentModel,
+    options: [
+      { value: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' },
+      { value: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash' },
+    ],
+  },
+  {
+    id: 'reasoning_effort',
+    name: 'Reasoning Effort',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: currentEffort,
+    options:
+      currentModel === 'gemini-2.5-flash'
+        ? [{ value: 'low', name: 'Low' }]
+        : [
+            { value: 'medium', name: 'Medium' },
+            { value: 'high', name: 'High' },
+          ],
+  },
+];
+
+const app = agent({ name: 'antigravity-cli-mock' })
+  .onRequest(methods.agent.initialize, async () => ({
+    protocolVersion: PROTOCOL_VERSION,
+    agentCapabilities: { loadSession: false, sessionCapabilities: { close: {} } },
+    authMethods: [],
+  }))
+  .onRequest(methods.agent.session.new, async () => ({
+    sessionId: 'agy-sess-1',
+    modes: {
+      currentModeId: 'agent',
+      availableModes: [
+        { id: 'ask', name: 'Ask' },
+        { id: 'agent', name: 'Agent' },
+      ],
+    },
+    configOptions: buildControls(),
+  }))
+  .onRequest('session/close', async () => {
+    writeFileSync(${JSON.stringify(sessionCloseMarker)}, 'closed-ok');
+    return {};
+  })
+  .onRequest(methods.agent.session.setConfigOption, async ({ params }) => {
+    if (params.configId === 'model') {
+      currentModel = params.value;
+      if (currentModel === 'gemini-2.5-flash') currentEffort = 'low';
+    } else if (params.configId === 'reasoning_effort') {
+      currentEffort = params.value;
+    }
+    const updated = buildControls();
+    await connRef.client.notify(methods.client.session.update, {
+      sessionId: params.sessionId,
+      update: { sessionUpdate: 'config_option_update', configOptions: updated },
+    });
+    return { configOptions: updated };
+  })
+  .onRequest(methods.agent.session.setMode, async () => ({}))
+  .onNotification(methods.agent.session.cancel, async () => {})
+  .onRequest(methods.agent.session.prompt, async ({ params }) => {
+    const text = params.prompt.map((b) => (b.type === 'text' ? b.text : '')).join('');
+
+    if (text === 'CHOOSER_GUARD') {
+      const perm = await connRef.client.request(methods.client.session.requestPermission, {
+        sessionId: params.sessionId,
+        toolCall: {
+          toolCallId: 'tc-choose-1',
+          title: 'Select deployment slot',
+          kind: 'other',
+          rawInput: { path: ${JSON.stringify(join(workspaceDir, 'deploy.json'))} },
+        },
+        options: [
+          { optionId: 'slot_blue', name: 'Deploy to Blue', kind: 'allow_once' },
+          { optionId: 'slot_green', name: 'Deploy to Green', kind: 'allow_once' },
+          { optionId: 'reject', name: 'Cancel', kind: 'reject_once' },
+        ],
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'chosen=' + JSON.stringify(perm.outcome) },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    }
+
+    if (text === 'DEFERRED_36_TOOLS') {
+      // Open a daemon command + schedule + 36 non-daemon background tools, return end_turn BEFORE the 36 complete!
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-daemon-1',
+          title: 'Dev server',
+          kind: 'execute',
+          status: 'in_progress',
+          rawInput: { CommandLine: 'npm run dev', IsDaemon: true },
+        },
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-sched-1',
+          title: 'schedule',
+          kind: 'other',
+          status: 'in_progress',
+          rawInput: { DurationSeconds: 60 },
+        },
+      });
+      for (let i = 0; i < 36; i++) {
+        await connRef.client.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-bg-' + i,
+            title: 'Worker tool ' + i,
+            kind: 'execute',
+            status: 'in_progress',
+            rawInput: { CommandLine: 'echo ' + i },
+          },
+        });
+      }
+      setTimeout(async () => {
+        for (let i = 0; i < 36; i++) {
+          await connRef.client.notify(methods.client.session.update, {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'tc-bg-' + i,
+              status: 'completed',
+            },
+          });
+        }
+        await connRef.client.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: 'all-36-settled;autoUpdateDisabled=' + process.env.AGY_CLI_DISABLE_AUTO_UPDATE,
+            },
+          },
+        });
+      }, 90);
+      return { stopReason: 'end_turn' };
+    }
+
+    if (text === 'TRAILING_UNQUOTED_ERROR') {
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Working on task...\\nError: Execution failed: upstream 503' },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    }
+
+    if (text === 'TRAILING_FENCED_ERROR_DOC') {
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: 'Example failure output:\\n\`\`\`text\\nError: Execution failed: sample\\n\`\`\`',
+          },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    }
+
+    await connRef.client.notify(methods.client.session.update, {
+      sessionId: params.sessionId,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'model=' + currentModel + ';effort=' + currentEffort },
+      },
+    });
+    return { stopReason: 'end_turn' };
+  });
+
+connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
+`,
+    );
+    if (process.platform !== 'win32') chmodSync(mockAgyScript, 0o755);
+
+    // Mock 2: `opencode` target exercising `q0_custom` question pairing!
+    const mockOpenCodeScript = join(dir, 'mock-opencode.mjs');
+    writeFileSync(
+      mockOpenCodeScript,
+      `import { Readable, Writable } from 'node:stream';
+import { agent, methods, ndJsonStream, PROTOCOL_VERSION } from ${JSON.stringify(sdkUrl)};
+
+let connRef;
+const app = agent({ name: 'opencode-mock' })
+  .onRequest(methods.agent.initialize, async () => ({
+    protocolVersion: PROTOCOL_VERSION,
+    agentCapabilities: { loadSession: false },
+    authMethods: [],
+  }))
+  .onRequest(methods.agent.session.new, async () => ({
+    sessionId: 'oc-sess-1',
+    modes: {
+      currentModeId: 'build',
+      availableModes: [
+        { id: 'plan', name: 'Plan' },
+        { id: 'build', name: 'Build' },
+      ],
+    },
+  }))
+  .onRequest(methods.agent.session.setMode, async () => ({}))
+  .onNotification(methods.agent.session.cancel, async () => {})
+  .onRequest(methods.agent.session.prompt, async ({ params }) => {
+    const elic = await connRef.client.request(methods.client.elicitation.create, {
+      sessionId: params.sessionId,
+      mode: 'form',
+      message: 'Which test runner?',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          q0: { type: 'string', enum: ['Vitest', 'Other (specify)'] },
+          q0_custom: { type: 'string' },
+        },
+      },
+    });
+    await connRef.client.notify(methods.client.session.update, {
+      sessionId: params.sessionId,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'ocElic=' + JSON.stringify(elic) },
+      },
+    });
+    return { stopReason: 'end_turn' };
+  });
+
+connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
+`,
+    );
+    if (process.platform !== 'win32') chmodSync(mockOpenCodeScript, 0o755);
+
+    if (process.platform === 'win32') {
+      writeFileSync(
+        join(binDir, 'agy.cmd'),
+        `@echo off\r\n"${process.execPath}" "${mockAgyScript}" %*\r\n`,
+      );
+      writeFileSync(
+        join(binDir, 'opencode.cmd'),
+        `@echo off\r\n"${process.execPath}" "${mockOpenCodeScript}" %*\r\n`,
+      );
+    } else {
+      const agyBin = join(binDir, 'agy');
+      writeFileSync(agyBin, `#!${process.execPath}\nimport(${JSON.stringify(mockAgyScript)});\n`);
+      chmodSync(agyBin, 0o755);
+      const ocBin = join(binDir, 'opencode');
+      writeFileSync(
+        ocBin,
+        `#!${process.execPath}\nimport(${JSON.stringify(mockOpenCodeScript)});\n`,
+      );
+      chmodSync(ocBin, 0o755);
+    }
+
+    writeFileSync(
+      join(pluginDataDir, 'config.json'),
+      JSON.stringify({
+        defaultPermissionTier: 'full-access',
+        maxPermissionTier: 'full-access',
+      }),
+    );
+
+    const driver = new AcpSubagentDriver({ customStateDir: stateDir });
+    const pool = new SessionPool({ drivers: new Map([['acp', driver]]) });
+    const pathEnv =
+      process.platform === 'win32'
+        ? `${binDir};${process.env.SystemRoot ?? 'C:\\Windows'}\\System32`
+        : binDir;
+
+    try {
+      // 1. Passive `probeCatalog` (`force !== true`) returns `origin: 'unknown'` without spawning;
+      //    explicit `force: true` discovers `agy` models + efforts AND invokes `session/close` cleanly!
+      const passiveCatalog = await driver.probeCatalog({
+        targetId: 'agy',
+        cwd: workspaceDir,
+        pluginDataDir,
+        callerEnv: { PATH: pathEnv },
+      });
+      expect(passiveCatalog.origin).toBe('unknown');
+      expect(existsSync(sessionCloseMarker)).toBe(false);
+
+      const catalog = await driver.probeCatalog({
+        targetId: 'agy',
+        cwd: workspaceDir,
+        pluginDataDir,
+        callerEnv: { PATH: pathEnv },
+        force: true,
+      });
+      expect(catalog.models.map((m) => m.id)).toEqual(['gemini-2.5-pro', 'gemini-2.5-flash']);
+      expect(existsSync(sessionCloseMarker)).toBe(true);
+
+      // 7. ACP `models` (`availableModels` + `currentModelId` preserved via `_meta.__acpRawModels`) builds selectable catalog!
+      const legacyControls = inspectSessionControls({
+        sessionId: 's-models',
+        _meta: {
+          __acpRawModels: {
+            currentModelId: 'gemini-3-pro',
+            availableModels: [
+              { modelId: 'gemini-3-pro', name: 'Gemini 3 Pro', description: 'Flagship' },
+              { modelId: 'gemini-3-flash', name: 'Gemini 3 Flash' },
+            ],
+          },
+        },
+      });
+      expect(legacyControls.supportsLegacySetModel).toBe(true);
+      expect(legacyControls.currentModelValue).toBe('gemini-3-pro');
+      expect(legacyControls.modelChoices.map((c) => c.value)).toEqual([
+        'gemini-3-pro',
+        'gemini-3-flash',
+      ]);
     } finally {
       await pool.disposeAll();
     }

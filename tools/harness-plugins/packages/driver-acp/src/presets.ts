@@ -83,7 +83,7 @@ const BUILTIN_ACP_PRESETS: readonly BuiltinAcpPreset[] = [
     enforcesReadOnlyNatively: false,
     preferredModesByTier: {
       'read-only': ['plan', 'read-only'],
-      'workspace-write': ['auto', 'workspace-write'],
+      'workspace-write': ['auto', 'default', 'workspace-write'],
       'auto-review': ['accept-edits', 'auto'],
       'full-access': ['accept-edits', 'auto'],
     },
@@ -91,10 +91,13 @@ const BUILTIN_ACP_PRESETS: readonly BuiltinAcpPreset[] = [
       return tier === 'full-access' ? 'dangerously-skip-permissions' : 'sandbox';
     },
     buildLaunchOverrides(tier) {
+      const extraEnv = {
+        AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
+      };
       if (tier === 'full-access') {
-        return { extraArgs: ['--dangerously-skip-permissions'] };
+        return { extraArgs: ['--dangerously-skip-permissions'], extraEnv };
       }
-      return { extraArgs: ['--sandbox'] };
+      return { extraArgs: ['--sandbox'], extraEnv };
     },
   },
   {

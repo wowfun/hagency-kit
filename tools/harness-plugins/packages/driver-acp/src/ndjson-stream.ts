@@ -37,6 +37,26 @@ export function createTolerantAcpStream(
           parsed.id = asNum;
         }
       }
+      // Preserve ACP `result.models` (`{ currentModelId, availableModels }`) inside `_meta`
+      // before `@agentclientprotocol/sdk` Zod schemas strip unknown top-level response keys.
+      if (
+        parsed.result &&
+        typeof parsed.result === 'object' &&
+        !Array.isArray(parsed.result) &&
+        'models' in parsed.result &&
+        (parsed.result as Record<string, unknown>).models &&
+        typeof (parsed.result as Record<string, unknown>).models === 'object'
+      ) {
+        const resObj = parsed.result as Record<string, unknown>;
+        const existingMeta =
+          resObj._meta && typeof resObj._meta === 'object' && !Array.isArray(resObj._meta)
+            ? (resObj._meta as Record<string, unknown>)
+            : {};
+        resObj._meta = {
+          ...existingMeta,
+          __acpRawModels: resObj.models,
+        };
+      }
       return parsed as unknown as AnyMessage;
     } catch {
       onSkippedLine?.(slice);

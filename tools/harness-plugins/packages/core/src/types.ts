@@ -229,15 +229,22 @@ export interface DriverOpenSpec {
   readonly runtimePreference: RuntimePreference;
   readonly target?: string;
   readonly model?: string;
+  readonly effort?: string;
   readonly pluginDataDir?: string;
   readonly callerEnv?: Readonly<Record<string, string>>;
   readonly startupTimeoutMs?: number;
   readonly config?: SubagentGlobalConfig;
+  onCatalogObserved?(catalog: TargetModelCatalog): void;
 }
 
 export interface DriverActionRequestInput
   extends Omit<PendingActionRequest, 'requestId' | 'sessionId' | 'createdAt'> {
   readonly paths?: readonly string[];
+  /**
+   * Optional provider-native request key (for example Codex JSON-RPC `RequestId`) so
+   * `sink.revokeActionByProviderKey` can cancel the exact pending prompt on `serverRequest/resolved`.
+   */
+  readonly providerRequestKey?: string;
 }
 
 export interface DriverSessionSink {
@@ -245,12 +252,18 @@ export interface DriverSessionSink {
   onClosed?(diagnostic?: string): void;
   getMaxPermissionTier(): PermissionTier;
   requestAction(request: DriverActionRequestInput): Promise<PendingActionResolution>;
+  revokeActionByProviderKey?(providerRequestKey: string, reason?: string): boolean;
   evaluateAccess(params: {
     readonly operation: 'read' | 'write' | 'delete' | 'execute' | 'other';
     readonly paths?: readonly string[];
     readonly allowEmptyPaths?: boolean;
     readonly scopeKey?: string;
   }): 'allow' | 'escalate';
+}
+
+export interface DriverTurnOptions {
+  readonly model?: string;
+  readonly effort?: string;
 }
 
 export interface DriverTurnResult {
@@ -269,20 +282,23 @@ export interface DriverSessionHandle {
   readonly resolvedRuntime: ResolvedRuntime;
   readonly targetId: string;
   readonly effectivePermissionTier: PermissionTier;
+  readonly currentModel?: string;
+  readonly currentEffort?: string;
   readonly capabilities: {
     readonly steer: boolean;
     readonly resume: boolean;
   };
-  /**
-   * Pre-validates whether a live session can transition to `nextTier` before `SessionPool`
-   * mutates session state or dispatches a turn (e.g. rejecting static launch-flag tier
-   * switches without destroying the existing idle session).
-   */
   validateTierChange?(nextTier: PermissionTier): void;
+  applySessionDefaults?(patch: {
+    readonly permissionTier?: PermissionTier;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+  }): Promise<void>;
   startTurn(
     prompt: string,
     permissionTier: PermissionTier,
     signal: AbortSignal,
+    options?: DriverTurnOptions,
   ): Promise<DriverTurnResult>;
   steerTurn?(message: string): Promise<{ readonly accepted: boolean; readonly reason?: string }>;
   interruptTurn(): Promise<void>;
@@ -304,9 +320,10 @@ export interface TargetDescriptor {
 
 export interface SubagentDriver {
   readonly driverId: string;
-  resolveOpenDefaults?(config: SubagentGlobalConfig): {
+  resolveOpenDefaults?(config: SubagentGlobalConfig, targetId?: string): {
     readonly runtime?: RuntimePreference;
     readonly model?: string;
+    readonly effort?: string;
   };
   listTargets(
     cwd?: string,

@@ -1,0 +1,7 @@
+{
+  "name": "@hagency/subagent-panel-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-contained build-time MCP App bundles (card.html and panel.html) for Antigravity subagent plugins."
+}

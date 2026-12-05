@@ -13,4 +13,5 @@ profiles/*/.agents/skills/
 tools/harness-plugins/**/node_modules/
 tools/harness-plugins/**/dist/
 tools/harness-plugins/**/*.tsbuildinfo
+tools/harness-plugins/packages/host-mcp/src/generated/
 tools/harness-plugins/plugins/*/scripts/

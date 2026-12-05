@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
-import { detectHostEnvironment, SessionPool } from '@hagency/subagent-core';
+import { detectHostEnvironment, parseComparableVersion, SessionPool } from '@hagency/subagent-core';
 import {
+  buildCodexAppServerLaunchArgs,
   CodexJsonRpcPeer,
   CodexSubagentDriver,
   discoverCodexCandidatesAsync,
@@ -137,10 +138,12 @@ describe('Codex WSL + Windows dual-runtime selection priority & wire validation'
           sessionIdleTtlMs: 60_000,
           daemonIdleTtlMs: 60_000,
           maxActiveSessions: 4,
-          acp: { runtime: 'auto', targets: {} },
+          acp: { runtime: 'auto', targets: {}, targetDefaults: {} },
           codex: {
             runtime: 'windows',
             commands: { windows: 'C:\\Tools\\codex.exe' },
+            windowsSandbox: 'auto',
+            suppressNotify: true,
             env: {},
           },
         },
@@ -199,8 +202,14 @@ describe('Codex WSL + Windows dual-runtime selection priority & wire validation'
       sessionIdleTtlMs: 60_000,
       daemonIdleTtlMs: 60_000,
       maxActiveSessions: 4,
-      acp: { runtime: 'native' as const, targets: {} },
-      codex: { runtime: 'native' as const, commands: {}, env: {} },
+      acp: { runtime: 'native' as const, targets: {}, targetDefaults: {} },
+      codex: {
+        runtime: 'native' as const,
+        commands: {},
+        windowsSandbox: 'auto' as const,
+        suppressNotify: true,
+        env: {},
+      },
     };
 
     const targets = await listCodexTargets({
@@ -640,7 +649,15 @@ rl.on('line', async (line) => {
       expect(t1.status).toBe('completed');
       const parsed1 = JSON.parse(t1.output!);
       expect(parsed1.sandboxPolicy).toEqual({ type: 'dangerFullAccess' });
-      expect(parsed1.approvalPolicy).toBe('never');
+      expect(parsed1.approvalPolicy).toEqual({
+        granular: {
+          mcp_elicitations: true,
+          request_permissions: false,
+          rules: false,
+          sandbox_approval: false,
+          skill_approval: false,
+        },
+      });
       expect(typeof parsed1.codexHome).toBe('string');
 
       // Round 6 Finding #4: At `full-access`, `item/permissions/requestApproval` MUST grant `scope: "turn"`
@@ -872,5 +889,428 @@ rl.on('line', async (line) => {
     } finally {
       await pool.disposeAll();
     }
+  });
+});
+
+describe('Milestone 1-4 Codex Hardening & Catalog Probing', () => {
+  it('builds Windows sandbox/notify/unload launch args and guards WSL -> Windows CODEX_HOME fallback', async () => {
+    const winCandidate: DiscoveredCodexCandidate = {
+      id: 'codex-windows',
+      label: 'Codex Windows',
+      command: 'C:\\Tools\\codex.exe',
+      runtime: 'windows',
+      codexHome: 'C:\\Users\\alice\\.codex',
+      prependPathDirs: [],
+      source: 'Windows PATH',
+    };
+    const cfg = {
+      defaultPermissionTier: 'workspace-write' as const,
+      maxPermissionTier: 'workspace-write' as const,
+      sessionIdleTtlMs: 60_000,
+      daemonIdleTtlMs: 60_000,
+      maxActiveSessions: 4,
+      acp: { runtime: 'auto' as const, targets: {}, targetDefaults: {} },
+      codex: {
+        runtime: 'windows' as const,
+        commands: {},
+        windowsSandbox: 'auto' as const,
+        suppressNotify: true,
+        env: {},
+      },
+    };
+
+    const argsModern = buildCodexAppServerLaunchArgs({
+      chosen: winCandidate,
+      config: cfg,
+      effectiveTier: 'workspace-write',
+      windowsSandboxToApply: 'mxc',
+      parsedVersion: parseComparableVersion('0.173.0-alpha.4.1'),
+    });
+    expect(argsModern).toEqual([
+      'app-server',
+      '--stdio',
+      '-c',
+      'notify=[]',
+      '-c',
+      'thread_unload_delay_secs=0',
+      '-c',
+      'windows.sandbox="mxc"',
+    ]);
+
+    const argsOldInherit = buildCodexAppServerLaunchArgs({
+      chosen: winCandidate,
+      config: { ...cfg, codex: { ...cfg.codex, suppressNotify: false, windowsSandbox: 'inherit' } },
+      effectiveTier: 'full-access',
+      parsedVersion: parseComparableVersion('0.116.0'),
+    });
+    expect(argsOldInherit).toEqual(['app-server', '--stdio']);
+
+    // WSL -> Windows CODEX_HOME guard: unmounted `/home/alice/.codex` is ignored on Windows fallback,
+    // whereas mounted `/mnt/c/Users/alice/.codex` is preserved!
+    if (process.platform !== 'win32') {
+      const fakeMnt = makeTempDir('codex-wsl-home-mnt-');
+      const winUser = join(fakeMnt, 'c', 'Users', 'alice');
+      const winBinDir = join(fakeMnt, 'c', 'Tools');
+      mkdirSync(join(winUser, '.codex'), { recursive: true });
+      mkdirSync(winBinDir, { recursive: true });
+      const fakeExe = join(winBinDir, 'codex.exe');
+      writeFileSync(fakeExe, '#!/bin/sh\nexit 0\n');
+      chmodSync(fakeExe, 0o755);
+
+      const mockHost = detectHostEnvironment({
+        platform: 'linux',
+        isWsl: true,
+        wslDistroName: 'Ubuntu-26.04',
+        hostRuntime: 'wsl',
+        windowsMountRoot: fakeMnt,
+        windowsUserDirs: [winUser],
+      });
+
+      const unmountedCaller = await discoverCodexCandidatesAsync({
+        hostEnv: mockHost,
+        runtimeHint: 'windows',
+        envPath: '',
+        callerEnv: { CODEX_HOME: '/home/alice/.codex' },
+        config: {
+          ...cfg,
+          codex: { ...cfg.codex, commands: { windows: 'C:\\Tools\\codex.exe' } },
+        },
+      });
+      expect(unmountedCaller[0]!.codexHome).toBe(join(winUser, '.codex'));
+
+      const mountedCustom = join(fakeMnt, 'c', 'CustomCodexHome');
+      mkdirSync(mountedCustom, { recursive: true });
+      const mountedCaller = await discoverCodexCandidatesAsync({
+        hostEnv: mockHost,
+        runtimeHint: 'windows',
+        envPath: '',
+        callerEnv: { CODEX_HOME: mountedCustom },
+        config: {
+          ...cfg,
+          codex: { ...cfg.codex, commands: { windows: 'C:\\Tools\\codex.exe' } },
+        },
+      });
+      expect(mountedCaller[0]!.codexHome).toBe(mountedCustom);
+    }
+  });
+
+  it('covers paginated zero-ghost-session probeCatalog, amendment polarity & persistent-grant downgrade guard, full-access network/MDM escalation, serverRequest/resolved revocation, URL elicitation cancel, dynamic tool failure, commentary separation, fileChange locations, and 250ms stdout EOF drain', async () => {
+    const dir = makeTempDir('codex-v7-hardening-');
+    const stateDir = join(dir, 'state');
+    const pluginDataDir = join(dir, 'plugin-data');
+    const workspaceDir = join(dir, 'workspace');
+    const threadStartCountFile = join(dir, 'thread-starts.txt');
+    mkdirSync(pluginDataDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true });
+    writeFileSync(threadStartCountFile, '0');
+
+    const mockCodexBin = createPortableMockExecutable(
+      dir,
+      'codex',
+      `
+const fs = require('node:fs');
+const readline = require('node:readline');
+if (process.argv.includes('--version')) {
+  process.stdout.write('codex-cli 0.173.0\\n');
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let turnCounter = 0;
+let managedReqActive = false;
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+
+  // Server-request responses from driver:
+  if (msg.id === 901 && msg.result) {
+    send({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: {
+        threadId: 'thr-v7',
+        turn: { id: 'turn-' + turnCounter },
+        item: { id: 'm-901', type: 'agentMessage', phase: 'final_answer', text: 'netAmend=' + JSON.stringify(msg.result.decision) },
+      },
+    });
+    send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-v7', turn: { id: 'turn-' + turnCounter, status: 'completed' } } });
+    return;
+  }
+  if (msg.id === 902 && msg.result) {
+    send({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: {
+        threadId: 'thr-v7',
+        turnId: 'turn-' + turnCounter,
+        item: { id: 'm-902', type: 'agentMessage', phase: 'final_answer', text: 'elicRes=' + JSON.stringify(msg.result) },
+      },
+    });
+    send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-v7', turn: { id: 'turn-' + turnCounter, status: 'completed' } } });
+    return;
+  }
+  if (msg.id === 903 && msg.result) {
+    send({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: {
+        threadId: 'thr-v7',
+        turnId: 'turn-' + turnCounter,
+        item: { id: 'm-903', type: 'agentMessage', phase: 'final_answer', text: 'dynTool=' + JSON.stringify(msg.result) },
+      },
+    });
+    send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-v7', turn: { id: 'turn-' + turnCounter, status: 'completed' } } });
+    return;
+  }
+  if (msg.id === 904 && msg.result) {
+    send({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: {
+        threadId: 'thr-v7',
+        turnId: 'turn-' + turnCounter,
+        item: { id: 'm-904', type: 'agentMessage', phase: 'final_answer', text: 'fullEsc=' + JSON.stringify(msg.result.decision) },
+      },
+    });
+    send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-v7', turn: { id: 'turn-' + turnCounter, status: 'completed' } } });
+    return;
+  }
+
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { serverInfo: { name: 'codex-v7', version: '0.173.0' } } });
+    return;
+  }
+  if (msg.method === 'config/read') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { config: { model: 'gpt-5.4', model_reasoning_effort: 'high', windows: { sandbox: 'mxc' } } },
+    });
+    return;
+  }
+  if (msg.method === 'configRequirements/read') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { requirements: managedReqActive ? { allowedApprovalPolicies: ['on-request'] } : null },
+    });
+    return;
+  }
+  if (msg.method === 'windowsSandbox/readiness') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { status: 'ready' } });
+    return;
+  }
+  if (msg.method === 'model/list') {
+    if (!msg.params || !msg.params.cursor) {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          data: [
+            {
+              id: 'gpt-5.4',
+              displayName: 'GPT-5.4',
+              isDefault: true,
+              defaultReasoningEffort: 'high',
+              supportedReasoningEfforts: [
+                { reasoningEffort: 'medium', description: 'Balanced' },
+                { reasoningEffort: 'high', description: 'Deep' },
+              ],
+            },
+          ],
+          nextCursor: 'page-2',
+        },
+      });
+    } else {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          data: [
+            {
+              id: 'gpt-5.4-mini',
+              displayName: 'GPT-5.4 Mini',
+              defaultReasoningEffort: 'low',
+              supportedReasoningEfforts: [{ reasoningEffort: 'low', description: 'Fast' }],
+            },
+          ],
+          nextCursor: null,
+        },
+      });
+    }
+    return;
+  }
+  if (msg.method === 'thread/start') {
+    const prev = Number(fs.readFileSync(${JSON.stringify(threadStartCountFile)}, 'utf8'));
+    fs.writeFileSync(${JSON.stringify(threadStartCountFile)}, String(prev + 1));
+    send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr-v7', cwd: msg.params.cwd } } });
+    return;
+  }
+  if (msg.method === 'turn/start') {
+    turnCounter += 1;
+    const tid = 'turn-' + turnCounter;
+    const promptText = msg.params.input.map((i) => i.text).join('');
+
+    if (promptText === 'PRE_ACK_AND_COMMENTARY') {
+      // Emit commentary + fileChange + final_answer + turn/completed BEFORE turn/start response!
+      send({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: {
+          threadId: 'thr-v7',
+          turn: { id: tid },
+          item: { id: 'c-1', type: 'agentMessage', phase: 'commentary', text: 'Checking files first...' },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: {
+          threadId: 'thr-v7',
+          turn: { id: tid },
+          item: { id: 'fc-1', type: 'fileChange', status: 'completed', changes: [{ path: ${JSON.stringify(join(workspaceDir, 'patched.ts'))} }] },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: {
+          threadId: 'thr-v7',
+          turn: { id: tid },
+          item: { id: 'f-1', type: 'agentMessage', phase: 'final_answer', text: 'CLEAN_FINAL_ANSWER' },
+        },
+      });
+      send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-v7', turn: { id: tid, status: 'completed' } } });
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: tid, status: 'inProgress' } } });
+      }, 20);
+      return;
+    }
+
+    send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: tid, status: 'inProgress' } } });
+    send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: 'thr-v7', turn: { id: tid } } });
+
+    if (promptText === 'REVOKED_REQUEST') {
+      send({
+        jsonrpc: '2.0',
+        id: 900,
+        method: 'item/commandExecution/requestApproval',
+        params: { threadId: 'thr-v7', turnId: tid, itemId: 'cmd-rev', command: 'npm publish', cwd: ${JSON.stringify(workspaceDir)} },
+      });
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', method: 'serverRequest/resolved', params: { threadId: 'thr-v7', requestId: 900 } });
+        send({
+          jsonrpc: '2.0',
+          method: 'item/completed',
+          params: { threadId: 'thr-v7', turnId: tid, item: { id: 'm-rev', type: 'agentMessage', phase: 'final_answer', text: 'revoked-cleanly' } },
+        });
+        send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-v7', turn: { id: tid, status: 'completed' } } });
+      }, 60);
+      return;
+    }
+
+    if (promptText === 'URL_ELICITATION') {
+      send({
+        jsonrpc: '2.0',
+        id: 902,
+        method: 'mcpServer/elicitation/request',
+        params: { threadId: 'thr-v7', turnId: tid, serverName: 'github', mode: 'url', url: 'https://github.com/login/oauth' },
+      });
+      return;
+    }
+
+    if (promptText === 'DYNAMIC_TOOL_CALL') {
+      send({
+        jsonrpc: '2.0',
+        id: 903,
+        method: 'item/tool/call',
+        params: { threadId: 'thr-v7', turnId: tid, callId: 'call-1', tool: 'browser_click', arguments: {} },
+      });
+      return;
+    }
+
+    if (promptText === 'FULL_ACCESS_NET_GUARD') {
+      send({
+        jsonrpc: '2.0',
+        id: 904,
+        method: 'item/commandExecution/requestApproval',
+        params: {
+          threadId: 'thr-v7',
+          turnId: tid,
+          itemId: 'cmd-net',
+          command: 'curl https://corp.example',
+          cwd: ${JSON.stringify(workspaceDir)},
+          networkApprovalContext: { host: 'corp.example', protocol: 'https' },
+        },
+      });
+      return;
+    }
+
+    if (promptText === 'AMENDMENT_POLARITY') {
+      send({
+        jsonrpc: '2.0',
+        id: 901,
+        method: 'item/commandExecution/requestApproval',
+        params: {
+          threadId: 'thr-v7',
+          turnId: tid,
+          itemId: 'cmd-amend',
+          command: 'curl https://api.example.com',
+          cwd: ${JSON.stringify(workspaceDir)},
+          availableDecisions: [
+            'accept',
+            {
+              applyNetworkPolicyAmendment: {
+                network_policy_amendment: { host: 'api.example.com', action: 'allow' },
+              },
+            },
+            {
+              applyNetworkPolicyAmendment: {
+                network_policy_amendment: { host: 'api.example.com', action: 'deny' },
+              },
+            },
+            'decline',
+          ],
+        },
+      });
+      return;
+    }
+
+    if (promptText === 'EOF_DRAIN_EXIT') {
+      send({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: { threadId: 'thr-v7', turnId: tid, item: { id: 'm-eof', type: 'agentMessage', phase: 'final_answer', text: 'drained-before-exit' } },
+      });
+      send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-v7', turn: { id: tid, status: 'completed' } } });
+      process.stdout.end(() => process.exit(0));
+      return;
+    }
+  }
+});
+`,
+    );
+
+    writeFileSync(
+      join(pluginDataDir, 'config.json'),
+      JSON.stringify({
+        defaultPermissionTier: 'full-access',
+        maxPermissionTier: 'full-access',
+        codex: {
+          runtime: 'native',
+          commands: { posix: mockCodexBin, wsl: mockCodexBin, windows: mockCodexBin },
+        },
+      }),
+    );
+
+    const driver = new CodexSubagentDriver({ customStateDir: stateDir });
+
+    // 1. `probeCatalog` paginates `model/list` (`page-1` + `page-2`) with ZERO `thread/start` calls!
+    const catalog = await driver.probeCatalog({ cwd: workspaceDir, pluginDataDir });
+    expect(catalog.models.map((m) => m.id)).toEqual(['gpt-5.4', 'gpt-5.4-mini']);
+    expect(catalog.defaultModel).toBe('gpt-5.4');
+    const { readFileSync } = await import('node:fs');
+    expect(readFileSync(threadStartCountFile, 'utf8')).toBe('0');
   });
 });

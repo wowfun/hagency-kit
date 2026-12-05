@@ -1,11 +1,16 @@
-import { homedir } from 'node:os';
+import { execFile } from 'node:child_process';
+import { homedir, release as osRelease } from 'node:os';
 import {
+  appendCappedSurrogateSafe,
   awaitCancelSettleOrDispose,
   buildChildEnvironment,
+  compareComparableVersionsDesc,
   detectHostEnvironment,
+  getCachedExecutableVersion,
   getEnvCaseInsensitive,
   isWindowsPathMountInWsl,
   loadSubagentConfig,
+  parseComparableVersion,
   raceStartupHandshake,
   resolveDaemonPaths,
   resolveWindowsUserDirsAsync,
@@ -14,11 +19,16 @@ import {
   translatePathForTargetAsync,
   translatePathFromTarget,
   translatePathFromTargetChecked,
+  type CodexWindowsSandboxMode,
+  type ComparableVersion,
   type DriverOpenSpec,
   type DriverSessionHandle,
   type DriverSessionSink,
+  type DriverTurnOptions,
   type DriverTurnResult,
+  type EffortOptionDescriptor,
   type HostEnvironment,
+  type ModelOptionDescriptor,
   type PendingActionOption,
   type PendingActionQuestion,
   type PermissionTier,
@@ -26,11 +36,13 @@ import {
   type SubagentDriver,
   type SubagentGlobalConfig,
   type TargetDescriptor,
+  type TargetModelCatalog,
 } from '@hagency/subagent-core';
 import {
   discoverCodexCandidatesAsync,
   listCodexTargets,
   selectCodexCandidate,
+  type DiscoveredCodexCandidate,
 } from './resolver.js';
 import { retryCodexStartupOnSqliteContention } from './startup-lock.js';
 import {
@@ -39,19 +51,28 @@ import {
   mapPermissionTierToThreadStartParams,
   mapPermissionTierToTurnStartParams,
   sanitizeUnicodeText,
+  SERVER_REQUEST_ALREADY_RESOLVED,
 } from './wire.js';
 
 type JsonObject = Record<string, unknown>;
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
 const CANCEL_SETTLE_GRACE_MS = 1_500;
+const STDOUT_EOF_DRAIN_MS = 250;
 const MAX_STREAMED_FALLBACK_CHARS = 16 * 1024 * 1024;
+const MAX_RETIRED_TURN_IDS = 64;
+const MAX_PRE_ACK_EVENTS = 64;
+const MAX_PRE_ACK_BYTES = 256 * 1024;
+
+const VERSION_0_154_0: ComparableVersion = { core: [0, 154, 0], prerelease: [] };
+const VERSION_0_170_0: ComparableVersion = { core: [0, 170, 0], prerelease: [] };
 
 const KNOWN_COMMAND_APPROVAL_KEYS = new Set([
   'threadId',
   'turnId',
   'itemId',
   'approvalId',
+  'startedAtMs',
   'reason',
   'availableDecisions',
   'commandActions',
@@ -70,6 +91,7 @@ const KNOWN_FILE_CHANGE_APPROVAL_KEYS = new Set([
   'turnId',
   'itemId',
   'approvalId',
+  'startedAtMs',
   'reason',
   'availableDecisions',
   'grantRoot',
@@ -79,10 +101,76 @@ const KNOWN_PERMISSIONS_APPROVAL_KEYS = new Set([
   'threadId',
   'turnId',
   'itemId',
+  'startedAtMs',
+  'cwd',
   'reason',
   'permissions',
   'environmentId',
 ]);
+
+let cachedWslWindowsBuildPromise: Promise<number | undefined> | undefined;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function isVersionAtLeast(ver: ComparableVersion | undefined, minVer: ComparableVersion): boolean {
+  if (!ver) return false;
+  return compareComparableVersionsDesc(ver, minVer) <= 0;
+}
+
+async function detectTargetWindowsBuildAsync(hostEnv: HostEnvironment): Promise<number | undefined> {
+  if (hostEnv.platform === 'win32') {
+    const parts = osRelease().split('.');
+    const build = Number(parts[2] ?? '');
+    return Number.isFinite(build) && build > 0 ? build : undefined;
+  }
+  if (!hostEnv.isWsl) return undefined;
+  if (!cachedWslWindowsBuildPromise) {
+    cachedWslWindowsBuildPromise = new Promise<number | undefined>((resolve) => {
+      const cmdExe = `${hostEnv.windowsMountRoot.replace(/\/+$/, '')}/c/Windows/System32/cmd.exe`;
+      execFile(
+        cmdExe,
+        ['/d', '/s', '/c', 'ver'],
+        { timeout: 1_500, windowsHide: true },
+        (err, stdout) => {
+          if (err || !stdout) {
+            resolve(undefined);
+            return;
+          }
+          const match = /\b10\.0\.(\d{4,6})\b/.exec(stdout);
+          const build = match?.[1] ? Number(match[1]) : NaN;
+          resolve(Number.isFinite(build) && build > 0 ? build : undefined);
+        },
+      ).stdin?.end();
+    });
+  }
+  return cachedWslWindowsBuildPromise;
+}
+
+export function buildCodexAppServerLaunchArgs(params: {
+  readonly chosen: DiscoveredCodexCandidate;
+  readonly config: SubagentGlobalConfig;
+  readonly effectiveTier: PermissionTier;
+  readonly windowsSandboxToApply?: 'mxc' | 'unelevated' | 'elevated';
+  readonly parsedVersion?: ComparableVersion;
+}): string[] {
+  const args = ['app-server', '--stdio'];
+  if (params.config.codex.suppressNotify !== false) {
+    args.push('-c', 'notify=[]');
+  }
+  if (isVersionAtLeast(params.parsedVersion, VERSION_0_154_0)) {
+    args.push('-c', 'thread_unload_delay_secs=0');
+  }
+  if (
+    params.chosen.runtime === 'windows' &&
+    params.effectiveTier !== 'full-access' &&
+    params.windowsSandboxToApply
+  ) {
+    args.push('-c', `windows.sandbox="${params.windowsSandboxToApply}"`);
+  }
+  return args;
+}
 
 function canonicalStableJson(value: unknown): string {
   if (value === null || value === undefined) return 'null';
@@ -93,20 +181,43 @@ function canonicalStableJson(value: unknown): string {
   const keys = Object.keys(value as Record<string, unknown>).sort();
   const entries = keys
     .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
-    .map((k) => `${JSON.stringify(k)}:${canonicalStableJson((value as Record<string, unknown>)[k])}`);
+    .map(
+      (k) => `${JSON.stringify(k)}:${canonicalStableJson((value as Record<string, unknown>)[k])}`,
+    );
   return `{${entries.join(',')}}`;
 }
 
-function buildCodexCommandScopeKey(specCwd: string, params: JsonObject): string | undefined {
-  if (Object.keys(params).some((k) => !KNOWN_COMMAND_APPROVAL_KEYS.has(k))) {
-    return undefined;
+const VOLATILE_APPROVAL_KEYS = new Set([
+  'threadId',
+  'turnId',
+  'itemId',
+  'approvalId',
+  'startedAtMs',
+  'reason',
+  'availableDecisions',
+]);
+
+function extractExtraApprovalFields(
+  params: JsonObject,
+  knownKeys: ReadonlySet<string>,
+): Record<string, unknown> | undefined {
+  let extras: Record<string, unknown> | undefined;
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || knownKeys.has(k) || VOLATILE_APPROVAL_KEYS.has(k)) continue;
+    extras ??= {};
+    extras[k] = v;
   }
+  return extras;
+}
+
+export function buildCodexCommandScopeKey(specCwd: string, params: JsonObject): string | undefined {
   if (params.kind !== undefined && params.kind !== null && params.kind !== 'command') {
     return undefined;
   }
   if (typeof params.command !== 'string' || params.command.length === 0) {
     return undefined;
   }
+  const extra = extractExtraApprovalFields(params, KNOWN_COMMAND_APPROVAL_KEYS);
   return `codex-cmd:${specCwd}::${canonicalStableJson({
     kind: 'command',
     cwd: typeof params.cwd === 'string' ? params.cwd : '',
@@ -114,43 +225,352 @@ function buildCodexCommandScopeKey(specCwd: string, params: JsonObject): string 
     environmentId: params.environmentId ?? null,
     networkApprovalContext: params.networkApprovalContext ?? null,
     additionalPermissions: params.additionalPermissions ?? null,
+    ...(extra ? { extra } : {}),
   })}`;
 }
 
-function buildCodexFileChangeScopeKey(
+export function buildCodexFileChangeScopeKey(
   specCwd: string,
   params: JsonObject,
   verifyPaths: readonly string[],
 ): string | undefined {
-  if (Object.keys(params).some((k) => !KNOWN_FILE_CHANGE_APPROVAL_KEYS.has(k))) {
-    return undefined;
-  }
   if (verifyPaths.length === 0) {
     return undefined;
   }
-  return `codex-grant-root:${specCwd}::${canonicalStableJson(verifyPaths)}`;
+  const extra = extractExtraApprovalFields(params, KNOWN_FILE_CHANGE_APPROVAL_KEYS);
+  return `codex-grant-root:${specCwd}::${canonicalStableJson(
+    extra ? { paths: verifyPaths, extra } : verifyPaths,
+  )}`;
 }
 
-function buildCodexPermissionsScopeKey(specCwd: string, params: JsonObject): string | undefined {
-  if (Object.keys(params).some((k) => !KNOWN_PERMISSIONS_APPROVAL_KEYS.has(k))) {
-    return undefined;
-  }
+export function buildCodexPermissionsScopeKey(
+  specCwd: string,
+  params: JsonObject,
+  translatedCwd?: string,
+): string | undefined {
+  const extra = extractExtraApprovalFields(params, KNOWN_PERMISSIONS_APPROVAL_KEYS);
   return `codex-perms:${specCwd}::${canonicalStableJson({
+    cwd: translatedCwd ?? (typeof params.cwd === 'string' ? params.cwd : ''),
     permissions: params.permissions ?? {},
     environmentId: params.environmentId ?? null,
+    ...(extra ? { extra } : {}),
   })}`;
 }
 
-function appendCappedSurrogateSafe(current: string, addition: string, cap: number): string {
-  if (current.length >= cap || addition.length === 0) return current;
-  const remain = cap - current.length;
-  if (addition.length <= remain) return current + addition;
-  let cut = remain;
-  const last = addition.charCodeAt(cut - 1);
-  if (last >= 0xd800 && last <= 0xdbff && cut < addition.length) {
-    cut -= 1;
+interface ParsedApprovalDecisionCatalog {
+  readonly options: PendingActionOption[];
+  readonly decisionMap: ReadonlyMap<
+    string,
+    { readonly wireDecision: unknown; readonly persistentGrant: boolean }
+  >;
+  readonly supportsSimpleAccept: boolean;
+  readonly supportsSimpleDecline: boolean;
+  readonly supportsSimpleCancel: boolean;
+}
+
+export function parseCodexApprovalDecisions(params: JsonObject): ParsedApprovalDecisionCatalog {
+  const rawList = Array.isArray(params.availableDecisions)
+    ? params.availableDecisions
+    : ['accept', 'acceptForSession', 'decline', 'cancel'];
+
+  const options: PendingActionOption[] = [];
+  const decisionMap = new Map<
+    string,
+    { readonly wireDecision: unknown; readonly persistentGrant: boolean }
+  >();
+  let supportsSimpleAccept = false;
+  let supportsSimpleDecline = false;
+  let supportsSimpleCancel = false;
+  let seenExecAmendment = false;
+  const seenNetKeys = new Set<string>();
+
+  const registerOption = (
+    opt: PendingActionOption,
+    wireDecision: unknown,
+    persistentGrant: boolean,
+  ): void => {
+    if (decisionMap.has(opt.optionId)) return;
+    options.push(opt);
+    decisionMap.set(opt.optionId, { wireDecision, persistentGrant });
+  };
+
+  for (const entry of rawList) {
+    if (typeof entry === 'string') {
+      switch (entry) {
+        case 'accept':
+          supportsSimpleAccept = true;
+          registerOption(
+            { optionId: 'accept', label: 'Allow once', kind: 'allow_once' },
+            'accept',
+            false,
+          );
+          break;
+        case 'acceptForSession':
+          registerOption(
+            { optionId: 'acceptForSession', label: 'Allow for session', kind: 'allow_always' },
+            'acceptForSession',
+            true,
+          );
+          break;
+        case 'decline':
+          supportsSimpleDecline = true;
+          registerOption(
+            { optionId: 'decline', label: 'Decline and continue', kind: 'reject_once' },
+            'decline',
+            false,
+          );
+          break;
+        case 'cancel':
+          supportsSimpleCancel = true;
+          registerOption(
+            { optionId: 'cancel', label: 'Cancel turn', kind: 'reject_once' },
+            'cancel',
+            false,
+          );
+          break;
+        case 'acceptWithExecpolicyAmendment': {
+          const argv = Array.isArray(params.proposedExecpolicyAmendment)
+            ? params.proposedExecpolicyAmendment.filter((x): x is string => typeof x === 'string')
+            : [];
+          if (argv.length > 0) {
+            seenExecAmendment = true;
+            registerOption(
+              {
+                optionId: 'acceptWithExecpolicyAmendment',
+                label: `Allow & save command prefix rule: ${argv.join(' ')}`,
+                kind: 'allow_always',
+              },
+              { acceptWithExecpolicyAmendment: { execpolicy_amendment: argv } },
+              true,
+            );
+          }
+          break;
+        }
+      }
+      continue;
+    }
+
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      const rec = entry as JsonObject;
+      if (
+        rec.acceptWithExecpolicyAmendment &&
+        typeof rec.acceptWithExecpolicyAmendment === 'object'
+      ) {
+        const inner = rec.acceptWithExecpolicyAmendment as JsonObject;
+        const argv = Array.isArray(inner.execpolicy_amendment)
+          ? inner.execpolicy_amendment.filter((x): x is string => typeof x === 'string')
+          : Array.isArray(params.proposedExecpolicyAmendment)
+            ? params.proposedExecpolicyAmendment.filter((x): x is string => typeof x === 'string')
+            : [];
+        seenExecAmendment = true;
+        registerOption(
+          {
+            optionId: 'acceptWithExecpolicyAmendment',
+            label:
+              argv.length > 0
+                ? `Allow & save command prefix rule: ${argv.join(' ')}`
+                : 'Allow & save command prefix rule',
+            kind: 'allow_always',
+          },
+          entry,
+          true,
+        );
+      } else if (
+        rec.applyNetworkPolicyAmendment &&
+        typeof rec.applyNetworkPolicyAmendment === 'object'
+      ) {
+        const inner = rec.applyNetworkPolicyAmendment as JsonObject;
+        const npa =
+          inner.network_policy_amendment && typeof inner.network_policy_amendment === 'object'
+            ? (inner.network_policy_amendment as JsonObject)
+            : inner;
+        const host = typeof npa.host === 'string' && npa.host ? npa.host : 'host';
+        const action = npa.action === 'deny' ? 'deny' : 'allow';
+        const isAllow = action === 'allow';
+        const netKey = `${action}:${host}`;
+        seenNetKeys.add(netKey);
+        registerOption(
+          {
+            optionId: `applyNetworkPolicyAmendment:${action}:${host}`,
+            label: `${isAllow ? 'Allow' : 'Block'} & save network rule for ${host}`,
+            kind: isAllow ? 'allow_always' : 'reject_always',
+          },
+          entry,
+          isAllow,
+        );
+      }
+    }
   }
-  return cut > 0 ? current + addition.slice(0, cut) : current;
+
+  // Also surface top-level `proposedExecpolicyAmendment` / `proposedNetworkPolicyAmendments` if not already in `availableDecisions`
+  if (!seenExecAmendment && Array.isArray(params.proposedExecpolicyAmendment)) {
+    const argv = params.proposedExecpolicyAmendment.filter(
+      (x): x is string => typeof x === 'string',
+    );
+    if (argv.length > 0) {
+      registerOption(
+        {
+          optionId: 'acceptWithExecpolicyAmendment',
+          label: `Allow & save command prefix rule: ${argv.join(' ')}`,
+          kind: 'allow_always',
+        },
+        { acceptWithExecpolicyAmendment: { execpolicy_amendment: argv } },
+        true,
+      );
+    }
+  }
+
+  if (Array.isArray(params.proposedNetworkPolicyAmendments)) {
+    for (const rawAmend of params.proposedNetworkPolicyAmendments) {
+      if (!rawAmend || typeof rawAmend !== 'object') continue;
+      const npa = rawAmend as JsonObject;
+      const host = typeof npa.host === 'string' && npa.host ? npa.host : '';
+      if (!host) continue;
+      const action = npa.action === 'deny' ? 'deny' : 'allow';
+      const netKey = `${action}:${host}`;
+      if (seenNetKeys.has(netKey)) continue;
+      seenNetKeys.add(netKey);
+      const isAllow = action === 'allow';
+      registerOption(
+        {
+          optionId: `applyNetworkPolicyAmendment:${action}:${host}`,
+          label: `${isAllow ? 'Allow' : 'Block'} & save network rule for ${host}`,
+          kind: isAllow ? 'allow_always' : 'reject_always',
+        },
+        { applyNetworkPolicyAmendment: { network_policy_amendment: { host, action } } },
+        isAllow,
+      );
+    }
+  }
+
+  return {
+    options,
+    decisionMap,
+    supportsSimpleAccept,
+    supportsSimpleDecline,
+    supportsSimpleCancel,
+  };
+}
+
+function makeProviderRequestKey(reqId: number | string): string {
+  return `codex-req:${typeof reqId}:${String(reqId)}`;
+}
+
+function parseModelListResponse(rawItems: readonly unknown[]): {
+  readonly models: ModelOptionDescriptor[];
+  readonly defaultModel?: string;
+  readonly defaultEffort?: string;
+} {
+  const models: ModelOptionDescriptor[] = [];
+  let defaultModel: string | undefined;
+  let defaultEffort: string | undefined;
+
+  for (const raw of rawItems) {
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as JsonObject;
+    if (item.hidden === true) continue;
+    const id =
+      typeof item.model === 'string' && item.model
+        ? item.model
+        : typeof item.id === 'string' && item.id
+          ? item.id
+          : undefined;
+    if (!id) continue;
+
+    const label =
+      typeof item.displayName === 'string' && item.displayName ? item.displayName : id;
+    const description =
+      typeof item.description === 'string' && item.description ? item.description : undefined;
+    const isDefault = item.isDefault === true;
+    const modelDefaultEffort =
+      typeof item.defaultReasoningEffort === 'string' && item.defaultReasoningEffort
+        ? item.defaultReasoningEffort
+        : undefined;
+
+    const efforts: EffortOptionDescriptor[] = [];
+    if (Array.isArray(item.supportedReasoningEfforts)) {
+      for (const eff of item.supportedReasoningEfforts) {
+        if (typeof eff === 'string' && eff) {
+          efforts.push({
+            id: eff,
+            label: eff,
+            ...(modelDefaultEffort === eff ? { isDefault: true } : {}),
+          });
+        } else if (eff && typeof eff === 'object') {
+          const effObj = eff as JsonObject;
+          const effId =
+            typeof effObj.reasoningEffort === 'string'
+              ? effObj.reasoningEffort
+              : typeof effObj.id === 'string'
+                ? effObj.id
+                : undefined;
+          if (effId) {
+            efforts.push({
+              id: effId,
+              label: effId,
+              ...(typeof effObj.description === 'string'
+                ? { description: effObj.description }
+                : {}),
+              ...(modelDefaultEffort === effId ? { isDefault: true } : {}),
+            });
+          }
+        }
+      }
+    }
+
+    if (isDefault && !defaultModel) {
+      defaultModel = id;
+      defaultEffort = modelDefaultEffort;
+    }
+
+    models.push({
+      id,
+      label,
+      ...(description ? { description } : {}),
+      ...(isDefault ? { isDefault: true } : {}),
+      status: 'advertised',
+      ...(modelDefaultEffort ? { defaultEffort: modelDefaultEffort } : {}),
+      efforts,
+    });
+  }
+
+  if (!defaultModel && models[0]) {
+    defaultModel = models[0].id;
+    defaultEffort = models[0].defaultEffort;
+  }
+
+  return {
+    models,
+    ...(defaultModel ? { defaultModel } : {}),
+    ...(defaultEffort ? { defaultEffort } : {}),
+  };
+}
+
+function buildSanitizedCallerBaseEnvForCodex(
+  callerEnv: Readonly<Record<string, string>> | undefined,
+  targetRuntime: 'wsl' | 'linux' | 'windows' | 'darwin',
+  explicitConfigCodexHome: string | undefined,
+  hostEnv: HostEnvironment,
+): Record<string, string> | undefined {
+  if (!callerEnv) return undefined;
+  if (!hostEnv.isWsl || targetRuntime !== 'windows' || explicitConfigCodexHome) {
+    return { ...callerEnv };
+  }
+  const copy: Record<string, string> = {};
+  for (const [k, v] of Object.entries(callerEnv)) {
+    if (k.toUpperCase() === 'CODEX_HOME') {
+      if (
+        /^[a-zA-Z]:[\\/]/.test(v) ||
+        v.startsWith('\\\\') ||
+        isWindowsPathMountInWsl(v, hostEnv.windowsMountRoot)
+      ) {
+        copy[k] = v;
+      }
+      continue;
+    }
+    copy[k] = v;
+  }
+  return copy;
 }
 
 export interface CodexDriverOptions {
@@ -169,10 +589,12 @@ export class CodexSubagentDriver implements SubagentDriver {
   resolveOpenDefaults(config: SubagentGlobalConfig): {
     readonly runtime?: RuntimePreference;
     readonly model?: string;
+    readonly effort?: string;
   } {
     return {
       runtime: config.codex.runtime,
       ...(config.codex.defaultModel ? { model: config.codex.defaultModel } : {}),
+      ...(config.codex.defaultEffort ? { effort: config.codex.defaultEffort } : {}),
     };
   }
 
@@ -187,6 +609,152 @@ export class CodexSubagentDriver implements SubagentDriver {
       ...(callerEnv ? { callerEnv } : {}),
       hostEnv: this.hostEnv,
     });
+  }
+
+  /**
+   * Zero-ghost-session Codex model & reasoning-effort catalog probe:
+   * calls `initialize` -> `model/list` (paginated) and closes in `finally` WITHOUT `thread/start`.
+   */
+  async probeCatalog(options: {
+    readonly targetId?: string;
+    readonly cwd?: string;
+    readonly pluginDataDir?: string;
+    readonly callerEnv?: Readonly<Record<string, string>>;
+    readonly force?: boolean;
+  }): Promise<TargetModelCatalog> {
+    if (options.force === false) {
+      return {
+        driver: 'codex',
+        targetId: options.targetId ?? 'codex',
+        origin: 'unknown',
+        supportsModelSelection: true,
+        supportsEffortSelection: true,
+        models: [],
+      };
+    }
+    const config = loadSubagentConfig({
+      cwd: options.cwd,
+      pluginDataDir: options.pluginDataDir,
+      ...(options.callerEnv ? { env: options.callerEnv } : {}),
+    });
+    const candidates = await discoverCodexCandidatesAsync({
+      cwd: options.cwd,
+      pluginDataDir: options.pluginDataDir,
+      ...(options.callerEnv ? { callerEnv: options.callerEnv } : {}),
+      hostEnv: this.hostEnv,
+      config,
+      runtimeHint: config.codex.runtime,
+    });
+    const chosen = selectCodexCandidate(candidates, config.codex.runtime, this.hostEnv);
+    const explicitConfigCodexHome = getEnvCaseInsensitive(config.codex.env, 'CODEX_HOME');
+    const sanitizedCallerEnv = buildSanitizedCallerBaseEnvForCodex(
+      options.callerEnv,
+      chosen.runtime,
+      explicitConfigCodexHome,
+      this.hostEnv,
+    );
+
+    const childEnv = buildChildEnvironment({
+      baseEnv: sanitizedCallerEnv,
+      explicitEnv: {
+        ...(chosen.codexHome ? { CODEX_HOME: chosen.codexHome } : {}),
+        ...config.codex.env,
+      },
+      pathTypedKeys: ['CODEX_HOME'],
+      prependPathDirs: chosen.prependPathDirs,
+      targetRuntime: chosen.runtime,
+      hostEnv: this.hostEnv,
+    });
+
+    let spawnCwd = options.cwd ?? process.cwd();
+    if (
+      this.hostEnv.isWsl &&
+      chosen.runtime === 'windows' &&
+      !isWindowsPathMountInWsl(spawnCwd, this.hostEnv.windowsMountRoot)
+    ) {
+      const winUserDirs = await resolveWindowsUserDirsAsync(this.hostEnv);
+      spawnCwd = winUserDirs[0] ?? homedir();
+    }
+
+    const daemonPaths = resolveDaemonPaths(this.options.customStateDir);
+    const args = ['app-server', '--stdio', '-c', 'approval_policy="never"', '-c', 'features.plugins=false'];
+    if (config.codex.suppressNotify !== false) {
+      args.push('-c', 'notify=[]');
+    }
+
+    const proc = spawnSupervisedProcess({
+      command: chosen.command,
+      args,
+      cwd: spawnCwd,
+      env: childEnv,
+      targetRuntime: chosen.runtime,
+      ledgerDir: daemonPaths.ledgerDir,
+      hostEnv: this.hostEnv,
+    });
+
+    const peer = new CodexJsonRpcPeer(proc.stdout, proc.stdin, {
+      onNotification: () => {},
+      onServerRequest: async () => ({}),
+      onProtocolClosed: () => {},
+    });
+
+    try {
+      await peer.request(
+        'initialize',
+        {
+          clientInfo: {
+            name: 'codex_app_server_daemon',
+            title: 'Hagency Subagent Codex Catalog Probe',
+            version: '0.1.0',
+          },
+          capabilities: {
+            experimentalApi: true,
+            optOutNotificationMethods: ['turn/diff/updated'],
+          },
+        },
+        10_000,
+      );
+      peer.notify('initialized');
+
+      const rawItems: unknown[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 10 && rawItems.length < 512; page++) {
+        const res = (await peer.request(
+          'model/list',
+          {
+            includeHidden: false,
+            limit: 100,
+            ...(cursor ? { cursor } : {}),
+          },
+          10_000,
+        )) as JsonObject | undefined;
+        const pageData = Array.isArray(res?.data)
+          ? res.data
+          : Array.isArray(res?.models)
+            ? res.models
+            : [];
+        rawItems.push(...pageData.slice(0, 512 - rawItems.length));
+        const nextCursor = typeof res?.nextCursor === 'string' && res.nextCursor ? res.nextCursor : undefined;
+        if (!nextCursor || pageData.length === 0) break;
+        cursor = nextCursor;
+      }
+
+      const parsed = parseModelListResponse(rawItems);
+      return {
+        driver: 'codex',
+        targetId: options.targetId ?? 'codex',
+        origin: 'probed',
+        fetchedAt: Date.now(),
+        ...(parsed.defaultModel ? { defaultModel: parsed.defaultModel } : {}),
+        ...(parsed.defaultEffort ? { defaultEffort: parsed.defaultEffort } : {}),
+        supportsModelSelection: true,
+        supportsEffortSelection: true,
+        models: parsed.models,
+      };
+    } finally {
+      peer.close();
+      await proc.dispose({ fast: true });
+    }
   }
 
   async openSession(
@@ -210,6 +778,7 @@ export class CodexSubagentDriver implements SubagentDriver {
       });
     const callerPath = getEnvCaseInsensitive(spec.callerEnv, 'PATH');
     const callerCodexHome = getEnvCaseInsensitive(spec.callerEnv, 'CODEX_HOME');
+    const explicitConfigCodexHome = getEnvCaseInsensitive(config.codex.env, 'CODEX_HOME');
 
     const candidates = await discoverCodexCandidatesAsync({
       cwd: spec.cwd,
@@ -223,13 +792,25 @@ export class CodexSubagentDriver implements SubagentDriver {
     });
     const chosen = selectCodexCandidate(candidates, spec.runtimePreference, this.hostEnv);
 
+    const rawVersionString = chosen.version ?? getCachedExecutableVersion(chosen.command);
+    const parsedVersion = rawVersionString
+      ? parseComparableVersion(rawVersionString)
+      : undefined;
+
+    const sanitizedCallerEnv = buildSanitizedCallerBaseEnvForCodex(
+      spec.callerEnv,
+      chosen.runtime,
+      explicitConfigCodexHome,
+      this.hostEnv,
+    );
+
     const explicitEnv: Record<string, string> = {
       ...(chosen.codexHome ? { CODEX_HOME: chosen.codexHome } : {}),
       ...config.codex.env,
     };
 
     const childEnv = buildChildEnvironment({
-      baseEnv: spec.callerEnv,
+      baseEnv: sanitizedCallerEnv,
       explicitEnv,
       pathTypedKeys: ['CODEX_HOME'],
       prependPathDirs: chosen.prependPathDirs,
@@ -255,713 +836,1142 @@ export class CodexSubagentDriver implements SubagentDriver {
       spawnCwd = winUserDirs[0] ?? homedir();
     }
 
-    return retryCodexStartupOnSqliteContention(
-      async (remainingStartupMs) => {
-        if (startupSignal?.aborted) {
-          throw new Error('Codex session startup aborted by caller');
-        }
+    const configuredSandboxMode: CodexWindowsSandboxMode = config.codex.windowsSandbox ?? 'auto';
+    let windowsSandboxToApply: 'mxc' | 'unelevated' | 'elevated' | undefined;
+    let windowsBuild: number | undefined;
+    if (chosen.runtime === 'windows' && spec.permissionTier !== 'full-access') {
+      windowsBuild = await detectTargetWindowsBuildAsync(this.hostEnv);
+      if (configuredSandboxMode === 'auto') {
+        const supportsMxc =
+          (windowsBuild === undefined || windowsBuild >= 22000) &&
+          (parsedVersion === undefined || isVersionAtLeast(parsedVersion, VERSION_0_170_0));
+        windowsSandboxToApply = supportsMxc ? 'mxc' : 'unelevated';
+      } else if (configuredSandboxMode !== 'inherit') {
+        windowsSandboxToApply = configuredSandboxMode;
+      }
+    }
 
-        const proc = spawnSupervisedProcess({
-          command: chosen.command,
-          args: ['app-server', '--stdio'],
-          cwd: spawnCwd,
-          env: childEnv,
-          targetRuntime: chosen.runtime,
-          ledgerDir: daemonPaths.ledgerDir,
-          hostEnv: this.hostEnv,
-        });
-
-        let threadId: string | undefined;
-        let activeTurnId: string | undefined;
-        let turnEpoch = 0;
-        let currentTier: PermissionTier = spec.permissionTier;
-        let hasAgentSidePersistentGrant = false;
-        let isClosingHandle = false;
-        let startupCompleted = false;
-        let activeTurnExitRejecter: ((err: Error) => void) | undefined;
-        let turnStreamedText = '';
-        let totalStreamedChars = 0;
-        let turnStreamTruncated = false;
-        let turnFinalAnswer: string | undefined;
-        let turnPartialAnswer: string | undefined;
-        let turnUnphasedAnswer: string | undefined;
-        let turnDoneResolver: ((turnObj: JsonObject) => void) | undefined;
-        let turnDoneRejecter: ((err: Error) => void) | undefined;
-
-        // Single process-lifetime exit subscription: routes mid-turn exits to the active turn and
-        // unexpected idle exits to `sink.onClosed` without accumulating per-turn `.then` closures!
-        proc.exited
-          .then((outcome) => {
-            if (isClosingHandle || !startupCompleted) return;
-            const msg = `Codex app-server exited (code=${outcome.exitCode}, signal=${outcome.signal})${
-              outcome.stderrTail ? `: ${outcome.stderrTail}` : ''
-            }`;
-            if (activeTurnExitRejecter) {
-              const rej = activeTurnExitRejecter;
-              activeTurnExitRejecter = undefined;
-              rej(new Error(msg));
-            } else {
-              sink.onClosed?.(outcome.exitCode === 0 && !outcome.signal ? undefined : msg);
-            }
-          })
-          .catch(() => {});
-
-        const handleNotification = (method: string, params: JsonObject): void => {
-          if (threadId && typeof params.threadId === 'string' && params.threadId !== threadId) {
-            return;
-          }
-
-          switch (method) {
-            case 'turn/started': {
-              const turn =
-                params.turn && typeof params.turn === 'object' ? (params.turn as JsonObject) : undefined;
-              if (typeof turn?.id === 'string') {
-                activeTurnId = turn.id;
-              }
-              break;
-            }
-            case 'item/agentMessage/delta': {
-              const delta = typeof params.delta === 'string' ? params.delta : '';
-              if (delta) {
-                totalStreamedChars += delta.length;
-                turnStreamedText = appendCappedSurrogateSafe(
-                  turnStreamedText,
-                  delta,
-                  MAX_STREAMED_FALLBACK_CHARS,
-                );
-                if (totalStreamedChars > turnStreamedText.length) {
-                  turnStreamTruncated = true;
-                }
-                sink.emit({ type: 'text_delta', text: delta });
-              }
-              break;
-            }
-            case 'item/reasoning/summaryTextDelta':
-            case 'item/reasoning/textDelta': {
-              const delta = typeof params.delta === 'string' ? params.delta : '';
-              if (delta) {
-                sink.emit({ type: 'thought_delta', text: delta });
-              }
-              break;
-            }
-            case 'item/commandExecution/outputDelta': {
-              const delta = typeof params.delta === 'string' ? params.delta : '';
-              const itemId = typeof params.itemId === 'string' ? params.itemId : 'cmd';
-              if (delta) {
-                sink.emit({
-                  type: 'tool_call',
-                  toolCallId: itemId,
-                  title: 'commandExecution',
-                  kind: 'execute',
-                  status: 'in_progress',
-                  outputDelta: delta,
-                });
-              }
-              break;
-            }
-            case 'item/started':
-            case 'item/completed': {
-              const item =
-                params.item && typeof params.item === 'object' ? (params.item as JsonObject) : undefined;
-              if (!item) break;
-              const itemType = String(item.type ?? '');
-
-              if (
-                method === 'item/completed' &&
-                itemType === 'agentMessage' &&
-                typeof item.text === 'string'
-              ) {
-                if (item.phase === 'final_answer') {
-                  turnFinalAnswer = item.text;
-                } else if (item.phase === 'partial_answer') {
-                  turnPartialAnswer = item.text;
-                } else if (item.phase === null || item.phase === undefined) {
-                  turnUnphasedAnswer = item.text;
-                }
-              } else if (
-                itemType === 'commandExecution' ||
-                itemType === 'fileChange' ||
-                itemType === 'mcpToolCall'
-              ) {
-                const status =
-                  method === 'item/started'
-                    ? 'in_progress'
-                    : item.status === 'failed' || item.status === 'declined'
-                      ? 'failed'
-                      : 'completed';
-                const title =
-                  itemType === 'commandExecution' && typeof item.command === 'string'
-                    ? item.command
-                    : itemType;
-                sink.emit({
-                  type: 'tool_call',
-                  toolCallId: String(item.id ?? itemType),
-                  title,
-                  kind:
-                    itemType === 'fileChange'
-                      ? 'edit'
-                      : itemType === 'commandExecution'
-                        ? 'execute'
-                        : 'other',
-                  status,
-                });
-              }
-              break;
-            }
-            case 'turn/plan/updated': {
-              if (Array.isArray(params.plan)) {
-                const entries = params.plan
-                  .map((p: unknown) => {
-                    if (!p || typeof p !== 'object') return undefined;
-                    const r = p as JsonObject;
-                    return {
-                      content: String(r.step ?? r.content ?? ''),
-                      status: String(r.status ?? 'pending'),
-                    };
-                  })
-                  .filter((x): x is { content: string; status: string } => Boolean(x));
-                sink.emit({ type: 'plan_updated', entries });
-              }
-              break;
-            }
-            case 'turn/completed': {
-              const turn =
-                params.turn && typeof params.turn === 'object' ? (params.turn as JsonObject) : undefined;
-              if (turn && (!activeTurnId || turn.id === activeTurnId)) {
-                const resolveFn = turnDoneResolver;
-                turnDoneResolver = undefined;
-                turnDoneRejecter = undefined;
-                activeTurnId = undefined;
-                resolveFn?.(turn);
-              }
-              break;
-            }
-          }
-        };
-
-        const handleServerRequest = async (method: string, params: JsonObject): Promise<unknown> => {
-          switch (method) {
-            case 'item/commandExecution/requestApproval':
-            case 'item/fileChange/requestApproval': {
-              const isCommand = method === 'item/commandExecution/requestApproval';
-              const operation = isCommand ? 'execute' : 'write';
-              const available = Array.isArray(params.availableDecisions)
-                ? params.availableDecisions.filter((d): d is string => typeof d === 'string')
-                : ['accept', 'acceptForSession', 'decline', 'cancel'];
-
-              const verifyPaths: string[] = [];
-              if (!isCommand && typeof params.grantRoot === 'string') {
-                const checkedRoot = translatePathFromTargetChecked(
-                  params.grantRoot,
-                  chosen.runtime,
-                  this.hostEnv,
-                );
-                if (checkedRoot) {
-                  verifyPaths.push(checkedRoot);
-                }
-              }
-
-              // Complete scope identification for bridge-managed `rememberForSession`:
-              // includes approval kind, cwd, command, environment, network context, and sandbox permissions;
-              // unknown fields or non-`command` kinds (`stdin`) remain strictly one-shot (`scopeKey = undefined`).
-              const scopeKey = isCommand
-                ? buildCodexCommandScopeKey(spec.cwd, params)
-                : buildCodexFileChangeScopeKey(spec.cwd, params, verifyPaths);
-
-              const access = sink.evaluateAccess({
-                operation,
-                paths: verifyPaths,
-                allowEmptyPaths: false,
-                scopeKey,
-              });
-
-              if (access === 'allow' && available.includes('accept')) {
-                return { decision: 'accept' };
-              }
-
-              const options: PendingActionOption[] = [];
-              if (available.includes('accept')) {
-                options.push({ optionId: 'accept', label: 'Allow once', kind: 'allow_once' });
-              }
-              if (available.includes('acceptForSession')) {
-                options.push({
-                  optionId: 'acceptForSession',
-                  label: 'Allow for session',
-                  kind: 'allow_always',
-                });
-              }
-              if (available.includes('decline')) {
-                options.push({
-                  optionId: 'decline',
-                  label: 'Decline and continue',
-                  kind: 'reject_once',
-                });
-              }
-              if (available.includes('cancel')) {
-                options.push({ optionId: 'cancel', label: 'Cancel turn', kind: 'reject_once' });
-              }
-
-              const cmdTitle =
-                typeof params.command === 'string'
-                  ? `Codex command approval: ${params.command}`
-                  : isCommand
-                    ? 'Codex command execution approval'
-                    : 'Codex file change approval';
-
-              const displayLocs: string[] = [...verifyPaths];
-              if (typeof params.cwd === 'string' && displayLocs.length === 0) {
-                displayLocs.push(translatePathFromTarget(params.cwd, chosen.runtime, this.hostEnv));
-              }
-
-              const res = await sink.requestAction({
-                kind: 'permission',
-                title: typeof params.reason === 'string' ? `${cmdTitle} (${params.reason})` : cmdTitle,
-                toolKind: isCommand ? 'execute' : 'edit',
-                operation,
-                ...(scopeKey ? { scopeKey } : {}),
-                ...(verifyPaths.length > 0 ? { paths: verifyPaths } : {}),
-                ...(displayLocs.length > 0 ? { locations: displayLocs } : {}),
-                options,
-                details: params,
-              });
-
-              if (res.outcome === 'selected' && available.includes(res.optionId)) {
-                if (res.optionId === 'acceptForSession') {
-                  hasAgentSidePersistentGrant = true;
-                }
-                return { decision: res.optionId };
-              }
-              // Bridge-managed `approved` (with or without `rememberForSession`) ALWAYS sends one-shot
-              // `accept` to Codex so native session state is never permanently elevated!
-              if (res.outcome === 'approved' && available.includes('accept')) {
-                return { decision: 'accept' };
-              }
-              if (res.outcome === 'denied' && available.includes('decline')) {
-                return { decision: 'decline' };
-              }
-              return { decision: available.includes('cancel') ? 'cancel' : 'decline' };
+    const openWithSandboxChoice = async (
+      sandboxOverride: 'mxc' | 'unelevated' | 'elevated' | undefined,
+      allowUnelevatedFallback: boolean,
+    ): Promise<DriverSessionHandle> => {
+      try {
+        return await retryCodexStartupOnSqliteContention(
+          async (remainingStartupMs) => {
+            if (startupSignal?.aborted) {
+              throw new Error('Codex session startup aborted by caller');
             }
 
-            case 'item/permissions/requestApproval': {
-              if (sink.getMaxPermissionTier() === 'read-only') {
-                return { permissions: {}, scope: 'turn' };
-              }
-              if (currentTier === 'full-access') {
-                return {
-                  permissions: params.permissions ?? {},
-                  scope: 'turn',
-                };
-              }
-              const permScopeKey = buildCodexPermissionsScopeKey(spec.cwd, params);
-              if (
-                permScopeKey &&
-                sink.evaluateAccess({
-                  operation: 'other',
-                  paths: [],
-                  allowEmptyPaths: false,
-                  scopeKey: permScopeKey,
-                }) === 'allow'
-              ) {
-                return {
-                  permissions: params.permissions ?? {},
-                  scope: 'turn',
-                };
-              }
-
-              const res = await sink.requestAction({
-                kind: 'permission',
-                title:
-                  typeof params.reason === 'string'
-                    ? `Codex additional sandbox permissions: ${params.reason}`
-                    : 'Codex requested additional sandbox permissions',
-                toolKind: 'other',
-                operation: 'other',
-                ...(permScopeKey ? { scopeKey: permScopeKey } : {}),
-                options: [
-                  { optionId: 'turn', label: 'Grant for current turn', kind: 'allow_once' },
-                  { optionId: 'session', label: 'Grant for session', kind: 'allow_always' },
-                  { optionId: 'deny', label: 'Deny additional permissions', kind: 'reject_once' },
-                ],
-                details: params,
-              });
-
-              if (res.outcome === 'selected' && res.optionId === 'session') {
-                hasAgentSidePersistentGrant = true;
-                return {
-                  permissions: params.permissions ?? {},
-                  scope: 'session',
-                };
-              }
-              if (
-                (res.outcome === 'selected' && res.optionId === 'turn') ||
-                res.outcome === 'approved'
-              ) {
-                return {
-                  permissions: params.permissions ?? {},
-                  scope: 'turn',
-                };
-              }
-              return { permissions: {}, scope: 'turn' };
-            }
-
-            case 'item/tool/requestUserInput': {
-              const rawQuestions = Array.isArray(params.questions) ? params.questions : [];
-              const questions: PendingActionQuestion[] = rawQuestions
-                .map((q: unknown): PendingActionQuestion | undefined => {
-                  if (!q || typeof q !== 'object') return undefined;
-                  const rec = q as JsonObject;
-                  const opts = Array.isArray(rec.options)
-                    ? rec.options
-                        .map(
-                          (
-                            o: unknown,
-                          ): { readonly label: string; readonly description?: string } | undefined => {
-                            if (!o || typeof o !== 'object') return undefined;
-                            const ro = o as JsonObject;
-                            return {
-                              label: String(ro.label ?? ''),
-                              ...(typeof ro.description === 'string'
-                                ? { description: ro.description }
-                                : {}),
-                            };
-                          },
-                        )
-                        .filter(
-                          (
-                            x,
-                          ): x is { readonly label: string; readonly description?: string } =>
-                            Boolean(x),
-                        )
-                    : undefined;
-                  return {
-                    id: String(rec.id ?? 'question'),
-                    ...(typeof rec.header === 'string' ? { header: rec.header } : {}),
-                    question: String(rec.question ?? ''),
-                    ...(rec.isSecret === true ? { isSecret: true } : {}),
-                    ...(rec.isOther === true ? { isOther: true } : {}),
-                    ...(opts ? { options: opts } : {}),
-                  };
-                })
-                .filter((x): x is PendingActionQuestion => x !== undefined);
-
-              const secretQuestions = questions.filter((q) => q.isSecret === true);
-              if (secretQuestions.length > 0) {
-                sink.emit({
-                  type: 'thought_delta',
-                  text: `[security] Declined Codex secret user-input question(s) [${secretQuestions
-                    .map((q) => q.id)
-                    .join(', ')}]: MCP subagent transcripts cannot safely transport secret values. Configure credentials via environment variables or native CLI authentication instead.\n`,
-                });
-                return { answers: {} };
-              }
-
-              const res = await sink.requestAction({
-                kind: 'user_input',
-                title: questions[0]?.question ?? 'Codex subagent asked a clarifying question',
-                questions,
-                details: params,
-              });
-
-              if (res.outcome === 'answers') {
-                const formatted: Record<string, { answers: string[] }> = {};
-                for (const [qid, val] of Object.entries(res.answers)) {
-                  formatted[qid] = {
-                    answers: Array.isArray(val) ? val.map(String) : [String(val)],
-                  };
-                }
-                return { answers: formatted };
-              }
-              return { answers: {} };
-            }
-
-            case 'mcpServer/elicitation/request': {
-              const res = await sink.requestAction({
-                kind: 'elicitation',
-                title:
-                  typeof params.message === 'string'
-                    ? params.message
-                    : 'Codex MCP server requested elicitation input',
-                details: params,
-              });
-              if (res.outcome === 'answers') {
-                return { action: 'accept', content: res.answers, _meta: null };
-              }
-              if (res.outcome === 'approved') {
-                return { action: 'accept', content: {}, _meta: null };
-              }
-              if (res.outcome === 'denied') {
-                return { action: 'decline', content: null, _meta: null };
-              }
-              return { action: 'cancel', content: null, _meta: null };
-            }
-
-            default:
-              throw new Error(`Unsupported Codex server request: ${method}`);
-          }
-        };
-
-        const peer = new CodexJsonRpcPeer(proc.stdout, proc.stdin, {
-          onNotification: handleNotification,
-          onServerRequest: handleServerRequest,
-          onProtocolClosed: (err) => {
-            const rejectFn = turnDoneRejecter;
-            turnDoneResolver = undefined;
-            turnDoneRejecter = undefined;
-            rejectFn?.(err ?? new Error('Codex app-server closed unexpectedly'));
-          },
-        });
-
-        await raceStartupHandshake({
-          label: `Codex app-server (${chosen.runtime})`,
-          proc,
-          timeoutMs: remainingStartupMs,
-          startupSignal,
-          onCleanupClose: () => peer.close(),
-          handshakeFn: async () => {
-            await peer.request('initialize', {
-              clientInfo: {
-                name: 'codex_app_server_daemon',
-                title: 'Hagency Subagent Codex Bridge',
-                version: '0.1.0',
-              },
-              capabilities: {
-                experimentalApi: true,
-              },
+            const launchArgs = buildCodexAppServerLaunchArgs({
+              chosen,
+              config,
+              effectiveTier: spec.permissionTier,
+              windowsSandboxToApply: sandboxOverride,
+              parsedVersion,
             });
-            peer.notify('initialized');
 
-            const startRes = (await peer.request('thread/start', {
-              cwd: targetCwd,
-              ephemeral: true,
-              ...(spec.model ? { model: spec.model } : {}),
-              ...mapPermissionTierToThreadStartParams(spec.permissionTier, targetExtraRoots),
-            })) as JsonObject;
-
-            const threadObj =
-              startRes?.thread && typeof startRes.thread === 'object'
-                ? (startRes.thread as JsonObject)
-                : undefined;
-            if (!threadObj || typeof threadObj.id !== 'string') {
-              throw new Error('Codex app-server thread/start did not return a thread.id');
-            }
-            threadId = threadObj.id;
-          },
-        });
-        startupCompleted = true;
-
-        const handle: DriverSessionHandle = {
-          nativeSessionId: threadId!,
-          resolvedRuntime: chosen.runtime,
-          targetId: `codex (${chosen.runtime})`,
-          get effectivePermissionTier() {
-            return currentTier;
-          },
-          capabilities: {
-            steer: true,
-            resume: true,
-          },
-          validateTierChange: (nextTier: PermissionTier) => {
-            if (hasAgentSidePersistentGrant && TIER_RANK[nextTier] < TIER_RANK[currentTier]) {
-              throw new Error(
-                `Codex session granted persistent agent-side session permissions at "${currentTier}" and cannot safely downgrade to "${nextTier}" in-place; close and start a new session instead.`,
-              );
-            }
-          },
-          startTurn: async (
-            prompt: string,
-            permissionTier: PermissionTier,
-            signal: AbortSignal,
-          ): Promise<DriverTurnResult> => {
-            const myEpoch = ++turnEpoch;
-            let thisTurnId: string | undefined;
-            let interruptSent = false;
-            let rejectAbortRace: ((err: Error) => void) | undefined;
-
-            currentTier = permissionTier;
-            turnStreamedText = '';
-            totalStreamedChars = 0;
-            turnStreamTruncated = false;
-            turnFinalAnswer = undefined;
-            turnPartialAnswer = undefined;
-            turnUnphasedAnswer = undefined;
-
-            const turnCompletion = new Promise<JsonObject>((resolve, reject) => {
-              turnDoneResolver = resolve;
-              turnDoneRejecter = reject;
+            const proc = spawnSupervisedProcess({
+              command: chosen.command,
+              args: launchArgs,
+              cwd: spawnCwd,
+              env: childEnv,
+              targetRuntime: chosen.runtime,
+              ledgerDir: daemonPaths.ledgerDir,
+              hostEnv: this.hostEnv,
             });
-            turnCompletion.catch(() => {});
 
-            const sendInterruptOrDisposeOnce = (tid: string): void => {
-              if (!threadId || interruptSent) return;
-              interruptSent = true;
-              void peer
-                .request('turn/interrupt', { threadId, turnId: tid }, 5_000)
-                .catch(() => {
-                  isClosingHandle = true;
-                  void proc.dispose({ fast: true });
-                });
+            let threadId: string | undefined;
+            let activeTurnId: string | undefined;
+            let awaitingTurnStartAck = false;
+            let turnEpoch = 0;
+            let currentTier: PermissionTier = spec.permissionTier;
+            let currentModel: string | undefined = spec.model;
+            let currentEffort: string | undefined = spec.effort;
+            let hasAgentSidePersistentGrant = false;
+            let hasManagedPolicyOverride = false;
+            let effectiveConfigSandbox: string | undefined;
+            let readinessStatus: string | undefined;
+            let isClosingHandle = false;
+            let startupCompleted = false;
+            let activeTurnExitRejecter: ((err: Error) => void) | undefined;
+            let turnStreamedText = '';
+            let totalStreamedChars = 0;
+            let turnStreamTruncated = false;
+            let turnFinalAnswer: string | undefined;
+            let turnPartialAnswer: string | undefined;
+            let turnUnphasedAnswer: string | undefined;
+            let turnDoneResolver: ((turnObj: JsonObject) => void) | undefined;
+            let turnDoneRejecter: ((err: Error) => void) | undefined;
+
+            const retiredTurnIds = new Set<string>();
+            const activeTurnProcessIds = new Set<string>();
+            const revokedProviderKeys = new Set<string>();
+            let preAckBuffer: Array<{ method: string; params: JsonObject; bytes: number }> = [];
+            let preAckBytes = 0;
+
+            const retireTurnId = (tid: string | undefined): void => {
+              if (!tid) return;
+              if (!retiredTurnIds.has(tid)) {
+                retiredTurnIds.add(tid);
+                if (retiredTurnIds.size > MAX_RETIRED_TURN_IDS) {
+                  const oldest = retiredTurnIds.values().next().value;
+                  if (oldest !== undefined) retiredTurnIds.delete(oldest);
+                }
+              }
             };
 
-            const onAbort = (): void => {
-              const targetTurnId = thisTurnId ?? (turnEpoch === myEpoch ? activeTurnId : undefined);
-              if (targetTurnId) {
-                sendInterruptOrDisposeOnce(targetTurnId);
+            let peer!: CodexJsonRpcPeer;
+
+            // Await stdout `end` (`framer.flush()`, bounded `250 ms` post-exit drain) BEFORE
+            // rejecting an active turn so final `turn/completed` frames written right before exit win!
+            proc.exited
+              .then(async (outcome) => {
+                if (isClosingHandle || !startupCompleted) return;
+                if (peer) {
+                  await Promise.race([peer.stdoutEnded, sleepMs(STDOUT_EOF_DRAIN_MS)]);
+                }
+                if (isClosingHandle) return;
+                const msg = `Codex app-server exited (code=${outcome.exitCode}, signal=${outcome.signal})${
+                  outcome.stderrTail ? `: ${outcome.stderrTail}` : ''
+                }`;
+                if (activeTurnExitRejecter) {
+                  const rej = activeTurnExitRejecter;
+                  activeTurnExitRejecter = undefined;
+                  rej(new Error(msg));
+                } else {
+                  sink.onClosed?.(outcome.exitCode === 0 && !outcome.signal ? undefined : msg);
+                }
+              })
+              .catch(() => {});
+
+            const adoptActiveTurnId = (tid: string): void => {
+              if (retiredTurnIds.has(tid)) return;
+              activeTurnId = tid;
+              awaitingTurnStartAck = false;
+              if (preAckBuffer.length > 0) {
+                const buffered = preAckBuffer;
+                preAckBuffer = [];
+                preAckBytes = 0;
+                for (const frame of buffered) {
+                  processVerifiedNotification(frame.method, frame.params);
+                }
               }
-              rejectAbortRace?.(new Error('Turn aborted by caller'));
             };
-            const abortSignalPromise = new Promise<never>((_resolve, reject) => {
-              rejectAbortRace = reject;
-              if (signal.aborted) {
-                reject(new Error('Turn aborted by caller'));
-              }
-            });
-            abortSignalPromise.catch(() => {});
 
-            signal.addEventListener('abort', onAbort, { once: true });
-            if (signal.aborted) onAbort();
-
-            const midTurnExit = new Promise<never>((_resolve, reject) => {
-              activeTurnExitRejecter = reject;
-            });
-            midTurnExit.catch(() => {});
-
-            try {
-              const cleanPrompt = sanitizeUnicodeText(prompt);
-              const rawTurnStart = peer.requestWithReceipt('turn/start', {
-                threadId: threadId!,
-                input: [{ type: 'text', text: cleanPrompt, text_elements: [] }],
-                ...mapPermissionTierToTurnStartParams(permissionTier, targetCwd, targetExtraRoots),
-              });
-
-              rawTurnStart
-                .then((res) => {
-                  const obj = res && typeof res === 'object' ? (res as JsonObject) : undefined;
-                  const turnObj =
-                    obj?.turn && typeof obj.turn === 'object' ? (obj.turn as JsonObject) : undefined;
-                  if (typeof turnObj?.id === 'string') {
-                    thisTurnId = turnObj.id;
-                    if (turnEpoch === myEpoch) {
-                      activeTurnId = turnObj.id;
+            const processVerifiedNotification = (method: string, params: JsonObject): void => {
+              switch (method) {
+                case 'item/agentMessage/delta': {
+                  const itemTurnId = typeof params.turnId === 'string' ? params.turnId : undefined;
+                  if (itemTurnId && retiredTurnIds.has(itemTurnId)) return;
+                  if (activeTurnId && itemTurnId && itemTurnId !== activeTurnId) return;
+                  const delta = typeof params.delta === 'string' ? params.delta : '';
+                  if (delta) {
+                    totalStreamedChars += delta.length;
+                    turnStreamedText = appendCappedSurrogateSafe(
+                      turnStreamedText,
+                      delta,
+                      MAX_STREAMED_FALLBACK_CHARS,
+                    ).next;
+                    if (totalStreamedChars > turnStreamedText.length) {
+                      turnStreamTruncated = true;
                     }
-                    if (signal.aborted) {
-                      sendInterruptOrDisposeOnce(turnObj.id);
+                    sink.emit({ type: 'text_delta', text: delta });
+                  }
+                  break;
+                }
+                case 'item/reasoning/summaryTextDelta':
+                case 'item/reasoning/textDelta': {
+                  const itemTurnId = typeof params.turnId === 'string' ? params.turnId : undefined;
+                  if (itemTurnId && retiredTurnIds.has(itemTurnId)) return;
+                  if (activeTurnId && itemTurnId && itemTurnId !== activeTurnId) return;
+                  const delta = typeof params.delta === 'string' ? params.delta : '';
+                  if (delta) {
+                    sink.emit({ type: 'thought_delta', text: delta });
+                  }
+                  break;
+                }
+                case 'item/commandExecution/outputDelta': {
+                  const itemTurnId = typeof params.turnId === 'string' ? params.turnId : undefined;
+                  if (itemTurnId && retiredTurnIds.has(itemTurnId)) return;
+                  if (activeTurnId && itemTurnId && itemTurnId !== activeTurnId) return;
+                  const delta = typeof params.delta === 'string' ? params.delta : '';
+                  const itemId = typeof params.itemId === 'string' ? params.itemId : 'cmd';
+                  if (delta) {
+                    sink.emit({
+                      type: 'tool_call',
+                      toolCallId: itemId,
+                      title: 'commandExecution',
+                      kind: 'execute',
+                      status: 'in_progress',
+                      outputDelta: delta,
+                    });
+                  }
+                  break;
+                }
+                case 'item/started':
+                case 'item/completed': {
+                  const itemTurnId = typeof params.turnId === 'string' ? params.turnId : undefined;
+                  if (itemTurnId && retiredTurnIds.has(itemTurnId)) return;
+                  if (activeTurnId && itemTurnId && itemTurnId !== activeTurnId) return;
+                  const item =
+                    params.item && typeof params.item === 'object'
+                      ? (params.item as JsonObject)
+                      : undefined;
+                  if (!item) break;
+                  const itemType = String(item.type ?? '');
+
+                  if (itemType === 'commandExecution' && typeof item.processId === 'string') {
+                    if (method === 'item/started') {
+                      activeTurnProcessIds.add(item.processId);
+                    } else {
+                      activeTurnProcessIds.delete(item.processId);
                     }
                   }
-                })
-                .catch(() => {});
 
-              await Promise.race([rawTurnStart, abortSignalPromise, midTurnExit]);
+                  if (
+                    method === 'item/completed' &&
+                    itemType === 'agentMessage' &&
+                    typeof item.text === 'string'
+                  ) {
+                    // Non-blocking `commentary` / `async` agent messages stay out of `turnFinalAnswer`!
+                    if (item.phase === 'commentary' || item.delivery === 'async') {
+                      if (item.text.trim().length > 0) {
+                        sink.emit({ type: 'thought_delta', text: `${item.text}\n` });
+                      }
+                    } else if (item.phase === 'final_answer') {
+                      turnFinalAnswer = item.text;
+                    } else if (item.phase === 'partial_answer') {
+                      turnPartialAnswer = item.text;
+                    } else if (item.phase === null || item.phase === undefined) {
+                      turnUnphasedAnswer = item.text;
+                    }
+                  } else if (
+                    itemType === 'commandExecution' ||
+                    itemType === 'fileChange' ||
+                    itemType === 'mcpToolCall'
+                  ) {
+                    const status =
+                      method === 'item/started'
+                        ? 'in_progress'
+                        : item.status === 'failed' || item.status === 'declined'
+                          ? 'failed'
+                          : 'completed';
+                    const title =
+                      itemType === 'commandExecution' && typeof item.command === 'string'
+                        ? item.command
+                        : itemType;
 
-              const completedTurn = await Promise.race([
-                turnCompletion,
-                abortSignalPromise,
-                midTurnExit,
-              ]);
+                    const locations: string[] = [];
+                    if (itemType === 'fileChange' && Array.isArray(item.changes)) {
+                      for (const ch of item.changes) {
+                        if (ch && typeof ch === 'object') {
+                          const rawPath = (ch as JsonObject).path;
+                          if (typeof rawPath === 'string' && rawPath) {
+                            locations.push(
+                              translatePathFromTarget(rawPath, chosen.runtime, this.hostEnv),
+                            );
+                          }
+                        }
+                      }
+                    }
 
-              const explicitAnswer =
-                turnFinalAnswer ?? turnPartialAnswer ?? turnUnphasedAnswer;
-              const usingStreamFallback = explicitAnswer === undefined;
-              const finalText =
-                usingStreamFallback && turnStreamTruncated
-                  ? `${turnStreamedText}\n\n[Output capture capped at ${turnStreamedText.length} of ${totalStreamedChars} chars]`
-                  : (explicitAnswer ?? turnStreamedText);
-              const terminal = classifyCodexTurnTerminal(completedTurn);
-              const diagParts = [
-                ...(terminal.diagnostic ? [terminal.diagnostic] : []),
-                ...(usingStreamFallback && turnStreamTruncated
-                  ? [
-                      `Codex streamed fallback output exceeded ${MAX_STREAMED_FALLBACK_CHARS} chars (${totalStreamedChars} chars streamed).`,
-                    ]
-                  : []),
-              ];
+                    sink.emit({
+                      type: 'tool_call',
+                      toolCallId: String(item.id ?? itemType),
+                      title,
+                      kind:
+                        itemType === 'fileChange'
+                          ? 'edit'
+                          : itemType === 'commandExecution'
+                            ? 'execute'
+                            : 'other',
+                      status,
+                      ...(locations.length > 0 ? { locations } : {}),
+                    });
+                  }
+                  break;
+                }
+                case 'turn/plan/updated': {
+                  const itemTurnId = typeof params.turnId === 'string' ? params.turnId : undefined;
+                  if (itemTurnId && retiredTurnIds.has(itemTurnId)) return;
+                  if (activeTurnId && itemTurnId && itemTurnId !== activeTurnId) return;
+                  if (Array.isArray(params.plan)) {
+                    const entries = params.plan
+                      .map((p: unknown) => {
+                        if (!p || typeof p !== 'object') return undefined;
+                        const r = p as JsonObject;
+                        return {
+                          content: String(r.step ?? r.content ?? ''),
+                          status: String(r.status ?? 'pending'),
+                        };
+                      })
+                      .filter((x): x is { content: string; status: string } => Boolean(x));
+                    sink.emit({ type: 'plan_updated', entries });
+                  }
+                  break;
+                }
+                case 'turn/completed': {
+                  const turn =
+                    params.turn && typeof params.turn === 'object'
+                      ? (params.turn as JsonObject)
+                      : undefined;
+                  const completedTurnId =
+                    typeof turn?.id === 'string'
+                      ? turn.id
+                      : typeof params.turnId === 'string'
+                        ? params.turnId
+                        : undefined;
+                  if (completedTurnId && retiredTurnIds.has(completedTurnId)) return;
+                  if (turn && (!activeTurnId || completedTurnId === activeTurnId)) {
+                    retireTurnId(completedTurnId ?? activeTurnId);
+                    const resolveFn = turnDoneResolver;
+                    turnDoneResolver = undefined;
+                    turnDoneRejecter = undefined;
+                    activeTurnId = undefined;
+                    awaitingTurnStartAck = false;
+                    resolveFn?.(turn);
+                  }
+                  break;
+                }
+              }
+            };
 
-              return {
-                stopReason: signal.aborted ? 'cancelled' : terminal.stopReason,
-                finalText,
-                ...(diagParts.length > 0 ? { diagnostic: diagParts.join(' ') } : {}),
-              };
-            } catch (err) {
-              if (signal.aborted) {
-                const settledCleanly = await awaitCancelSettleOrDispose({
-                  turnSettlementPromise: turnCompletion.then(() => true).catch(() => false),
-                  proc,
-                  graceMs: CANCEL_SETTLE_GRACE_MS,
-                  onForceClose: () => {
-                    isClosingHandle = true;
-                    peer.close();
-                  },
-                });
+            const handleNotification = (method: string, params: JsonObject): void => {
+              if (method === 'serverRequest/resolved') {
+                const rawReqId = params.requestId ?? params.id;
+                if (typeof rawReqId === 'number' || typeof rawReqId === 'string') {
+                  const providerKey = makeProviderRequestKey(rawReqId);
+                  revokedProviderKeys.add(providerKey);
+                  if (revokedProviderKeys.size > 256) {
+                    const oldest = revokedProviderKeys.values().next().value;
+                    if (oldest) revokedProviderKeys.delete(oldest);
+                  }
+                  sink.revokeActionByProviderKey?.(
+                    providerKey,
+                    'Resolved by Codex serverRequest/resolved',
+                  );
+                }
+                return;
+              }
 
-                if (!settledCleanly) {
+              if (threadId && typeof params.threadId === 'string' && params.threadId !== threadId) {
+                return;
+              }
+
+              if (method === 'turn/started') {
+                const turn =
+                  params.turn && typeof params.turn === 'object'
+                    ? (params.turn as JsonObject)
+                    : undefined;
+                const startedId =
+                  typeof turn?.id === 'string'
+                    ? turn.id
+                    : typeof params.turnId === 'string'
+                      ? params.turnId
+                      : undefined;
+                if (startedId) {
+                  adoptActiveTurnId(startedId);
+                }
+                return;
+              }
+
+              // Pre-ack buffering if `item/*` or `turn/completed` arrives before `turn/started` or `turn/start` response
+              if (awaitingTurnStartAck && !activeTurnId) {
+                const approxBytes = JSON.stringify(params).length * 2 + 64;
+                if (
+                  preAckBuffer.length < MAX_PRE_ACK_EVENTS &&
+                  preAckBytes + approxBytes <= MAX_PRE_ACK_BYTES
+                ) {
+                  preAckBuffer.push({ method, params, bytes: approxBytes });
+                  preAckBytes += approxBytes;
+                  return;
+                }
+              }
+
+              processVerifiedNotification(method, params);
+            };
+
+            const handleServerRequest = async (
+              reqId: number | string,
+              method: string,
+              params: JsonObject,
+            ): Promise<unknown> => {
+              const providerRequestKey = makeProviderRequestKey(reqId);
+
+              switch (method) {
+                case 'item/commandExecution/requestApproval':
+                case 'item/fileChange/requestApproval': {
+                  const isCommand = method === 'item/commandExecution/requestApproval';
+                  const operation = isCommand ? 'execute' : 'write';
+                  const decisionCatalog = parseCodexApprovalDecisions(params);
+
+                  const verifyPaths: string[] = [];
+                  if (!isCommand && typeof params.grantRoot === 'string') {
+                    const checkedRoot = translatePathFromTargetChecked(
+                      params.grantRoot,
+                      chosen.runtime,
+                      this.hostEnv,
+                    );
+                    if (checkedRoot) {
+                      verifyPaths.push(checkedRoot);
+                    }
+                  }
+
+                  const scopeKey = isCommand
+                    ? buildCodexCommandScopeKey(spec.cwd, params)
+                    : buildCodexFileChangeScopeKey(spec.cwd, params, verifyPaths);
+
+                  const hasNetworkEscalation =
+                    params.networkApprovalContext !== undefined &&
+                    params.networkApprovalContext !== null;
+                  const hasNetworkAmendments =
+                    Array.isArray(params.proposedNetworkPolicyAmendments) &&
+                    params.proposedNetworkPolicyAmendments.length > 0;
+
+                  // Managed `configRequirements` overrides are authoritative across all tiers;
+                  // network escalations/amendments also block automatic `full-access` grants.
+                  const blockAutoAccept =
+                    hasManagedPolicyOverride ||
+                    (currentTier === 'full-access' &&
+                      (hasNetworkEscalation || hasNetworkAmendments));
+
+                  const access = blockAutoAccept
+                    ? 'escalate'
+                    : sink.evaluateAccess({
+                        operation,
+                        paths: verifyPaths,
+                        allowEmptyPaths: false,
+                        scopeKey,
+                      });
+
+                  if (access === 'allow' && decisionCatalog.supportsSimpleAccept) {
+                    return { decision: 'accept' };
+                  }
+
+                  const cmdTitle =
+                    typeof params.command === 'string'
+                      ? `Codex command approval: ${params.command}`
+                      : isCommand
+                        ? 'Codex command execution approval'
+                        : 'Codex file change approval';
+
+                  const displayLocs: string[] = [...verifyPaths];
+                  if (typeof params.cwd === 'string' && displayLocs.length === 0) {
+                    displayLocs.push(
+                      translatePathFromTarget(params.cwd, chosen.runtime, this.hostEnv),
+                    );
+                  }
+
+                  const res = await sink.requestAction({
+                    kind: 'permission',
+                    title:
+                      typeof params.reason === 'string'
+                        ? `${cmdTitle} (${params.reason})`
+                        : cmdTitle,
+                    toolKind: isCommand ? 'execute' : 'edit',
+                    operation,
+                    providerRequestKey,
+                    ...(scopeKey ? { scopeKey } : {}),
+                    ...(verifyPaths.length > 0 ? { paths: verifyPaths } : {}),
+                    ...(displayLocs.length > 0 ? { locations: displayLocs } : {}),
+                    options: decisionCatalog.options,
+                    details: params,
+                  });
+
+                  if (revokedProviderKeys.has(providerRequestKey)) {
+                    return SERVER_REQUEST_ALREADY_RESOLVED;
+                  }
+
+                  if (res.outcome === 'selected') {
+                    const mapped = decisionCatalog.decisionMap.get(res.optionId);
+                    if (mapped) {
+                      if (mapped.persistentGrant) {
+                        hasAgentSidePersistentGrant = true;
+                      }
+                      return { decision: mapped.wireDecision };
+                    }
+                  }
+                  if (res.outcome === 'approved' && decisionCatalog.supportsSimpleAccept) {
+                    return { decision: 'accept' };
+                  }
+                  if (res.outcome === 'denied' && decisionCatalog.supportsSimpleDecline) {
+                    return { decision: 'decline' };
+                  }
                   return {
-                    stopReason: 'cancelled',
-                    finalText: turnStreamedText,
-                    handleClosed: true,
+                    decision: decisionCatalog.supportsSimpleCancel
+                      ? 'cancel'
+                      : decisionCatalog.supportsSimpleDecline
+                        ? 'decline'
+                        : 'cancel',
                   };
                 }
-                return {
-                  stopReason: 'cancelled',
-                  finalText: turnStreamedText,
-                };
+
+                case 'item/permissions/requestApproval': {
+                  if (sink.getMaxPermissionTier() === 'read-only') {
+                    return { permissions: {}, scope: 'turn' };
+                  }
+                  if (currentTier === 'full-access' && !hasManagedPolicyOverride) {
+                    return {
+                      permissions: params.permissions ?? {},
+                      scope: 'turn',
+                    };
+                  }
+                  const translatedPermCwd =
+                    typeof params.cwd === 'string'
+                      ? translatePathFromTargetChecked(params.cwd, chosen.runtime, this.hostEnv) ??
+                        translatePathFromTarget(params.cwd, chosen.runtime, this.hostEnv)
+                      : undefined;
+                  const permScopeKey = buildCodexPermissionsScopeKey(
+                    spec.cwd,
+                    params,
+                    translatedPermCwd,
+                  );
+                  if (
+                    !hasManagedPolicyOverride &&
+                    permScopeKey &&
+                    sink.evaluateAccess({
+                      operation: 'other',
+                      paths: [],
+                      allowEmptyPaths: false,
+                      scopeKey: permScopeKey,
+                    }) === 'allow'
+                  ) {
+                    return {
+                      permissions: params.permissions ?? {},
+                      scope: 'turn',
+                    };
+                  }
+
+                  const res = await sink.requestAction({
+                    kind: 'permission',
+                    title:
+                      typeof params.reason === 'string'
+                        ? `Codex additional sandbox permissions: ${params.reason}`
+                        : 'Codex requested additional sandbox permissions',
+                    toolKind: 'other',
+                    operation: 'other',
+                    providerRequestKey,
+                    ...(permScopeKey ? { scopeKey: permScopeKey } : {}),
+                    ...(translatedPermCwd ? { locations: [translatedPermCwd] } : {}),
+                    options: [
+                      { optionId: 'turn', label: 'Grant for current turn', kind: 'allow_once' },
+                      { optionId: 'session', label: 'Grant for session', kind: 'allow_always' },
+                      {
+                        optionId: 'deny',
+                        label: 'Deny additional permissions',
+                        kind: 'reject_once',
+                      },
+                    ],
+                    details: params,
+                  });
+
+                  if (revokedProviderKeys.has(providerRequestKey)) {
+                    return SERVER_REQUEST_ALREADY_RESOLVED;
+                  }
+
+                  if (res.outcome === 'selected' && res.optionId === 'session') {
+                    hasAgentSidePersistentGrant = true;
+                    return {
+                      permissions: params.permissions ?? {},
+                      scope: 'session',
+                    };
+                  }
+                  if (
+                    (res.outcome === 'selected' && res.optionId === 'turn') ||
+                    res.outcome === 'approved'
+                  ) {
+                    return {
+                      permissions: params.permissions ?? {},
+                      scope: 'turn',
+                    };
+                  }
+                  return { permissions: {}, scope: 'turn' };
+                }
+
+                case 'item/tool/requestUserInput': {
+                  const rawQuestions = Array.isArray(params.questions) ? params.questions : [];
+                  const questions: PendingActionQuestion[] = rawQuestions
+                    .map((q: unknown): PendingActionQuestion | undefined => {
+                      if (!q || typeof q !== 'object') return undefined;
+                      const rec = q as JsonObject;
+                      const opts = Array.isArray(rec.options)
+                        ? rec.options
+                            .map(
+                              (
+                                o: unknown,
+                              ):
+                                | { readonly label: string; readonly description?: string }
+                                | undefined => {
+                                if (!o || typeof o !== 'object') return undefined;
+                                const ro = o as JsonObject;
+                                return {
+                                  label: String(ro.label ?? ''),
+                                  ...(typeof ro.description === 'string'
+                                    ? { description: ro.description }
+                                    : {}),
+                                };
+                              },
+                            )
+                            .filter(
+                              (
+                                x,
+                              ): x is { readonly label: string; readonly description?: string } =>
+                                Boolean(x),
+                            )
+                        : undefined;
+                      return {
+                        id: String(rec.id ?? 'question'),
+                        ...(typeof rec.header === 'string' ? { header: rec.header } : {}),
+                        question: String(rec.question ?? ''),
+                        ...(rec.isSecret === true ? { isSecret: true } : {}),
+                        ...(rec.isOther === true ? { isOther: true } : {}),
+                        ...(opts ? { options: opts } : {}),
+                      };
+                    })
+                    .filter((x): x is PendingActionQuestion => x !== undefined);
+
+                  const secretQuestions = questions.filter((q) => q.isSecret === true);
+                  if (secretQuestions.length > 0) {
+                    sink.emit({
+                      type: 'thought_delta',
+                      text: `[security] Declined Codex secret user-input question(s) [${secretQuestions
+                        .map((q) => q.id)
+                        .join(', ')}]: MCP subagent transcripts cannot safely transport secret values. Configure credentials via environment variables or native CLI authentication instead.\n`,
+                    });
+                    return { answers: {} };
+                  }
+
+                  const res = await sink.requestAction({
+                    kind: 'user_input',
+                    title: questions[0]?.question ?? 'Codex subagent asked a clarifying question',
+                    providerRequestKey,
+                    questions,
+                    details: params,
+                  });
+
+                  if (revokedProviderKeys.has(providerRequestKey)) {
+                    return SERVER_REQUEST_ALREADY_RESOLVED;
+                  }
+
+                  if (res.outcome === 'answers') {
+                    const formatted: Record<string, { answers: string[] }> = {};
+                    for (const [qid, val] of Object.entries(res.answers)) {
+                      formatted[qid] = {
+                        answers: Array.isArray(val) ? val.map(String) : [String(val)],
+                      };
+                    }
+                    return { answers: formatted };
+                  }
+                  return { answers: {} };
+                }
+
+                case 'mcpServer/elicitation/request': {
+                  // URL-mode elicitations cannot safely launch external OAuth flows headlessly; return `cancel`.
+                  if (params.mode === 'url') {
+                    return { action: 'cancel', content: null, _meta: null };
+                  }
+                  const res = await sink.requestAction({
+                    kind: 'elicitation',
+                    title:
+                      typeof params.message === 'string'
+                        ? params.message
+                        : 'Codex MCP server requested elicitation input',
+                    providerRequestKey,
+                    details: params,
+                  });
+                  if (revokedProviderKeys.has(providerRequestKey)) {
+                    return SERVER_REQUEST_ALREADY_RESOLVED;
+                  }
+                  if (res.outcome === 'answers') {
+                    return { action: 'accept', content: res.answers, _meta: null };
+                  }
+                  if (res.outcome === 'approved') {
+                    return { action: 'accept', content: {}, _meta: null };
+                  }
+                  if (res.outcome === 'denied') {
+                    return { action: 'decline', content: null, _meta: null };
+                  }
+                  return { action: 'cancel', content: null, _meta: null };
+                }
+
+                case 'item/tool/call':
+                  return {
+                    success: false,
+                    contentItems: [
+                      {
+                        type: 'inputText',
+                        text: 'Dynamic client tool calls are not supported in subagent bridge mode.',
+                      },
+                    ],
+                  };
+
+                case 'account/chatgptAuthTokens/refresh':
+                case 'attestation/generate':
+                  throw new Error(`Unsupported reverse RPC "${method}" in subagent bridge mode.`);
+
+                default:
+                  throw new Error(`Unsupported Codex server request: ${method}`);
               }
-              throw err;
-            } finally {
-              turnStreamedText = '';
-              totalStreamedChars = 0;
-              turnStreamTruncated = false;
-              turnFinalAnswer = undefined;
-              turnPartialAnswer = undefined;
-              turnUnphasedAnswer = undefined;
-              activeTurnExitRejecter = undefined;
-              signal.removeEventListener('abort', onAbort);
-              if (turnEpoch === myEpoch) {
+            };
+
+            peer = new CodexJsonRpcPeer(proc.stdout, proc.stdin, {
+              onNotification: handleNotification,
+              onServerRequest: handleServerRequest,
+              onProtocolClosed: (err) => {
+                const rejectFn = turnDoneRejecter;
                 turnDoneResolver = undefined;
                 turnDoneRejecter = undefined;
-              }
-            }
-          },
-          steerTurn: async (message: string) => {
-            if (!threadId || !activeTurnId) {
-              return {
-                accepted: false,
-                reason: 'No active Codex turn ID available yet for turn/steer; retry in a moment.',
-              };
-            }
-            try {
-              await peer.request(
-                'turn/steer',
-                {
-                  threadId,
-                  expectedTurnId: activeTurnId,
-                  input: [{ type: 'text', text: sanitizeUnicodeText(message), text_elements: [] }],
-                },
-                10_000,
-              );
-              return { accepted: true };
-            } catch (err: unknown) {
-              return {
-                accepted: false,
-                reason: err instanceof Error ? err.message : String(err),
-              };
-            }
-          },
-          interruptTurn: async () => {
-            if (threadId && activeTurnId) {
-              await peer
-                .request('turn/interrupt', { threadId, turnId: activeTurnId }, 5_000)
-                .catch(() => {});
-            }
-          },
-          close: async () => {
-            isClosingHandle = true;
-            peer.close();
-            await proc.dispose();
-          },
-        };
+                rejectFn?.(err ?? new Error('Codex app-server closed unexpectedly'));
+              },
+            });
 
-        return handle;
-      },
-      { deadlineAt, signal: startupSignal, maxAttempts: 4 },
+            await raceStartupHandshake({
+              label: `Codex app-server (${chosen.runtime})`,
+              proc,
+              timeoutMs: remainingStartupMs,
+              startupSignal,
+              onCleanupClose: () => peer.close(),
+              handshakeFn: async () => {
+                await peer.request('initialize', {
+                  clientInfo: {
+                    name: 'codex_app_server_daemon',
+                    title: 'Hagency Subagent Codex Bridge',
+                    version: '0.1.0',
+                  },
+                  capabilities: {
+                    experimentalApi: true,
+                    optOutNotificationMethods: ['turn/diff/updated'],
+                  },
+                });
+                peer.notify('initialized');
+
+                // Query `config/read`, `configRequirements/read`, and `windowsSandbox/readiness`
+                // in parallel with a tight stdio timeout so older/mock servers ignoring unknown methods never stall cold startup!
+                const [cfgSettled, reqSettled, readySettled] = await Promise.allSettled([
+                  peer.request('config/read', { includeLayers: false }, 350),
+                  peer.request('configRequirements/read', {}, 350),
+                  chosen.runtime === 'windows'
+                    ? peer.request('windowsSandbox/readiness', {}, 600)
+                    : Promise.resolve(undefined),
+                ]);
+
+                if (cfgSettled.status === 'fulfilled') {
+                  const cfgRes = cfgSettled.value as JsonObject | undefined;
+                  const cfgObj =
+                    cfgRes?.config && typeof cfgRes.config === 'object'
+                      ? (cfgRes.config as JsonObject)
+                      : cfgRes;
+                  const winObj =
+                    cfgObj?.windows && typeof cfgObj.windows === 'object'
+                      ? (cfgObj.windows as JsonObject)
+                      : undefined;
+                  if (typeof winObj?.sandbox === 'string') {
+                    effectiveConfigSandbox = winObj.sandbox;
+                  }
+                }
+
+                if (reqSettled.status === 'fulfilled') {
+                  const reqRes = reqSettled.value as JsonObject | undefined;
+                  const reqs =
+                    reqRes?.requirements && typeof reqRes.requirements === 'object'
+                      ? (reqRes.requirements as JsonObject)
+                      : undefined;
+                  if (reqs) {
+                    const allowedSandboxes = Array.isArray(reqs.allowedSandboxModes)
+                      ? reqs.allowedSandboxModes.filter((x): x is string => typeof x === 'string')
+                      : undefined;
+                    const desiredSandbox =
+                      spec.permissionTier === 'read-only'
+                        ? 'read-only'
+                        : spec.permissionTier === 'full-access'
+                          ? 'danger-full-access'
+                          : 'workspace-write';
+                    if (
+                      allowedSandboxes &&
+                      allowedSandboxes.length > 0 &&
+                      !allowedSandboxes.includes(desiredSandbox)
+                    ) {
+                      throw new Error(
+                        `Managed Codex configRequirements forbid sandbox mode "${desiredSandbox}" (allowed: ${allowedSandboxes.join(', ')}).`,
+                      );
+                    }
+                    if (
+                      Array.isArray(reqs.allowedApprovalPolicies) &&
+                      reqs.allowedApprovalPolicies.length > 0
+                    ) {
+                      hasManagedPolicyOverride = true;
+                    }
+                  }
+                }
+
+                if (chosen.runtime === 'windows') {
+                  if (readySettled.status === 'fulfilled') {
+                    const readyRes = readySettled.value as JsonObject | undefined;
+                    if (typeof readyRes?.status === 'string') {
+                      readinessStatus = readyRes.status;
+                    } else if (typeof readyRes?.ready === 'boolean') {
+                      readinessStatus = readyRes.ready ? 'ready' : 'setup_required';
+                    }
+                  }
+
+                  const effectiveWinMode = effectiveConfigSandbox ?? sandboxOverride;
+                  if (
+                    effectiveWinMode === 'elevated' &&
+                    readinessStatus !== undefined &&
+                    readinessStatus !== 'ready'
+                  ) {
+                    throw new Error(
+                      `WINDOWS_ELEVATED_SANDBOX_NOT_READY: Codex Windows elevated sandbox reported status="${readinessStatus}".`,
+                    );
+                  }
+                }
+
+                const startRes = (await peer.request('thread/start', {
+                  cwd: targetCwd,
+                  ephemeral: true,
+                  ...(spec.model ? { model: spec.model } : {}),
+                  ...mapPermissionTierToThreadStartParams(spec.permissionTier, targetExtraRoots),
+                })) as JsonObject;
+
+                const threadObj =
+                  startRes?.thread && typeof startRes.thread === 'object'
+                    ? (startRes.thread as JsonObject)
+                    : undefined;
+                if (!threadObj || typeof threadObj.id !== 'string') {
+                  throw new Error('Codex app-server thread/start did not return a thread.id');
+                }
+                threadId = threadObj.id;
+                if (!currentModel && typeof startRes?.model === 'string' && startRes.model) {
+                  currentModel = startRes.model;
+                }
+                if (
+                  !currentEffort &&
+                  typeof startRes?.reasoningEffort === 'string' &&
+                  startRes.reasoningEffort
+                ) {
+                  currentEffort = startRes.reasoningEffort;
+                }
+              },
+            });
+            startupCompleted = true;
+
+            const handle: DriverSessionHandle = {
+              nativeSessionId: threadId!,
+              resolvedRuntime: chosen.runtime,
+              targetId: 'codex',
+              get effectivePermissionTier() {
+                return currentTier;
+              },
+              get currentModel() {
+                return currentModel;
+              },
+              get currentEffort() {
+                return currentEffort;
+              },
+              capabilities: {
+                steer: true,
+                resume: true,
+              },
+              validateTierChange: (nextTier: PermissionTier) => {
+                if (hasAgentSidePersistentGrant && TIER_RANK[nextTier] < TIER_RANK[currentTier]) {
+                  throw new Error(
+                    `Codex session granted persistent agent-side session permissions at "${currentTier}" and cannot safely downgrade to "${nextTier}" in-place; close and start a new session instead.`,
+                  );
+                }
+              },
+              applySessionDefaults: async (patch) => {
+                if (patch.permissionTier !== undefined && patch.permissionTier !== currentTier) {
+                  if (
+                    hasAgentSidePersistentGrant &&
+                    TIER_RANK[patch.permissionTier] < TIER_RANK[currentTier]
+                  ) {
+                    throw new Error(
+                      `Codex session granted persistent agent-side session permissions at "${currentTier}" and cannot safely downgrade to "${patch.permissionTier}" in-place.`,
+                    );
+                  }
+                  currentTier = patch.permissionTier;
+                }
+                if (patch.model !== undefined) {
+                  currentModel = patch.model === null ? undefined : patch.model;
+                }
+                if (patch.effort !== undefined) {
+                  currentEffort = patch.effort === null ? undefined : patch.effort;
+                }
+              },
+              startTurn: async (
+                prompt: string,
+                permissionTier: PermissionTier,
+                signal: AbortSignal,
+                turnOptions?: DriverTurnOptions,
+              ): Promise<DriverTurnResult> => {
+                const myEpoch = ++turnEpoch;
+                let thisTurnId: string | undefined;
+                let interruptSent = false;
+                let rejectAbortRace: ((err: Error) => void) | undefined;
+
+                currentTier = permissionTier;
+                if (turnOptions?.model) currentModel = turnOptions.model;
+                if (turnOptions?.effort) currentEffort = turnOptions.effort;
+
+                activeTurnProcessIds.clear();
+                preAckBuffer = [];
+                preAckBytes = 0;
+                awaitingTurnStartAck = true;
+                activeTurnId = undefined;
+
+                turnStreamedText = '';
+                totalStreamedChars = 0;
+                turnStreamTruncated = false;
+                turnFinalAnswer = undefined;
+                turnPartialAnswer = undefined;
+                turnUnphasedAnswer = undefined;
+
+                const turnCompletion = new Promise<JsonObject>((resolve, reject) => {
+                  turnDoneResolver = resolve;
+                  turnDoneRejecter = reject;
+                });
+                turnCompletion.catch(() => {});
+
+                const terminateActiveTurnTerminalsBestEffort = (): void => {
+                  if (!threadId || activeTurnProcessIds.size === 0) return;
+                  const pids = [...activeTurnProcessIds];
+                  activeTurnProcessIds.clear();
+                  void peer
+                    .request(
+                      'thread/backgroundTerminals/terminate',
+                      { threadId, processIds: pids },
+                      2_000,
+                    )
+                    .catch(() => {});
+                };
+
+                const sendInterruptOrDisposeOnce = (tid: string): void => {
+                  if (!threadId || interruptSent) return;
+                  interruptSent = true;
+                  terminateActiveTurnTerminalsBestEffort();
+                  void peer
+                    .request('turn/interrupt', { threadId, turnId: tid }, 5_000)
+                    .catch(() => {
+                      isClosingHandle = true;
+                      void proc.dispose({ fast: true });
+                    });
+                };
+
+                const onAbort = (): void => {
+                  const targetTurnId =
+                    thisTurnId ?? (turnEpoch === myEpoch ? activeTurnId : undefined);
+                  if (targetTurnId) {
+                    sendInterruptOrDisposeOnce(targetTurnId);
+                  }
+                  rejectAbortRace?.(new Error('Turn aborted by caller'));
+                };
+                const abortSignalPromise = new Promise<never>((_resolve, reject) => {
+                  rejectAbortRace = reject;
+                  if (signal.aborted) {
+                    reject(new Error('Turn aborted by caller'));
+                  }
+                });
+                abortSignalPromise.catch(() => {});
+
+                signal.addEventListener('abort', onAbort, { once: true });
+                if (signal.aborted) onAbort();
+
+                const midTurnExit = new Promise<never>((_resolve, reject) => {
+                  activeTurnExitRejecter = reject;
+                });
+                midTurnExit.catch(() => {});
+
+                try {
+                  const cleanPrompt = sanitizeUnicodeText(prompt);
+                  const turnModel = turnOptions?.model ?? currentModel;
+                  const turnEffort = turnOptions?.effort ?? currentEffort;
+                  const rawTurnStart = peer.requestWithReceipt('turn/start', {
+                    threadId: threadId!,
+                    input: [{ type: 'text', text: cleanPrompt, text_elements: [] }],
+                    ...(turnModel ? { model: turnModel } : {}),
+                    ...(turnEffort ? { effort: turnEffort } : {}),
+                    ...mapPermissionTierToTurnStartParams(
+                      permissionTier,
+                      targetCwd,
+                      targetExtraRoots,
+                    ),
+                  });
+
+                  rawTurnStart
+                    .then((res) => {
+                      const obj = res && typeof res === 'object' ? (res as JsonObject) : undefined;
+                      const turnObj =
+                        obj?.turn && typeof obj.turn === 'object'
+                          ? (obj.turn as JsonObject)
+                          : undefined;
+                      if (typeof turnObj?.id === 'string') {
+                        thisTurnId = turnObj.id;
+                        if (turnEpoch === myEpoch) {
+                          adoptActiveTurnId(turnObj.id);
+                        }
+                        if (signal.aborted) {
+                          sendInterruptOrDisposeOnce(turnObj.id);
+                        }
+                      } else {
+                        awaitingTurnStartAck = false;
+                      }
+                    })
+                    .catch(() => {
+                      awaitingTurnStartAck = false;
+                    });
+
+                  await Promise.race([rawTurnStart, abortSignalPromise, midTurnExit]);
+
+                  const completedTurn = await Promise.race([
+                    turnCompletion,
+                    abortSignalPromise,
+                    midTurnExit,
+                  ]);
+
+                  const explicitAnswer =
+                    turnFinalAnswer ?? turnPartialAnswer ?? turnUnphasedAnswer;
+                  const usingStreamFallback = explicitAnswer === undefined;
+                  const finalText =
+                    usingStreamFallback && turnStreamTruncated
+                      ? `${turnStreamedText}\n\n[Output capture capped at ${turnStreamedText.length} of ${totalStreamedChars} chars]`
+                      : (explicitAnswer ?? turnStreamedText);
+                  const terminal = classifyCodexTurnTerminal(completedTurn);
+                  const diagParts = [
+                    ...(terminal.diagnostic ? [terminal.diagnostic] : []),
+                    ...(usingStreamFallback && turnStreamTruncated
+                      ? [
+                          `Codex streamed fallback output exceeded ${MAX_STREAMED_FALLBACK_CHARS} chars (${totalStreamedChars} chars streamed).`,
+                        ]
+                      : []),
+                  ];
+
+                  return {
+                    stopReason: signal.aborted ? 'cancelled' : terminal.stopReason,
+                    finalText,
+                    ...(diagParts.length > 0 ? { diagnostic: diagParts.join(' ') } : {}),
+                  };
+                } catch (err) {
+                  if (signal.aborted) {
+                    const settledCleanly = await awaitCancelSettleOrDispose({
+                      turnSettlementPromise: turnCompletion.then(() => true).catch(() => false),
+                      proc,
+                      graceMs: CANCEL_SETTLE_GRACE_MS,
+                      onForceClose: () => {
+                        isClosingHandle = true;
+                        peer.close();
+                      },
+                    });
+
+                    retireTurnId(thisTurnId ?? activeTurnId);
+                    if (!settledCleanly) {
+                      return {
+                        stopReason: 'cancelled',
+                        finalText: turnStreamedText,
+                        handleClosed: true,
+                      };
+                    }
+                    return {
+                      stopReason: 'cancelled',
+                      finalText: turnStreamedText,
+                    };
+                  }
+                  throw err;
+                } finally {
+                  awaitingTurnStartAck = false;
+                  preAckBuffer = [];
+                  preAckBytes = 0;
+                  turnStreamedText = '';
+                  totalStreamedChars = 0;
+                  turnStreamTruncated = false;
+                  turnFinalAnswer = undefined;
+                  turnPartialAnswer = undefined;
+                  turnUnphasedAnswer = undefined;
+                  activeTurnExitRejecter = undefined;
+                  signal.removeEventListener('abort', onAbort);
+                  if (turnEpoch === myEpoch) {
+                    turnDoneResolver = undefined;
+                    turnDoneRejecter = undefined;
+                  }
+                }
+              },
+              steerTurn: async (message: string) => {
+                if (!threadId || !activeTurnId) {
+                  return {
+                    accepted: false,
+                    reason:
+                      'No active Codex turn ID available yet for turn/steer; retry in a moment.',
+                  };
+                }
+                try {
+                  await peer.request(
+                    'turn/steer',
+                    {
+                      threadId,
+                      expectedTurnId: activeTurnId,
+                      input: [
+                        { type: 'text', text: sanitizeUnicodeText(message), text_elements: [] },
+                      ],
+                    },
+                    10_000,
+                  );
+                  return { accepted: true };
+                } catch (err: unknown) {
+                  return {
+                    accepted: false,
+                    reason: err instanceof Error ? err.message : String(err),
+                  };
+                }
+              },
+              interruptTurn: async () => {
+                if (threadId && activeTurnProcessIds.size > 0) {
+                  const pids = [...activeTurnProcessIds];
+                  activeTurnProcessIds.clear();
+                  await peer
+                    .request(
+                      'thread/backgroundTerminals/terminate',
+                      { threadId, processIds: pids },
+                      2_000,
+                    )
+                    .catch(() => {});
+                }
+                if (threadId && activeTurnId) {
+                  await peer
+                    .request('turn/interrupt', { threadId, turnId: activeTurnId }, 5_000)
+                    .catch(() => {});
+                }
+              },
+              close: async () => {
+                isClosingHandle = true;
+                if (threadId) {
+                  await peer.request('thread/unsubscribe', { threadId }, 1_000).catch(() => {});
+                }
+                peer.close();
+                await proc.dispose();
+              },
+            };
+
+            return handle;
+          },
+          { deadlineAt, signal: startupSignal, maxAttempts: 4 },
+        );
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          allowUnelevatedFallback &&
+          configuredSandboxMode === 'auto' &&
+          sandboxOverride !== 'unelevated' &&
+          (sandboxOverride === 'mxc' || msg.includes('WINDOWS_ELEVATED_SANDBOX_NOT_READY')) &&
+          !startupSignal?.aborted
+        ) {
+          return openWithSandboxChoice('unelevated', false);
+        }
+        throw err;
+      }
+    };
+
+    return openWithSandboxChoice(
+      windowsSandboxToApply,
+      configuredSandboxMode === 'auto' && chosen.runtime === 'windows',
     );
   }
 }

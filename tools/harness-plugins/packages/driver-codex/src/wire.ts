@@ -10,9 +10,21 @@ type JsonObject = Record<string, unknown>;
 
 const MAX_CODEX_LINE_BYTES = 32 * 1024 * 1024;
 
+export const SERVER_REQUEST_ALREADY_RESOLVED = Symbol('SERVER_REQUEST_ALREADY_RESOLVED');
+
 export function sanitizeUnicodeText(input: string): string {
   return input.toWellFormed();
 }
+
+const FULL_ACCESS_GRANULAR_APPROVAL_POLICY = {
+  granular: {
+    mcp_elicitations: true,
+    request_permissions: false,
+    rules: false,
+    sandbox_approval: false,
+    skill_approval: false,
+  },
+} as const;
 
 export function mapPermissionTierToThreadStartParams(
   rawTier: PermissionTier,
@@ -47,10 +59,10 @@ export function mapPermissionTierToThreadStartParams(
         ...extraCfg,
       };
     case 'full-access':
+      // Omit `approvalsReviewer` under `full-access` (`Orca` MDM rule) and keep MCP elicitations enabled (`T3Code` rule).
       return {
         sandbox: 'danger-full-access',
-        approvalPolicy: 'never',
-        approvalsReviewer: 'user',
+        approvalPolicy: FULL_ACCESS_GRANULAR_APPROVAL_POLICY,
       };
     default: {
       const _exhaustive: never = tier;
@@ -102,8 +114,7 @@ export function mapPermissionTierToTurnStartParams(
       };
     case 'full-access':
       return {
-        approvalPolicy: 'never',
-        approvalsReviewer: 'user',
+        approvalPolicy: FULL_ACCESS_GRANULAR_APPROVAL_POLICY,
         sandboxPolicy: {
           type: 'dangerFullAccess',
         },
@@ -117,7 +128,7 @@ export function mapPermissionTierToTurnStartParams(
 
 export interface CodexRpcCallbacks {
   onNotification(method: string, params: JsonObject): void;
-  onServerRequest(method: string, params: JsonObject): Promise<unknown>;
+  onServerRequest(reqId: number | string, method: string, params: JsonObject): Promise<unknown>;
   onProtocolClosed(err?: Error): void;
 }
 
@@ -133,12 +144,18 @@ export class CodexJsonRpcPeer {
   >();
   private readonly framer: NdjsonLineFramer;
   private closed = false;
+  private resolveStdoutEnded!: () => void;
+  readonly stdoutEnded: Promise<void>;
 
   constructor(
     private readonly stdout: Readable,
     private readonly stdin: Writable,
     private readonly callbacks: CodexRpcCallbacks,
   ) {
+    this.stdoutEnded = new Promise<void>((resolve) => {
+      this.resolveStdoutEnded = resolve;
+    });
+
     this.framer = new NdjsonLineFramer(
       MAX_CODEX_LINE_BYTES,
       (line) => {
@@ -150,8 +167,6 @@ export class CodexJsonRpcPeer {
         } catch {
           return;
         }
-        // M-2: Isolate frame dispatch errors to THIS peer so an unexpected throw can never
-        // escape `stdout.on('data')` and take down unrelated sessions in the shared daemon!
         try {
           this.dispatchFrame(msg);
         } catch (err: unknown) {
@@ -169,10 +184,6 @@ export class CodexJsonRpcPeer {
     this.stdin.on('error', () => {});
   }
 
-  /**
-   * Sends a JSON-RPC request and keeps the response entry active so callers needing
-   * post-abort acknowledgement (`turn/start` -> `turn/interrupt`) can attach `.then`.
-   */
   requestWithReceipt(method: string, params: JsonObject, timeoutMs?: number): Promise<unknown> {
     if (this.closed || this.stdin.destroyed || !this.stdin.writable) {
       return Promise.reject(
@@ -229,6 +240,7 @@ export class CodexJsonRpcPeer {
     this.stdout.off('data', this.onData);
     this.stdout.off('end', this.onEnd);
     this.stdout.off('error', this.onError);
+    this.resolveStdoutEnded();
 
     const err = reason ?? new Error('Codex app-server connection closed');
     for (const [, waiter] of this.pending) {
@@ -264,7 +276,10 @@ export class CodexJsonRpcPeer {
 
       if ('error' in msg && msg.error && typeof msg.error === 'object') {
         const errObj = msg.error as JsonObject;
-        pending.reject(new Error(String(errObj.message ?? 'Codex app-server JSON-RPC error')));
+        const code = errObj.code !== undefined ? ` (code=${String(errObj.code)})` : '';
+        pending.reject(
+          new Error(`${String(errObj.message ?? 'Codex app-server JSON-RPC error')}${code}`),
+        );
       } else {
         pending.resolve(msg.result);
       }
@@ -272,15 +287,16 @@ export class CodexJsonRpcPeer {
     }
 
     if (hasId && hasMethod) {
-      const reqId = msg.id;
+      const reqId = typeof msg.id === 'number' || typeof msg.id === 'string' ? msg.id : String(msg.id);
       const method = msg.method as string;
       const params =
         msg.params && typeof msg.params === 'object' && !Array.isArray(msg.params)
           ? (msg.params as JsonObject)
           : {};
 
-      void this.callbacks.onServerRequest(method, params).then(
+      void this.callbacks.onServerRequest(reqId, method, params).then(
         (result) => {
+          if (result === SERVER_REQUEST_ALREADY_RESOLVED) return;
           this.writeFrame({
             jsonrpc: '2.0',
             id: reqId,
@@ -315,10 +331,12 @@ export class CodexJsonRpcPeer {
     try {
       this.framer.flush();
     } catch {}
+    this.resolveStdoutEnded();
     this.failAll(new Error('Codex app-server stdout stream ended'));
   };
 
   private readonly onError = (err: Error): void => {
+    this.resolveStdoutEnded();
     this.failAll(err);
   };
 

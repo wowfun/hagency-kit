@@ -1,29 +1,28 @@
 # Troubleshooting
 
-[Plugin guide](../README.md) | [Architecture](architecture.md) | [Configuration](configuration.md) | [MCP tools](mcp-tools.md) | [Drivers](drivers.md)
+[Plugin guide](../README.md) | [Architecture](architecture.md) | [Configuration](configuration.md) | [MCP tools](mcp-tools.md) | [Drivers](drivers.md) | [Troubleshooting](troubleshooting.md)
 
 ## Common symptoms
 
 | Symptom | Cause and resolution |
 | --- | --- |
-| MCP server fails to start in Linux / WSL Desktop (`node: not found`) | Desktop launchers often do not source `~/.bashrc` or `~/.nvm/nvm.sh`, while `mcp_config.json` and `hooks.json` invoke `node` directly for cross-platform portability. Symlink Node into `~/.local/bin` (`ln -sf "$(command -v node)" ~/.local/bin/node`) and ensure `~/.local/bin` is in your session `PATH`. |
-| `SessionPool capacity reached (16 active sessions)` | Both `idle` and `requires_action` sessions hold capacity slots until closed or expired (`sessionIdleTtlMs`). Call `list_sessions`, `close` finished sessions, or raise `maxActiveSessions` in `~/.config/hagency/subagents.json`. |
-| `cannot switch to "<tier>" in-place; start a new session with run instead` | Targets with static spawn-time isolation (`opencode` `OPENCODE_PERMISSION` buckets or `agy --dangerously-skip-permissions`), custom ACP targets without runtime modes, or sessions that granted a persistent agent-side permission (`allow_always` / `acceptForSession`) cannot safely change privilege boundaries mid-session. Call `close` and start a new session via `run`. |
-| `has no one-shot allow option ... pass decision="selected" with an explicit optionId` | The child ACP agent offered `allow_always` / `reject_*` options without an `allow_once` option. `respond` refuses to silently substitute a persistent grant or rejection when `decision="approved"` is passed — inspect `options` in the `requires_action` block and pass `decision="selected"` with the chosen `optionId` or `decision="denied"`. |
-| `does not advertise a read-only/plan mode` | `permissionTier="read-only"` was requested on an ACP target that neither advertises a `plan` / `read-only` mode in `session/new` nor sets `"enforcesReadOnly": true` in trusted `acp.targets.<id>`. Add `"enforcesReadOnly": true` only if the target binary enforces read-only sandboxing itself, or use `"workspace-write"` (where all writes/commands still require verified policy checks). |
-| Configured `acp.defaultTarget` fails on `run` | `acp.defaultTarget` points to an unregistered profile ID or a preset whose binary is not installed. Run `list_targets` to inspect available IDs or update `acp.defaultTarget` in `~/.config/hagency/subagents.json` / `.agents/subagents.json`. |
-| WSL does not pick up Windows `codex.exe` or `.codex` auth | Ensure `runtime` is `"auto"` or `"windows"` (not `"native"` or `"wsl"`), verify WSL interop can execute `/mnt/c/Windows/System32/cmd.exe`, or set `"codex": { "commands": { "windows": "C:\\path\\to\\codex.exe" } }` in `~/.config/hagency/subagents.json`. |
-| `cwd is required and must be a non-empty string` | Always pass the target project's absolute `cwd` when calling `run`. |
-| `Session <id> belongs to a different host conversation` (or `different driver`) | `sessionId` values are strictly isolated per host conversation (`_meta["antigravity.google/root_conversation_id"]`) and per plugin driver (`acp` vs `codex`). Call `list_sessions` to view sessions owned by the current conversation. |
-| `Daemon startup failed` or `Daemon closed IPC socket` | Inspect the rolling `64 KiB` daemon log (`daemon-v6.startup.log` inside `$XDG_RUNTIME_DIR/hagency-subagent/`, `/tmp/hagency-subagent-<uid>/`, or `%TEMP%\hagency-subagent-<user>\`). If plugins were edited in the repo without restaging, run `pnpm run stage:agy` and reinstall with `agy plugin install`. |
+| `Legacy configuration file ".../subagents.json" detected` (`LegacyConfigHoldError`) | Configuration paths moved to `~/.config/hagency/harness-plugins.json` (global) and `<workspace>/.agents/config/hagency/harness-plugins.json` (workspace). Move or rename your existing `subagents.json` to the new path so restrictive permission ceilings and binary overrides carry forward explicitly. |
+| `CONFIG_REVISION_CONFLICT` when saving global preferences in the panel | Another plugin panel or an external editor modified `harness-plugins.json` after the panel loaded. The panel automatically reloads the latest file state on conflict; review the updated values and re-apply your preference. |
+| `auto-review` or `full-access` appears disabled in the panel | A lower `maxPermissionTier` ceiling is set in `~/.config/hagency/harness-plugins.json`, `${PLUGIN_DATA}/config.json`, or `<workspace>/.agents/config/hagency/harness-plugins.json`. Raise **Max Permission Ceiling (`maxPermissionTier`)** on the **Global Defaults** tab (or check plugin/workspace narrowing configs). |
+| Model dropdown shows `0` models or `Authentication required` for an ACP target | The selected ACP CLI (for example `agy`) is not signed in on the target OS/WSL environment. Run the CLI interactively in a terminal to sign in (`agy`), or switch the **Target Harness** dropdown to another installed target (for example `opencode` or `dsh`). |
+| MCP server fails to start in Linux / WSL Desktop (`node: not found`) | Desktop launchers often do not source `~/.nvm/nvm.sh`. Symlink Node into `~/.local/bin` (`ln -sf "$(command -v node)" ~/.local/bin/node`). |
+| `SessionPool capacity reached (16 active sessions)` | `idle` and `requires_action` sessions hold capacity slots until closed or expired (`sessionIdleTtlMs`). Close finished sessions in the panel or via `close`, or raise `maxActiveSessions` in `~/.config/hagency/harness-plugins.json`. |
+| `cannot switch to "<tier>" in-place` | Sessions with static launch isolation (`opencode`, `dsh`, `agy --dangerously-skip-permissions`) or native persistent grants (`allow_always` / `acceptForSession` / policy amendments) require closing and opening a fresh session. |
+| `requires explicit option selection` on `respond` | Multi-option chooser prompts or requests offering only persistent/amendment choices reject generic `decision="approved"` (and batch `requestIds`). Pass `decision="selected"` with a single `requestId` and explicit `optionId`. |
+| Transcript tab shows `Session transcript expired or evicted` | Closed transcripts in `RetainedTranscriptStore` (`transcripts-v7/`) are pruned after `24 h` or `64` closed sessions (`64 MiB` cap). |
+| WSL does not pick up Windows `codex.exe` or `.codex` auth | Ensure `runtime` is `"auto"` or `"windows"`, verify `/mnt/c/Windows/System32/cmd.exe` runs, or set `"codex": { "commands": { "windows": "C:\\path\\to\\codex.exe" } }` in `~/.config/hagency/harness-plugins.json`. |
+| `Daemon startup failed` or protocol mismatch | Inspect `daemon-v7.startup.log` inside `$XDG_RUNTIME_DIR/hagency-subagent/`, `/tmp/hagency-subagent-<uid>/`, or `%LOCALAPPDATA%\hagency\subagent-state\`. After local code edits, run `pnpm run stage:agy`, `agy plugin install`, and restart the MCP server in Antigravity. |
 
-## Inspecting daemon diagnostics and resetting state
+## Inspecting daemon diagnostics
 
-All daemon state is ephemeral and scoped to `DAEMON_PROTOCOL_VERSION` (`v6`). To inspect logs on Linux / WSL:
+All daemon IPC and crash-ledger state is scoped to `DAEMON_PROTOCOL_VERSION` (`v7`). On Linux / WSL:
 
 ```sh
 ls -la "${XDG_RUNTIME_DIR:-/tmp}/hagency-subagent"*
-tail -n 100 "${XDG_RUNTIME_DIR:-/tmp}"/hagency-subagent*/daemon-v6.startup.log
+tail -n 100 "${XDG_RUNTIME_DIR:-/tmp}"/hagency-subagent*/daemon-v7.startup.log
 ```
-
-The daemon automatically terminates after `daemonIdleTtlMs` (`10 min` default) once all sessions are closed.

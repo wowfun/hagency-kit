@@ -11,26 +11,33 @@ import {
   assertTurnIntent,
   DaemonClient,
   DEFAULT_HOST_WAIT_MS,
+  DEFAULT_UI_FIRST_WAIT_MS,
   extractElicitationSchemaLines,
   isChooserGuardRequest,
   MAX_HOST_WAIT_MS,
   MAX_IPC_LINE_BYTES,
   NdjsonLineFramer,
   parseActionResolutionInput,
+  parseSessionIdFromStubOrUri,
   PERMISSION_TIERS,
   RUNTIME_PREFERENCES,
   TURN_INTENTS,
+  type ConversationDefaultsPatch,
+  type GlobalPreferencesPatch,
   type PeekSessionResult,
   type PendingActionRequest,
   type SessionSummary,
   type TargetDescriptor,
   type WaitSnapshot,
 } from '@hagency/subagent-core';
+import { CARD_HTML, PANEL_HTML } from './generated/ui-assets.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MAX_DETAILS_RENDER_CHARS = 4_096;
 const SUPPORTED_MCP_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
 const DEFAULT_MCP_VERSION = '2025-03-26';
+const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
+const MCP_UI_EXTENSION_ID = 'io.modelcontextprotocol/ui';
 
 export type McpDriverMode = 'acp' | 'codex';
 
@@ -46,12 +53,14 @@ export interface McpHostOptions {
 
 export interface McpToolDefinition {
   readonly name: string;
+  readonly title?: string;
   readonly description: string;
   readonly inputSchema: {
     readonly type: 'object';
     readonly properties: Record<string, object>;
     readonly required?: readonly string[];
   };
+  readonly _meta?: Record<string, unknown>;
 }
 
 export interface RunningMcpStdioServer {
@@ -60,8 +69,33 @@ export interface RunningMcpStdioServer {
 
 interface McpCallToolResult {
   readonly content: ReadonlyArray<{ readonly type: 'text'; readonly text: string }>;
+  readonly structuredContent?: Record<string, unknown>;
   readonly isError?: boolean;
 }
+
+const UI_GATED_TOOL_NAMES = new Set([
+  'panel',
+  'view_transcript',
+  'app_get_global_state',
+  'app_set_global_preferences',
+  'app_get_conversation_state',
+  'app_list_conversation_sessions',
+  'app_set_conversation_defaults',
+  'app_probe_catalog',
+  'app_read_transcript',
+  'app_read_turn_output',
+  'app_send_session_message',
+  'app_respond_session',
+  'app_session_action',
+]);
+
+const UNSCOPED_ALLOWED_TOOL_NAMES = new Set([
+  'panel',
+  'view_transcript',
+  'app_get_global_state',
+  'app_set_global_preferences',
+  'app_probe_catalog',
+]);
 
 function redirectConsoleToStderr(): void {
   const writeStderr = (...args: unknown[]): void => {
@@ -234,6 +268,25 @@ export function formatSnapshotText(snapshot: WaitSnapshot): string {
   return lines.join('\n');
 }
 
+function buildCardStructuredBootstrap(snapshot: WaitSnapshot): Record<string, unknown> {
+  const s = snapshot.session;
+  return {
+    sessionId: s.sessionId,
+    ...(snapshot.turnId ? { turnId: snapshot.turnId } : {}),
+    status: s.state,
+    driver: s.driver,
+    targetId: s.targetId,
+    ...(s.name ? { name: s.name } : {}),
+    ...(s.label ? { label: s.label } : {}),
+    permissionTier: s.permissionTier,
+    ...(s.model ? { model: s.model } : {}),
+    ...(s.effort ? { effort: s.effort } : {}),
+    ...(s.resolvedRuntime ? { runtime: s.resolvedRuntime } : {}),
+    createdAt: s.createdAt,
+    ...(s.transcriptFileUri ? { transcriptFileUri: s.transcriptFileUri } : {}),
+  };
+}
+
 export function formatTargetsText(targets: readonly TargetDescriptor[]): string {
   if (targets.length === 0) return 'No targets discovered.';
   return targets
@@ -345,7 +398,7 @@ function parseOptionalTargetsCwd(rawCwd: unknown): string | undefined {
 }
 
 interface ResolvedCallIdentity {
-  readonly ownerId: string;
+  readonly ownerId?: string;
   readonly workerId?: string;
   readonly fromMeta: boolean;
 }
@@ -363,6 +416,7 @@ function resolveCallConversationIdentity(
   callParams: Record<string, unknown>,
   dedicatedFallbackOwnerId: string,
   isSharedMultiplexedTransport: boolean,
+  allowUnscoped: boolean,
 ): ResolvedCallIdentity {
   const meta =
     callParams._meta && typeof callParams._meta === 'object' && !Array.isArray(callParams._meta)
@@ -389,6 +443,12 @@ function resolveCallConversationIdentity(
   }
 
   if (isSharedMultiplexedTransport) {
+    if (allowUnscoped) {
+      return {
+        ownerId: undefined,
+        fromMeta: false,
+      };
+    }
     throw new Error(
       'Missing conversation identity in MCP _meta on a shared multiplexed transport; pass _meta["antigravity.google/root_conversation_id"] or _meta["antigravity.google/conversation_id"].',
     );
@@ -400,9 +460,16 @@ function resolveCallConversationIdentity(
   };
 }
 
-export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[] {
+export function buildToolDefinitions(
+  driver: McpDriverMode,
+  uiNegotiated = false,
+): McpToolDefinition[] {
   const isAcp = driver === 'acp';
   const label = isAcp ? 'ACP' : 'Codex';
+  const cardUri = `ui://${driver}/card.html`;
+  const panelUri = `ui://${driver}/panel.html`;
+  const inlineCardMeta = uiNegotiated ? { ui: { resourceUri: cardUri } } : undefined;
+  const appOnlyMeta = { ui: { visibility: ['app'] } };
 
   const runProperties: Record<string, object> = {
     prompt: {
@@ -456,7 +523,7 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
     },
     waitMs: {
       type: 'number',
-      description: `Bounded wait in milliseconds before yielding status="running" (default ${DEFAULT_HOST_WAIT_MS}, max ${MAX_HOST_WAIT_MS}; pass 0 for immediate background start). Early-returns immediately on completion or requires_action.`,
+      description: `Bounded wait in milliseconds before yielding status="running" (default ${DEFAULT_UI_FIRST_WAIT_MS}ms on UI hosts / ${DEFAULT_HOST_WAIT_MS}ms on CLI, max ${MAX_HOST_WAIT_MS}; pass 0 for immediate pollable return). Early-returns immediately on completion or requires_action.`,
     },
   };
 
@@ -468,7 +535,7 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
     };
   }
 
-  return [
+  const coreTools: McpToolDefinition[] = [
     {
       name: 'list_targets',
       description: isAcp
@@ -506,6 +573,7 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
         properties: runProperties,
         required: ['prompt', 'cwd'],
       },
+      ...(inlineCardMeta ? { _meta: inlineCardMeta } : {}),
     },
     {
       name: 'resume',
@@ -538,6 +606,7 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
         },
         required: ['sessionId', 'prompt'],
       },
+      ...(inlineCardMeta ? { _meta: inlineCardMeta } : {}),
     },
     {
       name: 'steer',
@@ -570,6 +639,7 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
         },
         required: ['sessionId'],
       },
+      ...(inlineCardMeta ? { _meta: inlineCardMeta } : {}),
     },
     {
       name: 'peek',
@@ -660,6 +730,7 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
         },
         required: ['sessionId', 'decision'],
       },
+      ...(inlineCardMeta ? { _meta: inlineCardMeta } : {}),
     },
     {
       name: 'interrupt',
@@ -684,6 +755,221 @@ export function buildToolDefinitions(driver: McpDriverMode): McpToolDefinition[]
       },
     },
   ];
+
+  if (!uiNegotiated) {
+    return coreTools;
+  }
+
+  const panelTitle = isAcp ? 'ACP Subagents' : 'Codex Subagents';
+  const stubExt = isAcp ? '.acp-subagent' : '.codex-subagent';
+
+  const uiTools: McpToolDefinition[] = [
+    {
+      name: 'panel',
+      title: panelTitle,
+      description: `Open the interactive ${panelTitle} control panel (model, effort, default permission tier, and live conversation subagents).`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string', description: 'Optional absolute workspace directory.' },
+          sessionId: {
+            type: 'string',
+            description: 'Optional sessionId to focus immediately in the panel.',
+          },
+          targetId: { type: 'string', description: 'Optional target harness ID.' },
+        },
+      },
+      _meta: {
+        ui: { resourceUri: panelUri },
+        'com.google.antigravity/ui': {
+          entrypoints: [
+            { type: 'aux_pane', title: panelTitle },
+            { type: 'global', title: panelTitle },
+          ],
+        },
+      },
+    },
+    {
+      name: 'view_transcript',
+      title: `${label} Subagent Transcript`,
+      description: `Open a live or retained ${label} subagent transcript in the side pane.`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          uri: { type: 'string', description: 'Transcript routing stub URI.' },
+          sessionId: { type: 'string', description: 'Optional sessionId.' },
+        },
+      },
+      _meta: {
+        ui: { resourceUri: panelUri, visibility: ['app'] },
+        'com.google.antigravity/ui': {
+          entrypoints: [
+            {
+              type: 'file',
+              title: `${label} Subagent Transcript`,
+              patterns: [`*${stubExt}`],
+              extensions: [stubExt],
+            },
+          ],
+        },
+      },
+    },
+    {
+      name: 'app_get_global_state',
+      description: 'Read unscoped global preferences and safety ceiling for the MCP App panel.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          targetId: { type: 'string' },
+        },
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_set_global_preferences',
+      description:
+        'Update global defaults and permission ceiling in harness-plugins.json with expectedRevision CAS.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          expectedRevision: { type: 'string' },
+          patch: { type: 'object' },
+          targetId: { type: 'string' },
+        },
+        required: ['expectedRevision', 'patch'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_get_conversation_state',
+      description: 'Read owner-authorized conversation overrides and active sessions.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string' },
+          targetId: { type: 'string' },
+        },
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_list_conversation_sessions',
+      description: 'Lightweight poll of owner-authorized session summaries without target or config scans.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          includeClosed: { type: 'boolean' },
+        },
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_set_conversation_defaults',
+      description: 'Update owner-authorized conversation overrides.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          patch: { type: 'object' },
+          cwd: { type: 'string' },
+          targetId: { type: 'string' },
+          changingModel: { type: 'boolean' },
+        },
+        required: ['patch'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_probe_catalog',
+      description: 'Explicitly probe advertised models and reasoning efforts for a target.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          targetId: { type: 'string' },
+          cwd: { type: 'string' },
+          force: { type: 'boolean' },
+        },
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_read_transcript',
+      description: 'Read live or retained transcript events and turns for an authorized session.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sessionId: { type: 'string' },
+          afterSeq: { type: 'number' },
+          scope: { type: 'string', enum: ['card', 'full'] },
+          focusTurnId: { type: 'string' },
+          turnsLimit: { type: 'number' },
+          includeOutputForTurnId: { type: 'string' },
+          knownTurnsVersion: { type: 'string' },
+        },
+        required: ['sessionId'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_read_turn_output',
+      description: 'Read an on-demand character slice of a specific turn answer.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sessionId: { type: 'string' },
+          turnId: { type: 'string' },
+          outputOffset: { type: 'number' },
+          outputLimit: { type: 'number' },
+        },
+        required: ['sessionId', 'turnId'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_send_session_message',
+      description: 'Steer a running session or resume an idle session from the Side Panel.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sessionId: { type: 'string' },
+          message: { type: 'string' },
+          mode: { type: 'string', enum: ['steer', 'resume'] },
+          expectedTurnId: { type: 'string' },
+        },
+        required: ['sessionId', 'message'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_respond_session',
+      description: 'Resolve a pending action request from the Inline Card or Side Panel.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sessionId: { type: 'string' },
+          requestId: { type: 'string' },
+          requestIds: { type: 'array', items: { type: 'string' } },
+          resolution: { type: 'object' },
+        },
+        required: ['sessionId', 'resolution'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_session_action',
+      description: 'Interrupt, close, or acknowledge wake state on an authorized session.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sessionId: { type: 'string' },
+          action: { type: 'string', enum: ['interrupt', 'close', 'ack_wake'] },
+        },
+        required: ['sessionId', 'action'],
+      },
+      _meta: appOnlyMeta,
+    },
+  ];
+
+  return [...coreTools, ...uiTools];
 }
 
 export async function createAndStartMcpServer(
@@ -693,12 +979,13 @@ export async function createAndStartMcpServer(
 
   const explicitFixedOwner =
     options.callerOwnerId ??
-    (typeof process.env.ANTIGRAVITY_CONVERSATION_ID === 'string' &&
+    (!options.sharedTransport &&
+    typeof process.env.ANTIGRAVITY_CONVERSATION_ID === 'string' &&
     process.env.ANTIGRAVITY_CONVERSATION_ID.trim().length > 0
       ? process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
       : undefined);
   const isSharedMultiplexedTransport =
-    Boolean(options.sharedTransport) && explicitFixedOwner === undefined;
+    Boolean(options.sharedTransport) && options.callerOwnerId === undefined;
   const dedicatedConnectionOwnerId = explicitFixedOwner ?? `mcp-conn-${randomUUID()}`;
 
   const daemonClient = new DaemonClient({
@@ -709,8 +996,23 @@ export async function createAndStartMcpServer(
   });
 
   const serverName = options.driver === 'acp' ? 'agy-subagent-acp' : 'agy-subagent-codex';
-  const tools = buildToolDefinitions(options.driver);
+  const cardResourceUri = `ui://${options.driver}/card.html`;
+  const panelResourceUri = `ui://${options.driver}/panel.html`;
+
+  let uiNegotiated = false;
   const inFlightToolCalls = new Map<string, AbortController>();
+
+  const requireVerifiedConversationOwner = (identity: ResolvedCallIdentity, toolName: string): string => {
+    if (!identity.ownerId) {
+      throw new Error(
+        `${toolName} requires a verified conversation identity in MCP _meta (unavailable in unscoped global views).`,
+      );
+    }
+    return identity.ownerId;
+  };
+
+  const parseOptionalTargetId = (raw: unknown): string | undefined =>
+    typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : undefined;
 
   const parseRequestIdTargets = (
     rawArgs: Record<string, unknown>,
@@ -737,9 +1039,9 @@ export async function createAndStartMcpServer(
     callSignal: AbortSignal,
   ): Promise<McpCallToolResult> => {
     try {
-      const callerOwnerId = identity.ownerId;
       switch (toolName) {
         case 'list_targets': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
           const cwd = parseOptionalTargetsCwd(args.cwd);
           const targets = await daemonClient.listTargets(
             options.driver,
@@ -753,6 +1055,7 @@ export async function createAndStartMcpServer(
         }
 
         case 'list_sessions': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
           const sessions = await daemonClient.listSessions(
             Boolean(args.includeClosed),
             options.driver,
@@ -764,6 +1067,7 @@ export async function createAndStartMcpServer(
         }
 
         case 'run': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
           const prompt = requireNonEmptyString(args.prompt, 'prompt');
           const cwd = requireValidatedWorkspaceCwd(args.cwd);
           let additionalDirectories: string[] | undefined;
@@ -808,6 +1112,13 @@ export async function createAndStartMcpServer(
             throw new Error('label must be a string when provided.');
           }
 
+          const effectiveWaitMs =
+            typeof args.waitMs === 'number' && Number.isFinite(args.waitMs)
+              ? args.waitMs
+              : uiNegotiated
+                ? DEFAULT_UI_FIRST_WAIT_MS
+                : DEFAULT_HOST_WAIT_MS;
+
           const snapshot = await daemonClient.run({
             driver: options.driver,
             prompt,
@@ -831,18 +1142,20 @@ export async function createAndStartMcpServer(
               ? { label: args.label }
               : {}),
             ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
-            ...(typeof args.waitMs === 'number' && Number.isFinite(args.waitMs)
-              ? { waitMs: args.waitMs }
-              : {}),
+            waitMs: effectiveWaitMs,
           });
 
           return {
             content: [{ type: 'text', text: formatSnapshotText(snapshot) }],
+            ...(uiNegotiated
+              ? { structuredContent: buildCardStructuredBootstrap(snapshot) }
+              : {}),
             ...(snapshot.status === 'failed' ? { isError: true } : {}),
           };
         }
 
         case 'resume': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const prompt = requireNonEmptyString(args.prompt, 'prompt');
           const permissionTier =
@@ -874,11 +1187,15 @@ export async function createAndStartMcpServer(
           });
           return {
             content: [{ type: 'text', text: formatSnapshotText(snapshot) }],
+            ...(uiNegotiated
+              ? { structuredContent: buildCardStructuredBootstrap(snapshot) }
+              : {}),
             ...(snapshot.status === 'failed' ? { isError: true } : {}),
           };
         }
 
         case 'steer': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const message = requireNonEmptyString(args.message, 'message');
           const result = await daemonClient.steer(sessionId, message, {
@@ -905,6 +1222,7 @@ export async function createAndStartMcpServer(
         }
 
         case 'wait': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const snapshot = await daemonClient.wait(
             sessionId,
@@ -923,11 +1241,15 @@ export async function createAndStartMcpServer(
           );
           return {
             content: [{ type: 'text', text: formatSnapshotText(snapshot) }],
+            ...(uiNegotiated
+              ? { structuredContent: buildCardStructuredBootstrap(snapshot) }
+              : {}),
             ...(snapshot.status === 'failed' ? { isError: true } : {}),
           };
         }
 
         case 'peek': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const peeked = await daemonClient.peek(sessionId, 0, 0, {
             callerOwnerId,
@@ -957,6 +1279,7 @@ export async function createAndStartMcpServer(
         }
 
         case 'respond': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const idTargets = parseRequestIdTargets(args);
           if (!idTargets.requestId && !idTargets.requestIds) {
@@ -977,11 +1300,15 @@ export async function createAndStartMcpServer(
           });
           return {
             content: [{ type: 'text', text: formatSnapshotText(snapshot) }],
+            ...(uiNegotiated
+              ? { structuredContent: buildCardStructuredBootstrap(snapshot) }
+              : {}),
             ...(snapshot.status === 'failed' ? { isError: true } : {}),
           };
         }
 
         case 'interrupt': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const summary = await daemonClient.interrupt(sessionId, {
             callerOwnerId,
@@ -1002,6 +1329,7 @@ export async function createAndStartMcpServer(
         }
 
         case 'close': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const summary = await daemonClient.closeSession(sessionId, {
             callerOwnerId,
@@ -1015,6 +1343,343 @@ export async function createAndStartMcpServer(
               },
             ],
           };
+        }
+
+        // --- UI-gated MCP App entrypoints & app-only tools ---
+        case 'panel': {
+          const cwd = parseOptionalTargetsCwd(args.cwd);
+          const targetId =
+            typeof args.targetId === 'string' && args.targetId.trim()
+              ? args.targetId.trim()
+              : undefined;
+          if (identity.ownerId) {
+            const snap = await daemonClient.getConversationPanelState(options.driver, {
+              callerOwnerId: identity.ownerId,
+              ...(cwd ? { cwd } : {}),
+              ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+              ...(targetId ? { targetId } : {}),
+              signal: callSignal,
+            });
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `Opened ${options.driver} subagent control panel (conversation scope, ${snap.sessions.length} session(s)).`,
+                },
+              ],
+              structuredContent: snap as unknown as Record<string, unknown>,
+            };
+          }
+          const globalSnap = await daemonClient.getGlobalPanelState(options.driver, {
+            ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+            ...(targetId ? { targetId } : {}),
+            signal: callSignal,
+          });
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Opened ${options.driver} subagent global settings panel.`,
+              },
+            ],
+            structuredContent: globalSnap as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'view_transcript': {
+          // Bootstrap only: zero session data is returned here; `app_read_transcript` enforces `_meta` owner!
+          const rawUri = typeof args.uri === 'string' ? args.uri.trim() : undefined;
+          const rawSessionId =
+            typeof args.sessionId === 'string' && args.sessionId.trim()
+              ? args.sessionId.trim()
+              : rawUri && !rawUri.startsWith('antigravity-file:')
+                ? parseSessionIdFromStubOrUri(rawUri)
+                : undefined;
+          return {
+            content: [{ type: 'text', text: 'Opened subagent transcript viewer.' }],
+            structuredContent: {
+              mode: 'transcript',
+              ...(rawSessionId ? { sessionId: rawSessionId } : {}),
+              ...(rawUri ? { uri: rawUri } : {}),
+            },
+          };
+        }
+
+        case 'app_get_global_state': {
+          const targetId = parseOptionalTargetId(args.targetId);
+          const snap = await daemonClient.getGlobalPanelState(options.driver, {
+            ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+            ...(targetId ? { targetId } : {}),
+            signal: callSignal,
+          });
+          return {
+            content: [{ type: 'text', text: 'Global state loaded.' }],
+            structuredContent: snap as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_set_global_preferences': {
+          const expectedRevision = requireNonEmptyString(
+            args.expectedRevision,
+            'expectedRevision',
+          ).trim();
+          if (!args.patch || typeof args.patch !== 'object' || Array.isArray(args.patch)) {
+            throw new Error('patch must be a plain object.');
+          }
+          const targetId = parseOptionalTargetId(args.targetId);
+          const snap = await daemonClient.setGlobalPreferences(
+            options.driver,
+            expectedRevision,
+            args.patch as GlobalPreferencesPatch,
+            {
+              ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+              ...(targetId ? { targetId } : {}),
+              signal: callSignal,
+            },
+          );
+          return {
+            content: [{ type: 'text', text: 'Global preferences saved.' }],
+            structuredContent: snap as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_get_conversation_state': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
+          const cwd = parseOptionalTargetsCwd(args.cwd);
+          const targetId = parseOptionalTargetId(args.targetId);
+          const snap = await daemonClient.getConversationPanelState(options.driver, {
+            callerOwnerId,
+            ...(cwd ? { cwd } : {}),
+            ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+            ...(targetId ? { targetId } : {}),
+            signal: callSignal,
+          });
+          return {
+            content: [{ type: 'text', text: 'Conversation state loaded.' }],
+            structuredContent: snap as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_list_conversation_sessions': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
+          const includeClosed = args.includeClosed !== false;
+          const sessions = await daemonClient.listSessions(includeClosed, options.driver, {
+            callerOwnerId,
+            signal: callSignal,
+          });
+          return {
+            content: [{ type: 'text', text: `Loaded ${sessions.length} session(s).` }],
+            structuredContent: { sessions },
+          };
+        }
+
+        case 'app_set_conversation_defaults': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
+          if (!args.patch || typeof args.patch !== 'object' || Array.isArray(args.patch)) {
+            throw new Error('patch must be a plain object.');
+          }
+          const cwd = parseOptionalTargetsCwd(args.cwd);
+          const targetId = parseOptionalTargetId(args.targetId);
+          const snap = await daemonClient.setConversationDefaults(
+            options.driver,
+            args.patch as ConversationDefaultsPatch,
+            {
+              callerOwnerId,
+              ...(cwd ? { cwd } : {}),
+              ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+              ...(targetId ? { targetId } : {}),
+              ...(args.changingModel === true ? { changingModel: true } : {}),
+              signal: callSignal,
+            },
+          );
+          return {
+            content: [{ type: 'text', text: 'Conversation defaults updated.' }],
+            structuredContent: snap as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_probe_catalog': {
+          const cwd = parseOptionalTargetsCwd(args.cwd);
+          const targetId = parseOptionalTargetId(args.targetId);
+          const catalog = await daemonClient.probeCatalog(options.driver, {
+            ...(targetId ? { targetId } : {}),
+            ...(cwd ? { cwd } : {}),
+            ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+            force: args.force === true,
+            signal: callSignal,
+          });
+          return {
+            content: [
+              {
+                type: 'text',
+                text: catalog.diagnostic
+                  ? `Probe diagnostic: ${catalog.diagnostic}`
+                  : `Probed ${catalog.models.length} model(s).`,
+              },
+            ],
+            structuredContent: catalog as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_read_transcript': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
+          const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
+          const afterSeq =
+            typeof args.afterSeq === 'number' && Number.isFinite(args.afterSeq)
+              ? args.afterSeq
+              : 0;
+          const scope = args.scope === 'card' || args.scope === 'full' ? args.scope : undefined;
+          const focusTurnId =
+            typeof args.focusTurnId === 'string' && args.focusTurnId.trim().length > 0
+              ? args.focusTurnId.trim()
+              : undefined;
+          const turnsLimit =
+            typeof args.turnsLimit === 'number' && Number.isFinite(args.turnsLimit)
+              ? args.turnsLimit
+              : undefined;
+          const includeOutputForTurnId =
+            typeof args.includeOutputForTurnId === 'string' &&
+            args.includeOutputForTurnId.trim().length > 0
+              ? args.includeOutputForTurnId.trim()
+              : undefined;
+          const knownTurnsVersion =
+            typeof args.knownTurnsVersion === 'string' && args.knownTurnsVersion.length > 0
+              ? args.knownTurnsVersion
+              : undefined;
+          // Detach background view polls from iframe close cancellation: closing a view never cancels a daemon turn.
+          const transcript = await daemonClient.readTranscript(sessionId, afterSeq, {
+            callerOwnerId,
+            ...(scope ? { scope } : {}),
+            ...(focusTurnId ? { focusTurnId } : {}),
+            ...(turnsLimit !== undefined ? { turnsLimit } : {}),
+            ...(includeOutputForTurnId ? { includeOutputForTurnId } : {}),
+            ...(knownTurnsVersion ? { knownTurnsVersion } : {}),
+          });
+          return {
+            content: [{ type: 'text', text: `Transcript status=${transcript.status}` }],
+            structuredContent: transcript as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_read_turn_output': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
+          const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
+          const turnId = requireNonEmptyString(args.turnId, 'turnId').trim();
+          const outputOffset =
+            typeof args.outputOffset === 'number' && Number.isFinite(args.outputOffset)
+              ? Math.max(0, Math.floor(args.outputOffset))
+              : 0;
+          const outputLimit =
+            typeof args.outputLimit === 'number' && Number.isFinite(args.outputLimit)
+              ? Math.min(Math.max(1, Math.floor(args.outputLimit)), 65_536)
+              : 65_536;
+          const peeked = await daemonClient.peek(sessionId, 0, 0, {
+            callerOwnerId,
+            turnId,
+            outputOffset,
+            outputLimit,
+            signal: callSignal,
+          });
+          return {
+            content: [{ type: 'text', text: `Loaded turn ${turnId} output slice.` }],
+            structuredContent: {
+              turnId: peeked.turnId ?? turnId,
+              outputSlice: peeked.outputSlice ?? '',
+              outputOffset: peeked.outputOffset ?? outputOffset,
+              outputTotalChars: peeked.outputTotalChars ?? 0,
+              outputHasMore: Boolean(peeked.outputHasMore),
+            },
+          };
+        }
+
+        case 'app_send_session_message': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
+          const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
+          const message = requireNonEmptyString(args.message, 'message');
+          const mode = args.mode === 'steer' ? 'steer' : 'resume';
+          if (mode === 'steer') {
+            const steerRes = await daemonClient.steer(sessionId, message, {
+              callerOwnerId,
+              origin: 'ui',
+              ...(typeof args.expectedTurnId === 'string' && args.expectedTurnId.trim()
+                ? { expectedTurnId: args.expectedTurnId.trim() }
+                : {}),
+              signal: callSignal,
+            });
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: steerRes.accepted
+                    ? 'Steer accepted.'
+                    : `Steer rejected: ${steerRes.reason ?? 'not running'}`,
+                },
+              ],
+              structuredContent: steerRes as unknown as Record<string, unknown>,
+              ...(!steerRes.accepted ? { isError: true } : {}),
+            };
+          }
+          // `waitMs: 0` so UI follow-up returns immediately while Side Panel streams live events!
+          const resumeSnap = await daemonClient.resume({
+            sessionId,
+            prompt: message,
+            origin: 'user_resume',
+            callerOwnerId,
+            expectedDriver: options.driver,
+            waitMs: 0,
+          });
+          return {
+            content: [{ type: 'text', text: 'Started follow-up turn.' }],
+            structuredContent: buildCardStructuredBootstrap(resumeSnap),
+          };
+        }
+
+        case 'app_respond_session': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
+          const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
+          const idTargets = parseRequestIdTargets(args);
+          const resolution = parseActionResolutionInput(args.resolution, 'outcome');
+          const snap = await daemonClient.respond({
+            sessionId,
+            ...idTargets,
+            resolution,
+            origin: 'ui',
+            callerOwnerId,
+            expectedDriver: options.driver,
+            waitMs: 0,
+          });
+          return {
+            content: [{ type: 'text', text: 'Action resolved.' }],
+            structuredContent: buildCardStructuredBootstrap(snap),
+          };
+        }
+
+        case 'app_session_action': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
+          const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
+          const action = String(args.action ?? '');
+          if (action === 'interrupt') {
+            const s = await daemonClient.interrupt(sessionId, { callerOwnerId });
+            return {
+              content: [{ type: 'text', text: `Interrupted ${s.sessionId}` }],
+              structuredContent: s as unknown as Record<string, unknown>,
+            };
+          }
+          if (action === 'close') {
+            const s = await daemonClient.closeSession(sessionId, { callerOwnerId });
+            return {
+              content: [{ type: 'text', text: `Closed ${s.sessionId}` }],
+              structuredContent: s as unknown as Record<string, unknown>,
+            };
+          }
+          if (action === 'ack_wake') {
+            const ack = await daemonClient.acknowledgeWake(sessionId, { callerOwnerId });
+            return {
+              content: [{ type: 'text', text: 'Acknowledged wake.' }],
+              structuredContent: ack,
+            };
+          }
+          throw new Error(`Unsupported app_session_action: "${action}"`);
         }
 
         default:
@@ -1087,12 +1752,32 @@ export async function createAndStartMcpServer(
           const negotiatedVer = SUPPORTED_MCP_VERSIONS.has(requestedVer)
             ? requestedVer
             : DEFAULT_MCP_VERSION;
+          const clientCaps =
+            params.capabilities && typeof params.capabilities === 'object'
+              ? (params.capabilities as Record<string, unknown>)
+              : undefined;
+          const extensions =
+            clientCaps?.extensions && typeof clientCaps.extensions === 'object'
+              ? (clientCaps.extensions as Record<string, unknown>)
+              : undefined;
+          uiNegotiated = Boolean(extensions?.[MCP_UI_EXTENSION_ID]);
+
           writeRpc({
             jsonrpc: '2.0',
             id,
             result: {
               protocolVersion: negotiatedVer,
-              capabilities: { tools: {} },
+              capabilities: uiNegotiated
+                ? {
+                    tools: {},
+                    resources: {},
+                    extensions: {
+                      [MCP_UI_EXTENSION_ID]: {
+                        mimeTypes: [MCP_APP_MIME_TYPE],
+                      },
+                    },
+                  }
+                : { tools: {} },
               serverInfo: { name: serverName, version: '0.1.0' },
             },
           });
@@ -1104,11 +1789,119 @@ export async function createAndStartMcpServer(
           return;
 
         case 'tools/list':
-          writeRpc({ jsonrpc: '2.0', id, result: { tools } });
+          writeRpc({
+            jsonrpc: '2.0',
+            id,
+            result: { tools: buildToolDefinitions(options.driver, uiNegotiated) },
+          });
           return;
+
+        case 'resources/list': {
+          if (!uiNegotiated) {
+            writeRpc({
+              jsonrpc: '2.0',
+              id,
+              error: {
+                code: -32601,
+                message: 'Resources require negotiated io.modelcontextprotocol/ui capability',
+              },
+            });
+            return;
+          }
+          writeRpc({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              resources: [
+                {
+                  uri: cardResourceUri,
+                  name: `${serverName}-card`,
+                  description: 'Inline Subagent Status Card',
+                  mimeType: MCP_APP_MIME_TYPE,
+                  _meta: { ui: { prefersBorder: false } },
+                },
+                {
+                  uri: panelResourceUri,
+                  name: `${serverName}-panel`,
+                  description: 'Side-Panel Live Transcript & Subagent Control Panel',
+                  mimeType: MCP_APP_MIME_TYPE,
+                  _meta: { ui: { prefersBorder: false } },
+                },
+              ],
+            },
+          });
+          return;
+        }
+
+        case 'resources/read': {
+          if (!uiNegotiated) {
+            writeRpc({
+              jsonrpc: '2.0',
+              id,
+              error: {
+                code: -32601,
+                message: 'Resources require negotiated io.modelcontextprotocol/ui capability',
+              },
+            });
+            return;
+          }
+          const uri = typeof params.uri === 'string' ? params.uri : '';
+          if (uri === cardResourceUri) {
+            writeRpc({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                contents: [
+                  {
+                    uri: cardResourceUri,
+                    mimeType: MCP_APP_MIME_TYPE,
+                    text: CARD_HTML,
+                    _meta: { ui: { prefersBorder: false } },
+                  },
+                ],
+              },
+            });
+            return;
+          }
+          if (uri === panelResourceUri) {
+            writeRpc({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                contents: [
+                  {
+                    uri: panelResourceUri,
+                    mimeType: MCP_APP_MIME_TYPE,
+                    text: PANEL_HTML,
+                    _meta: { ui: { prefersBorder: false } },
+                  },
+                ],
+              },
+            });
+            return;
+          }
+          writeRpc({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32002, message: `Resource not found: ${uri}` },
+          });
+          return;
+        }
 
         case 'tools/call': {
           const name = typeof params.name === 'string' ? params.name : '';
+          if (UI_GATED_TOOL_NAMES.has(name) && !uiNegotiated) {
+            writeRpc({
+              jsonrpc: '2.0',
+              id,
+              error: {
+                code: -32601,
+                message: `Tool "${name}" requires negotiated io.modelcontextprotocol/ui capability`,
+              },
+            });
+            return;
+          }
+
           const toolArgs =
             params.arguments &&
             typeof params.arguments === 'object' &&
@@ -1122,6 +1915,7 @@ export async function createAndStartMcpServer(
               params,
               dedicatedConnectionOwnerId,
               isSharedMultiplexedTransport,
+              UNSCOPED_ALLOWED_TOOL_NAMES.has(name),
             );
           } catch (err: unknown) {
             writeRpc({
@@ -1263,9 +2057,7 @@ export async function runMcpCli(argv: readonly string[] = process.argv.slice(2))
 
   const rawDriver = values.driver === 'codex' ? 'codex' : 'acp';
   const pluginDataDir =
-    typeof values['data-dir'] === 'string'
-      ? values['data-dir']
-      : process.env.PLUGIN_DATA;
+    typeof values['data-dir'] === 'string' ? values['data-dir'] : process.env.PLUGIN_DATA;
   const customStateDir =
     typeof values['state-dir'] === 'string' ? values['state-dir'] : undefined;
 

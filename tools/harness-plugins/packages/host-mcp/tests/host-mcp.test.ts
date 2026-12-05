@@ -886,4 +886,343 @@ rl.on('line', (l) => {
       await xdgClient.shutdownDaemon(true);
     }
   });
+
+  it(
+    'gates panel/view_transcript/app_* on io.modelcontextprotocol/ui, serves CSP-clean single-file card/panel HTML within byte budgets, separates Global vs Conversation panel scopes, and stages zero browser deps',
+    async () => {
+      const dir = makeTempDir('mcp-app-e2e-');
+      const stagedPluginsOut = join(dir, 'plugins');
+      const stateDir = join(dir, 'daemon-state');
+      const dataDir = join(dir, 'plugin-data');
+      const xdgDir = join(dir, 'xdg');
+      const wsDir = join(dir, 'workspace');
+      mkdirSync(dataDir, { recursive: true });
+      mkdirSync(join(xdgDir, 'hagency'), { recursive: true });
+      mkdirSync(wsDir, { recursive: true });
+
+      execFileSync(
+        process.execPath,
+        [join(workspaceRoot, 'scripts', 'stage-agy-plugins.mjs'), '--out-dir', stagedPluginsOut],
+        { cwd: workspaceRoot, stdio: 'pipe' },
+      );
+
+      const stagedCodexDir = join(stagedPluginsOut, 'agy-subagent-codex');
+      const stagedMcpEntry = join(stagedCodexDir, 'scripts', 'mcp-entry.mjs');
+      const stagedDaemonMain = join(stagedCodexDir, 'scripts', 'runtime', 'dist', 'daemon-main.js');
+      const runtimeNm = join(stagedCodexDir, 'scripts', 'runtime', 'node_modules');
+
+      // Zero browser/build/MCP-SDK bloat in staged runtime/node_modules!
+      for (const forbiddenPkg of ['preact', 'esbuild', '@modelcontextprotocol']) {
+        expect(existsSync(join(runtimeNm, forbiddenPkg))).toBe(false);
+      }
+
+      const mockCodex = createPortableMockExecutable(
+        dir,
+        'codex',
+        `
+const readline = require('node:readline');
+if (process.argv.includes('--version')) {
+  process.stdout.write('codex-cli 0.173.0\\n');
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
+rl.on('line', (l) => {
+  if (!l.trim()) return;
+  const m = JSON.parse(l);
+  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: {} });
+  else if (m.method === 'config/read') send({ jsonrpc: '2.0', id: m.id, result: { config: { model: 'gpt-5.4', model_reasoning_effort: 'high' } } });
+  else if (m.method === 'configRequirements/read') send({ jsonrpc: '2.0', id: m.id, result: { requirements: null } });
+  else if (m.method === 'windowsSandbox/readiness') send({ jsonrpc: '2.0', id: m.id, result: { status: 'ready' } });
+  else if (m.method === 'model/list') {
+    send({
+      jsonrpc: '2.0',
+      id: m.id,
+      result: {
+        data: [{ id: 'gpt-5.4', displayName: 'GPT-5.4', isDefault: true, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+        nextCursor: null,
+      },
+    });
+  } else if (m.method === 'thread/start') {
+    send({ jsonrpc: '2.0', id: m.id, result: { thread: { id: 'thr-ui-1' } } });
+  } else if (m.method === 'turn/start') {
+    send({ jsonrpc: '2.0', id: m.id, result: { turn: { id: 'turn-ui-1', status: 'inProgress' } } });
+    send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: 'thr-ui-1', turn: { id: 'turn-ui-1' } } });
+    send({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: { threadId: 'thr-ui-1', turn: { id: 'turn-ui-1' }, item: { id: 'c1', type: 'agentMessage', phase: 'commentary', text: 'HIDDEN_CHILD_THOUGHT' } },
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: { threadId: 'thr-ui-1', turn: { id: 'turn-ui-1' }, item: { id: 'f1', type: 'agentMessage', phase: 'final_answer', text: 'FINAL_CLEAN_SUMMARY' } },
+    });
+    send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-ui-1', turn: { id: 'turn-ui-1', status: 'completed' } } });
+  }
+});
+`,
+      );
+
+      writeFileSync(
+        join(xdgDir, 'hagency', 'harness-plugins.json'),
+        JSON.stringify({
+          defaultPermissionTier: 'workspace-write',
+          maxPermissionTier: 'workspace-write',
+          codex: {
+            runtime: 'native',
+            commands: { posix: mockCodex, wsl: mockCodex, windows: mockCodex },
+          },
+        }),
+      );
+
+      const childEnv: Record<string, string | undefined> = {
+        ...process.env,
+        XDG_CONFIG_HOME: xdgDir,
+      };
+      delete childEnv.ANTIGRAVITY_CONVERSATION_ID;
+
+      const cliClient = new Client(
+        { name: 'agy-cli-text-only', version: '1.0.0' },
+        { capabilities: {} },
+      );
+      const uiClient = new Client(
+        { name: 'antigravity-ide-ui', version: '2.0.0' },
+        {
+          capabilities: {
+            extensions: {
+              'io.modelcontextprotocol/ui': {
+                mimeTypes: ['text/html;profile=mcp-app'],
+              },
+            },
+          } as never,
+        },
+      );
+
+      try {
+        await cliClient.connect(
+          new StdioClientTransport({
+            command: process.execPath,
+            args: [
+              stagedMcpEntry,
+              '--driver',
+              'codex',
+              '--data-dir',
+              dataDir,
+              '--state-dir',
+              stateDir,
+            ],
+            env: childEnv,
+          }),
+        );
+        await uiClient.connect(
+          new StdioClientTransport({
+            command: process.execPath,
+            args: [
+              stagedMcpEntry,
+              '--driver',
+              'codex',
+              '--data-dir',
+              dataDir,
+              '--state-dir',
+              stateDir,
+              '--shared',
+            ],
+            env: childEnv,
+          }),
+        );
+
+        // 1. CLI client (`uiNegotiated=false`): UI tools hidden from `tools/list` AND rejected on `tools/call`!
+        const cliTools = (await cliClient.listTools()).tools.map((t) => t.name);
+        expect(cliTools).not.toContain('panel');
+        expect(cliTools).not.toContain('view_transcript');
+        expect(cliTools.some((n) => n.startsWith('app_'))).toBe(false);
+        await expect(cliClient.callTool({ name: 'panel', arguments: {} })).rejects.toThrow(
+          /Unknown tool|Method not found|-32601/i,
+        );
+
+        // 2. UI client (`uiNegotiated=true`): exposes `panel`, `view_transcript`, and `app_*`, plus CSP-clean resources!
+        const uiToolsList = (await uiClient.listTools()).tools;
+        const uiToolNames = uiToolsList.map((t) => t.name);
+        expect(uiToolNames).toContain('panel');
+        expect(uiToolNames).toContain('view_transcript');
+        expect(uiToolNames).toContain('app_read_transcript');
+        expect(uiToolNames).toContain('app_set_global_preferences');
+
+        const cardRes = await uiClient.readResource({ uri: 'ui://codex/card.html' });
+        const cardHtml = (cardRes.contents[0] as { text: string; mimeType?: string }).text;
+        expect((cardRes.contents[0] as { mimeType?: string }).mimeType).toBe(
+          'text/html;profile=mcp-app',
+        );
+        expect(Buffer.byteLength(cardHtml, 'utf8')).toBeLessThanOrEqual(48 * 1024);
+        expect(cardHtml).not.toMatch(/<(?:script|link|img|iframe)\b[^>]*\b(?:src|href)=["']https?:/i);
+        expect(cardHtml).not.toMatch(/\bfetch\s*\(|\bnew\s+WebSocket\s*\(/);
+        expect(cardHtml).not.toContain('eval(');
+        expect(cardHtml).not.toContain('new Function');
+
+        const panelRes = await uiClient.readResource({ uri: 'ui://codex/panel.html' });
+        const panelHtml = (panelRes.contents[0] as { text: string; mimeType?: string }).text;
+        expect((panelRes.contents[0] as { mimeType?: string }).mimeType).toBe(
+          'text/html;profile=mcp-app',
+        );
+        expect(Buffer.byteLength(panelHtml, 'utf8')).toBeLessThanOrEqual(96 * 1024);
+        expect(panelHtml).not.toMatch(/<(?:script|link|img|iframe)\b[^>]*\b(?:src|href)=["']https?:/i);
+        expect(panelHtml).not.toMatch(/\bfetch\s*\(|\bnew\s+WebSocket\s*\(/);
+        expect(panelHtml).not.toContain('eval(');
+        expect(panelHtml).not.toContain('new Function');
+
+        // 3. `run` in UI mode emits `< 2 KiB` `structuredContent` bootstrap with `transcriptFileUri` and zero child thought leak!
+        const metaConvA = {
+          'antigravity.google/root_conversation_id': 'conv-ui-A',
+          'antigravity.google/conversation_id': 'conv-ui-A',
+        };
+        const metaConvB = {
+          'antigravity.google/root_conversation_id': 'conv-ui-B',
+          'antigravity.google/conversation_id': 'conv-ui-B',
+        };
+
+        const runUi = await uiClient.callTool({
+          name: 'run',
+          arguments: { prompt: 'DO_WORK', name: 'codex-1', cwd: wsDir },
+          _meta: metaConvA,
+        });
+        expect(runUi.structuredContent).toBeDefined();
+        const scBytes = Buffer.byteLength(JSON.stringify(runUi.structuredContent), 'utf8');
+        expect(scBytes).toBeLessThan(2_048);
+        const sc = runUi.structuredContent as Record<string, unknown>;
+        expect(sc.name).toBe('codex-1');
+        expect(String(sc.transcriptFileUri)).toContain('.codex-subagent');
+        const runText = (runUi.content as Array<{ text: string }>)[0]!.text;
+        expect(runText).toContain('FINAL_CLEAN_SUMMARY');
+        expect(runText).not.toContain('HIDDEN_CHILD_THOUGHT');
+
+        // 4. Unscoped `panel` / `app_get_global_state` (no `_meta`, sidebar launch) returns `GlobalPanelSnapshot` with ZERO sessions,
+        //    and `app_probe_catalog` through the staged `daemon-main.js` lazy driver wrapper discovers `gpt-5.4`!
+        const globalSnapRes = await uiClient.callTool({
+          name: 'panel',
+          arguments: {},
+        });
+        const globalSnap = globalSnapRes.structuredContent as Record<string, unknown>;
+        expect(globalSnap.scopeMode).toBe('global');
+        expect('sessions' in globalSnap).toBe(false);
+
+        const probedRes = await uiClient.callTool({
+          name: 'app_probe_catalog',
+          arguments: { targetId: 'codex', force: true },
+        });
+        expect(probedRes.isError).toBeFalsy();
+        const probedCatalog = probedRes.structuredContent as {
+          origin: string;
+          models: Array<{ id: string }>;
+        };
+        expect(probedCatalog.origin).toBe('probed');
+        expect(probedCatalog.models.map((m) => m.id)).toEqual(['gpt-5.4']);
+
+        // Conversation-scoped `app_get_conversation_state` (`_meta: metaConvA`) includes `conv-ui-A`'s session, whereas `metaConvB` sees `[]`!
+        const convASnapRes = await uiClient.callTool({
+          name: 'app_get_conversation_state',
+          arguments: { cwd: wsDir },
+          _meta: metaConvA,
+        });
+        const convASnap = convASnapRes.structuredContent as {
+          scopeMode: string;
+          sessions: Array<{ sessionId: string }>;
+          configRevision: string;
+        };
+        expect(convASnap.scopeMode).toBe('conversation');
+        expect(convASnap.sessions.map((s) => s.sessionId)).toContain(String(sc.sessionId));
+
+        const convBSnapRes = await uiClient.callTool({
+          name: 'app_get_conversation_state',
+          arguments: { cwd: wsDir },
+          _meta: metaConvB,
+        });
+        const convBSnap = convBSnapRes.structuredContent as { sessions: unknown[] };
+        expect(convBSnap.sessions).toEqual([]);
+
+        // 5. `app_read_transcript` returns full `HIDDEN_CHILD_THOUGHT` to authorized UI (`metaConvA`) and rejects `metaConvB`!
+        const trARes = await uiClient.callTool({
+          name: 'app_read_transcript',
+          arguments: { sessionId: String(sc.sessionId) },
+          _meta: metaConvA,
+        });
+        expect(JSON.stringify(trARes.structuredContent)).toContain('HIDDEN_CHILD_THOUGHT');
+
+        const trBRes = await uiClient.callTool({
+          name: 'app_read_transcript',
+          arguments: { sessionId: String(sc.sessionId) },
+          _meta: metaConvB,
+        });
+        expect(trBRes.isError).toBe(true);
+
+        // 6. `app_set_global_preferences` enforces CAS `expectedRevision` AND requires `confirmWidenCeiling: true` when raising `maxPermissionTier`!
+        const unconfirmedWiden = await uiClient.callTool({
+          name: 'app_set_global_preferences',
+          arguments: {
+            expectedRevision: convASnap.configRevision,
+            patch: {
+              maxPermissionTier: 'full-access',
+              defaultPermissionTier: 'full-access',
+            },
+          },
+        });
+        expect(unconfirmedWiden.isError).toBe(true);
+        expect((unconfirmedWiden.content as Array<{ text: string }>)[0]!.text).toContain(
+          'confirmWidenCeiling',
+        );
+
+        const savedPrefs = await uiClient.callTool({
+          name: 'app_set_global_preferences',
+          arguments: {
+            expectedRevision: convASnap.configRevision,
+            patch: {
+              maxPermissionTier: 'full-access',
+              confirmWidenCeiling: true,
+              defaultPermissionTier: 'full-access',
+              codex: { defaultModel: 'gpt-5.4', defaultEffort: 'high' },
+            },
+          },
+        });
+        expect(savedPrefs.isError).toBeFalsy();
+        const savedSnap = savedPrefs.structuredContent as {
+          defaultPermissionTier: string;
+          maxPermissionTier: string;
+        };
+        expect(savedSnap.defaultPermissionTier).toBe('full-access');
+        expect(savedSnap.maxPermissionTier).toBe('full-access');
+
+        const listedPoll = await uiClient.callTool({
+          name: 'app_list_conversation_sessions',
+          arguments: { includeClosed: true },
+          _meta: metaConvA,
+        });
+        expect(listedPoll.isError).toBeFalsy();
+        expect(
+          ((listedPoll.structuredContent as { sessions: Array<{ sessionId: string }> }).sessions ??
+            []).map((s) => s.sessionId),
+        ).toContain(String(sc.sessionId));
+        const staleSave = await uiClient.callTool({
+          name: 'app_set_global_preferences',
+          arguments: {
+            expectedRevision: convASnap.configRevision, // now stale!
+            patch: { defaultPermissionTier: 'workspace-write' },
+          },
+        });
+        expect(staleSave.isError).toBe(true);
+        expect((staleSave.content as Array<{ text: string }>)[0]!.text).toMatch(
+          /CONFIG_REVISION_CONFLICT|modified concurrently/i,
+        );
+      } finally {
+        await cliClient.close().catch(() => {});
+        await uiClient.close().catch(() => {});
+        const cleanupClient = new DaemonClient({
+          daemonEntryScript: stagedDaemonMain,
+          customStateDir: stateDir,
+          autoStart: false,
+        });
+        await cleanupClient.shutdownDaemon(true);
+      }
+    },
+    60_000,
+  );
 });

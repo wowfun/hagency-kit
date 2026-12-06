@@ -8,11 +8,12 @@ Arguments:
   name  Tool catalog name  [required]
 
 Options:
-  --profile <str>      Use the effective profile catalog
-  -r, --root <str>     Workspace root. By default, search the current directory
-                       and its parents, then the editable checkout.
+  --profile, -P <str>  Use the effective profile catalog
+  --root, -r <str>     Workspace root (default: nearest local workspace)
+  --config, -c <str>   Standalone config directory
+  --global, -g         Use the global configuration node
   --install-dir <str>  Exact installation root
-  --dry-run            Preview without writing
+  --dry-run, -n        Preview the requested change
   --forget             Discard the installation receipt and keep the files and
                        PATH
-  --help               Show this message and exit.
+  --help, -h           Show this message and exit.

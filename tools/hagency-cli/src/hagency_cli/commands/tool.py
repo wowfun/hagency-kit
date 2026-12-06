@@ -9,7 +9,13 @@ from hagency_cli.commands.completion import (
     complete_profile,
     complete_tool,
 )
-from hagency_cli.commands.options import WorkspaceRootOption
+from hagency_cli.commands.options import (
+    ConfigDir,
+    DryRun,
+    GlobalScope,
+    WorkspaceRootOption,
+    common_option,
+)
 from hagency_cli.commands.shared import (
     aliased_command,
     command_errors,
@@ -17,7 +23,7 @@ from hagency_cli.commands.shared import (
     render_event,
     require_at_most_one,
 )
-from hagency_cli.workspace.context import workspace_root_arg
+from hagency_cli.workspace.context import effective_config
 from hagency_cli.workspace.operations.tools import forget_installation, manage_tool
 from hagency_cli.workspace.tool_catalog import catalog, edit_tool, probe, select_tools
 
@@ -28,7 +34,7 @@ tool_app = make_app(
 
 Profile = Annotated[
     str | None,
-    typer.Option(
+    common_option(
         "--profile",
         autocompletion=complete_profile,
         help="Use the effective profile catalog",
@@ -45,7 +51,6 @@ Directory = Annotated[
         help="Exact installation root",
     ),
 ]
-DryRun = Annotated[bool, typer.Option("--dry-run", help="Preview without writing")]
 Extra = Annotated[list[str] | None, typer.Argument(help="Installer arguments after --")]
 
 
@@ -60,6 +65,8 @@ def tool_list(
     name: Annotated[str | None, typer.Argument(autocompletion=complete_tool)] = None,
     profile: Profile = None,
     root: WorkspaceRootOption = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
     strict: Annotated[
         bool,
         typer.Option(
@@ -76,7 +83,16 @@ def tool_list(
 ) -> None:
     """List tools and run each selected tool's version command on PATH (up to 60 seconds each)."""
     require_at_most_one({"--strict": strict, "--no-probe": no_probe})
-    selected = select_tools(catalog(workspace_root_arg(root), profile), name)
+    selected = select_tools(
+        catalog(
+            root,
+            profile,
+            config_value=config,
+            global_scope=global_scope,
+            progress=render_event,
+        ),
+        name,
+    )
     failed = False
     for index, tool in enumerate(selected):
         heading = tool.name
@@ -121,6 +137,8 @@ def tool_add(
     name: str,
     profile: Profile = None,
     root: WorkspaceRootOption = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
     dry_run: DryRun = False,
     version: Annotated[
         str | None, typer.Option(help="Exact version, comparison range or *")
@@ -129,8 +147,8 @@ def tool_add(
         list[str] | None,
         typer.Option(
             "--install",
-            "-i",
             "--method",
+            "-i",
             help="Installer in preference order (repeatable)",
         ),
     ] = None,
@@ -153,7 +171,7 @@ def tool_add(
     """
     print(
         edit_tool(
-            workspace_root_arg(root),
+            root,
             profile,
             name,
             {
@@ -165,6 +183,8 @@ def tool_add(
                 "install_args": install_arg,
             },
             dry_run,
+            config_value=config,
+            global_scope=global_scope,
         )
     )
 
@@ -177,14 +197,37 @@ def tool_remove(
     name: Name,
     profile: Profile = None,
     root: WorkspaceRootOption = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
     dry_run: DryRun = False,
 ) -> None:
     """Remove a tool declaration. Removing an inherited tool from a profile disables it there."""
-    print(edit_tool(workspace_root_arg(root), profile, name, None, dry_run))
+    print(
+        edit_tool(
+            root,
+            profile,
+            name,
+            None,
+            dry_run,
+            config_value=config,
+            global_scope=global_scope,
+        )
+    )
 
 
-def _change(action, name, profile, root, install_dir, dry_run, extra=()):
-    (tool,) = select_tools(catalog(workspace_root_arg(root), profile), name)
+def _change(
+    action, name, profile, root, config, global_scope, install_dir, dry_run, extra=()
+):
+    (tool,) = select_tools(
+        catalog(
+            root,
+            profile,
+            config_value=config,
+            global_scope=global_scope,
+            progress=render_event,
+        ),
+        name,
+    )
     manage_tool(
         tool,
         action,
@@ -206,6 +249,8 @@ def tool_install(
     name: Name,
     profile: Profile = None,
     root: WorkspaceRootOption = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
     install_dir: Directory = None,
     dry_run: DryRun = False,
     extra: Extra = None,
@@ -216,7 +261,17 @@ def tool_install(
     \b
       hgc tool install markitdown --install-dir ./tools -- --offline
     """
-    _change("install", name, profile, root, install_dir, dry_run, extra)
+    _change(
+        "install",
+        name,
+        profile,
+        root,
+        config,
+        global_scope,
+        install_dir,
+        dry_run,
+        extra,
+    )
 
 
 @aliased_command(
@@ -230,12 +285,24 @@ def tool_upgrade(
     name: Name,
     profile: Profile = None,
     root: WorkspaceRootOption = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
     install_dir: Directory = None,
     dry_run: DryRun = False,
     extra: Extra = None,
 ) -> None:
     """Upgrade a recorded or package-manager-owned tool within its configured range."""
-    _change("upgrade", name, profile, root, install_dir, dry_run, extra)
+    _change(
+        "upgrade",
+        name,
+        profile,
+        root,
+        config,
+        global_scope,
+        install_dir,
+        dry_run,
+        extra,
+    )
 
 
 @tool_app.command(
@@ -246,6 +313,8 @@ def tool_uninstall(
     name: Name,
     profile: Profile = None,
     root: WorkspaceRootOption = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
     install_dir: Directory = None,
     dry_run: DryRun = False,
     forget: Annotated[
@@ -262,9 +331,20 @@ def tool_uninstall(
     """
     if forget:
         if profile is not None:
-            select_tools(catalog(workspace_root_arg(root), profile), name)
-        elif root is not None:
-            workspace_root_arg(root)
+            select_tools(
+                catalog(
+                    root,
+                    profile,
+                    config_value=config,
+                    global_scope=global_scope,
+                    progress=render_event,
+                ),
+                name,
+            )
+        elif root is not None or config is not None:
+            effective_config(root_value=root, config_value=config)
         forget_installation(name, install_dir, dry_run, render_event)
         return
-    _change("uninstall", name, profile, root, install_dir, dry_run)
+    _change(
+        "uninstall", name, profile, root, config, global_scope, install_dir, dry_run
+    )

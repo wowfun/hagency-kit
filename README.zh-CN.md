@@ -9,10 +9,10 @@
 | 路径 | 说明 |
 | --- | --- |
 | [`skills/`](skills/) | 与具体宿主无关的 `SKILL.md` 技能包（`analyze-diff`、`diagnose-ai-workflow`、`log-analyzer`；归档技能位于 `skills/deprecated/`）。 |
-| [`profiles/`](profiles/) | 按工作流场景组织的技能与工具组合配置（`dev`、`content`）。 |
+| [`.agents/config/hagency/profiles/`](.agents/config/hagency/profiles/) | 按工作流场景组织的技能与工具组合配置（`dev`、`content`）。 |
 | [`snippets/`](snippets/) 与 [`agents/`](agents/) | 可复用的提示词片段（`dev`、`content`、`skill`）与专用 Agent 定义。 |
-| [`hagency-config.toml`](hagency-config.toml) | 工作区默认检出参数、共享工具声明（`playwright`、`ffmpeg`、`markitdown`）及外部 Git 技能源注册表。 |
-| [`hagency-cleanup.toml`](hagency-cleanup.toml) | 仓库级清理规则策略（`clean.project_default`），供 `hgc file clean` 调用。 |
+| [`.agents/config/hagency/config.toml`](.agents/config/hagency/config.toml) | 工作区默认检出参数、共享工具声明（`playwright`、`ffmpeg`、`markitdown`）及外部 Git 技能源注册表。 |
+| [`.agents/config/hagency/cleanup.toml`](.agents/config/hagency/cleanup.toml) | 仓库级清理规则策略（`clean.project_default`），供 `hgc file clean` 调用。 |
 | [`tools/hagency-cli/`](tools/hagency-cli/README.zh-CN.md) | `hgc` 命令行工具，覆盖工作区管理、在线/离线文件同步、产物与 Agent 清理及本地模型代理。 |
 | [`tools/harness-plugins/`](tools/harness-plugins/README.zh-CN.md) | 跨 Harness 有状态双向子智能体 TypeScript 运行时与宿主插件（提供 Antigravity 插件 `agy-subagent-acp` 与 `agy-subagent-codex`，支持 Linux、macOS、Windows 与 WSL 跨环境调用）。 |
 
@@ -25,23 +25,24 @@ uv tool install -e 'tools/hagency-cli[all]'
 hgc --help
 
 # 查看并安装内置技能（默认安装到当前目录 ./.agents/skills，也可用 --dir 或 --global）
-hgc skill ls --source workspace
-hgc skill add workspace:skills/analyze-diff --dry-run
-hgc skill add workspace:skills/analyze-diff
+hgc config include .
+hgc skill ls --source hagency-kit
+hgc skill add hagency-kit:skills/analyze-diff --dry-run
+hgc skill add hagency-kit:skills/analyze-diff
 
 # 检查工具状态，并将指定 profile 的技能与工具一并应用到目标项目
 hgc tool ls
 hgc source sync --profile dev
-hgc profile apply dev --dir /path/to/project --with-tools
+hgc config apply -P dev --dir /path/to/project --with-tools
 ```
 
-- **工作区定位顺序**：显式 `-r/--root` -> 当前目录向上查找最近的 `hagency-config.toml` -> `-e` 编辑态安装对应的本仓库根目录（非编辑态 wheel 在工作区外运行须传 `--root`）。
+- **配置发现**：全局配置先加载，最近的工作区配置随后覆盖。用 `hgc config ls` 查看顺序。
 - **命令行补全**：运行 `hgc --install-completion` 或 `hgc --show-completion bash`。
 - **完整参考手册**：见 [Hagency CLI 中文指南](tools/hagency-cli/README.zh-CN.md#文档导航) 与 [架构设计（英文）](tools/hagency-cli/docs/architecture.md)。
 
 ## 内置技能（`skills/`）
 
-`skills/` 下的活跃技能不绑定特定客户端，可直接通过 `hgc skill add workspace:skills/<name>` 链接安装：
+`skills/` 下的活跃技能不绑定特定客户端，可直接通过 `hgc skill add hagency-kit:skills/<name>` 链接安装：
 
 | 技能 | 适用场景 | 输出内容 |
 | --- | --- | --- |
@@ -51,16 +52,16 @@ hgc profile apply dev --dir /path/to/project --with-tools
 
 位于 `skills/deprecated/` 下的归档技能在常规发现、补全与通配选择中会自动跳过，仅在显式指定完整路径时才可安装。
 
-## 场景 Profile 与工具目录（`profiles/` & `hagency-config.toml`）
+## 场景 Profile 与工具目录（`.agents/config/hagency/profiles/` & `.agents/config/hagency/config.toml`）
 
-`profiles/<name>/config.toml` 从 `workspace` 及 [`hagency-config.toml`](hagency-config.toml) 注册的外部 Git 源中挑选技能选择器，并自动继承工作区工具目录（`playwright`、`ffmpeg`、`markitdown`）：
+`.agents/config/hagency/profiles/<name>/config.toml` 从 `hagency-kit` 及 [`.agents/config/hagency/config.toml`](.agents/config/hagency/config.toml) 注册的外部 Git 源中挑选技能选择器，并自动继承工作区工具目录（`playwright`、`ffmpeg`、`markitdown`）：
 
 | Profile | 配置文件 | 场景定位 |
 | --- | --- | --- |
-| `dev` | [`profiles/dev/config.toml`](profiles/dev/config.toml) | 代码重构、系统化调试、TDD、原型验证、架构设计、前端界面设计与技术写作。 |
-| `content` | [`profiles/content/config.toml`](profiles/content/config.toml) | 演示文稿、架构图生成、通俗讲解（`eli5`）、内容写作与产品视频制作流程。 |
+| `dev` | [`.agents/config/hagency/profiles/dev/config.toml`](.agents/config/hagency/profiles/dev/config.toml) | 代码重构、系统化调试、TDD、原型验证、架构设计、前端界面设计与技术写作。 |
+| `content` | [`.agents/config/hagency/profiles/content/config.toml`](.agents/config/hagency/profiles/content/config.toml) | 演示文稿、架构图生成、通俗讲解（`eli5`）、内容写作与产品视频制作流程。 |
 
-使用前先同步外部源（`hgc source sync --profile <name>`），再将技能物化到目标项目的 `.agents/skills` 容器（`hgc profile apply <name> -d /path/to/project`，加 `-T` 一并安装所需工具；详见 [Profiles 指南](tools/hagency-cli/docs/workspace/profiles.md) 与 [Tools 指南](tools/hagency-cli/docs/workspace/tools.md)）。
+使用前先同步外部源（`hgc source sync --profile <name>`），再将技能物化到目标项目的 `.agents/skills` 容器（`hgc config apply -P <name> -d /path/to/project`，加 `-T` 一并安装所需工具；详见 [Profiles 指南](tools/hagency-cli/docs/workspace/config.md) 与 [Tools 指南](tools/hagency-cli/docs/workspace/tools.md)）。
 
 ## Harness 子智能体插件（`tools/harness-plugins/`）
 

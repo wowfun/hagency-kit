@@ -6,6 +6,7 @@ import shlex
 import subprocess
 import tempfile
 import unittest
+from tests.support import IsolatedConfig
 from pathlib import Path
 from unittest import mock
 
@@ -14,11 +15,13 @@ from typer.testing import CliRunner
 from hagency_cli import cli
 from hagency_cli.commands import skill_ui
 from hagency_cli.commands.shared import CommandGroup
+from hagency_cli.workspace import sources
 from hagency_cli.workspace.config import read_toml, write_toml
 from hagency_cli.workspace.errors import SourceNotReadyError, WorkspaceError
 from hagency_cli.workspace.operations import skills as operations
-from hagency_cli.workspace.source_inputs import classify_skill_input, remote_identity
-from hagency_cli.workspace.sources import Source, resolve_sources
+from hagency_cli.workspace.operations import sources as source_operations
+from hagency_cli.workspace.source_inputs import classify_skill_input
+from hagency_cli.workspace.sources import Source, remote_identity, resolve_sources
 
 
 class FakeSelectionUI:
@@ -41,16 +44,16 @@ class FakeSelectionUI:
         return self.conflict
 
 
-class SkillAddTests(unittest.TestCase):
+class SkillAddTests(IsolatedConfig, unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
-        self.root = self.base / "workspace"
+        self.root = self.base / "workbench"
         self.cwd = self.base / "consumer"
         self.root.mkdir()
         self.cwd.mkdir()
-        self.config = self.root / "hagency-config.toml"
+        self.config = self.root / ".agents/config/hagency/config.toml"
         self.registry = {
             "defaults": {"checkout_dir": "checkouts", "depth": 1},
             "source": {},
@@ -75,8 +78,8 @@ class SkillAddTests(unittest.TestCase):
         ).stdout.strip()
 
     def origin(self, name="repo", names=("one",)):
-        root = self.base / name
-        root.mkdir()
+        root = self.base / "acme" / name
+        root.mkdir(parents=True)
         self.git(root, "init", "-b", "main")
         self.git(root, "config", "user.name", "Fixture")
         self.git(root, "config", "user.email", "fixture@example.invalid")
@@ -123,7 +126,7 @@ class SkillAddTests(unittest.TestCase):
         origin = self.origin()
         report = self.add(origin.as_uri())
         self.assertTrue(report.registered)
-        checkout = self.root / "checkouts" / "repo"
+        checkout = self.root / "checkouts/acme/repo"
         installed = self.cwd / ".agents" / "skills" / "one"
         self.assertEqual(installed.resolve(), checkout / "one")
         self.assertEqual(
@@ -134,53 +137,65 @@ class SkillAddTests(unittest.TestCase):
         self.git(origin, "commit", "-m", "upstream update")
         before = self.config.read_bytes()
         with mock.patch.object(
-            operations, "sync_source", side_effect=AssertionError("must not update")
+            source_operations,
+            "sync_source",
+            side_effect=AssertionError("must not update"),
         ):
             second = self.add(origin.as_uri())
         self.assertFalse(second.registered)
         self.assertEqual(self.config.read_bytes(), before)
         self.assertIn("initial", (installed / "SKILL.md").read_text())
-        self.run_cli("source", "sync", "repo", "-r", str(self.root))
+        self.run_cli("source", "sync", "acme/repo", "-r", str(self.root))
         self.assertIn("updated", (installed / "SKILL.md").read_text())
 
     def test_source_add_sync_accepts_a_local_git_address_with_spaces(self):
-        origin = self.origin(name="local repo")
+        self.origin(name="local repo")
         self.run_cli(
             "source",
             "add",
-            "on-disk",
+            "local/on-disk",
             "--url",
-            str(origin),
+            "../acme/local repo",
             "--sync",
             "-r",
             str(self.root),
         )
-        self.assertTrue((self.root / "checkouts/on-disk/one/SKILL.md").is_file())
+        self.assertTrue((self.root / "checkouts/local/on-disk/one/SKILL.md").is_file())
+        self.run_cli("source", "sync", "local/on-disk", "-r", str(self.root))
 
     def test_registered_missing_source_and_exact_selector_are_obtained(self):
         origin = self.origin(names=("one", "two"))
-        self.registry["source"]["named"] = {"remote": {"url": origin.as_uri()}}
+        self.registry["source"]["acme/repo"] = {"remote": {"url": origin.as_uri()}}
         self.save()
-        report = self.add("named:two")
+        report = self.add("acme/repo:two")
         self.assertFalse(report.registered)
         self.assertEqual([c.name for c in report.selected], ["two"])
-        self.assertTrue((self.root / "checkouts" / "named" / ".git").is_dir())
+        self.assertTrue((self.root / "checkouts/acme/repo/.git").is_dir())
 
     def test_github_shorthand_reuses_unique_normalized_url_without_network(self):
-        local = self.base / "shared"
+        local = self.base / "acme/repo"
         self.skill(local, "one")
-        self.registry["source"]["custom"] = {
+        self.registry["source"]["acme/repo"] = {
             "path": str(local),
             "remote": {"url": "https://github.com/acme/repo/"},
         }
         self.save()
         with mock.patch.object(
-            operations, "sync_source", side_effect=AssertionError("network")
+            source_operations, "sync_source", side_effect=AssertionError("network")
         ):
-            result = self.add("acme/repo")
-        self.assertEqual(result.source.name, "custom")
+            result = self.add("https://github.com/acme/repo.git")
+            for value in ("acme/repo", "acme/repo:one", "one"):
+                with self.subTest(value=value):
+                    self.assertFalse(
+                        self.add(value, source_name="acme/repo").registered
+                    )
+                    with self.assertRaisesRegex(
+                        WorkspaceError, "does not match the selected source"
+                    ):
+                        self.add(value, source_name="another/repo")
+        self.assertEqual(result.source.name, "acme/repo")
         self.assertFalse(result.registered)
-        self.assertEqual(set(read_toml(self.config)["source"]), {"custom"})
+        self.assertEqual(set(read_toml(self.config)["source"]), {"acme/repo"})
         self.assertEqual(
             remote_identity("git@github.com:a/b.git/"), "git@github.com:a/b"
         )
@@ -242,11 +257,12 @@ class SkillAddTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), before)
 
     def test_workspace_local_input_uses_implicit_source(self):
+        original = self.config.read_bytes()
         target = self.skill(self.root / "skills", "one")
         result = self.add(str(target))
-        self.assertEqual(result.source.name, "workspace")
+        self.assertEqual(result.source.name, "workbench")
         self.assertFalse(result.registered)
-        self.assertNotIn("source", read_toml(self.config))
+        self.assertEqual(self.config.read_bytes(), original)
 
     def test_local_tie_requires_source_name(self):
         source = self.base / "local"
@@ -262,23 +278,19 @@ class SkillAddTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), before)
         self.assertEqual(self.add(str(source), source_name="b").source.name, "b")
 
-    def test_same_url_multiple_registrations_requires_name(self):
-        source = self.base / "local"
-        self.skill(source, "one")
+    def test_url_reuses_explicit_registered_id(self):
         url = "https://github.com/acme/repo.git"
-        self.registry["source"] = {
-            name: {"path": str(source), "remote": {"url": url}} for name in ("a", "b")
-        }
+        self.registry["source"] = {"repo": {"remote": {"url": url}}}
         self.save()
-        with self.assertRaisesRegex(WorkspaceError, "multiple sources match"):
-            self.add(url)
-        self.assertEqual(self.add(url, source_name="b").source.name, "b")
+        result = self.add(url, dry_run=True)
+        self.assertEqual(result.source.name, "repo")
+        self.assertFalse(result.registered)
 
     def test_explicit_source_never_retargets_url_or_ref(self):
-        source = self.base / "local"
+        source = self.base / "acme/repo"
         self.skill(source, "one")
         self.registry["source"] = {
-            "a": {
+            "acme/repo": {
                 "path": str(source),
                 "remote": {"url": "https://github.com/acme/repo", "ref": "main"},
             }
@@ -286,9 +298,12 @@ class SkillAddTests(unittest.TestCase):
         self.save()
         before = self.config.read_bytes()
         for value, kwargs in [
-            ("https://github.com/other/repo", {"source_name": "a"}),
-            ("a", {"ref": "feature"}),
-            ("https://github.com/acme/repo", {"source_name": "a", "ref": "feature"}),
+            ("https://other.invalid/acme/repo", {}),
+            ("acme/repo", {"ref": "feature"}),
+            (
+                "https://github.com/acme/repo",
+                {"source_name": "acme/repo", "ref": "feature"},
+            ),
         ]:
             with (
                 self.subTest(value=value, kwargs=kwargs),
@@ -314,7 +329,7 @@ class SkillAddTests(unittest.TestCase):
             str(self.root),
             expected=1,
         )
-        self.assertIn("run: hgc source sync repo", result_cli.stderr)
+        self.assertIn("run: hgc source sync acme/repo", result_cli.stderr)
         self.assertEqual(
             self.git(result.source.path, "branch", "--show-current"), "local-work"
         )
@@ -334,7 +349,9 @@ class SkillAddTests(unittest.TestCase):
         first = self.add(origin.as_uri())
         before = self.config.read_bytes()
         with mock.patch.object(
-            operations, "sync_source", side_effect=AssertionError("must not fetch")
+            source_operations,
+            "sync_source",
+            side_effect=AssertionError("must not fetch"),
         ):
             report = self.add(str(first.source.path / "one"), ref="main")
         self.assertEqual(report.source, first.source)
@@ -355,7 +372,9 @@ class SkillAddTests(unittest.TestCase):
         head = (installed.source.path / ".git/HEAD").read_bytes()
         target = self.base / "dry-target"
         with mock.patch.object(
-            operations, "sync_source", side_effect=AssertionError("must not fetch")
+            source_operations,
+            "sync_source",
+            side_effect=AssertionError("must not fetch"),
         ):
             report = self.add(
                 origin.as_uri(), ref="main", dry_run=True, skills_path=str(target)
@@ -369,15 +388,15 @@ class SkillAddTests(unittest.TestCase):
     def test_checkout_override_is_persisted_for_new_source(self):
         origin = self.origin()
         result = self.add(origin.as_uri(), checkout_dir="alternate")
-        expected = self.root / "alternate" / "repo"
+        expected = self.root / "alternate/acme/repo"
         self.assertEqual(result.source.path, expected)
         self.assertEqual(
-            read_toml(self.config)["source"]["repo"]["path"], str(expected)
+            read_toml(self.config)["source"]["acme/repo"]["path"], str(expected)
         )
         resolved = resolve_sources(
             read_toml(self.config), repo_root=self.root, checkout_override=None
         )
-        self.assertEqual(resolved["repo"].path, expected)
+        self.assertEqual(resolved["acme/repo"].path, expected)
 
     def test_defaults_and_existing_checkout_override_do_not_rewrite_registration(self):
         origin = self.origin()
@@ -398,61 +417,64 @@ class SkillAddTests(unittest.TestCase):
         before = self.config.read_bytes()
         second = self.add(origin.as_uri(), checkout_dir="temporary-checkouts")
         self.assertFalse(second.registered)
-        self.assertEqual(second.source.path, self.root / "temporary-checkouts/repo")
+        self.assertEqual(
+            second.source.path, self.root / "temporary-checkouts/acme/repo"
+        )
         self.assertTrue((second.source.path / ".git").is_dir())
         self.assertEqual(self.config.read_bytes(), before)
         normal = resolve_sources(
             read_toml(self.config), repo_root=self.root, checkout_override=None
         )
-        self.assertEqual(normal["repo"].path, first.source.path)
+        self.assertEqual(normal["acme/repo"].path, first.source.path)
 
-    def test_explicit_ref_disambiguates_same_url_without_updating_either_source(self):
+    def test_second_ref_cannot_claim_another_id_or_switch_checkout(self):
         origin = self.origin()
         self.git(origin, "branch", "feature")
-        self.add(origin.as_uri(), source_name="primary", ref="main")
-        self.add(origin.as_uri(), source_name="feature", ref="feature")
-        with self.assertRaisesRegex(WorkspaceError, "multiple sources match"):
-            self.add(origin.as_uri())
+        first = self.add(origin.as_uri(), ref="main")
         before = self.config.read_bytes()
         with mock.patch.object(
-            operations, "sync_source", side_effect=AssertionError("no update")
+            source_operations,
+            "sync_source",
+            side_effect=AssertionError("no update"),
         ):
-            result = self.add(origin.as_uri(), ref="feature")
-        self.assertEqual(result.source.name, "feature")
-        self.assertFalse(result.registered)
+            with self.assertRaisesRegex(WorkspaceError, "never retargeted"):
+                self.add(origin.as_uri(), ref="feature")
+            with self.assertRaisesRegex(WorkspaceError, "already registered"):
+                self.add(origin.as_uri(), source_name="acme/other", ref="feature")
+        self.assertEqual(
+            self.git(first.source.path, "branch", "--show-current"), "main"
+        )
         self.assertEqual(self.config.read_bytes(), before)
 
     def test_missing_local_source_is_not_obtained_as_a_remote(self):
         self.registry["source"]["local"] = {"path": str(self.base / "absent")}
         self.save()
-        with mock.patch.object(operations, "sync_source") as fetch:
+        with mock.patch.object(source_operations, "sync_source") as fetch:
             with self.assertRaisesRegex(WorkspaceError, "source path does not exist"):
                 self.add("local")
         fetch.assert_not_called()
         self.assertFalse((self.cwd / ".agents").exists())
 
-    def test_remote_name_collision_uses_owner_then_requires_explicit_name(self):
+    def test_url_can_use_explicit_id_when_default_id_is_local(self):
         self.registry["source"]["repo"] = {"path": str(self.root)}
         self.save()
-        result = self.add("acme/repo", dry_run=True)
+        result = self.add("acme/repo", source_name="acme/repo", dry_run=True)
         self.assertEqual(result.source.name, "acme/repo")
         self.registry["source"]["acme/repo"] = {"path": str(self.root)}
         self.save()
-        # Exact registered source names take precedence over shorthand; URL selects a new source.
+        # Exact registered names take precedence over shorthand; a URL cannot take over that ID.
         with self.assertRaisesRegex(WorkspaceError, "source already exists"):
             self.add("https://github.com/acme/repo", dry_run=True)
-        result = self.add(
-            "https://github.com/acme/repo", source_name="other", dry_run=True
-        )
+        result = self.add("https://github.com/acme/repo", source_name="other", dry_run=True)
         self.assertEqual(result.source.name, "other")
 
     def test_occupied_unregistered_checkout_fails_before_registration(self):
-        occupied = self.root / "checkouts/repo"
+        occupied = self.root / "checkouts/acme/repo"
         self.skill(occupied, "unrelated")
         before = self.config.read_bytes()
         with (
-            mock.patch.object(operations, "sync_source") as fetch,
-            self.assertRaisesRegex(WorkspaceError, "occupied"),
+            mock.patch.object(source_operations, "sync_source") as fetch,
+            self.assertRaisesRegex(WorkspaceError, "occupied.*--checkout-dir"),
         ):
             self.add("acme/repo")
         fetch.assert_not_called()
@@ -465,12 +487,13 @@ class SkillAddTests(unittest.TestCase):
         cases = [
             ("acme/repo", {"selectors": ("one",), "all_skills": True}),
             ("../missing", {}),
-            ("acme/repo", {"source_name": "workspace"}),
+            ("acme/repo", {"source_name": ".git"}),
             ("acme/repo", {"source_name": "../escape"}),
             ("acme/repo", {"source_name": "a:b"}),
             ("acme/repo", {"source_name": "/absolute"}),
             ("acme/repo", {"ref": "--bad"}),
-            ("https://github.com/acme/repo/tree/main/skills", {}),
+            ("https://github.com/acme/repo/tree/main/skills", {"all_skills": True}),
+            ("https://github.com/acme/repo/tree/main/skills", {"ref": "other"}),
             ("https://[invalid/repo", {}),
             ("https://example.invalid:invalid/repo", {}),
             ("https://github.com/acme/repo\n", {"source_name": "safe"}),
@@ -500,7 +523,7 @@ class SkillAddTests(unittest.TestCase):
         ):
             with (
                 self.subTest(content=content),
-                mock.patch.object(operations, "sync_source") as fetch,
+                mock.patch.object(source_operations, "sync_source") as fetch,
             ):
                 self.config.write_text(content)
                 result = self.run_cli(
@@ -511,19 +534,53 @@ class SkillAddTests(unittest.TestCase):
                 fetch.assert_not_called()
 
     def test_clone_failure_preserves_registration_and_partial_checkout(self):
-        def failed(source, **kwargs):
-            source.path.mkdir(parents=True)
-            (source.path / "partial").write_text("keep")
+        def failed(command, **kwargs):
+            checkout = Path(command[-1])
+            checkout.mkdir(parents=True)
+            (checkout / "partial").write_text("keep")
             raise subprocess.CalledProcessError(128, ["git", "clone"])
 
         with (
-            mock.patch.object(operations, "sync_source", side_effect=failed),
+            mock.patch.object(sources, "run_git_network", side_effect=failed),
             self.assertRaisesRegex(WorkspaceError, "retained"),
         ):
             self.add("acme/repo")
-        self.assertIn("repo", read_toml(self.config)["source"])
-        self.assertEqual((self.root / "checkouts/repo/partial").read_text(), "keep")
+        self.assertIn("acme/repo", read_toml(self.config)["source"])
+        self.assertEqual(
+            (self.root / "checkouts/acme/repo/partial").read_text(), "keep"
+        )
         self.assertFalse((self.cwd / ".agents").exists())
+
+    def test_clone_failure_preserves_preexisting_registration(self):
+        self.registry["source"]["acme/repo"] = {
+            "remote": {"url": "https://github.com/acme/repo.git"}
+        }
+        self.save()
+        before = self.config.read_bytes()
+        with (
+            mock.patch.object(
+                sources, "run_git_network", side_effect=OSError("fetch failed")
+            ),
+            self.assertRaisesRegex(WorkspaceError, "fetch failed.*retained"),
+        ):
+            self.add("acme/repo")
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_clone_failure_does_not_overwrite_intervening_registry_edit(self):
+        def failed(*args, **kwargs):
+            with self.config.open("a", encoding="utf-8") as handle:
+                handle.write("\n# concurrent edit\n")
+            raise OSError("fetch failed")
+
+        with (
+            mock.patch.object(sources, "run_git_network", side_effect=failed),
+            self.assertRaisesRegex(
+                WorkspaceError, "fetch failed.*could not be rolled back.*changed"
+            ),
+        ):
+            self.add("acme/repo")
+        self.assertIn("# concurrent edit", self.config.read_text(encoding="utf-8"))
+        self.assertIn("acme/repo", read_toml(self.config)["source"])
 
     def test_non_tty_multiskill_requires_selection_and_retains_source(self):
         source = self.base / "local"
@@ -584,7 +641,7 @@ class SkillAddTests(unittest.TestCase):
 
     def test_exact_reference_rejects_additional_selection_before_writes(self):
         self.skill(self.root, "one")
-        for value in ("one", "workspace:one"):
+        for value in ("one", "workbench:one"):
             for options in ({"all_skills": True}, {"selectors": ("one",)}):
                 with (
                     self.subTest(value=value, options=options),
@@ -700,7 +757,7 @@ class SkillAddTests(unittest.TestCase):
 
     def test_missing_workspace_and_invalid_config_are_clean_errors(self):
         before = self.config.read_bytes()
-        with self.assertRaisesRegex(WorkspaceError, "missing workspace config"):
+        with self.assertRaisesRegex(WorkspaceError, "missing config directory"):
             operations.add_skills(
                 skill="acme/repo", root_value=str(self.base / "missing"), cwd=self.cwd
             )

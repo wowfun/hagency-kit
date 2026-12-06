@@ -6,9 +6,9 @@
 
 > `start` and `restart` require the `model-proxy` extra (`aiohttp`, `multidict`): install `'hagency-cli[all]'` (from a checkout: `uv tool install -e 'tools/hagency-cli[all]'`). `stop` and public hook types work on a base install.
 
-## Configuration (`hagency-model-proxy.toml`)
+## Configuration (`model-proxy.toml`)
 
-Place `hagency-model-proxy.toml` beside `hagency-config.toml` (resolved via `--root`), or pass `--config PATH` (mutually exclusive with `--root`; relative paths resolve from the invocation directory) to run without a workspace:
+The first `model-proxy.toml` must declare `version = 1`. Later files may omit `version`; any declared version must be supported. Later layers override `debug`, `default_provider` and whole same-name provider tables. Pass `-P NAME` for a profile or repeat `--config FILE` to supply an explicit ordered chain. To stop a worker after mounts or files have changed, use the ordered files from its `state.json`, even if a file no longer exists. Then start with the new configuration. Each provider uses its declaring directory's `hooks/`:
 
 ```toml
 version = 1
@@ -29,21 +29,21 @@ forward_credential_headers = ["x-client-session"]
 "X-Tenant" = { env = "CORP_TENANT" }
 ```
 
-- **Environment resolution and `init.env`**: `{ env = "VAR" }` values resolve from `.env` beside `hagency-model-proxy.toml` and then the process environment, with the process environment taking precedence. The same merged, read-only mapping is passed to trusted Hooks as `init.env` so provider authentication can read workspace credentials without loading `.env` files itself. Keep `.env` out of version control.
+- **Environment resolution and `init.env`**: `{ env = "VAR" }` values resolve from the declaring anchor's `.env`, then the config directory's `.env` and then the process environment, with the process environment taking precedence. The same merged, read-only mapping is passed to trusted Hooks as `init.env` so provider authentication can read workspace credentials without loading `.env` files itself. Keep `.env` out of version control.
 - **Built-in and custom adapters**: `openai` supplies `openai_responses` and `https://api.openai.com/v1`; `openai_compatible` defaults to `openai_chat_completions` and requires `base_url` (override `protocol` per provider when needed). Custom adapters can be registered via `ProviderRegistry` (`hagency_cli.plugins` entry points) or added as modules under [`model_proxy/providers`](../../src/hagency_cli/model_proxy/providers/README.md).
 
 ## Service lifecycle (`start`, `stop`, `restart`)
 
 ```sh
 hgc service model-proxy start -r <workspace>
-hgc service model-proxy start --config ./hagency-model-proxy.toml --host 127.0.0.1 --port 8765 --debug
+hgc service model-proxy start -c ./model-proxy.toml --host 127.0.0.1 -p 8765 --debug
 hgc service model-proxy restart -r <workspace>
 hgc service model-proxy stop -r <workspace>
 ```
 
 - **Loopback and detached execution**: `--host` (default `127.0.0.1`) must be a loopback IPv4 or IPv6 address. Linux spawns a detached session; Windows spawns a detached, windowless process group.
-- **Lifecycle semantics**: Use the same resolved config path and `XDG_STATE_HOME` across `start`, `stop`, and `restart`. `start` and `restart` return after the worker binds its port, writes verified state (`pid`, process creation identity, startup nonce), and prints the exact `service.log` path (plus debug state/path). Starting an already running worker fails; stopping an already stopped worker exits `0`. `restart` resets listener defaults to `127.0.0.1:8765` unless custom `--host`, `--port`, or `--debug` flags are repeated; if startup fails during `restart`, the old worker remains stopped.
-- **State, rotation, and access logs**: Stored under `$XDG_STATE_HOME/hagency/model-proxy/<config-hash>/` (`state.json`, `control.lock`, `service.log`, and `debug/`). The built-in worker rotates `service.log` during operation at 10 MiB with three backups. A failed launch may leave `startup.log` with diagnostics from before the service logger was ready. Access records in `service.log` log method, credential-redacted path/query, status, and elapsed seconds whether debug tracing is enabled or disabled.
+- **Lifecycle semantics**: Use the same ordered sequence of resolved config paths and `XDG_STATE_HOME` across `start`, `stop`, and `restart`. `start` and `restart` return after the worker binds its port, writes verified state (`pid`, process creation identity, startup nonce), and prints the exact `service.log` path (plus debug state/path). Starting an already running worker fails; stopping an already stopped worker exits `0`. `restart` resets listener defaults to `127.0.0.1:8765` unless custom `--host`, `--port`, or `--debug` flags are repeated; if startup fails during `restart`, the old worker remains stopped.
+- **State, rotation, and access logs**: The ordered path sequence determines the config hash. State is stored under `$XDG_STATE_HOME/hagency/model-proxy/<config-hash>/` (`state.json`, `control.lock`, `service.log`, and `debug/`). The built-in worker rotates `service.log` during operation at 10 MiB with three backups. A failed launch may leave `startup.log` with diagnostics from before the service logger was ready. Access records in `service.log` log method, credential-redacted path/query, status, and elapsed seconds whether debug tracing is enabled or disabled.
 
 ## Routing, protocol conversion, and credential isolation
 
@@ -86,7 +86,7 @@ Each runtime hook call is bounded by `hook_timeout_seconds` (default `10.0`s, re
 
 ## Debug traces (`--debug` / `debug = true`)
 
-Enable full HTTP tracing for a single worker run with `start --debug` / `restart --debug` (which does not modify TOML or carry over to future restarts), or persistently by setting `debug = true` at the top level of `hagency-model-proxy.toml` **before any `[providers.*]` tables**. To disable tracing, set `debug = false` (or remove it) and restart without `--debug`; disabled debug mode creates no debug files.
+Enable full HTTP tracing for a single worker run with `start --debug` / `restart --debug` (which does not modify TOML or carry over to future restarts), or persistently by setting `debug = true` at the top level of `model-proxy.toml` **before any `[providers.*]` tables**. To disable tracing, set `debug = false` (or remove it) and restart without `--debug`; disabled debug mode creates no debug files.
 
 - **Files and live rotation**: Writes UTF-8 JSONL files under `<state-dir>/debug/`: `provider-<name-prefix>-<hash>.jsonl` per provider (the hash distinguishes names on case-insensitive filesystems) and `unrouted.jsonl` for unknown providers or unmatched routes. Debug files also rotate during operation at 10 MiB with three backups (`.1` is newest); bodies are never truncated, so a large or long-running exchange can span backups or outlive the retention window.
 - **Stages, events, and body reconstruction**:

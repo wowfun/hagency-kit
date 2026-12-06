@@ -200,8 +200,6 @@ def _method(
 
 def load_hook(
     provider: ProviderConfig,
-    config_path: Path,
-    env: Mapping[str, str],
     logger: logging.Logger,
 ) -> HookRuntime | None:
     if provider.hook is None:
@@ -211,7 +209,7 @@ def load_hook(
         raise ModelProxyConfigError(
             f"provider {provider.name} hook must be a relative .py file under hooks/"
         )
-    hooks_root = (config_path.parent / "hooks").resolve()
+    hooks_root = provider.hooks_dir.resolve()
     hook_path = (hooks_root / relative).resolve()
     if not hook_path.is_relative_to(hooks_root) or not hook_path.is_file():
         raise ModelProxyConfigError(
@@ -232,7 +230,7 @@ def load_hook(
                 provider=provider.name,
                 upstream_protocol=provider.protocol,
                 options=MappingProxyType(dict(provider.hook_options)),
-                env=env,
+                env=provider.env,
                 logger=SafeHookLogger(logger, provider.name),
             )
         )

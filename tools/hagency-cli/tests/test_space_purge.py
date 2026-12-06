@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from tests.support import IsolatedConfig
 from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
@@ -65,7 +66,7 @@ class FakePurgeUI:
         return self.confirm
 
 
-class SpacePurgeTests(unittest.TestCase):
+class SpacePurgeTests(IsolatedConfig, unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)

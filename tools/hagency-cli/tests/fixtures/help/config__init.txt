@@ -1,0 +1,13 @@
+Usage: hgc config init [OPTIONS]
+
+  Initialize config.toml in the current workspace directory or the specified
+  node. --force replaces the entire config.
+
+Options:
+  --root, -r <str>     Workspace whose configuration to edit
+  --config, -c <str>   Standalone config directory
+  --global, -g         Use the global configuration node
+  --profile, -P <str>  Profile layer
+  --force, -f          Replace existing config.toml
+  --dry-run, -n        Preview the requested change
+  --help, -h           Show this message and exit.

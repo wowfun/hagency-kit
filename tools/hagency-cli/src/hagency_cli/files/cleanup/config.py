@@ -27,12 +27,9 @@ from hagency_cli.kernel.capabilities import (
 )
 from hagency_cli.kernel.services import active_services
 from hagency_cli.paths import expand_path
-from hagency_cli.workspace.discovery import (
-    _find_workspace_root,
-    _installed_workspace_root,
-)
+from hagency_cli.workspace.discovery import CLEANUP_TOML, resolve_config_stack
+from hagency_cli.workspace.errors import WorkspaceError
 
-CONFIG_NAME = "hagency-cleanup.toml"
 DEFAULTS_PATH = Path(__file__).with_name("defaults.toml")
 MAX_CONFIG_BYTES = 1024 * 1024
 
@@ -107,14 +104,6 @@ def _read(path: Path, *, optional: bool = False) -> tuple[dict, ConfigSignature 
         raise CleanupConfigError(f"cannot read cleanup config {path}: {exc}") from exc
 
 
-def config_path(value: Path | None, cwd: Path) -> Path | None:
-    if value is not None:
-        return Path(os.path.abspath(expand_path(str(value), cwd)))
-    # Selecting a workspace is separate from reading its source registry.
-    root = _find_workspace_root(cwd) or _installed_workspace_root()
-    return root / CONFIG_NAME if root is not None else None
-
-
 def _rows(data: dict, origin: Path) -> list[dict]:
     if set(data) - {"schema_version", "rules"}:
         raise CleanupConfigError(f"unknown cleanup configuration fields in {origin}")
@@ -139,7 +128,13 @@ def _rows(data: dict, origin: Path) -> list[dict]:
     return rows
 
 
-def _rule(row: dict, origin: Path, previous: CleanupRule | None = None) -> CleanupRule:
+def _rule(
+    row: dict,
+    origin: Path,
+    previous: CleanupRule | None = None,
+    *,
+    anchor: Path | None = None,
+) -> CleanupRule:
     fields = {
         "id",
         "match",
@@ -162,7 +157,7 @@ def _rule(row: dict, origin: Path, previous: CleanupRule | None = None) -> Clean
     try:
         if "match" in row:
             values["match"] = parse_condition(
-                row["match"], origin.parent, rule_command(row["id"])
+                row["match"], anchor or origin.parent, rule_command(row["id"])
             )
         elif previous is None:
             raise ValueError("missing match condition")
@@ -214,7 +209,13 @@ def _active_rule_packs() -> tuple[tuple[str, Path], ...]:
     return packs
 
 
-def load_rules(value: Path | None = None, *, cwd: Path | None = None) -> RulesSnapshot:
+def load_rules(
+    value: Path | None = None,
+    *,
+    cwd: Path | None = None,
+    root_value=None,
+    profile_name=None,
+) -> RulesSnapshot:
     packs = _active_rule_packs()
     rules: dict[str, CleanupRule] = {}
     files: list[tuple[Path, ConfigSignature | None]] = []
@@ -223,12 +224,29 @@ def load_rules(value: Path | None = None, *, cwd: Path | None = None) -> RulesSn
         files.append((pack_path, pack_signature))
         for row in _rows(pack_data, pack_path):
             rules[row["id"]] = _rule(row, pack_path, rules.get(row["id"]))
-    selected = config_path(value, cwd or Path.cwd())
-    if selected is not None:
+    cwd = cwd or Path.cwd()
+    if value is not None:
+        if root_value or profile_name:
+            raise CleanupConfigError(
+                "--config cannot be combined with a configuration root or profile"
+            )
+        path = expand_path(str(value), cwd)
+        candidates = [(path, path.parent)]
+    else:
+        try:
+            nodes = resolve_config_stack(
+                cwd, root_value=root_value, profile_name=profile_name, mounts_only=True
+            )
+        except WorkspaceError as exc:
+            raise CleanupConfigError(str(exc)) from exc
+        candidates = [
+            (node.config_dir / CLEANUP_TOML, node.anchor_root) for node in nodes
+        ]
+    for selected, anchor in candidates:
         data, signature = _read(selected, optional=value is None)
         files.append((selected, signature))
         for row in _rows(data, selected):
-            rules[row["id"]] = _rule(row, selected, rules.get(row["id"]))
+            rules[row["id"]] = _rule(row, selected, rules.get(row["id"]), anchor=anchor)
     try:
         expressions = expand_rules(tuple(rules.values()))
         for expression in expressions.values():

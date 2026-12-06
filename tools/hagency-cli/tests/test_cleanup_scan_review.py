@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from tests.support import IsolatedConfig
 from pathlib import Path
 from unittest import mock
 
@@ -13,7 +14,7 @@ from hagency_cli.files.cleanup.conditions import Condition
 from hagency_cli.files.cleanup.models import RuleScope, ScanRule
 
 
-class ScanReviewTests(unittest.TestCase):
+class ScanReviewTests(IsolatedConfig, unittest.TestCase):
     setUp = fixtures.ProjectDefaultTests.setUp
     file = fixtures.ProjectDefaultTests.file
     write_rules = fixtures.ProjectDefaultTests.write_rules

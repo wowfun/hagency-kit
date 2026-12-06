@@ -9,15 +9,16 @@ Arguments:
   name  [required]
 
 Options:
-  --profile <str>                Use the effective profile catalog
-  -r, --root <str>               Workspace root. By default, search the current
-                                 directory and its parents, then the editable
-                                 checkout.
-  --dry-run                      Preview without writing
+  --profile, -P <str>            Use the effective profile catalog
+  --root, -r <str>               Workspace root (default: nearest local
+                                 workspace)
+  --config, -c <str>             Standalone config directory
+  --global, -g                   Use the global configuration node
+  --dry-run, -n                  Preview the requested change
   --version <str>                Exact version, comparison range or *
-  -i, --install, --method <str>  Installer in preference order (repeatable)
+  --install, --method, -i <str>  Installer in preference order (repeatable)
   --package <str>                Package name, optionally with uv extras
   --command <str>                Executable name
   --version-arg <str>            Version probe argument (repeatable)
   --install-arg <str>            Saved installer argument (repeatable)
-  --help                         Show this message and exit.
+  --help, -h                     Show this message and exit.

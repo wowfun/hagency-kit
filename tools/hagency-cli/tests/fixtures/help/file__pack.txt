@@ -4,13 +4,13 @@ Usage: hgc file pack [OPTIONS]
   includes deletion markers for removed paths. An empty patch creates no ZIP.
 
 Options:
-  -r, --root <str>     Source project root
-  -p, --profile <str>  Select NAME, CONFIG: (base config), or CONFIG:PROFILE
+  --root, -r <str>     Source project root
+  --profile, -p <str>  Select NAME, CONFIG: (base config), or CONFIG:PROFILE
   --no-config          Ignore .vscode/sftp.json (mutually exclusive with
                        --profile)
-  -o, --output <str>   Output ZIP path (default: ./hgc-sync.zip)
-  --force              Overwrite an existing output ZIP
+  --output, -o <str>   Output ZIP path (default: ./hgc-sync.zip)
+  --force, -f          Overwrite an existing output ZIP
   --git-changed        Only pack paths changed in the local Git working tree
-  --exclude <str>      Additional Gitignore-style source pattern; repeatable
-  --dry-run            Build and print the plan without writing files
-  --help               Show this message and exit.
+  --exclude, -e <str>  Additional Gitignore-style source pattern; repeatable
+  --dry-run, -n        Build and print the plan without writing files
+  --help, -h           Show this message and exit.

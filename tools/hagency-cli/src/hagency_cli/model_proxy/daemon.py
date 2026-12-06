@@ -27,7 +27,7 @@ from hagency_cli.kernel.capabilities import (
 from hagency_cli.kernel.services import active_services
 from hagency_cli.paths import user_state_dir
 
-from .config import load_proxy_config, validate_loopback_host
+from .config import load_proxy_configs, validate_loopback_host
 
 DEFAULT_WORKER_MODULE = "hagency_cli.model_proxy.worker"
 MODEL_PROXY_EXTRA_HINT = missing_extra_hint("model proxy", "model-proxy")
@@ -83,7 +83,7 @@ class ServicePaths:
 @dataclass(frozen=True)
 class ServiceState:
     pid: int
-    config: Path
+    config: tuple[Path, ...]
     host: str
     port: int
     started_at: float
@@ -93,12 +93,14 @@ class ServiceState:
 
 
 def service_paths(
-    config_path: Path,
+    config_files: tuple[Path, ...],
     *,
     environ: Mapping[str, str] | None = None,
 ) -> ServicePaths:
     root = user_state_dir(environ=environ)
-    identity = hashlib.sha256(str(config_path.resolve()).encode()).hexdigest()[:16]
+    identity = hashlib.sha256(
+        b"\0".join(os.fsencode(os.path.normcase(p)) for p in config_files)
+    ).hexdigest()[:16]
     directory = root / "model-proxy" / identity
     return ServicePaths(
         directory=directory,
@@ -237,7 +239,9 @@ def _read_state(path: Path) -> ServiceState | None:
         or not isinstance(raw.get("pid"), int)
         or isinstance(raw.get("pid"), bool)
         or raw["pid"] <= 0
-        or not isinstance(raw.get("config"), str)
+        or not isinstance(raw.get("config"), list)
+        or not raw["config"]
+        or not all(isinstance(p, str) for p in raw["config"])
         or not isinstance(raw.get("host"), str)
         or not isinstance(raw.get("port"), int)
         or isinstance(raw.get("port"), bool)
@@ -255,7 +259,7 @@ def _read_state(path: Path) -> ServiceState | None:
         raise ModelProxyServiceError(f"invalid model proxy state file: {path}")
     return ServiceState(
         pid=raw["pid"],
-        config=Path(raw["config"]),
+        config=tuple(map(Path, raw["config"])),
         host=raw["host"],
         port=raw["port"],
         started_at=float(raw["started_at"]),
@@ -272,7 +276,7 @@ def write_service_state(path: Path, state: ServiceState) -> None:
         json.dumps(
             {
                 "pid": state.pid,
-                "config": str(state.config.resolve()),
+                "config": [str(p) for p in state.config],
                 "host": state.host,
                 "port": state.port,
                 "started_at": state.started_at,
@@ -346,7 +350,7 @@ def _control_lock(paths: ServicePaths) -> Iterator[None]:
 
 
 def _worker_command(
-    config_path: Path,
+    config_files: tuple[Path, ...],
     host: str,
     port: int,
     *,
@@ -373,8 +377,7 @@ def _worker_command(
         python_exe,
         "-m",
         worker_module,
-        "--config",
-        str(config_path.resolve()),
+        *(word for path in config_files for word in ("--config", str(path))),
         "--host",
         host,
         "--port",
@@ -425,9 +428,9 @@ def _spawn_worker(
     return cast(subprocess.Popen[bytes], subprocess.Popen(command, **options))
 
 
-def _validate_start_config(config_path: Path) -> None:
+def _validate_start_config(config_files: tuple[Path, ...]) -> None:
     # Hook modules execute only in the worker process, where their runtime is used.
-    load_proxy_config(config_path)
+    load_proxy_configs(config_files)
 
 
 def _rotate_service_log(
@@ -498,7 +501,7 @@ def _open_startup_capture(path: Path) -> int:
 
 
 def _start_model_proxy_locked(
-    config_path: Path,
+    config_files: tuple[Path, ...],
     paths: ServicePaths,
     *,
     host: str,
@@ -538,7 +541,7 @@ def _start_model_proxy_locked(
     try:
         process = _spawn_worker(
             _worker_command(
-                config_path,
+                config_files,
                 host,
                 port,
                 debug=debug,
@@ -555,7 +558,7 @@ def _start_model_proxy_locked(
             if (
                 state is not None
                 and state.startup_nonce == startup_nonce
-                and state.config.resolve() == config_path
+                and state.config == config_files
                 and state.host == host
                 and state.port == port
                 and _pid_alive(state.pid)
@@ -584,21 +587,20 @@ def _start_model_proxy_locked(
 
 
 def start_model_proxy(
-    config_path: Path,
+    config_files: tuple[Path, ...],
     *,
     host: str,
     port: int,
     start_timeout_seconds: float = START_TIMEOUT_SECONDS,
     debug: bool = False,
 ) -> tuple[ServiceState, ServicePaths]:
-    config_path = config_path.resolve()
     validate_loopback_host(host)
     worker_module = _resolve_worker_module()
-    _validate_start_config(config_path)
-    paths = service_paths(config_path)
+    _validate_start_config(config_files)
+    paths = service_paths(config_files)
     with _control_lock(paths):
         return _start_model_proxy_locked(
-            config_path,
+            config_files,
             paths,
             host=host,
             port=port,
@@ -609,7 +611,7 @@ def start_model_proxy(
 
 
 def _stop_model_proxy_locked(
-    config_path: Path,
+    config_files: tuple[Path, ...],
     paths: ServicePaths,
     *,
     stop_timeout_seconds: float,
@@ -617,7 +619,7 @@ def _stop_model_proxy_locked(
     state = _read_state(paths.state)
     if state is None:
         return False, paths
-    if state.config.resolve() != config_path:
+    if state.config != config_files:
         raise ModelProxyServiceError("model proxy state belongs to another config")
 
     def matching_process() -> bool:
@@ -659,30 +661,30 @@ def _stop_model_proxy_locked(
 
 
 def stop_model_proxy(
-    config_path: Path, *, stop_timeout_seconds: float = STOP_TIMEOUT_SECONDS
+    config_files: tuple[Path, ...],
+    *,
+    stop_timeout_seconds: float = STOP_TIMEOUT_SECONDS,
 ) -> tuple[bool, ServicePaths]:
-    config_path = config_path.resolve()
-    paths = service_paths(config_path)
+    paths = service_paths(config_files)
     with _control_lock(paths):
         return _stop_model_proxy_locked(
-            config_path, paths, stop_timeout_seconds=stop_timeout_seconds
+            config_files, paths, stop_timeout_seconds=stop_timeout_seconds
         )
 
 
 def restart_model_proxy(
-    config_path: Path, *, host: str, port: int, debug: bool = False
+    config_files: tuple[Path, ...], *, host: str, port: int, debug: bool = False
 ) -> tuple[ServiceState, ServicePaths]:
-    config_path = config_path.resolve()
     validate_loopback_host(host)
     worker_module = _resolve_worker_module()
-    _validate_start_config(config_path)
-    paths = service_paths(config_path)
+    _validate_start_config(config_files)
+    paths = service_paths(config_files)
     with _control_lock(paths):
         _stop_model_proxy_locked(
-            config_path, paths, stop_timeout_seconds=STOP_TIMEOUT_SECONDS
+            config_files, paths, stop_timeout_seconds=STOP_TIMEOUT_SECONDS
         )
         return _start_model_proxy_locked(
-            config_path,
+            config_files,
             paths,
             host=host,
             port=port,

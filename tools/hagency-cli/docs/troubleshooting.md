@@ -7,7 +7,7 @@
 | Symptom | Cause and resolution |
 | --- | --- |
 | `requires optional extra 'sftp'` or `'model-proxy'` | Base installations omit `paramiko` and `aiohttp`/`multidict`, and running `uv tool install` with a single extra replaces previously installed extras in that tool environment. Install `[all]` (`uv tool install -e 'tools/hagency-cli[all]'` from the Hagency Kit checkout, or `'hagency-cli[all]'` from a package index/wheel) so both extras remain active. |
-| `not a hagency workspace` | Run `hgc init` to create `hagency-config.toml`, or pass `-r / --root` pointing to an existing workspace. Non-editable wheel installs have no checkout fallback. |
+| Missing configuration node | Run `hgc config init -r DIR` and check the active layers with `hgc config ls`. |
 | Skills missing from `skill list` | Verify paths in `hgc source list` and fetch missing checkouts with `hgc source sync`. Discovery never fetches remote repositories, and skips `archive` / `archived` / `deprecated` segments unless an exact selector is given. |
 | Ambiguous skill or source reference | Qualify as `SOURCE:selector`, pass `--source-name`, or narrow `--skill` / profile `include` selectors. Non-TTY `skill add` on a multi-skill source requires `--skill` or `--all`. |
 | Skill destination differs from expectation | `--path` names the exact target container; `--dir` appends `.agents/skills`. Both resolve relative to the current working directory, not `--root`. |
@@ -23,10 +23,12 @@
 
 ## Dry-run behavior by command family
 
+These previews still perform [first-run global initialization](configuration.md#configuration-nodes).
+
 | Command family | `--dry-run` behavior |
 | --- | --- |
-| `init`, `source add/remove`, `profile add/update/remove`, `tool add/remove` | Validate inputs and print planned TOML or file actions without writing to disk. `source add --sync --dry-run` and `source sync --dry-run` perform no network fetches. |
-| `skill add`, `profile apply` | Perform no target writes or network fetches; conflicts are listed without prompting. Missing checkouts mark the preview as unverified. With `--with-tools`, tool actions are previewed after skills. |
+| `config init/include/exclude`, `source add/remove`, `tool add/remove` | Validate inputs and print planned TOML or file actions without writing to disk. `source add --sync --dry-run` and `source sync --dry-run` perform no network fetches. |
+| `skill add`, `config apply` | Perform no target writes or network fetches; conflicts are listed without prompting. `skill add` can preview an unverified checkout; `config apply` requires every selected checkout to exist. With `--with-tools`, tool actions are previewed after skills. |
 | `tool install/upgrade/uninstall` | Resolve target manager, installation root, and ownership, then print planned package-manager commands (or `--forget` receipt removal) without executing them. |
 | `file init` | Print the target `.vscode/sftp.json` path and template without creating files. |
 | `file push/pull/sync` | Require the `sftp` extra; connect to the remote server, scan both trees, and perform CRLF/byte comparisons on candidate overwrites without writing or deleting files (clean `--git-changed` uploads return before connecting). |
@@ -44,4 +46,4 @@
 | `2` | CLI usage or option validation error (mutually exclusive flags, missing required arguments, invalid rule/agent selection). |
 | `130` | Interrupted by `Ctrl+C` (`SIGINT`) during cleanup scanning or prompts; cleanup never enters deletion after interruption. |
 
-Batch operations are not transactional across independent items: `source sync` continues syncing remaining sources after a failure, `skill add` retains newly registered sources/checkouts if a later step fails, `profile apply --with-tools` attempts every tool and reports all failures together, and `file` sync or cleanup may complete earlier paths before an I/O error. Check stderr and progress output before retrying.
+Batch operations are not transactional across independent items: `source sync` continues syncing remaining sources after a failure, `skill add` follows the [source acquisition rules](workspace/skills.md#accepted-input-forms-and-source-reuse), `config apply --with-tools` attempts every tool and reports all failures together, and `file` sync or cleanup may complete earlier paths before an I/O error. Check stderr and progress output before retrying.

@@ -12,5 +12,5 @@ Arguments:
   [DEST]  Link name or existing directory  [default: .]
 
 Options:
-  -s, --symbolic  Create a symbolic link
-  --help          Show this message and exit.
+  --symbolic, -s  Create a symbolic link
+  --help, -h      Show this message and exit.

@@ -60,21 +60,10 @@ class SkillConflictUI(Protocol):
     ) -> Path | None: ...
 
 
-def validate_skill_source(source_name: str, sources: dict[str, Source]) -> None:
-    if source_name == "workspace" or source_name in sources:
-        return
-    fail(f"unknown source: {source_name}")
-
-
 def iter_skill_name_matches(
     skill_name: str,
-    sources: dict[str, Source],
-    workspace_root: Path,
-    scans: dict[str, SkillScan] | None = None,
+    scans: dict[str, SkillScan],
 ) -> list[tuple[str, Path]]:
-    scans = (
-        scans if scans is not None else workspace_skill_scans(workspace_root, sources)
-    )
     candidates: list[SkillLinkCandidate] = []
     for source_name, scan in scans.items():
         if not scan.source.path.is_dir():
@@ -94,19 +83,11 @@ def split_source_selector_reference(
     value: str, sources: dict[str, Source]
 ) -> tuple[str, str] | None:
     source_name, separator, selector = value.partition(":")
-    if not separator or (source_name != "workspace" and source_name not in sources):
+    if not separator or source_name not in sources:
         return None
     if not selector:
         fail(f"skill reference {value!r} is missing selector after ':'")
     return (source_name, selector)
-
-
-def source_for_reference(
-    source_name: str, sources: dict[str, Source], workspace_root: Path
-) -> Source:
-    if source_name == "workspace":
-        return workspace_source(workspace_root)
-    return sources[source_name]
 
 
 def source_relative_selector(source: Source, target: Path) -> str:
@@ -148,7 +129,6 @@ def _prefer_non_plugin_candidates(
 def resolve_skill_reference(
     value: str,
     sources: dict[str, Source],
-    workspace_root: Path,
     *,
     scans: dict[str, SkillScan] | None = None,
 ) -> tuple[str, str | None]:
@@ -156,13 +136,11 @@ def resolve_skill_reference(
     if source_selector is not None:
         return source_selector
 
-    if value == "workspace" or value in sources:
+    if value in sources:
         return (value, None)
 
-    scans = (
-        scans if scans is not None else workspace_skill_scans(workspace_root, sources)
-    )
-    matches = iter_skill_name_matches(value, sources, workspace_root, scans)
+    scans = scans if scans is not None else skill_scans(sources)
+    matches = iter_skill_name_matches(value, scans)
     if not matches:
         archived = [
             f"{scan.source.name}:{source_relative_selector(scan.source, path)}"
@@ -187,7 +165,7 @@ def resolve_skill_reference(
         fail(f"unknown source or skill: {value}")
     if len(matches) > 1:
         references = tuple(
-            f"{name}:{source_relative_selector(source_for_reference(name, sources, workspace_root), path)}"
+            f"{name}:{source_relative_selector(sources[name], path)}"
             for name, path in matches
         )
         raise SkillReferenceError(value, references)
@@ -350,9 +328,9 @@ def validate_skill_selector(source: Source, selector: str) -> Path:
         # Also reject Windows traversal in portable profile configurations when
         # validating on POSIX, where backslashes would otherwise be literal.
         portable_target = source.path / selector.replace("\\", "/")
-        contained = target.resolve().is_relative_to(
-            root
-        ) and portable_target.resolve().is_relative_to(root)
+        contained = target.resolve().is_relative_to(root) and (
+            portable_target == target or portable_target.resolve().is_relative_to(root)
+        )
     except (OSError, RuntimeError, ValueError) as exc:
         fail(f"cannot resolve skill selector {selector!r}: {exc}")
     if not contained:
@@ -376,10 +354,6 @@ def format_selector_choices(source: Source, matches: list[tuple[str, Path]]) -> 
     return ", ".join(source_relative_selector(source, path) for _name, path in matches)
 
 
-def workspace_source(workspace_root: Path) -> Source:
-    return Source(name="workspace", path=workspace_root, remote=None)
-
-
 def discover_skill_links(
     source: Source,
     *,
@@ -390,17 +364,25 @@ def discover_skill_links(
     warning_context: str = "",
 ) -> list[tuple[str, Path]]:
     scan = scan or SkillScan(source, skip_roots)
-    if prefix is None:
-        matches = [(path.name, path) for path in scan.active]
-        if not matches:
-            if scan.archived:
-                fail(
-                    f"source {source.name} contains only deprecated skills; select an exact skill path"
-                )
-            fail(f"no SKILL.md files found in source {source.name}: {source.path}")
-        return matches
+    if prefix is not None:
+        return _skill_links_at_path(
+            scan, validate_skill_selector(source, prefix), progress, warning_context
+        )
+    matches = [(path.name, path) for path in scan.active]
+    if not matches:
+        if scan.archived:
+            fail(
+                f"source {source.name} contains only deprecated skills; select an exact skill path"
+            )
+        fail(f"no SKILL.md files found in source {source.name}: {source.path}")
+    return matches
 
-    target = validate_skill_selector(source, prefix)
+
+def _skill_links_at_path(
+    scan: SkillScan, target: Path, progress: Progress | None, warning_context: str
+) -> list[tuple[str, Path]]:
+    source = scan.source
+    prefix = target.relative_to(source.path).as_posix()
     if not target.exists():
         fail(f"skill prefix for source {source.name} does not exist: {target}")
     if not scan.contains(target):
@@ -448,13 +430,7 @@ def resolve_selector(
     if selector == "*":
         matches = discover_skill_links(source, scan=scan)
     elif target.exists():
-        matches = discover_skill_links(
-            source,
-            prefix=selector,
-            scan=scan,
-            progress=progress,
-            warning_context=warning_context,
-        )
+        matches = _skill_links_at_path(scan, target, progress, warning_context)
     else:
         paths = scan.active if name_scope is None else scan.paths_under(name_scope)
         matches = [(path.name, path) for path in paths if path.name == selector]
@@ -790,11 +766,7 @@ def install_skill(
             ) from exc
 
 
-def skill_source(
-    source_name: str, sources: dict[str, Source], workspace: Source
-) -> Source:
-    if source_name == "workspace":
-        return workspace
+def skill_source(source_name: str, sources: dict[str, Source]) -> Source:
     source = sources.get(source_name)
     if source is None:
         fail(f"skill references unknown source: {source_name}")
@@ -830,22 +802,25 @@ def resolve_skill_install_dir(
 
 def resolve_link_mode(copy: bool, link_mode: LinkMode | None) -> str:
     if copy and link_mode in {"symlink", "junction"}:
-        fail(f"-cp cannot be combined with --link-mode {link_mode}")
+        fail(f"--copy cannot be combined with --link-mode {link_mode}")
     if copy:
         return "copy"
     return link_mode or default_link_mode()
 
 
 def skill_skip_roots(source_name: str, sources: dict) -> set[Path] | None:
-    if source_name == "workspace":
-        return {source.path for source in sources.values()}
-    return None
+    source = sources.get(source_name)
+    if source is None:
+        return None
+    return {
+        other.path
+        for other in sources.values()
+        if other.path != source.path and other.path.is_relative_to(source.path)
+    }
 
 
-def workspace_skill_scans(
-    root: Path, sources: dict[str, Source]
-) -> dict[str, SkillScan]:
+def skill_scans(sources: dict[str, Source]) -> dict[str, SkillScan]:
     return {
         name: SkillScan(source, skill_skip_roots(name, sources))
-        for name, source in {"workspace": workspace_source(root), **sources}.items()
+        for name, source in sources.items()
     }

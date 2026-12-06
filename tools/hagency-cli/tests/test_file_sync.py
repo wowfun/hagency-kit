@@ -10,6 +10,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from tests.support import IsolatedConfig
 import zipfile
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
@@ -119,7 +120,7 @@ else:
     )
 
 
-class FileSyncTests(unittest.TestCase):
+class FileSyncTests(IsolatedConfig, unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -2941,7 +2942,7 @@ class FileSyncTests(unittest.TestCase):
                     "2222",
                     "-i",
                     str(identity),
-                    "--exclude",
+                    "-e",
                     "*.tmp",
                     "--exclude",
                     "build/",
@@ -3075,7 +3076,7 @@ class FileSyncTests(unittest.TestCase):
     def test_cli_rejects_profile_with_temporary_endpoint(self) -> None:
         result = CliRunner().invoke(
             cli.app,
-            ["file", "pull", "server:/srv", "--profile", "prod"],
+            ["file", "pull", "server:/srv", "-p", "prod"],
             prog_name="hgc",
             catch_exceptions=False,
         )

@@ -1,6 +1,6 @@
 # Configuration and directories
 
-[CLI guide](../README.md) | [Sources](workspace/sources.md) | [Skills](workspace/skills.md) | [Profiles](workspace/profiles.md) | [Tools](workspace/tools.md)
+[CLI guide](../README.md) | [Sources](workspace/sources.md) | [Skills](workspace/skills.md) | [Configuration commands](workspace/config.md) | [Tools](workspace/tools.md)
 
 ## User persistence directories
 
@@ -19,25 +19,48 @@ Resolution and legacy-state rules:
 - Directories are created lazily only when writing state or configuration.
 - Legacy `AppData` / `Application Support` locations and `HAGENCY_STATE_HOME` are no longer used. Old contents are neither read nor migrated nor deleted; stop any existing model-proxy worker with the previous version before switching its state location.
 
-## Workspace root discovery
+## Configuration nodes
 
-Workspace commands (`source`, `skill`, `tool`, `profile`, and `service model-proxy` without `--config`) locate the Hagency root in this order:
+The global node is `$XDG_CONFIG_HOME/hagency` (default `~/.config/hagency`).
+The first business command atomically initializes its missing `config.toml` with
+`include = []`. Help and shell completion do not initialize any directories.
+The nearest ancestor containing `.agents/config/hagency/` supplies the local
+workspace node. Installation location does not affect discovery.
 
-1. Explicit `-r` / `--root PATH`, which must contain `hagency-config.toml`.
-2. The invocation directory and its ancestors, selecting the nearest `hagency-config.toml`.
-3. For editable installations only, the Hagency Kit checkout root if `hagency-config.toml` exists there.
+Each node can contain `config.toml`, `cleanup.toml`, `model-proxy.toml`,
+`hooks/`, `.env` and child nodes under `profiles/<name>/`. An include entry names
+a workspace or a config directory. Paths in a workspace are relative to its
+root; paths in standalone and global nodes are relative to the config directory.
+Profile nodes inherit their parent's path anchor, including for their own includes.
 
-Wheel installations have no installation-directory fallback and require `--root` when run outside a workspace.
+`hgc` expands global includes depth-first in declaration order, then the global
+node, then local includes and the local node. With `-P NAME`, all matching profile nodes and their includes load **after every base layer**, in base-layer order. Cycles are errors.
+A repeated physical directory keeps only its last (highest priority) position.
 
-### Commands that do not use workspace discovery
+### Merging `config.toml`
 
-- **`hgc init`**: Always initializes its explicit `--root` or the invocation directory, creating the directory if needed. Overwriting an existing `hagency-config.toml` requires `--force` and replaces the entire file; `--dry-run` prints the planned TOML without writing.
-- **`hgc ln`**: Operates directly on `TARGET` and `DEST` relative to the invocation directory.
-- **`hgc file init/push/pull/sync/pack/apply`**: Operate on the invocation directory or project `--root` directly without requiring `hagency-config.toml`.
-- **`hgc file purge` / `clean` / `rule`**: Resolve [cleanup rules](files/cleanup-rules.md) (`--config` or nearest workspace `hagency-cleanup.toml`) independently from [purge scan roots](files/purge.md).
-- **`hgc service model-proxy start|stop|restart --config PATH`**: Operates directly on the given proxy config file without a workspace.
+`name`, `description`, `include`, `defaults`, `source`, `skill`, and `tool`
+are the supported top-level keys. Later layers override earlier ones:
 
-## Workspace configuration (`hagency-config.toml`)
+- Defaults merge by field. Relative checkout paths bind to the declaring node
+  before merging. Remote sources without explicit paths use the final defaults.
+- A workspace contributes a local source whose ID is its own `name`, or its directory name if omitted and valid. Set `name` to keep selectors stable across folder renames. If two workspaces contribute the same ID, the later one wins and the CLI names both in a warning. Explicit source tables override it. Sources of the same kind merge
+  by field (including remote fields); switching between local and Git replaces
+  the declaration. Relative paths and local Git addresses use the declaring anchor.
+- Each skill selector table replaces the previous table for that source. Tool
+  declarations merge by field; arrays replace arrays. `enabled = false` masks
+  an inherited source, selection, or tool; a higher layer can re-enable it.
+- [Cleanup rules](files/cleanup-rules.md) and [proxy providers](services/model-proxy.md)
+  use the same node order.
+
+### Write targets
+
+`--global`, `--root WORKSPACE` and `--config DIR` select mutually exclusive
+targets. Source and tool edits and new sources registered by `skill add` default
+to the nearest local workspace, otherwise the global node. Included nodes are
+never implicit write targets. `config include` and `exclude` default to global
+even inside a workspace. For `skill add -g`, new registrations go into the global node and skills install under `~/.agents/skills`. With `-P NAME`, source and tool edits can create the writable profile on first write; reads still require an existing profile.
+See [config commands](workspace/config.md) for initialization and application.
 
 ```toml
 [defaults]
@@ -57,16 +80,17 @@ package = "markitdown[pdf,docx,pptx]"
 [source.local-skills]
 path = "./skills"
 
-[source.example.remote]
+[source."owner/repo".remote]
 url = "https://github.com/owner/repo.git"
 ref = "main"
 ```
 
 ### `[defaults]` and `[source.<name>]`
 
-- **Built-in `workspace` source**: Represents the Hagency root itself and needs no `[source]` entry.
-- **Checkout paths**: `[source.<name>].path` sets an explicit local or checkout directory (relative paths resolve from the Hagency root). When omitted on a remote source, the checkout path is `<base>/<source-name>`, choosing `<base>` in order: CLI `--checkout-dir` -> `checkout_dir_windows` (native Windows only) -> `checkout_dir` (WSL and POSIX). There is no separate Windows CLI flag (`--checkout-dir` overrides both on the command line). Native Windows normalizes Git Bash paths such as `/d/Projects/references` to `D:/Projects/references`.
-- **Git defaults**: `remote_name` defaults to `"origin"` and `remote_ref` defaults to `"main"`; per-source `remote.name` and `remote.ref` override them. `depth` sets the default shallow clone/fetch depth (`hgc init` writes `depth = 1`, while omitting `depth` from an existing config leaves it unset unless `source sync --depth` is passed).
+- **Repository IDs**: By default a Git source is keyed by `owner/repo`, preserving the spelling of the URL's last two path components and removing a trailing slash and `.git`. HTTPS, SSH and `git@host:owner/repo.git` use the same naming rule. Use an explicit source ID (`--name internal-toolkit` or `--name gitlab/acme/toolkit`, for example) to distinguish hosts or nested groups with the same final two components. Reuse is based on the remote URL and ref. Pure local directory sources keep their chosen names.
+- **Checkout paths**: Git checkouts live at `<base>/<source-id>`, choosing `<base>` in order: CLI `--checkout-dir` -> `checkout_dir_windows` (native Windows only) -> `checkout_dir`. An explicit `[source.<name>].path` takes precedence and must end in the full source ID for Git sources; local directory sources may use any path. Native Windows normalizes Git Bash paths such as `/d/Projects/references` to `D:/Projects/references`.
+- Existing checkouts can be reached through symlinks or Windows junctions. For a first clone, components of the source ID beneath the checkout base cannot redirect into another location.
+- **Git defaults**: `remote_name` defaults to `"origin"` and `remote_ref` defaults to `"main"`; per-source `remote.name` and `remote.ref` override them. `depth` sets the default shallow clone/fetch depth.
 
 ### `[tool.<name>]`
 
@@ -78,7 +102,7 @@ Declares workspace-wide tools inherited by all profiles; see [Tools](workspace/t
 name = "review"
 description = "Review changes"
 
-[skill.workspace]
+[skill.hagency-kit]
 include = ["skills/analyze-diff"]
 exclude = []
 
@@ -86,19 +110,19 @@ exclude = []
 version = ">=7,<10"
 ```
 
-- Each `[skill.<source>]` table selects a registered source or `workspace`.
+- Each `[skill.<source>]` table selects a registered source.
 - `include` and `exclude` hold source-relative skill or subtree selectors (the part after `:` in `hgc skill ls` output) and must remain inside the source root. Omitting `include` selects all active skills in that source prior to `exclude`.
 - Optional `[tool.<name>]` tables override workspace tool fields or set `enabled = false` to exclude an inherited tool from the profile.
 
 ## Skill installation destinations
 
-Skill installation destinations (`skill add` and `profile apply`) resolve from the **invocation directory**, independent of `--root`:
+Skill installation destinations (`skill add` and `config apply`) resolve from the **invocation directory**, independent of `--root`:
 
 | Option | Resolved destination |
 | --- | --- |
 | *(omitted)* | `./.agents/skills` |
-| `-d` / `--dir DIR` | `DIR/.agents/skills` |
-| `-p` / `--path PATH` | `PATH` (exact container; each skill is linked directly inside `PATH`) |
-| `--global` (`skill add` only) | `~/.agents/skills` |
+| `--dir, -d DIR` | `DIR/.agents/skills` |
+| `--path, -p PATH` | `PATH` (exact container; each skill is linked directly inside `PATH`) |
+| `--global, -g` (`skill add` only) | `~/.agents/skills` |
 
-`-p/--path`, `-d/--dir`, and `--global` are mutually exclusive. Note that running `profile apply` from `$HOME` without destination flags resolves `./.agents/skills` to `~/.agents/skills`; pass `--dir` or `--path` explicitly in scripts.
+For `skill add`, `--path`, `--dir`, and `--global` are mutually exclusive. For `config apply`, `--global` selects the configuration independently of the destination.

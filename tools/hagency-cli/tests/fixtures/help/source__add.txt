@@ -1,23 +1,27 @@
 Usage: hgc source add [OPTIONS] {source}
 
   Register a local directory or Git repository. Relative source paths resolve
-  from the workspace root. With --sync, a failed checkout leaves the source
-  registered. A dry run previews registration and sync without fetching.
+  from the declaring node's path anchor. With --sync, a failed first fetch rolls
+  back the registration if no checkout was created and the registry is
+  unchanged. A dry run previews registration and sync without fetching.
 
     hgc source add my-skills --path ./shared/skills
     hgc source add https://github.com/owner/repo.git --sync
 
 Arguments:
-  source  Source name, or Git URL to infer the name from  [required]
+  source  Local source name, repository ID (owner/repo), or Git URL  [required]
 
 Options:
-  --name <str>         Override inferred source name when source is a Git URL
-  --url <str>          Git remote URL
-  --path <str>         Explicit local or checkout path
-  --ref <str>          Git branch, tag, or ref
-  --remote-name <str>  Git remote name
-  --sync               Sync the added source after writing the config
-  -r, --root <str>     Workspace root. By default, search the current directory
-                       and its parents, then the editable checkout.
-  --dry-run            Preview without writing
-  --help               Show this message and exit.
+  --name <str>          Source ID to use instead of the inferred owner/repo
+  --url <str>           Git remote URL
+  --checkout-dir <str>  Save a checkout under DIR/<source-id>
+  --path, -p <str>      Explicit local path or checkout ending in the source ID
+  --ref <str>           Git branch, tag, or ref
+  --remote-name <str>   Git remote name
+  --sync                Sync the added source after writing the config
+  --root, -r <str>      Workspace root (default: nearest local workspace)
+  --config, -c <str>    Standalone config directory
+  --global, -g          Use the global configuration node
+  --profile, -P <str>   Profile layer
+  --dry-run, -n         Preview without writing
+  --help, -h            Show this message and exit.

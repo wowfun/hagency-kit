@@ -5,9 +5,10 @@ Usage: hgc skill list [OPTIONS]
   hgc source sync to obtain a missing checkout.
 
 Options:
-  -s, --source <str>    Source name or workspace (repeatable)
-  -p, --profile <str>   Limit to skills selected by a profile
-  -r, --root <str>      Workspace root. By default, search the current directory
-                        and its parents, then the editable checkout.
+  --source, -S <str>    Source name (repeatable)
+  --profile, -P <str>   Limit to skills selected by a profile
+  --root, -r <str>      Workspace root (default: nearest local workspace)
+  --config, -c <str>    Standalone config directory
+  --global, -g          Use the global configuration node
   --checkout-dir <str>  Checkout base for sources without an explicit path
-  --help                Show this message and exit.
+  --help, -h            Show this message and exit.

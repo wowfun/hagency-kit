@@ -1,0 +1,11 @@
+Usage: hgc config show [OPTIONS]
+
+  Print the merged configuration. Diagnostics go to stderr.
+
+Options:
+  --root, -r <str>     Workspace root (default: nearest local workspace)
+  --config, -c <str>   Standalone config directory
+  --global, -g         Use the global configuration node
+  --profile, -P <str>  Profile layer
+  --files              Only list configuration files
+  --help, -h           Show this message and exit.

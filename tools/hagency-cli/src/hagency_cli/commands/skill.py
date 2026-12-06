@@ -10,9 +10,15 @@ from hagency_cli.commands.completion import (
     complete_install_selector,
     complete_profile,
     complete_skill_add,
-    complete_source_or_workspace,
+    complete_source,
 )
-from hagency_cli.commands.options import WorkspaceRootOption
+from hagency_cli.commands.options import (
+    ConfigDir,
+    GlobalScope,
+    ProfileOption,
+    WorkspaceRootOption,
+    common_option,
+)
 from hagency_cli.commands.shared import (
     aliased_command,
     command_errors,
@@ -20,13 +26,9 @@ from hagency_cli.commands.shared import (
     render_event,
     require_at_most_one,
 )
-from hagency_cli.kernel.capabilities import SERVICE_SKILLS, SkillsService
-from hagency_cli.kernel.services import active_services
 from hagency_cli.workspace.catalog import discover_catalog
-from hagency_cli.workspace.context import load_sources, workspace_root_arg
-from hagency_cli.workspace.errors import fail
+from hagency_cli.workspace.context import effective_config
 from hagency_cli.workspace.operations.skills import add_skills
-
 
 skill_app = make_app(
     help_text="Discover and install skills from local and Git sources.",
@@ -40,20 +42,20 @@ def skill_list_command(
     profile_name: str | None,
     root_value: str | None,
     checkout_dir: str | None,
+    config_value: str | None = None,
+    global_scope: bool = False,
 ) -> None:
-    root = workspace_root_arg(root_value)
-    sources = load_sources(root, checkout_dir)
-
-    profile = None
-    if profile_name:
-        service = active_services().get(SERVICE_SKILLS)
-        if not isinstance(service, SkillsService):
-            fail("profile support is not enabled")
-        profile = service.load_profile(root, profile_name)
+    config = effective_config(
+        root_value=root_value,
+        config_value=config_value,
+        global_scope=global_scope,
+        progress=render_event,
+        profile_name=profile_name,
+    )
     entries = discover_catalog(
-        root,
-        sources,
-        profile=profile,
+        config.sources(checkout_dir),
+        selected_config=config.data if profile_name else None,
+        profile_name=profile_name,
         source_filters=source_filters,
         progress=render_event,
     )
@@ -72,15 +74,14 @@ def skill_add_cli(
     skill: Annotated[
         str,
         typer.Argument(
-            help="Skill reference, source name, Git URL, owner/repo, or explicit local directory",
+            help="Skill reference, source name, repository or GitHub skill directory URL, owner/repo, or local directory",
             autocompletion=complete_skill_add,
         ),
     ],
     selectors: Annotated[
         list[str] | None,
-        typer.Option(
+        common_option(
             "--skill",
-            "-s",
             help="Source-relative selector (repeatable, mutually exclusive with --all)",
             autocompletion=complete_install_selector,
         ),
@@ -90,7 +91,9 @@ def skill_add_cli(
     ] = False,
     source_name: Annotated[
         str | None,
-        typer.Option("--source-name", help="Name to register or reuse for a URL/path"),
+        typer.Option(
+            "--source-name", help="Local source name or repository ID (owner/repo)"
+        ),
     ] = None,
     ref: Annotated[
         str | None,
@@ -100,9 +103,8 @@ def skill_add_cli(
     ] = None,
     skills_path: Annotated[
         str | None,
-        typer.Option(
+        common_option(
             "--path",
-            "-p",
             metavar="PATH",
             help="Exact skills directory",
             autocompletion=complete_directory,
@@ -110,17 +112,21 @@ def skill_add_cli(
     ] = None,
     skills_root: Annotated[
         str | None,
-        typer.Option(
+        common_option(
             "--dir",
-            "-d",
             metavar="DIR",
             help="Install under DIR/.agents/skills",
             autocompletion=complete_directory,
         ),
     ] = None,
+    config: ConfigDir = None,
+    profile: ProfileOption = None,
     global_install: Annotated[
         bool,
-        typer.Option("--global", help="Install under ~/.agents/skills"),
+        common_option(
+            "--global",
+            help="Install under ~/.agents/skills and register new sources in global configuration",
+        ),
     ] = False,
     root: WorkspaceRootOption = None,
     checkout_dir: Annotated[
@@ -133,7 +139,7 @@ def skill_add_cli(
     ] = None,
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Preview without writing"),
+        common_option("--dry-run", help="Preview without writing"),
     ] = False,
 ) -> None:
     """Install selected skills into ./.agents/skills by default. Choose at most
@@ -141,11 +147,12 @@ def skill_add_cli(
     retargeted. Independent directories are preserved.
 
     For a source with multiple skills, select interactively or pass --skill
-    or --all. URL inputs can register sources and fetch missing checkouts.
-    A dry run previews without network access or writes.
+    or --all. A GitHub tree URL selects one exact skill directory and supplies
+    its ref. URL inputs can register sources and fetch missing checkouts. A dry
+    run previews without network access or writes.
 
     \b
-      hgc skill add workspace:skills/analyze-diff
+      hgc skill add hagency-kit:skills/analyze-diff
       hgc skill add owner/repo --skill nested/one -d ./project
     """
     require_at_most_one({"--skill": selectors, "--all": all_skills})
@@ -165,6 +172,8 @@ def skill_add_cli(
         skills_path=skills_path,
         skills_root=skills_root,
         global_install=global_install,
+        config_value=config,
+        profile_name=profile,
         root_value=root,
         checkout_dir=checkout_dir,
         dry_run=dry_run,
@@ -182,23 +191,23 @@ def skill_add_cli(
 def skill_list_cli(
     sources: Annotated[
         list[str] | None,
-        typer.Option(
+        common_option(
             "--source",
-            "-s",
-            help="Source name or workspace (repeatable)",
-            autocompletion=complete_source_or_workspace,
+            help="Source name (repeatable)",
+            autocompletion=complete_source,
         ),
     ] = None,
     profile: Annotated[
         str | None,
-        typer.Option(
+        common_option(
             "--profile",
-            "-p",
             help="Limit to skills selected by a profile",
             autocompletion=complete_profile,
         ),
     ] = None,
     root: WorkspaceRootOption = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
     checkout_dir: Annotated[
         str | None,
         typer.Option(
@@ -216,5 +225,7 @@ def skill_list_cli(
         source_filters=list(sources or []),
         profile_name=profile,
         root_value=root,
+        config_value=config,
+        global_scope=global_scope,
         checkout_dir=checkout_dir,
     )

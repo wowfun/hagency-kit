@@ -10,7 +10,6 @@ from hagency_cli.kernel.registration import record_undo, remember_key
 
 SERVICE_ERRORS = "errors"
 SERVICE_SOURCES = "sources"
-SERVICE_SKILLS = "skills"
 SERVICE_TOOLS = "tools"
 SERVICE_TOOL_INSTALLERS = "tool-installers"
 SERVICE_CLEANUP_RULES = "cleanup-rules"
@@ -38,8 +37,6 @@ class CapabilityUnavailableError(RuntimeError):
 
 
 ReferenceFinder = Callable[[Path, str], Sequence[Path]]
-GroupSourceResolver = Callable[[Path, str], Sequence[str]]
-ProfileConfigLoader = Callable[[Path, str], dict[str, Any]]
 # Callable form allows dynamic lookup of module-level DEFAULTS_PATH when patched in tests.
 RulePackSource = Path | Callable[[], Path]
 
@@ -211,26 +208,12 @@ class ModelProxyRuntimeSlot:
 @runtime_checkable
 class SourcesService(Protocol):
     def register_reference_finder(self, finder: ReferenceFinder) -> None: ...
-    def find_references(self, repo_root: Path, source_name: str) -> list[Path]: ...
-    def register_profile_sources_resolver(
-        self, resolver: GroupSourceResolver
-    ) -> None: ...
-    def resolve_profile_sources(
-        self, repo_root: Path, profile_name: str
-    ) -> list[str]: ...
-
-
-@runtime_checkable
-class SkillsService(Protocol):
-    def register_profile_loader(self, loader: ProfileConfigLoader) -> None: ...
-    def load_profile(self, repo_root: Path, profile_name: str) -> dict[str, Any]: ...
+    def find_references(self, config_dir: Path, source_name: str) -> list[Path]: ...
 
 
 @runtime_checkable
 class ToolsService(Protocol):
-    def effective_tools_for_profile(
-        self, registry: dict[str, Any], profile: dict[str, Any]
-    ) -> dict[str, Any]: ...
+    def effective_tools(self, config: dict[str, Any]) -> dict[str, Any]: ...
     def install_tool(
         self,
         tool: Any,

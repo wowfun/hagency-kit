@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import unittest
+from tests.support import IsolatedConfig
 from dataclasses import replace
 from unittest import mock
 
@@ -27,7 +28,7 @@ from hagency_cli.files.cleanup.operations import clean_files, purge_space
 from hagency_cli.files.cleanup.selection import CleanupSelectionError
 
 
-class LargeScanTests(unittest.TestCase):
+class LargeScanTests(IsolatedConfig, unittest.TestCase):
     setUp = fixtures.CleanupTests.setUp
     file = fixtures.CleanupTests.file
     write_rules = fixtures.CleanupTests.write_rules

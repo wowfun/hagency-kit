@@ -633,7 +633,7 @@ def _build_plan(
     request: PurgeRequest | CleanRequest,
     progress: Callable[[ScanProgress], None] | None = None,
 ) -> CleanupPlan:
-    snapshot = load_rules(request.config)
+    snapshot = load_rules(request.config, profile_name=request.profile_name)
     rules = select_rules(request, snapshot)
     with planning_session(request.scan_timeout, progress), mount_check_scope():
         return _plan_with_rules(request, snapshot, rules)

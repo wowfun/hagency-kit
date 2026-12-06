@@ -9,6 +9,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from tests.support import IsolatedConfig
 from pathlib import Path
 from unittest import mock
 
@@ -27,7 +28,6 @@ import hagency_cli.commands.skill_ui as commands_skill_ui_module
 import hagency_cli.files.cleanup.models as files_purge_models_module
 import hagency_cli.files.links as files_links_module
 import hagency_cli.paths as paths_module
-import hagency_cli.workspace.discovery as workspace_discovery_module
 import hagency_cli.workspace.git as workspace_git_module
 import hagency_cli.workspace.operations.sources as workspace_operations_sources_module
 import hagency_cli.workspace.skills as workspace_skills_module
@@ -38,12 +38,12 @@ from hagency_cli.workspace.errors import WorkspaceError
 from tests.support import directory_link
 
 
-class CliTests(unittest.TestCase):
+class CliTests(IsolatedConfig, unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
-        (self.root / "profiles" / "content").mkdir(parents=True)
-        self.config_path = self.root / "hagency-config.toml"
+        self.root = Path(self.tmp.name) / "workbench"
+        (self.root / ".agents/config/hagency/profiles" / "content").mkdir(parents=True)
+        self.config_path = self.root / ".agents/config/hagency/config.toml"
         self.config_path.write_text(
             textwrap.dedent(
                 """
@@ -56,7 +56,7 @@ class CliTests(unittest.TestCase):
             ).lstrip(),
             encoding="utf-8",
         )
-        (self.root / "profiles" / "content" / "config.toml").write_text(
+        (self.root / ".agents/config/hagency/profiles" / "content" / "config.toml").write_text(
             textwrap.dedent(
                 """
                 name = "content"
@@ -105,7 +105,7 @@ class CliTests(unittest.TestCase):
             os.chdir(cwd or self.root)
             result = CliRunner().invoke(
                 cli.app,
-                cli.normalize_legacy_multi_value_options(args),
+                list(args),
                 prog_name="hgc",
                 color=color,
                 catch_exceptions=False,
@@ -162,17 +162,17 @@ class CliTests(unittest.TestCase):
             return tomllib.load(handle)
 
     def read_profile(self, name: str = "content") -> dict:
-        with (self.root / "profiles" / name / "config.toml").open("rb") as handle:
+        with (self.root / ".agents/config/hagency/profiles" / name / "config.toml").open("rb") as handle:
             return tomllib.load(handle)
 
-    def append_remote_source(self, name: str = "remote-source") -> None:
+    def append_remote_source(self, name: str = "acme/ExamplePack") -> None:
         with self.config_path.open("a", encoding="utf-8") as handle:
             handle.write(
                 textwrap.dedent(
                     f"""
 
-                    [source.{name}.remote]
-                    url = "https://example.invalid/acme/ExamplePack.git"
+                    [source."{name}".remote]
+                    url = "https://example.invalid/{name}.git"
                     """
                 )
             )
@@ -196,8 +196,7 @@ class CliTests(unittest.TestCase):
             cwd=cwd,
             check=True,
             text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
         )
         return result.stdout.strip()
 
@@ -228,7 +227,7 @@ class CliTests(unittest.TestCase):
         source_lines = "\n".join(
             textwrap.dedent(
                 f"""
-                [source.{name}.remote]
+                [source."{name}".remote]
                 url = "{origin.as_uri()}"
                 """
             ).strip()
@@ -263,7 +262,7 @@ class CliTests(unittest.TestCase):
         return origin, checkout
 
     def create_remote_source_checkout(
-        self, name: str = "remote-source", *, shallow: bool = True
+        self, name: str = "acme/ExamplePack", *, shallow: bool = True
     ) -> tuple[Path, Path]:
         origin, checkout = self.create_remote_source_pair(name, shallow=shallow)
         self.write_remote_source_config(name, origin, depth=1 if shallow else None)
@@ -298,7 +297,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("--install-completion", stdout)
         self.assertIn("--show-completion", stdout)
         self.assertIn("source, s", stdout)
-        self.assertIn("profile, p", stdout)
+        self.assertIn("config, c", stdout)
         self.assertNotIn("Alias for", stdout)
 
         _stdout, stderr = self.run_cli(expected=2, color=True)
@@ -323,18 +322,18 @@ class CliTests(unittest.TestCase):
             ("file", "purge", "-h"),
             ("source", "-h"),
             ("source", "show", "-h"),
-            ("p", "apply", "-h"),
+            ("c", "apply", "-h"),
         ):
             with self.subTest(args=args):
                 stdout, stderr = self.run_cli(*args)
                 self.assertEqual(stderr, "")
                 self.assertIn("Usage:", stdout)
-                self.assertIn("-h, --help", stdout)
+                self.assertIn("--help, -h", stdout)
 
     def test_serve_model_proxy_resolves_workspace_config_and_validates_listen_address(
         self,
     ) -> None:
-        proxy_config = self.root / "hagency-model-proxy.toml"
+        proxy_config = self.root / ".agents/config/hagency/model-proxy.toml"
         proxy_config.write_text(
             'version = 1\ndefault_provider = "openai"\n[providers.openai]\nadapter = "openai"\n',
             encoding="utf-8",
@@ -345,10 +344,10 @@ class CliTests(unittest.TestCase):
             commands_service_module, "start_model_proxy", return_value=(state, paths)
         ) as start_mock:
             stdout, _stderr = self.run_cli(
-                "service", "model-proxy", "start", "--port", "9876"
+                "service", "model-proxy", "start", "-p", "9876"
             )
         start_mock.assert_called_once_with(
-            proxy_config, host="127.0.0.1", port=9876, debug=False
+            (proxy_config,), host="127.0.0.1", port=9876, debug=False
         )
         self.assertIn("started model proxy: pid 123", stdout)
 
@@ -387,13 +386,14 @@ class CliTests(unittest.TestCase):
         self.assertIn("options are mutually exclusive", stderr)
 
     def test_serve_stop_and_restart_dispatch_lifecycle_operations(self) -> None:
+        (self.config_path.parent / "model-proxy.toml").touch()
         state = mock.Mock(pid=456, host="127.0.0.1", port=8765, debug=False)
         paths = mock.Mock(log=self.root / "service.log")
         with mock.patch.object(
             commands_service_module, "stop_model_proxy", return_value=(True, paths)
         ) as stop_mock:
             stdout, _stderr = self.run_cli("service", "model-proxy", "stop")
-        stop_mock.assert_called_once_with(self.root / "hagency-model-proxy.toml")
+        stop_mock.assert_called_once_with((self.config_path.parent / "model-proxy.toml",))
         self.assertIn("stopped model proxy", stdout)
 
         with mock.patch.object(
@@ -401,7 +401,7 @@ class CliTests(unittest.TestCase):
         ) as restart_mock:
             stdout, _stderr = self.run_cli("service", "model-proxy", "restart")
         restart_mock.assert_called_once_with(
-            self.root / "hagency-model-proxy.toml",
+            (self.config_path.parent / "model-proxy.toml",),
             host="127.0.0.1",
             port=8765,
             debug=False,
@@ -409,6 +409,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("restarted model proxy: pid 456", stdout)
 
     def test_model_proxy_debug_flag_is_forwarded_and_reports_effective_state(self):
+        (self.config_path.parent / "model-proxy.toml").touch()
         state = mock.Mock(pid=123, host="127.0.0.1", port=8765, debug=True)
         paths = mock.Mock(
             log=self.root / "service.log", debug_directory=self.root / "debug"
@@ -424,7 +425,7 @@ class CliTests(unittest.TestCase):
                         "service", "model-proxy", action, "--debug"
                     )
                 operation.assert_called_once_with(
-                    self.root / "hagency-model-proxy.toml",
+                    (self.config_path.parent / "model-proxy.toml",),
                     host="127.0.0.1",
                     port=8765,
                     debug=True,
@@ -438,14 +439,13 @@ class CliTests(unittest.TestCase):
         self.assertEqual(
             values,
             [
-                "init",
                 "ln",
+                "config",
+                "c",
                 "source",
                 "s",
                 "skill",
                 "tool",
-                "profile",
-                "p",
                 "file",
                 "service",
             ],
@@ -483,10 +483,10 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("--delete", values)
         self.assertNotIn("--update", values)
 
-        values, _stderr = self.complete_bash("hgc profile ", 2)
-        for command in CommandGroup.command_names("profile", "apply"):
+        values, _stderr = self.complete_bash("hgc config ", 2)
+        for command in CommandGroup.command_names("config", "apply"):
             self.assertIn(command, values)
-            profiles, stderr = self.complete_bash(f"hgc p {command} ", 3)
+            profiles, stderr = self.complete_bash(f"hgc c {command} -P ", 4)
             self.assertEqual(profiles, ["content"])
             self.assertEqual(stderr, "")
 
@@ -837,89 +837,67 @@ class CliTests(unittest.TestCase):
             self.run_cli("file", "purge", expected=130)
 
     def test_bash_completion_includes_workspace_catalog_values(self) -> None:
-        self.run_cli("tool", "add", "demo", "--profile", "content")
-        for verb in ("ls", "list"):
+        self.run_cli("tool", "add", "demo", "-P", "content")
+        for verb, option in (("ls", "-P"), ("list", "--profile")):
             values, _stderr = self.complete_bash(
-                f"hgc tool {verb} --profile content de", 5
+                f"hgc tool {verb} {option} content de", 5
             )
             self.assertEqual(values, ["demo"])
 
-        values, _stderr = self.complete_bash("hgc source show ", 3)
-        self.assertEqual(values, ["local-source"])
+        values, _ = self.complete_bash("hgc skill list -S lo", 4)
+        self.assertIn("local-source", values)
+        values, _ = self.complete_bash("hgc skill list -P con", 4)
+        self.assertIn("content", values)
 
-        values, _stderr = self.complete_bash("hgc profile show ", 3)
+        values, _stderr = self.complete_bash("hgc source show ", 3)
+        self.assertEqual(values, ["local-source", "workbench"])
+
+        values, _stderr = self.complete_bash("hgc config show -P ", 4)
         self.assertEqual(values, ["content"])
 
         values, _stderr = self.complete_bash("hgc skill add ", 3)
         self.assertIn("local-one", values)
         self.assertIn("external-one", values)
-        self.assertIn("workspace:skills/local-one", values)
+        self.assertIn("workbench:skills/local-one", values)
         self.assertIn("local-source:nested/external-one", values)
 
         self.write_skill(self.root / "skills" / "external-one")
         values, _stderr = self.complete_bash("hgc skill add ", 3)
         self.assertNotIn("external-one", values)
-        self.assertIn("workspace:skills/external-one", values)
+        self.assertIn("workbench:skills/external-one", values)
         self.assertIn("local-source:nested/external-one", values)
 
     def test_bash_completion_filters_selectors_and_used_values(self) -> None:
         values, _stderr = self.complete_bash("hgc source sync local-source ", 4)
         self.assertNotIn("local-source", values)
 
-        values, _stderr = self.complete_bash(
-            "hgc profile add research -AS local-source -i ", 7
-        )
-        self.assertIn("*", values)
-        self.assertIn("nested/external-one", values)
-
-        values, _stderr = self.complete_bash(
-            "hgc profile add research -AS local-source -i nested/external-one -i ",
-            9,
-        )
-        self.assertNotIn("nested/external-one", values)
-
-        (self.root / "profiles" / "content" / "config.toml").write_text(
-            textwrap.dedent(
-                """
-                name = "content"
-
-                [skill.local-source]
-                include = ["nested/external-one"]
-                """
-            ).lstrip(),
-            encoding="utf-8",
-        )
-        values, _stderr = self.complete_bash("hgc profile update content -RS ", 5)
-        self.assertIn("local-source", values)
-        self.assertIn("external-one", values)
-        self.assertIn("local-source:nested/external-one", values)
-        self.assertNotIn("workspace", values)
-
     def test_bash_completion_respects_root_checkout_and_directory_context(self) -> None:
         outside = self.root / "outside"
         outside.mkdir()
         words = f"hgc source show --root {shlex.quote(self.root.as_posix())} "
         values, _stderr = self.complete_bash(words, 5, cwd=outside)
-        self.assertEqual(values, ["local-source"])
+        self.assertEqual(values, ["local-source", "workbench"])
 
         checkout_override = self.root / "other-checkouts"
-        self.write_skill(checkout_override / "remote-source" / "skills" / "remote-one")
+        self.write_skill(
+            checkout_override / "acme/ExamplePack" / "skills" / "remote-one"
+        )
         self.append_remote_source()
-        words = f"hgc skill add --root {shlex.quote(self.root.as_posix())} --checkout-dir {shlex.quote(checkout_override.as_posix())} remote"
+        words = f"hgc skill add --root {shlex.quote(self.root.as_posix())} --checkout-dir {shlex.quote(checkout_override.as_posix())} "
         values, _stderr = self.complete_bash(words, 7, cwd=outside)
         self.assertIn("remote-one", values)
-        self.assertIn("remote-source:skills/remote-one", values)
+        self.assertIn("acme/ExamplePack:skills/remote-one", values)
 
         directory = outside / "consumer"
         directory.mkdir()
-        values, _stderr = self.complete_bash("hgc init --root con", 3, cwd=outside)
+        values, _stderr = self.complete_bash("hgc config init --root con", 4, cwd=outside)
         self.assertEqual(values, ["consumer/"])
 
     def test_bash_directory_completion_lists_children_for_empty_value(self) -> None:
-        values, stderr = self.complete_bash("hgc init --root ", 3)
+        values, stderr = self.complete_bash("hgc config init --root ", 4)
 
         self.assertEqual(stderr, "")
-        self.assertEqual(values, ["local-source/", "profiles/", "skills/"])
+        self.assertEqual(values, [".agents/", "local-source/", "skills/"])
 
     def test_bash_completion_catalog_failures_are_silent(self) -> None:
         missing = self.root / "missing"
@@ -931,7 +909,8 @@ class CliTests(unittest.TestCase):
 
         broken = self.root / "broken"
         broken.mkdir()
-        (broken / "hagency-config.toml").write_text("[source\n", encoding="utf-8")
+        (broken / ".agents/config/hagency").mkdir(parents=True)
+        (broken / ".agents/config/hagency/config.toml").write_text("[source\n", encoding="utf-8")
         words = f"hgc source show --root {broken} "
         values, stderr = self.complete_bash(words, 5)
         self.assertEqual(values, [])
@@ -939,7 +918,8 @@ class CliTests(unittest.TestCase):
 
         malformed = self.root / "malformed"
         malformed.mkdir()
-        (malformed / "hagency-config.toml").write_text(
+        (malformed / ".agents/config/hagency").mkdir(parents=True)
+        (malformed / ".agents/config/hagency/config.toml").write_text(
             'source = "not-a-table"\n', encoding="utf-8"
         )
         words = f"hgc source show --root {malformed} "
@@ -948,7 +928,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(stderr, "")
 
         self.append_remote_source()
-        values, stderr = self.complete_bash("hgc skill add remote-source:", 3)
+        values, stderr = self.complete_bash("hgc skill add acme/ExamplePack:", 3)
         self.assertEqual(values, [])
         self.assertEqual(stderr, "")
 
@@ -964,14 +944,8 @@ class CliTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
             stdout, stderr = self.run_main("--install-completion", "bash")
         self.assertEqual(stderr, "")
-        self.assertIn("bash completion installed", stdout)
-        completion = home / ".bash_completions" / "hgc.sh"
-        self.assertTrue(completion.is_file())
-        self.assertIn(
-            "complete -o default -F _hgc_completion hgc",
-            completion.read_text(encoding="utf-8"),
-        )
-        self.assertFalse((home / ".bash_completions" / "hagency.sh").exists())
+        self.assertIn("_hgc_completion", stdout)
+        self.assertEqual(list(home.iterdir()), [])
 
     def test_show_completion_rejects_an_unknown_explicit_shell(self) -> None:
         stdout, stderr = self.run_main("--show-completion", "junk", expected=2)
@@ -982,22 +956,19 @@ class CliTests(unittest.TestCase):
 
     def test_init_creates_config_and_refuses_existing_without_force(self) -> None:
         new_root = self.root / "new-workspace"
-        stdout, _stderr = self.run_cli("init", "--root", str(new_root), cwd=self.root)
-        self.assertIn("initialized hagency workspace:", stdout)
-        self.assertTrue((new_root / "hagency-config.toml").exists())
-        with (new_root / "hagency-config.toml").open("rb") as handle:
-            defaults = tomllib.load(handle)["defaults"]
-        self.assertEqual(defaults["checkout_dir"], "~/Projects/references")
-        self.assertEqual(defaults["depth"], 1)
-        self.assertNotIn("checkout_dir_windows", defaults)
+        stdout, _stderr = self.run_cli("config", "init", "--root", str(new_root), cwd=self.root)
+        self.assertIn("initialized config:", stdout)
+        self.assertTrue((new_root / ".agents/config/hagency/config.toml").exists())
+        with (new_root / ".agents/config/hagency/config.toml").open("rb") as handle:
+            self.assertEqual(tomllib.load(handle), {"include": []})
 
-        _stdout, stderr = self.run_cli("init", "--root", str(new_root), expected=1)
-        self.assertIn("workspace config already exists", stderr)
+        _stdout, stderr = self.run_cli("config", "init", "--root", str(new_root), expected=1)
+        self.assertIn("config already exists", stderr)
 
         stdout, _stderr = self.run_cli(
-            "init", "--root", str(new_root), "--force", "--dry-run"
+            "config", "init", "--root", str(new_root), "--force", "--dry-run"
         )
-        self.assertIn("Would overwrite workspace config:", stdout)
+        self.assertIn("Would initialize", stdout)
 
     def test_workspace_discovery_and_root_override(self) -> None:
         nested = self.root / "a" / "b"
@@ -1008,7 +979,8 @@ class CliTests(unittest.TestCase):
 
         other = self.root / "other"
         other.mkdir()
-        (other / "hagency-config.toml").write_text(
+        (other / ".agents/config/hagency").mkdir(parents=True)
+        (other / ".agents/config/hagency/config.toml").write_text(
             textwrap.dedent(
                 """
                 [source.other-source]
@@ -1022,152 +994,6 @@ class CliTests(unittest.TestCase):
         )
         self.assertIn("other-source\tlocal", stdout)
         self.assertNotIn("local-source\tlocal", stdout)
-
-    def test_workspace_resolution_precedence_includes_installed_source(self) -> None:
-        current = self.root / "current"
-        nested = current / "nested"
-        nested.mkdir(parents=True)
-        (current / "hagency-config.toml").write_text("invalid = [\n", encoding="utf-8")
-        explicit = self.root / "explicit"
-        explicit.mkdir()
-        (explicit / "hagency-config.toml").write_text("", encoding="utf-8")
-        installed_module = (
-            self.root
-            / "tools"
-            / "hagency-cli"
-            / "src"
-            / "hagency_cli"
-            / "workspace"
-            / "discovery.py"
-        )
-
-        with mock.patch.object(
-            workspace_discovery_module, "__file__", str(installed_module)
-        ):
-            self.assertEqual(
-                workspace_discovery_module.resolve_workspace_root(
-                    str(explicit), nested
-                ),
-                explicit.resolve(),
-            )
-            self.assertEqual(
-                workspace_discovery_module.resolve_workspace_root(None, nested),
-                current.resolve(),
-            )
-
-    def test_workspace_resolution_falls_back_to_installed_source(self) -> None:
-        installed_module = (
-            self.root
-            / "tools"
-            / "hagency-cli"
-            / "src"
-            / "hagency_cli"
-            / "workspace"
-            / "discovery.py"
-        )
-        with tempfile.TemporaryDirectory() as outside_value:
-            outside = Path(outside_value)
-            with mock.patch.object(
-                workspace_discovery_module, "__file__", str(installed_module)
-            ):
-                stdout, _stderr = self.run_cli("source", "list", cwd=outside)
-                values, completion_stderr = self.complete_bash(
-                    "hgc source show ", 3, cwd=outside
-                )
-
-        self.assertIn("local-source\tlocal", stdout)
-        self.assertEqual(values, ["local-source"])
-        self.assertEqual(completion_stderr, "")
-
-    def test_workspace_resolution_without_any_marker_preserves_error(self) -> None:
-        with (
-            tempfile.TemporaryDirectory() as outside_value,
-            tempfile.TemporaryDirectory() as installed_value,
-        ):
-            outside = Path(outside_value)
-            installed_module = (
-                Path(installed_value)
-                / "site-packages"
-                / "hagency_cli"
-                / "workspace"
-                / "discovery.py"
-            )
-            with mock.patch.object(
-                workspace_discovery_module, "__file__", str(installed_module)
-            ):
-                _stdout, stderr = self.run_cli(
-                    "source", "list", cwd=outside, expected=1
-                )
-
-        self.assertEqual(
-            stderr, f"Error: not a hagency workspace: {outside.resolve()}\n"
-        )
-
-    def test_workspace_resolution_ignores_unrelated_install_ancestors(self) -> None:
-        with tempfile.TemporaryDirectory() as outside_value:
-            outside = Path(outside_value)
-            for module_path in (
-                "site-packages/hagency_cli/workspace.py",
-                "checkout/tools/hagency-cli/src/hagency_cli/workspace.py",
-            ):
-                with (
-                    self.subTest(module_path=module_path),
-                    mock.patch.object(
-                        workspace_discovery_module,
-                        "__file__",
-                        str(self.root / module_path),
-                    ),
-                ):
-                    _stdout, stderr = self.run_cli(
-                        "source", "list", cwd=outside, expected=1
-                    )
-                    self.assertIn("not a hagency workspace", stderr)
-
-    def test_workspace_source_fallback_requires_a_config_file(self) -> None:
-        checkout = self.root / "checkout"
-        (checkout / "hagency-config.toml").mkdir(parents=True)
-        installed_module = (
-            checkout
-            / "tools"
-            / "hagency-cli"
-            / "src"
-            / "hagency_cli"
-            / "workspace"
-            / "discovery.py"
-        )
-        with (
-            tempfile.TemporaryDirectory() as outside_value,
-            mock.patch.object(
-                workspace_discovery_module, "__file__", str(installed_module)
-            ),
-        ):
-            _stdout, stderr = self.run_cli(
-                "source", "list", cwd=Path(outside_value), expected=1
-            )
-        self.assertIn("not a hagency workspace", stderr)
-
-    def test_init_does_not_fall_back_to_installed_source(self) -> None:
-        installed_module = (
-            self.root
-            / "tools"
-            / "hagency-cli"
-            / "src"
-            / "hagency_cli"
-            / "workspace"
-            / "discovery.py"
-        )
-        original_config = self.config_path.read_text(encoding="utf-8")
-        with tempfile.TemporaryDirectory() as outside_value:
-            outside = Path(outside_value)
-            with mock.patch.object(
-                workspace_discovery_module, "__file__", str(installed_module)
-            ):
-                stdout, _stderr = self.run_cli("init", cwd=outside)
-
-            self.assertTrue((outside / "hagency-config.toml").is_file())
-            self.assertIn(f"initialized hagency workspace: {outside}", stdout)
-
-        self.assertEqual(self.config_path.read_text(encoding="utf-8"), original_config)
 
     def test_windows_git_bash_path_normalization(self) -> None:
         with mock.patch.object(paths_module.os, "name", "nt"):
@@ -1253,13 +1079,13 @@ class CliTests(unittest.TestCase):
         stdout, _stderr = self.run_cli(
             "source",
             "show",
-            "remote-source",
+            "acme/ExamplePack",
             "--checkout-dir",
             "cli-checkouts",
         )
 
         self.assertIn(
-            f"resolved_path: {self.root / 'cli-checkouts' / 'remote-source'}", stdout
+            f"resolved_path: {self.root / 'cli-checkouts' / 'acme/ExamplePack'}", stdout
         )
 
     def test_remote_source_without_checkout_directory_uses_platform_neutral_error(
@@ -1268,17 +1094,17 @@ class CliTests(unittest.TestCase):
         self.config_path.write_text(
             textwrap.dedent(
                 """
-                [source.remote-source.remote]
+                [source."acme/ExamplePack".remote]
                 url = "https://example.invalid/acme/ExamplePack.git"
                 """
             ).lstrip(),
             encoding="utf-8",
         )
 
-        _stdout, stderr = self.run_cli("source", "show", "remote-source", expected=1)
+        _stdout, stderr = self.run_cli("source", "show", "acme/ExamplePack", expected=1)
 
-        self.assertIn("remote plus a configured checkout directory", stderr)
-        self.assertNotIn("defaults.checkout_dir", stderr)
+        self.assertIn("defaults.checkout_dir", stderr)
+        self.assertIn("source add --checkout-dir", stderr)
 
     def test_dry_run_command_output_is_shell_neutral(self) -> None:
         stdout = io.StringIO()
@@ -1298,14 +1124,14 @@ class CliTests(unittest.TestCase):
         stdout, _stderr = self.run_cli(
             "source",
             "add",
-            "example-pack",
+            "acme/ExamplePack",
             "--url",
             "https://example.invalid/acme/ExamplePack.git",
             "--ref",
             "main",
         )
-        self.assertIn("added source: example-pack", stdout)
-        added = self.read_config()["source"]["example-pack"]
+        self.assertIn("added source: acme/ExamplePack", stdout)
+        added = self.read_config()["source"]["acme/ExamplePack"]
         self.assertEqual(
             added["remote"]["url"], "https://example.invalid/acme/ExamplePack.git"
         )
@@ -1313,18 +1139,18 @@ class CliTests(unittest.TestCase):
 
         stdout, _stderr = self.run_cli("source", "list")
         self.assertIn("name\ttype\tpath\turl\tref", stdout)
-        self.assertIn("example-pack\tremote", stdout)
+        self.assertIn("acme/ExamplePack\tremote", stdout)
         stdout, _stderr = self.run_cli("source", "ls")
-        self.assertIn("example-pack\tremote", stdout)
+        self.assertIn("acme/ExamplePack\tremote", stdout)
 
-        stdout, _stderr = self.run_cli("source", "show", "example-pack")
-        self.assertIn("name: example-pack", stdout)
+        stdout, _stderr = self.run_cli("source", "show", "acme/ExamplePack")
+        self.assertIn("name: acme/ExamplePack", stdout)
         self.assertIn("remote.ref: main", stdout)
         self.assertNotIn("skills_path", stdout)
 
-        stdout, _stderr = self.run_cli("source", "rm", "example-pack")
-        self.assertIn("removed source: example-pack", stdout)
-        self.assertNotIn("example-pack", self.read_config()["source"])
+        stdout, _stderr = self.run_cli("source", "rm", "acme/ExamplePack")
+        self.assertIn("removed source: acme/ExamplePack", stdout)
+        self.assertNotIn("acme/ExamplePack", self.read_config()["source"])
 
     def test_source_add_rewrite_preserves_windows_checkout_directory(self) -> None:
         self.config_path.write_text(
@@ -1338,7 +1164,7 @@ class CliTests(unittest.TestCase):
         self.run_cli(
             "source",
             "add",
-            "example-pack",
+            "acme/ExamplePack",
             "--url",
             "https://example.invalid/acme/ExamplePack.git",
         )
@@ -1360,8 +1186,8 @@ class CliTests(unittest.TestCase):
             "https://example.invalid/acme/ExamplePack.git",
         )
 
-        self.assertIn("added source: ExamplePack", stdout)
-        added = self.read_config()["source"]["ExamplePack"]
+        self.assertIn("added source: acme/ExamplePack", stdout)
+        added = self.read_config()["source"]["acme/ExamplePack"]
         self.assertEqual(
             added["remote"]["url"], "https://example.invalid/acme/ExamplePack.git"
         )
@@ -1375,8 +1201,8 @@ class CliTests(unittest.TestCase):
             "https://example.invalid/acme/ExamplePack.git/",
         )
 
-        self.assertIn("added source: ExamplePack", stdout)
-        self.assertIn("ExamplePack", self.read_config()["source"])
+        self.assertIn("added source: acme/ExamplePack", stdout)
+        self.assertIn("acme/ExamplePack", self.read_config()["source"])
 
     def test_source_add_scp_style_url_positional_infers_name(self) -> None:
         stdout, _stderr = self.run_cli(
@@ -1385,23 +1211,16 @@ class CliTests(unittest.TestCase):
             "git@example.invalid:acme/ExamplePack.git",
         )
 
-        self.assertIn("added source: ExamplePack", stdout)
-        added = self.read_config()["source"]["ExamplePack"]
+        self.assertIn("added source: acme/ExamplePack", stdout)
+        added = self.read_config()["source"]["acme/ExamplePack"]
         self.assertEqual(
             added["remote"]["url"], "git@example.invalid:acme/ExamplePack.git"
         )
 
-    def test_source_add_url_positional_name_override(self) -> None:
-        stdout, _stderr = self.run_cli(
-            "source",
-            "add",
-            "https://example.invalid/acme/ExamplePack.git",
-            "--name",
-            "example-pack-alt",
-        )
-
-        self.assertIn("added source: example-pack-alt", stdout)
-        self.assertIn("example-pack-alt", self.read_config()["source"])
+    def test_source_add_url_accepts_an_explicit_id(self) -> None:
+        url = "https://example.invalid/acme/ExamplePack.git"
+        self.run_cli("source", "add", url, "--name", "example-pack-alt")
+        self.assertEqual(self.read_config()["source"]["example-pack-alt"]["remote"]["url"], url)
 
     def test_source_add_sync_dry_run_prints_added_source_sync(self) -> None:
         self.config_path.write_text(
@@ -1421,13 +1240,13 @@ class CliTests(unittest.TestCase):
         )
 
         self.assertIn("Would add source:", stdout)
-        self.assertIn("[source.ExamplePack.remote]", stdout)
-        self.assertIn("sync source [1/1] ExamplePack", stdout)
+        self.assertIn('[source."acme/ExamplePack".remote]', stdout)
+        self.assertIn("sync source [1/1] acme/ExamplePack", stdout)
         self.assertIn(
             "git clone --origin origin --branch main --depth 1 https://example.invalid/acme/ExamplePack.git",
             stdout,
         )
-        self.assertNotIn("ExamplePack", self.read_config().get("source", {}))
+        self.assertNotIn("acme/ExamplePack", self.read_config().get("source", {}))
 
     def test_source_add_sync_writes_config_and_syncs_added_source(self) -> None:
         self.config_path.write_text(
@@ -1439,7 +1258,7 @@ class CliTests(unittest.TestCase):
         )
 
         with mock.patch.object(
-            workspace_operations_sources_module, "sync_source"
+            workspace_sources_module, "run_git_network"
         ) as sync_mock:
             stdout, _stderr = self.run_cli(
                 "source",
@@ -1448,24 +1267,27 @@ class CliTests(unittest.TestCase):
                 "--sync",
             )
 
-        self.assertIn("added source: ExamplePack", stdout)
-        self.assertIn("sync source [1/1] ExamplePack", stdout)
-        self.assertIn("ExamplePack", self.read_config()["source"])
+        self.assertIn("added source: acme/ExamplePack", stdout)
+        self.assertIn("sync source [1/1] acme/ExamplePack", stdout)
+        self.assertIn("acme/ExamplePack", self.read_config()["source"])
         sync_mock.assert_called_once()
-        source_arg = sync_mock.call_args.args[0]
-        self.assertEqual(source_arg.name, "ExamplePack")
+        clone = sync_mock.call_args.args[0]
+        self.assertEqual(clone[:2], ["git", "clone"])
+        self.assertEqual(clone[clone.index("--depth") + 1], "1")
+        self.assertEqual(Path(clone[-1]), self.root / "checkouts/acme/ExamplePack")
         self.assertEqual(sync_mock.call_args.kwargs["dry_run"], False)
-        self.assertEqual(sync_mock.call_args.kwargs["depth"], 1)
 
-    def test_source_add_url_positional_keeps_basename_when_no_conflict(self) -> None:
+    def test_source_add_uses_owner_even_when_basename_is_available(self) -> None:
         stdout, _stderr = self.run_cli(
             "source", "add", "https://example.invalid/anthropic/skills.git"
         )
 
-        self.assertIn("added source: skills", stdout)
-        self.assertIn("skills", self.read_config()["source"])
+        self.assertIn("added source: anthropic/skills", stdout)
+        self.assertIn("anthropic/skills", self.read_config()["source"])
 
-    def test_source_add_inferred_name_conflict_uses_owner_prefixed_name(self) -> None:
+    def test_source_add_same_repo_name_under_different_owners_has_separate_checkouts(
+        self,
+    ) -> None:
         self.run_cli("source", "add", "https://example.invalid/anthropic/skills.git")
 
         stdout, _stderr = self.run_cli(
@@ -1477,8 +1299,249 @@ class CliTests(unittest.TestCase):
         self.assertEqual(
             added["remote"]["url"], "https://example.invalid/mattpocock/skills.git"
         )
+        for source_id in ("anthropic/skills", "mattpocock/skills"):
+            stdout, _ = self.run_cli("source", "show", source_id)
+            self.assertIn(
+                f"resolved_path: {self.root / 'checkouts' / source_id}", stdout
+            )
 
-    def test_source_add_scp_style_inferred_name_conflict_uses_owner_prefixed_name(
+    def test_source_add_rejects_wrong_checkout_path_and_foreign_repository(
+        self,
+    ) -> None:
+        url = "https://github.com/acme/repo.git"
+        before = self.config_path.read_bytes()
+        _, stderr = self.run_cli("s", "a", url, "--path", "flat/repo", expected=1)
+        self.assertIn("must end in acme/repo", stderr)
+        checkout = self.root / "checkouts/acme/repo"
+        self.run_git(None, "init", "-b", "main", str(checkout))
+        self.run_git(
+            checkout, "remote", "add", "origin", "https://other.invalid/acme/repo.git"
+        )
+        with mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}):
+            _, stderr = self.run_cli("s", "a", url, "--sync", expected=1)
+        self.assertIn("will not be retargeted", stderr)
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertEqual(
+            self.run_git(checkout, "remote", "get-url", "origin"),
+            "https://other.invalid/acme/repo.git",
+        )
+
+    def test_source_edits_can_repair_one_invalid_entry_without_resolving_the_rest(
+        self,
+    ) -> None:
+        with self.config_path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                '\n[source.repo.remote]\nurl = "https://github.com/acme/repo"\n'
+            )
+        profile = self.root / ".agents/config/hagency/profiles/content/config.toml"
+        profile.write_text('name = "content"\n[skill.repo]\n', encoding="utf-8")
+        self.run_cli("s", "a", "new", "--path", "./new")
+        self.run_cli("s", "rm", "local-source")
+        before = self.config_path.read_bytes()
+        _, stderr = self.run_cli("s", "rm", "repo", expected=1)
+        self.assertIn("referenced by", stderr)
+        self.run_cli("s", "rm", "repo", "--force", "--dry-run")
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.run_cli("s", "rm", "repo", "--force")
+        self.assertEqual(self.read_config()["source"], {"new": {"path": "./new"}})
+
+    def test_source_add_sync_failed_first_fetch_restores_registry(self) -> None:
+        before = self.config_path.read_bytes()
+        with (
+            mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}),
+            mock.patch.object(workspace_sources_module.time, "sleep"),
+        ):
+            for ref in ("main", "refs/heads/main", "refs/tags/v1"):
+                with self.subTest(ref=ref):
+                    _, stderr = self.run_cli(
+                        "s",
+                        "a",
+                        "acme/repo",
+                        "--url",
+                        (self.root / "absent").as_uri(),
+                        "--ref",
+                        ref,
+                        "--sync",
+                        expected=1,
+                    )
+                    self.assertIn("registration rolled back", stderr)
+                    self.assertEqual(self.config_path.read_bytes(), before)
+                    self.assertEqual(list((self.root / "checkouts/acme").glob("*")), [])
+
+    def test_first_checkout_honors_qualified_branch_and_tag_of_the_same_name(
+        self,
+    ) -> None:
+        origin = self.root / "origin"
+        self.run_git(None, "init", "-b", "release", str(origin))
+        tag = self.commit_file(origin, "tag", "tagged")
+        self.run_git(origin, "tag", "release")
+        branch = self.commit_file(origin, "branch", "advanced")
+        for kind, expected in (("heads", branch), ("tags", tag)):
+            with self.subTest(kind=kind):
+                name = f"acme/{kind}"
+                args = (
+                    "s",
+                    "a",
+                    name,
+                    "--url",
+                    origin.as_uri(),
+                    "--ref",
+                    f"refs/{kind}/release",
+                    "--sync",
+                )
+                self.run_cli(*args, "-n")
+                checkout = self.root / "checkouts" / name
+                self.assertFalse(checkout.exists())
+                self.run_cli(*args)
+                self.assertEqual(self.run_git(checkout, "rev-parse", "HEAD"), expected)
+                self.assertEqual(
+                    self.run_git(checkout, "branch", "--show-current"),
+                    "release" if kind == "heads" else "",
+                )
+
+    def test_qualified_first_fetch_is_retained_if_checkout_of_fetched_tag_fails(
+        self,
+    ) -> None:
+        origin = self.root / "origin"
+        self.run_git(None, "init", "-b", "main", str(origin))
+        expected = self.commit_file(origin, "content", "fixture")
+        self.run_git(origin, "tag", "v1")
+        run = workspace_sources_module.run
+
+        def interrupt_checkout(command, **kwargs):
+            if command[:2] == ["git", "checkout"]:
+                raise OSError("checkout interrupted")
+            return run(command, **kwargs)
+
+        with mock.patch.object(
+            workspace_sources_module, "run", side_effect=interrupt_checkout
+        ):
+            _, stderr = self.run_cli(
+                "s",
+                "a",
+                "acme/repo",
+                "--url",
+                origin.as_uri(),
+                "--ref",
+                "refs/tags/v1",
+                "--sync",
+                expected=1,
+            )
+        self.assertIn("checkout interrupted", stderr)
+        self.assertIn("retained", stderr)
+        self.assertIn("acme/repo", self.read_config()["source"])
+        checkout = self.root / "checkouts/acme/repo"
+        self.assertEqual(self.run_git(checkout, "rev-parse", "refs/tags/v1"), expected)
+        self.run_cli("s", "sync", "acme/repo")
+        self.assertEqual(self.run_git(checkout, "rev-parse", "HEAD"), expected)
+
+    def test_source_add_sync_validates_an_existing_checkout_once_and_sets_missing_remote(
+        self,
+    ) -> None:
+        origin = self.root / "origin"
+        checkout = self.root / "checkouts/acme/repo"
+        self.run_git(None, "init", "-b", "main", str(origin))
+        head = self.commit_file(origin, "upstream", "fixture")
+        self.run_git(None, "init", "-b", "main", str(checkout))
+        with mock.patch.object(
+            workspace_sources_module,
+            "checkout_has_remote",
+            wraps=workspace_sources_module.checkout_has_remote,
+        ) as check:
+            self.run_cli("s", "a", "acme/repo", "--url", origin.as_uri(), "--sync")
+        check.assert_called_once()
+        self.assertEqual(self.run_git(checkout, "rev-parse", "HEAD"), head)
+        self.assertEqual(
+            self.run_git(checkout, "remote", "get-url", "origin"), origin.as_uri()
+        )
+        self.assertIn("acme/repo", self.read_config()["source"])
+
+    def test_source_add_sync_refuses_multiple_fetch_urls_even_when_last_matches(
+        self,
+    ) -> None:
+        checkout = self.root / "checkouts/acme/repo"
+        expected = "https://github.com/acme/repo"
+        self.run_git(None, "init", "-b", "main", str(checkout))
+        self.run_git(
+            checkout, "remote", "add", "origin", "https://other.invalid/acme/repo"
+        )
+        self.run_git(checkout, "remote", "set-url", "--add", "origin", expected)
+        before = self.config_path.read_bytes()
+        with mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}):
+            _, stderr = self.run_cli("s", "a", expected, "--sync", expected=1)
+        self.assertIn("multiple URLs", stderr)
+        self.assertIn("remote.origin.url", stderr)
+        self.assertEqual(self.config_path.read_bytes(), before)
+
+    def test_source_add_sync_retains_diverged_checkout_and_reports_reanchor_hint(
+        self,
+    ) -> None:
+        origin, checkout = self.create_remote_source_pair("acme/repo", shallow=False)
+        local = self.commit_file(checkout, "local", "local commit")
+        self.commit_file(origin, "upstream", "upstream commit")
+        _, stderr = self.run_cli(
+            "s", "a", "acme/repo", "--url", origin.as_uri(), "--sync", expected=1
+        )
+        self.assertIn("cannot fast-forward", stderr)
+        self.assertIn("hgc source sync acme/repo --reanchor", stderr)
+        self.assertEqual(self.run_git(checkout, "rev-parse", "HEAD"), local)
+        self.assertIn("acme/repo", self.read_config()["source"])
+
+    def test_resolve_sources_reuses_shared_checkout_base(self) -> None:
+        names = [f"acme/repo{i}" for i in range(16)]
+        registry = {
+            "defaults": {"checkout_dir": "checkouts"},
+            "source": {
+                n: {"remote": {"url": f"https://github.com/{n}"}} for n in names
+            },
+        }
+        with mock.patch.object(
+            Path, "resolve", autospec=True, side_effect=Path.resolve
+        ) as resolve:
+            sources = workspace_sources_module.resolve_sources(
+                registry, repo_root=self.root, checkout_override=None
+            )
+        self.assertEqual(
+            [s.path for s in sources.values()],
+            [self.root / "checkouts" / n for n in names],
+        )
+        self.assertLessEqual(resolve.call_count, len(names) + 1)
+
+    def test_source_checkout_owner_directory_cannot_redirect_into_another_owner(
+        self,
+    ) -> None:
+        base = self.root / "checkouts"
+        (base / "other").mkdir(parents=True)
+        directory_link(base / "acme", base / "other")
+        before = self.config_path.read_bytes()
+
+        _, stderr = self.run_cli(
+            "source", "add", "https://github.com/acme/repo", "--sync", "--dry-run", expected=1
+        )
+
+        self.assertIn("redirects to a different location", stderr)
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertFalse((base / "other/repo").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows checkout path collision")
+    def test_case_variant_repo_ids_cannot_claim_the_same_windows_checkout(self) -> None:
+        self.run_cli("source", "add", "https://example.invalid/Acme/Repo")
+        before = self.config_path.read_bytes()
+        _, stderr = self.run_cli(
+            "source", "add", "https://other.invalid/acme/repo", expected=1
+        )
+        self.assertIn("use the same checkout", stderr)
+        self.assertEqual(self.config_path.read_bytes(), before)
+
+    @unittest.skipUnless(os.name == "nt", "Windows checkout path comparison")
+    def test_source_add_accepts_windows_case_variant_of_canonical_path(self) -> None:
+        self.run_cli(
+            "s", "a", "https://github.com/acme/repo", "--path", "checkouts/Acme/Repo"
+        )
+        stdout, _ = self.run_cli("s", "show", "acme/repo")
+        self.assertIn(f"resolved_path: {self.root / 'checkouts/Acme/Repo'}", stdout)
+
+    def test_source_add_scp_address_uses_its_owner_namespace(
         self,
     ) -> None:
         self.run_cli("source", "add", "https://example.invalid/anthropic/skills.git")
@@ -1493,7 +1556,7 @@ class CliTests(unittest.TestCase):
             added["remote"]["url"], "git@example.invalid:mattpocock/skills.git"
         )
 
-    def test_source_add_inferred_owner_prefixed_conflict_fails_with_custom_name_hint(
+    def test_source_add_duplicate_repository_id_fails(
         self,
     ) -> None:
         self.run_cli("source", "add", "https://example.invalid/anthropic/skills.git")
@@ -1503,37 +1566,31 @@ class CliTests(unittest.TestCase):
             "source", "add", "https://example.invalid/mattpocock/skills", expected=1
         )
 
-        self.assertIn("source already exists: skills", stderr)
-        self.assertIn("owner-prefixed source also exists: mattpocock/skills", stderr)
-        self.assertIn("pass --name <custom-name>", stderr)
+        self.assertIn("source already exists: mattpocock/skills", stderr)
 
-    def test_source_add_explicit_name_conflict_does_not_fallback(self) -> None:
-        self.run_cli("source", "add", "https://example.invalid/anthropic/skills.git")
+    def test_source_add_explicit_id_cannot_overwrite_an_existing_id(self) -> None:
+        self.run_cli("source", "add", "https://example.invalid/anthropic/skills.git", "--name", "skills")
+        original = self.config_path.read_bytes()
+        _, error = self.run_cli("source", "add", "https://other.invalid/anthropic/skills.git", "--name", "skills", expected=1)
+        self.assertIn("source already exists: skills", error)
+        self.assertEqual(self.config_path.read_bytes(), original)
 
-        _stdout, stderr = self.run_cli(
-            "source",
-            "add",
-            "https://example.invalid/mattpocock/skills.git",
-            "--name",
-            "skills",
-            expected=1,
-        )
-
-        self.assertIn("source already exists: skills", stderr)
-        self.assertNotIn("mattpocock/skills", self.read_config()["source"])
-
-    def test_source_add_inferred_name_conflict_fails_when_owner_name_cannot_be_inferred(
+    def test_source_add_ownerless_url_requires_qualified_name(
         self,
     ) -> None:
-        self.run_cli("source", "add", "https://example.invalid/skills.git")
-
         _stdout, stderr = self.run_cli(
             "source", "add", "https://example.invalid/skills", expected=1
         )
 
-        self.assertIn("source already exists: skills", stderr)
-        self.assertIn("could not infer owner/repo name from URL", stderr)
-        self.assertIn("pass --name <custom-name>", stderr)
+        self.assertIn("specify --name ID", stderr)
+        self.run_cli(
+            "source",
+            "add",
+            "https://example.invalid/skills.git",
+            "--name",
+            "team/skills",
+        )
+        self.assertIn("team/skills", self.read_config()["source"])
 
     def test_source_add_inferred_names_remain_case_sensitive(self) -> None:
         self.run_cli("source", "add", "https://example.invalid/acme/ExamplePack.git")
@@ -1541,7 +1598,7 @@ class CliTests(unittest.TestCase):
         stdout, _stderr = self.run_cli(
             "source", "add", "https://example.invalid/acme/example-pack"
         )
-        self.assertIn("added source: example-pack", stdout)
+        self.assertIn("added source: acme/example-pack", stdout)
 
     def test_source_sync_default_depth_config_applies_to_clone_dry_run(self) -> None:
         self.append_remote_source()
@@ -1553,9 +1610,11 @@ class CliTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        stdout, _stderr = self.run_cli("source", "sync", "remote-source", "--dry-run")
+        stdout, _stderr = self.run_cli(
+            "source", "sync", "acme/ExamplePack", "--dry-run"
+        )
 
-        self.assertIn("sync source [1/1] remote-source", stdout)
+        self.assertIn("sync source [1/1] acme/ExamplePack", stdout)
         self.assertNotIn("&&", stdout)
         self.assertIn(
             "git clone --origin origin --branch main --depth 1 https://example.invalid/acme/ExamplePack.git",
@@ -1573,10 +1632,10 @@ class CliTests(unittest.TestCase):
         )
 
         stdout, _stderr = self.run_cli(
-            "source", "sync", "remote-source", "--depth", "2", "--dry-run"
+            "source", "sync", "acme/ExamplePack", "--depth", "2", "--dry-run"
         )
 
-        self.assertIn("sync source [1/1] remote-source", stdout)
+        self.assertIn("sync source [1/1] acme/ExamplePack", stdout)
         self.assertIn(
             "git clone --origin origin --branch main --depth 2 https://example.invalid/acme/ExamplePack.git",
             stdout,
@@ -1608,9 +1667,9 @@ class CliTests(unittest.TestCase):
         origin, checkout = self.create_remote_source_checkout()
         latest = self.commit_file(origin, "two", "two")
 
-        stdout, _stderr = self.run_cli("source", "sync", "remote-source")
+        stdout, _stderr = self.run_cli("source", "sync", "acme/ExamplePack")
 
-        self.assertIn("sync source [1/1] remote-source", stdout)
+        self.assertIn("sync source [1/1] acme/ExamplePack", stdout)
         self.assertEqual(self.run_git(checkout, "rev-parse", "HEAD"), latest)
         self.assertNotIn("reset", stdout)
 
@@ -1624,9 +1683,9 @@ class CliTests(unittest.TestCase):
             self.run_git(checkout, "status", "--short", "--branch"),
         )
 
-        stdout, _stderr = self.run_cli("source", "sync", "remote-source")
+        stdout, _stderr = self.run_cli("source", "sync", "acme/ExamplePack")
 
-        self.assertIn("sync source [1/1] remote-source", stdout)
+        self.assertIn("sync source [1/1] acme/ExamplePack", stdout)
         self.assertEqual(self.run_git(checkout, "rev-parse", "HEAD"), latest)
         self.assertNotIn("reset", stdout)
 
@@ -1637,13 +1696,13 @@ class CliTests(unittest.TestCase):
         local = self.commit_file(checkout, "local", "local")
         self.commit_file(origin, "remote", "remote")
 
-        stdout, stderr = self.run_cli("source", "sync", "remote-source", expected=1)
+        stdout, stderr = self.run_cli("source", "sync", "acme/ExamplePack", expected=1)
 
-        self.assertIn("sync source [1/1] remote-source", stdout)
+        self.assertIn("sync source [1/1] acme/ExamplePack", stdout)
         self.assertIn("cannot fast-forward", stderr)
         self.assertIn(
             "Tip: if these checkouts are disposable and local-only commits may be discarded, run:\n"
-            "  hgc source sync remote-source --reanchor",
+            "  hgc source sync acme/ExamplePack --reanchor",
             stderr,
         )
         self.assertEqual(self.run_git(checkout, "rev-parse", "HEAD"), local)
@@ -1656,12 +1715,14 @@ class CliTests(unittest.TestCase):
         local = self.commit_file(checkout, "local", "local")
         remote = self.commit_file(origin, "remote", "remote")
 
-        stdout, _stderr = self.run_cli("source", "sync", "remote-source", "--reanchor")
+        stdout, _stderr = self.run_cli(
+            "source", "sync", "acme/ExamplePack", "--reanchor"
+        )
 
         self.assertEqual(self.run_git(checkout, "rev-parse", "HEAD"), remote)
         self.assertEqual(self.run_git(checkout, "status", "--porcelain"), "")
         self.assertIn(
-            f"reanchor source remote-source: main {local} -> origin/main {remote}",
+            f"reanchor source acme/ExamplePack: main {local} -> origin/main {remote}",
             stdout,
         )
         self.assertEqual(
@@ -1677,7 +1738,7 @@ class CliTests(unittest.TestCase):
     ) -> None:
         for dirty_kind in ("staged", "unstaged", "untracked"):
             with self.subTest(dirty_kind=dirty_kind):
-                name = f"{dirty_kind}-source"
+                name = f"acme/{dirty_kind}-source"
                 origin, checkout = self.create_remote_source_pair(name, shallow=False)
                 local = self.commit_file(checkout, "local", "local")
                 self.commit_file(origin, "remote", "remote")
@@ -1727,7 +1788,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.run_git(checkout, "status", "--porcelain"), "")
 
         _stdout, stderr = self.run_cli(
-            "source", "sync", "remote-source", "--reanchor", expected=1
+            "source", "sync", "acme/ExamplePack", "--reanchor", expected=1
         )
 
         self.assertIn("git checkout --no-overwrite-ignore -B main origin/main", stderr)
@@ -1745,11 +1806,13 @@ class CliTests(unittest.TestCase):
         rewritten = self.commit_file(origin, "rewritten", "rewritten")
         self.run_git(origin, "branch", "-M", "main")
 
-        stdout, _stderr = self.run_cli("source", "sync", "remote-source", "--reanchor")
+        stdout, _stderr = self.run_cli(
+            "source", "sync", "acme/ExamplePack", "--reanchor"
+        )
 
         self.assertEqual(self.run_git(checkout, "rev-parse", "HEAD"), rewritten)
         self.assertIn(
-            f"reanchor source remote-source: main {old_head} -> origin/main {rewritten}",
+            f"reanchor source acme/ExamplePack: main {old_head} -> origin/main {rewritten}",
             stdout,
         )
 
@@ -1757,12 +1820,12 @@ class CliTests(unittest.TestCase):
         self,
     ) -> None:
         fast_origin, fast_checkout = self.create_remote_source_pair(
-            "fast-source", shallow=False
+            "acme/fast-source", shallow=False
         )
         fast_remote = self.commit_file(fast_origin, "fast remote", "fast remote")
 
         rewrite_origin, rewrite_checkout = self.create_remote_source_pair(
-            "rewrite-source", shallow=False
+            "acme/rewrite-source", shallow=False
         )
         self.commit_file(rewrite_checkout, "rewrite local", "rewrite local")
         rewrite_remote = self.commit_file(
@@ -1770,7 +1833,7 @@ class CliTests(unittest.TestCase):
         )
 
         dirty_origin, dirty_checkout = self.create_remote_source_pair(
-            "dirty-source", shallow=False
+            "acme/dirty-source", shallow=False
         )
         dirty_local = self.commit_file(dirty_checkout, "dirty local", "dirty local")
         self.commit_file(dirty_origin, "dirty remote", "dirty remote")
@@ -1778,9 +1841,9 @@ class CliTests(unittest.TestCase):
 
         self.write_remote_sources_config(
             {
-                "fast-source": fast_origin,
-                "rewrite-source": rewrite_origin,
-                "dirty-source": dirty_origin,
+                "acme/fast-source": fast_origin,
+                "acme/rewrite-source": rewrite_origin,
+                "acme/dirty-source": dirty_origin,
             },
             depth=None,
         )
@@ -1792,30 +1855,30 @@ class CliTests(unittest.TestCase):
             self.run_git(rewrite_checkout, "rev-parse", "HEAD"), rewrite_remote
         )
         self.assertEqual(self.run_git(dirty_checkout, "rev-parse", "HEAD"), dirty_local)
-        self.assertIn("reanchor source rewrite-source:", stdout)
-        self.assertIn("source dirty-source failed: cannot reanchor main", stderr)
-        self.assertIn("source sync failed for: dirty-source", stderr)
+        self.assertIn("reanchor source acme/rewrite-source:", stdout)
+        self.assertIn("source acme/dirty-source failed: cannot reanchor main", stderr)
+        self.assertIn("source sync failed for: acme/dirty-source", stderr)
         self.assertNotIn("Tip:", stderr)
 
     def test_source_sync_aggregates_reanchor_tip_for_all_divergent_sources(
         self,
     ) -> None:
         first_origin, first_checkout = self.create_remote_source_pair(
-            "first-source", shallow=False
+            "acme/first-source", shallow=False
         )
         first_local = self.commit_file(first_checkout, "first local", "first local")
         self.commit_file(first_origin, "first remote", "first remote")
 
         second_origin, second_checkout = self.create_remote_source_pair(
-            "second-source", shallow=False
+            "acme/second-source", shallow=False
         )
         second_local = self.commit_file(second_checkout, "second local", "second local")
         self.commit_file(second_origin, "second remote", "second remote")
 
         self.write_remote_sources_config(
             {
-                "first-source": first_origin,
-                "second-source": second_origin,
+                "acme/first-source": first_origin,
+                "acme/second-source": second_origin,
             },
             depth=None,
         )
@@ -1824,10 +1887,12 @@ class CliTests(unittest.TestCase):
 
         self.assertEqual(stderr.count("Tip:"), 1)
         self.assertIn(
-            "  hgc source sync first-source second-source --reanchor",
+            "  hgc source sync acme/first-source acme/second-source --reanchor",
             stderr,
         )
-        self.assertIn("source sync failed for: first-source, second-source", stderr)
+        self.assertIn(
+            "source sync failed for: acme/first-source, acme/second-source", stderr
+        )
         self.assertEqual(self.run_git(first_checkout, "rev-parse", "HEAD"), first_local)
         self.assertEqual(
             self.run_git(second_checkout, "rev-parse", "HEAD"), second_local
@@ -1842,14 +1907,14 @@ class CliTests(unittest.TestCase):
         old_remote = self.run_git(checkout, "rev-parse", "origin/main")
 
         stdout, _stderr = self.run_cli(
-            "source", "sync", "remote-source", "--reanchor", "--dry-run"
+            "source", "sync", "acme/ExamplePack", "--reanchor", "--dry-run"
         )
 
         self.assertIn(
             "git fetch origin +refs/heads/main:refs/remotes/origin/main", stdout
         )
         self.assertIn(
-            "Would reanchor source remote-source to origin/main "
+            "Would reanchor source acme/ExamplePack to origin/main "
             "only if the fetched history cannot fast-forward and the checkout is clean",
             stdout,
         )
@@ -1858,20 +1923,20 @@ class CliTests(unittest.TestCase):
 
     def test_source_sync_reanchor_supports_profile_and_slice_selection(self) -> None:
         origins: dict[str, Path] = {}
-        for name in ("first-source", "second-source", "third-source"):
+        for name in ("acme/first-source", "acme/second-source", "acme/third-source"):
             origin, _checkout = self.create_remote_source_pair(name, shallow=False)
             origins[name] = origin
         self.write_remote_sources_config(origins, depth=None)
-        (self.root / "profiles" / "content" / "config.toml").write_text(
+        (self.root / ".agents/config/hagency/profiles" / "content" / "config.toml").write_text(
             textwrap.dedent(
                 """
                 name = "content"
 
-                [skill.first-source]
+                [skill."acme/first-source"]
 
-                [skill.second-source]
+                [skill."acme/second-source"]
 
-                [skill.third-source]
+                [skill."acme/third-source"]
                 """
             ).lstrip(),
             encoding="utf-8",
@@ -1888,25 +1953,29 @@ class CliTests(unittest.TestCase):
             "--dry-run",
         )
 
-        self.assertNotIn("sync source [1/3] first-source", stdout)
-        self.assertIn("sync source [2/3] second-source", stdout)
-        self.assertIn("Would reanchor source second-source to origin/main", stdout)
-        self.assertIn("sync source [3/3] third-source", stdout)
-        self.assertIn("Would reanchor source third-source to origin/main", stdout)
+        self.assertNotIn("sync source [1/3] acme/first-source", stdout)
+        self.assertIn("sync source [2/3] acme/second-source", stdout)
+        self.assertIn("Would reanchor source acme/second-source to origin/main", stdout)
+        self.assertIn("sync source [3/3] acme/third-source", stdout)
+        self.assertIn("Would reanchor source acme/third-source to origin/main", stdout)
 
     def test_source_sync_reanchor_keeps_fast_forward_and_clone_paths(self) -> None:
         origin, checkout = self.create_remote_source_checkout(shallow=False)
         latest = self.commit_file(origin, "remote", "remote")
 
-        stdout, _stderr = self.run_cli("source", "sync", "remote-source", "--reanchor")
+        stdout, _stderr = self.run_cli(
+            "source", "sync", "acme/ExamplePack", "--reanchor"
+        )
 
         self.assertEqual(self.run_git(checkout, "rev-parse", "HEAD"), latest)
         self.assertNotIn("reanchor source", stdout)
 
-        clone_checkout = self.root / "checkouts" / "clone-source"
-        self.write_remote_source_config("clone-source", origin, depth=None)
+        clone_checkout = self.root / "checkouts" / "acme/clone-source"
+        self.write_remote_source_config("acme/clone-source", origin, depth=None)
 
-        stdout, _stderr = self.run_cli("source", "sync", "clone-source", "--reanchor")
+        stdout, _stderr = self.run_cli(
+            "source", "sync", "acme/clone-source", "--reanchor"
+        )
 
         self.assertEqual(self.run_git(clone_checkout, "rev-parse", "HEAD"), latest)
         self.assertNotIn("reanchor source", stdout)
@@ -1945,11 +2014,11 @@ class CliTests(unittest.TestCase):
         self.append_local_source("second-source")
         self.append_local_source("third-source")
 
-        stdout, _stderr = self.run_cli("source", "sync", "--dry-run", "-s", "2:3")
+        stdout, _stderr = self.run_cli("source", "sync", "--dry-run", "-s", "3:4")
 
-        self.assertNotIn("sync source [1/3] local-source", stdout)
-        self.assertIn("sync source [2/3] second-source", stdout)
-        self.assertIn("sync source [3/3] third-source", stdout)
+        self.assertNotIn("sync source [2/4] local-source", stdout)
+        self.assertIn("sync source [3/4] second-source", stdout)
+        self.assertIn("sync source [4/4] third-source", stdout)
 
     def test_source_sync_slice_accepts_jumping_indexes(self) -> None:
         self.append_local_source("second-source")
@@ -1957,9 +2026,9 @@ class CliTests(unittest.TestCase):
 
         stdout, _stderr = self.run_cli("source", "sync", "--dry-run", "-s", "1,3")
 
-        self.assertIn("sync source [1/3] local-source", stdout)
-        self.assertNotIn("sync source [2/3] second-source", stdout)
-        self.assertIn("sync source [3/3] third-source", stdout)
+        self.assertIn("sync source [1/4] workbench", stdout)
+        self.assertNotIn("sync source [2/4] local-source", stdout)
+        self.assertIn("sync source [3/4] second-source", stdout)
 
     def test_source_sync_slice_accepts_jumping_index_plus_tail(self) -> None:
         self.append_local_source("second-source")
@@ -1967,14 +2036,15 @@ class CliTests(unittest.TestCase):
 
         stdout, _stderr = self.run_cli("source", "sync", "--dry-run", "-s", "1,3:")
 
-        self.assertIn("sync source [1/3] local-source", stdout)
-        self.assertNotIn("sync source [2/3] second-source", stdout)
-        self.assertIn("sync source [3/3] third-source", stdout)
+        self.assertIn("sync source [1/4] workbench", stdout)
+        self.assertNotIn("sync source [2/4] local-source", stdout)
+        self.assertIn("sync source [3/4] second-source", stdout)
+        self.assertIn("sync source [4/4] third-source", stdout)
 
     def test_source_sync_profile_slice_applies_after_profile_selection(self) -> None:
         self.append_local_source("second-source")
         self.append_local_source("third-source")
-        (self.root / "profiles" / "content" / "config.toml").write_text(
+        (self.root / ".agents/config/hagency/profiles" / "content" / "config.toml").write_text(
             textwrap.dedent(
                 """
                 name = "content"
@@ -2019,19 +2089,42 @@ class CliTests(unittest.TestCase):
         ):
             stdout, stderr = self.run_cli("source", "sync", expected=1)
 
-        self.assertIn("sync source [1/3] local-source", stdout)
-        self.assertIn("sync source [2/3] second-source", stdout)
-        self.assertIn("sync source [3/3] third-source", stdout)
+        self.assertIn("sync source [2/4] local-source", stdout)
+        self.assertIn("sync source [3/4] second-source", stdout)
+        self.assertIn("sync source [4/4] third-source", stdout)
         self.assertIn("source second-source failed", stderr)
         self.assertIn("source sync failed for: second-source", stderr)
         self.assertNotIn("Tip:", stderr)
         self.assertNotIn("Traceback", stderr)
 
+    def test_remote_ref_lookup_retries_a_failed_git_process(self) -> None:
+        url = "https://example.invalid/acme/repo"
+        command = ["git", "ls-remote", "--refs", "--", url, "refs/heads/main"]
+        with (
+            mock.patch(
+                "subprocess.run",
+                side_effect=[
+                    subprocess.CalledProcessError(128, command),
+                    subprocess.CompletedProcess(
+                        command, 0, "abc\trefs/heads/main\n", ""
+                    ),
+                ],
+            ) as git,
+            mock.patch.object(workspace_sources_module.time, "sleep"),
+        ):
+            self.assertEqual(
+                workspace_sources_module.advertised_refs(url, "refs/heads/main"),
+                {"refs/heads/main"},
+            )
+        self.assertEqual(
+            [call.args[0] for call in git.call_args_list], [command, command]
+        )
+
     def test_git_fetch_uses_hardcoded_retries(self) -> None:
         source_path = self.root / "checkout"
         source_path.mkdir()
         source = workspace_sources_module.Source(
-            name="remote-source",
+            name="acme/ExamplePack",
             path=source_path,
             remote=workspace_sources_module.Remote(
                 name="origin",
@@ -2040,7 +2133,7 @@ class CliTests(unittest.TestCase):
             ),
         )
         current_remote = subprocess.CompletedProcess(
-            ["git"], 0, "https://example.invalid/acme/ExamplePack.git\n", ""
+            ["git"], 0, "https://example.invalid/acme/ExamplePack.git\0", ""
         )
         calls: list[list[str]] = []
 
@@ -2080,8 +2173,8 @@ class CliTests(unittest.TestCase):
 
     def test_git_clone_uses_hardcoded_retries(self) -> None:
         source = workspace_sources_module.Source(
-            name="remote-source",
-            path=self.root / "checkout",
+            name="acme/ExamplePack",
+            path=self.root / "checkouts/acme/ExamplePack",
             remote=workspace_sources_module.Remote(
                 name="origin",
                 url="https://example.invalid/acme/ExamplePack.git",
@@ -2113,7 +2206,7 @@ class CliTests(unittest.TestCase):
         source_path = self.root / "checkout"
         source_path.mkdir()
         source = workspace_sources_module.Source(
-            name="remote-source",
+            name="acme/ExamplePack",
             path=source_path,
             remote=workspace_sources_module.Remote(
                 name="origin",
@@ -2144,539 +2237,94 @@ class CliTests(unittest.TestCase):
         self.assertIn("git fetch --depth 1 origin", stdout.getvalue())
 
     def test_profile_list_formats_profiles_sorted_by_name(self) -> None:
-        (self.root / "profiles" / "alpha").mkdir()
-        (self.root / "profiles" / "alpha" / "config.toml").write_text(
+        (self.root / ".agents/config/hagency/profiles" / "alpha").mkdir()
+        (self.root / ".agents/config/hagency/profiles" / "alpha" / "config.toml").write_text(
             textwrap.dedent(
                 """
                 name = "alpha"
                 description = "Alpha profile."
 
-                [skill.workspace]
+                [skill.workbench]
                 """
             ).lstrip(),
             encoding="utf-8",
         )
 
-        stdout, _stderr = self.run_cli("profile", "list")
+        stdout, _stderr = self.run_cli("config", "ls", "--profiles")
         lines = stdout.strip().splitlines()
-        self.assertEqual(lines[0], "name\tdescription\tskills")
-        self.assertEqual(lines[1], "alpha\tAlpha profile.\tworkspace")
-        self.assertEqual(lines[2], "content\t-\t-")
-        stdout, _stderr = self.run_cli("profile", "ls")
-        self.assertIn("alpha\tAlpha profile.\tworkspace", stdout)
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0], "alpha\tAlpha profile.\tworkbench")
+        self.assertEqual(lines[1], "content")
+        stdout, _stderr = self.run_cli("config", "ls", "--profiles")
+        self.assertIn("alpha\tAlpha profile.\tworkbench", stdout)
 
-    def test_profile_top_level_short_alias(self) -> None:
-        stdout, _stderr = self.run_cli("p", "ls")
-
-        self.assertIn("content\t-\t-", stdout)
-
-    def test_profile_add_metadata_only_and_duplicate_rejected(self) -> None:
-        stdout, _stderr = self.run_cli(
-            "profile",
-            "add",
-            "research",
-            "--description",
-            "Research profile.",
+    def redirect_github_to_local(self, repo_url: str, origin: Path):
+        return mock.patch.dict(
+            os.environ,
+            {
+                "GIT_ALLOW_PROTOCOL": "file",
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": f"url.{origin.as_uri()}.insteadOf",
+                "GIT_CONFIG_VALUE_0": repo_url,
+            },
         )
 
-        self.assertIn("added profile: research", stdout)
-        profile = self.read_profile("research")
-        self.assertEqual(profile["name"], "research")
-        self.assertEqual(profile["description"], "Research profile.")
-        self.assertNotIn("skill", profile)
-
-        _stdout, stderr = self.run_cli("profile", "add", "research", expected=1)
-        self.assertIn("profile already exists: research", stderr)
-
-    def test_profile_add_with_initial_skill_and_dry_run(self) -> None:
-        self.write_skill(self.root / "local-source" / "external-two")
-
-        stdout, _stderr = self.run_cli(
-            "profile",
-            "add",
-            "example-pack",
-            "-AS",
-            "local-source",
-            "-i",
-            "nested",
-            "-e",
-            "external-two",
-            "--dry-run",
+    def test_config_apply_reuses_a_source_registered_by_skill_add(self) -> None:
+        repo = "https://github.com/acme/catalog.git"
+        origin = self.root / "origin"
+        self.run_git(None, "init", "-b", "main", str(origin))
+        for name in ("one", "two"):
+            self.write_skill(origin / "skills" / name)
+        self.run_git(origin, "add", ".")
+        self.commit_file(origin, "content", "skills")
+        with self.redirect_github_to_local(repo, origin):
+            self.run_cli(
+                "skill", "add", "https://github.com/acme/catalog/tree/main/skills/two"
+            )
+            self.assertEqual(
+                (self.root / ".agents/skills/two").resolve(),
+                self.root / "checkouts/acme/catalog/skills/two",
+            )
+            self.assertFalse((self.root / ".agents/skills/one").exists())
+        self.run_cli("config", "init", "-P", "review")
+        (self.config_path.parent / "profiles/review/config.toml").write_text(
+            '[skill."acme/catalog"]\ninclude = ["skills/one"]\n'
         )
-        self.assertIn("Would create profile:", stdout)
-        self.assertIn("[skill.local-source]", stdout)
-        self.assertIn('include = ["nested"]', stdout)
-        self.assertFalse((self.root / "profiles" / "example-pack").exists())
+        self.run_cli("c", "i", "-P", "review", "--copy", "-d", "consumer")
+        self.assertTrue((self.root / "consumer/.agents/skills/one/SKILL.md").is_file())
 
-        stdout, _stderr = self.run_cli(
-            "profile", "add", "example-pack", "-AS", "local-source"
-        )
-        self.assertIn("added profile: example-pack", stdout)
-        self.assertEqual(self.read_profile("example-pack")["skill"]["local-source"], {})
-
-    def test_profile_add_accepts_legacy_values_after_inline_include(self) -> None:
-        self.run_main(
-            "profile",
-            "add",
-            "research",
-            "-AS",
-            "local-source",
-            "--include=nested",
-            "external-one",
-        )
-
-        self.assertEqual(
-            self.read_profile("research")["skill"]["local-source"]["include"],
-            ["nested", "external-one"],
-        )
-
-    def test_profile_add_skill_name_infers_source_and_include(self) -> None:
-        stdout, _stderr = self.run_cli(
-            "profile",
-            "add",
-            "example-pack",
-            "-AS",
-            "external-one",
-            "--dry-run",
-        )
-
-        self.assertIn("[skill.local-source]", stdout)
-        self.assertIn('include = ["external-one"]', stdout)
-
-    def test_profile_add_skill_name_conflict_fails(self) -> None:
-        self.write_skill(self.root / "other-source" / "nested" / "external-one")
+    def test_skill_tree_preview_and_conflict_diagnostics_are_offline(self) -> None:
+        url = "https://github.com/acme/catalog/tree/main/skills/one"
+        before = self.config_path.read_bytes()
+        with mock.patch(
+            "subprocess.run", side_effect=AssertionError("preview ran Git")
+        ):
+            stdout, stderr = self.run_cli("skill", "add", url, "-n")
+            self.assertIn("acme/catalog:skills/one", stdout)
+            self.assertIn("assumes ref 'main'", stderr)
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertFalse((self.root / "checkouts").exists())
         with self.config_path.open("a", encoding="utf-8") as handle:
             handle.write(
-                textwrap.dedent(
-                    """
-
-                    [source.other-source]
-                    path = "other-source"
-                    """
-                )
+                '\n[source."acme/catalog".remote]\nurl = "https://user:fixture-secret@github.com/acme/catalog.git"\nref = "stable"\n'
             )
-
-        _stdout, stderr = self.run_cli(
-            "profile", "add", "example-pack", "-AS", "external-one", expected=1
-        )
-
-        self.assertIn("skill name 'external-one' is ambiguous. Choose one:", stderr)
-        self.assertIn(
-            "hgc profile add example-pack -AS local-source:nested/external-one", stderr
-        )
-        self.assertIn(
-            "hgc profile add example-pack -AS other-source:nested/external-one", stderr
-        )
-
-    def test_profile_update_add_skill_merges_and_dedupes(self) -> None:
-        self.write_skill(self.root / "local-source" / "other")
-        self.write_skill(self.root / "local-source" / "old")
-        self.write_skill(self.root / "local-source" / "draft")
-        profile_path = self.root / "profiles" / "content" / "config.toml"
-        profile_path.write_text(
-            textwrap.dedent(
-                """
-                name = "content"
-
-                [skill.local-source]
-                include = ["nested"]
-                exclude = ["old"]
-                """
-            ).lstrip(),
-            encoding="utf-8",
-        )
-
-        stdout, _stderr = self.run_cli(
-            "profile",
-            "update",
-            "content",
-            "-AS",
-            "local-source",
-            "-i",
-            "nested",
-            "other",
-            "-e",
-            "old",
-            "draft",
-        )
-
-        self.assertIn("updated profile: content", stdout)
-        skill = self.read_profile()["skill"]["local-source"]
-        self.assertEqual(skill["include"], ["nested", "other"])
-        self.assertEqual(skill["exclude"], ["old", "draft"])
-
-    def test_profile_update_repeated_include_exclude_options(self) -> None:
-        self.write_skill(self.root / "local-source" / "draft")
-        profile_path = self.root / "profiles" / "content" / "config.toml"
-        profile_path.write_text('name = "content"\n', encoding="utf-8")
-
-        self.run_cli(
-            "profile",
-            "update",
-            "content",
-            "-AS",
-            "local-source",
-            "-i",
-            "nested",
-            "-i",
-            "draft",
-            "-e",
-            "draft",
-            "-e",
-            "nested",
-        )
-
-        skill = self.read_profile()["skill"]["local-source"]
-        self.assertEqual(skill["include"], ["nested", "draft"])
-        self.assertEqual(skill["exclude"], ["draft", "nested"])
-
-    def test_profile_update_add_skill_name_infers_source_and_include(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
-        profile_path.write_text('name = "content"\n', encoding="utf-8")
-
-        stdout, _stderr = self.run_cli(
-            "profile", "update", "content", "-AS", "external-one"
-        )
-
-        self.assertIn("updated profile: content", stdout)
-        self.assertEqual(
-            self.read_profile()["skill"]["local-source"]["include"], ["external-one"]
-        )
-
-    def test_profile_update_add_source_selector_reference(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
-        profile_path.write_text('name = "content"\n', encoding="utf-8")
-
-        stdout, _stderr = self.run_cli(
-            "profile", "update", "content", "-AS", "local-source:nested/external-one"
-        )
-
-        self.assertIn("updated profile: content", stdout)
-        self.assertEqual(
-            self.read_profile()["skill"]["local-source"]["include"],
-            ["nested/external-one"],
-        )
-
-    def test_profile_update_remove_source_selector_reference(self) -> None:
-        self.write_skill(self.root / "local-source" / "external-two")
-        profile_path = self.root / "profiles" / "content" / "config.toml"
-        profile_path.write_text(
-            textwrap.dedent(
-                """
-                name = "content"
-
-                [skill.local-source]
-                include = ["nested/external-one", "external-two"]
-                """
-            ).lstrip(),
-            encoding="utf-8",
-        )
-
-        stdout, _stderr = self.run_cli(
-            "profile", "update", "content", "-RS", "local-source:nested/external-one"
-        )
-
-        self.assertIn("updated profile: content", stdout)
-        self.assertEqual(
-            self.read_profile()["skill"]["local-source"]["include"], ["external-two"]
-        )
-
-    def test_profile_update_ambiguous_skill_name_suggests_source_selector_references(
-        self,
-    ) -> None:
-        self.write_skill(self.root / "local-source" / "skills" / "write")
-        self.write_skill(self.root / "local-source" / "other" / "write")
-        self.write_skill(
-            self.root / "local-source" / "plugins" / "waza" / "skills" / "write"
-        )
-        profile_path = self.root / "profiles" / "content" / "config.toml"
-        before = profile_path.read_text(encoding="utf-8")
-
-        _stdout, stderr = self.run_cli(
-            "profile", "update", "content", "-AS", "write", expected=1
-        )
-
-        self.assertIn("skill name 'write' is ambiguous. Choose one:", stderr)
-        self.assertIn(
-            "hgc profile update content -AS local-source:other/write",
-            stderr,
-        )
-        self.assertIn(
-            "hgc profile update content -AS local-source:skills/write", stderr
-        )
-        self.assertNotIn("plugins/waza/skills/write", stderr)
-        self.assertEqual(profile_path.read_text(encoding="utf-8"), before)
-
-    def test_profile_update_include_ambiguous_selector_fails_before_write(self) -> None:
-        self.write_skill(self.root / "local-source" / "skills" / "write")
-        self.write_skill(self.root / "local-source" / "other" / "write")
-        self.write_skill(
-            self.root / "local-source" / "plugins" / "waza" / "skills" / "write"
-        )
-        profile_path = self.root / "profiles" / "content" / "config.toml"
-        before = profile_path.read_text(encoding="utf-8")
-
-        _stdout, stderr = self.run_cli(
-            "profile",
-            "update",
-            "content",
-            "-AS",
-            "local-source",
-            "--include",
-            "write",
-            expected=1,
-        )
-
-        self.assertIn(
-            "skill selector 'write' for source local-source matched multiple candidates",
-            stderr,
-        )
-        self.assertIn("other/write", stderr)
-        self.assertIn("skills/write", stderr)
-        self.assertNotIn("plugins/waza/skills/write", stderr)
-        self.assertEqual(profile_path.read_text(encoding="utf-8"), before)
-
-    def test_profile_update_short_alias_with_profile_short_alias(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
-        profile_path.write_text(
-            textwrap.dedent(
-                """
-                name = "content"
-
-                [skill.local-source]
-                include = ["old"]
-                """
-            ).lstrip(),
-            encoding="utf-8",
-        )
-
-        stdout, _stderr = self.run_cli(
-            "p", "u", "content", "-AS", "local-source", "-i", "nested"
-        )
-
-        self.assertIn("updated profile: content", stdout)
-        self.assertEqual(
-            self.read_profile()["skill"]["local-source"]["include"], ["old", "nested"]
-        )
-
-    def test_profile_update_existing_all_include_stays_all(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
-        profile_path.write_text(
-            textwrap.dedent(
-                """
-                name = "content"
-
-                [skill.local-source]
-                """
-            ).lstrip(),
-            encoding="utf-8",
-        )
-
-        self.run_cli(
-            "profile", "update", "content", "-AS", "local-source", "--include", "nested"
-        )
-        self.assertNotIn("include", self.read_profile()["skill"]["local-source"])
-
-        profile_path.write_text(
-            textwrap.dedent(
-                """
-                name = "content"
-
-                [skill.local-source]
-                include = ["*"]
-                """
-            ).lstrip(),
-            encoding="utf-8",
-        )
-        self.run_cli(
-            "profile", "update", "content", "-AS", "local-source", "--include", "nested"
-        )
-        self.assertEqual(self.read_profile()["skill"]["local-source"]["include"], ["*"])
-
-    def test_profile_update_retains_archived_selector_with_wildcard(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
-        profile_path.write_text(
-            'name = "content"\n[skill.local-source]\n', encoding="utf-8"
-        )
-        self.write_skill(self.root / "local-source" / "archived" / "older")
-        self.write_skill(self.root / "local-source" / "nested" / "external-two")
-        self.run_cli(
-            "profile",
-            "update",
-            "content",
-            "-AS",
-            "local-source",
-            "-i",
-            "nested",
-            "-i",
-            "archived/older",
-        )
-        self.assertEqual(
-            self.read_profile()["skill"]["local-source"]["include"],
-            ["*", "archived/older"],
-        )
-
-    def test_profile_update_add_skill_replace(self) -> None:
-        self.write_skill(self.root / "local-source" / "other")
-        profile_path = self.root / "profiles" / "content" / "config.toml"
-        profile_path.write_text(
-            textwrap.dedent(
-                """
-                name = "content"
-
-                [skill.local-source]
-                include = ["nested", "old"]
-                exclude = ["draft"]
-                """
-            ).lstrip(),
-            encoding="utf-8",
-        )
-
-        stdout, _stderr = self.run_cli(
-            "profile",
-            "update",
-            "content",
-            "-AS",
-            "local-source",
-            "--include",
-            "other",
-            "--replace",
-        )
-
-        self.assertIn("updated profile: content", stdout)
-        skill = self.read_profile()["skill"]["local-source"]
-        self.assertEqual(skill, {"include": ["other"]})
-
-    def test_profile_update_remove_skill_with_short_alias(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
-        profile_path.write_text(
-            textwrap.dedent(
-                """
-                name = "content"
-
-                [skill.local-source]
-                """
-            ).lstrip(),
-            encoding="utf-8",
-        )
-
-        stdout, _stderr = self.run_cli(
-            "profile", "update", "content", "-RS", "local-source"
-        )
-
-        self.assertIn("updated profile: content", stdout)
-        self.assertNotIn("skill", self.read_profile())
-
-    def test_profile_update_remove_skill_name_from_include_list(self) -> None:
-        self.write_skill(self.root / "local-source" / "nested" / "external-two")
-        profile_path = self.root / "profiles" / "content" / "config.toml"
-        profile_path.write_text(
-            textwrap.dedent(
-                """
-                name = "content"
-
-                [skill.local-source]
-                include = ["external-one", "external-two"]
-                """
-            ).lstrip(),
-            encoding="utf-8",
-        )
-
-        stdout, _stderr = self.run_cli(
-            "profile", "update", "content", "-RS", "external-one"
-        )
-
-        self.assertIn("updated profile: content", stdout)
-        self.assertEqual(
-            self.read_profile()["skill"]["local-source"]["include"], ["external-two"]
-        )
-
-    def test_profile_update_remove_skill_name_from_full_source_adds_exclude(
-        self,
-    ) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
-        profile_path.write_text(
-            textwrap.dedent(
-                """
-                name = "content"
-
-                [skill.local-source]
-                """
-            ).lstrip(),
-            encoding="utf-8",
-        )
-
-        stdout, _stderr = self.run_cli(
-            "profile", "update", "content", "-RS", "external-one"
-        )
-
-        self.assertIn("updated profile: content", stdout)
-        self.assertEqual(
-            self.read_profile()["skill"]["local-source"]["exclude"], ["external-one"]
-        )
-
-    def test_profile_update_unknown_source_rejected(self) -> None:
-        _stdout, stderr = self.run_cli(
-            "profile", "update", "content", "-AS", "missing", expected=1
-        )
-        self.assertIn("unknown source or skill: missing", stderr)
-
-    def test_profile_update_unknown_skill_mentions_unsynced_remote_sources(
-        self,
-    ) -> None:
-        with self.config_path.open("a", encoding="utf-8") as handle:
-            handle.write(
-                textwrap.dedent(
-                    """
-
-                    [source.remote-pack.remote]
-                    url = "https://example.invalid/acme/RemotePack.git"
-                    """
-                )
-            )
-
-        _stdout, stderr = self.run_cli(
-            "profile", "update", "content", "-AS", "frontend-design", expected=1
-        )
-
-        self.assertIn("unknown source or skill: frontend-design", stderr)
-        self.assertIn("hgc source sync remote-pack", stderr)
-
-    def test_profile_update_include_requires_add_skill(self) -> None:
-        _stdout, stderr = self.run_cli(
-            "profile", "update", "content", "--include", "nested", expected=1
-        )
-        self.assertIn("--include and --exclude require --add-skill", stderr)
-
-    def test_profile_rejects_unsafe_names(self) -> None:
-        _stdout, stderr = self.run_cli("profile", "add", "../bad", expected=1)
-        self.assertIn("unsafe profile name", stderr)
-
-    def test_profile_remove_deletes_directory_and_dry_run_does_not(self) -> None:
-        (self.root / "profiles" / "scratch" / "notes").mkdir(parents=True)
-        (self.root / "profiles" / "scratch" / "config.toml").write_text(
-            'name = "scratch"\n', encoding="utf-8"
-        )
-        (self.root / "profiles" / "scratch" / "notes" / "README.md").write_text(
-            "keep", encoding="utf-8"
-        )
-
-        stdout, _stderr = self.run_cli("profile", "remove", "scratch", "--dry-run")
-        self.assertIn("Would remove profile directory:", stdout)
-        self.assertTrue((self.root / "profiles" / "scratch").exists())
-
-        stdout, _stderr = self.run_cli("profile", "rm", "scratch")
-        self.assertIn("removed profile: scratch", stdout)
-        self.assertFalse((self.root / "profiles" / "scratch").exists())
+        with mock.patch(
+            "subprocess.run", side_effect=AssertionError("conflict ran Git")
+        ):
+            _, stderr = self.run_cli("skill", "add", url, expected=1)
+        self.assertIn("https://github.com/acme/catalog.git", stderr)
+        self.assertIn("ref 'stable'", stderr)
+        self.assertIn("acme/catalog:<selector>", stderr)
+        self.assertNotIn("fixture-secret", stderr)
 
     def test_profile_init_dir_discovers_skills_under_workspace_layout(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
                 name = "content"
 
-                [skill.workspace]
+                [skill.workbench]
 
                 [skill.local-source]
                 """
@@ -2685,14 +2333,14 @@ class CliTests(unittest.TestCase):
         )
         target = self.root / "target"
 
-        stdout, _stderr = self.run_cli("profile", "apply", "-d", str(target), "content")
+        stdout, _stderr = self.run_cli("config", "apply", "-P", "content", "-d", str(target))
         self.assertIn("local-one", stdout)
         self.assertIn("external-one", stdout)
         self.assert_default_skill_link(target / ".agents" / "skills" / "local-one")
         self.assert_default_skill_link(target / ".agents" / "skills" / "external-one")
 
     def test_profile_init_path_is_exact_absolute_skills_directory(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -2706,7 +2354,7 @@ class CliTests(unittest.TestCase):
         )
         skills_dir = self.root / "custom" / "skills"
 
-        self.run_cli("profile", "apply", "--path", str(skills_dir), "content")
+        self.run_cli("config", "apply", "-P", "content", "--path", str(skills_dir))
 
         destination = skills_dir / "external-one"
         self.assert_default_skill_link(destination)
@@ -2719,7 +2367,7 @@ class CliTests(unittest.TestCase):
     def test_profile_init_relative_path_uses_invocation_cwd_with_explicit_root(
         self,
     ) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -2735,11 +2383,10 @@ class CliTests(unittest.TestCase):
         invocation_cwd.mkdir()
 
         self.run_cli(
-            "profile",
-            "apply",
+            "config",
+            "apply", "-P", "content",
             "--path",
             "shared/skills",
-            "content",
             "--root",
             str(self.root),
             cwd=invocation_cwd,
@@ -2752,7 +2399,7 @@ class CliTests(unittest.TestCase):
     def test_profile_init_relative_dir_uses_invocation_cwd_with_explicit_root(
         self,
     ) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -2768,11 +2415,10 @@ class CliTests(unittest.TestCase):
         invocation_cwd.mkdir()
 
         self.run_cli(
-            "profile",
-            "apply",
+            "config",
+            "apply", "-P", "content",
             "--dir",
             "project",
-            "content",
             "--root",
             str(self.root),
             cwd=invocation_cwd,
@@ -2783,19 +2429,19 @@ class CliTests(unittest.TestCase):
         self.assertFalse((self.root / "project").exists())
 
     def test_profile_apply_and_aliases_default_to_invocation_directory(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             'name = "content"\n\n[skill.local-source]\n', encoding="utf-8"
         )
-        for group in ("profile", "p"):
-            for command in CommandGroup.command_names("profile", "apply"):
+        for group in ("config", "c"):
+            for command in CommandGroup.command_names("config", "apply"):
                 with self.subTest(group=group, command=command):
                     invocation_cwd = self.root / f"consumer-{group}-{command}"
                     invocation_cwd.mkdir()
                     self.run_cli(
                         group,
                         command,
-                        "content",
+                        "-P", "content",
                         "--root",
                         str(self.root),
                         cwd=invocation_cwd,
@@ -2807,17 +2453,17 @@ class CliTests(unittest.TestCase):
                         destination.resolve(),
                         (self.root / "local-source/nested/external-one").resolve(),
                     )
-        self.assertFalse((self.root / ".agents").exists())
+        self.assertFalse((self.root / ".agents/skills").exists())
 
     def test_profile_apply_default_destination_dry_run_does_not_write(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             'name = "content"\n\n[skill.local-source]\n', encoding="utf-8"
         )
-        stdout, _stderr = self.run_cli("p", "i", "content", "--dry-run")
+        stdout, _stderr = self.run_cli("c", "i", "-P", "content", "--dry-run")
 
         self.assertIn(str(self.root / ".agents/skills/external-one"), stdout)
-        self.assertFalse((self.root / ".agents").exists())
+        self.assertFalse((self.root / ".agents/skills").exists())
 
     def test_profile_apply_reports_empty_profile_destination_from_home(self) -> None:
         home = self.root / "home"
@@ -2826,9 +2472,8 @@ class CliTests(unittest.TestCase):
             with self.subTest(flags=flags):
                 with mock.patch.object(Path, "home", return_value=home):
                     stdout, stderr = self.run_cli(
-                        "profile",
-                        "apply",
-                        "content",
+                        "config",
+                        "apply", "-P", "content",
                         "--root",
                         str(self.root),
                         *flags,
@@ -2840,13 +2485,12 @@ class CliTests(unittest.TestCase):
 
     def test_profile_init_rejects_path_and_dir_together(self) -> None:
         _stdout, stderr = self.run_cli(
-            "profile",
-            "apply",
+            "config",
+            "apply", "-P", "content",
             "--path",
             str(self.root / "skills"),
             "--dir",
             str(self.root / "project"),
-            "content",
             expected=2,
         )
 
@@ -2856,7 +2500,7 @@ class CliTests(unittest.TestCase):
         destination = self.root / "not-a-directory"
         destination.write_text("keep\n", encoding="utf-8")
         commands = (
-            ("profile", "apply", "--path", str(destination), "content"),
+            ("config", "apply", "-P", "content", "--path", str(destination)),
             ("skill", "add", "external-one", "--path", str(destination)),
         )
 
@@ -2895,7 +2539,7 @@ class CliTests(unittest.TestCase):
         target.rmdir()
         kind = "junction" if os.name == "nt" else "symlink"
         commands = (
-            ("profile", "apply", "--path", str(destination), "content"),
+            ("config", "apply", "-P", "content", "--path", str(destination)),
             ("skill", "add", "external-one", "--path", str(destination)),
         )
 
@@ -2910,7 +2554,7 @@ class CliTests(unittest.TestCase):
         self.assertFalse(destination.exists())
 
     def test_profile_init_copy_mode_creates_independent_skill_directory(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -2925,7 +2569,7 @@ class CliTests(unittest.TestCase):
         skills_dir = self.root / "target" / "skills"
 
         stdout, _stderr = self.run_cli(
-            "profile", "apply", "-p", str(skills_dir), "content", "-cp"
+            "config", "apply", "-P", "content", "-p", str(skills_dir), "-cp"
         )
 
         copied = skills_dir / "external-one"
@@ -2939,7 +2583,7 @@ class CliTests(unittest.TestCase):
         self.assertFalse((source / "local-note.md").exists())
 
     def test_profile_init_symlink_dry_run_uses_shell_neutral_output(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -2954,7 +2598,7 @@ class CliTests(unittest.TestCase):
         target = self.root / "target"
 
         stdout, _stderr = self.run_cli(
-            "profile", "apply", "-d", str(target), "content", "--dry-run"
+            "config", "apply", "-P", "content", "-d", str(target), "--dry-run"
         )
 
         self.assertIn("junction" if os.name == "nt" else "link", stdout)
@@ -2964,7 +2608,7 @@ class CliTests(unittest.TestCase):
     def test_profile_init_link_mode_copy_dry_run_does_not_create_destination(
         self,
     ) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -2979,11 +2623,10 @@ class CliTests(unittest.TestCase):
         target = self.root / "target"
 
         stdout, _stderr = self.run_cli(
-            "profile",
-            "apply",
+            "config",
+            "apply", "-P", "content",
             "-d",
             str(target),
-            "content",
             "--link-mode",
             "copy",
             "--dry-run",
@@ -2994,7 +2637,7 @@ class CliTests(unittest.TestCase):
         self.assertFalse((target / ".agents" / "skills" / "external-one").exists())
 
     def test_profile_init_windows_default_uses_junction(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3017,7 +2660,7 @@ class CliTests(unittest.TestCase):
             ) as create_junction,
         ):
             stdout, _stderr = self.run_cli(
-                "profile", "apply", "-p", str(skills_dir), "content"
+                "config", "apply", "-P", "content", "-p", str(skills_dir)
             )
 
         self.assertIn("junction", stdout)
@@ -3073,7 +2716,7 @@ class CliTests(unittest.TestCase):
     def test_profile_init_windows_junction_dry_run_does_not_call_powershell(
         self,
     ) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3096,7 +2739,7 @@ class CliTests(unittest.TestCase):
             ) as create_junction,
         ):
             stdout, _stderr = self.run_cli(
-                "profile", "apply", "-d", str(target), "content", "--dry-run"
+                "config", "apply", "-P", "content", "-d", str(target), "--dry-run"
             )
 
         self.assertIn("junction", stdout)
@@ -3104,7 +2747,7 @@ class CliTests(unittest.TestCase):
         self.assertFalse((target / ".agents" / "skills" / "external-one").exists())
 
     def test_profile_init_explicit_junction_is_windows_only(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3121,11 +2764,10 @@ class CliTests(unittest.TestCase):
             workspace_skills_module, "is_windows_platform", return_value=False
         ):
             _stdout, stderr = self.run_cli(
-                "profile",
-                "apply",
+                "config",
+                "apply", "-P", "content",
                 "-d",
                 str(self.root / "target"),
-                "content",
                 "--link-mode",
                 "junction",
                 expected=1,
@@ -3134,7 +2776,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("skill link mode junction is only supported on Windows", stderr)
 
     def test_profile_init_copy_refuses_existing_destination(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3147,13 +2789,13 @@ class CliTests(unittest.TestCase):
             encoding="utf-8",
         )
         target = self.root / "target"
-        self.run_cli("profile", "apply", "-d", str(target), "content", "-cp")
+        self.run_cli("config", "apply", "-P", "content", "-d", str(target), "-cp")
         copied = target / ".agents" / "skills" / "external-one"
         marker = copied / "local-note.md"
         marker.write_text("keep\n", encoding="utf-8")
 
         _stdout, stderr = self.run_cli(
-            "profile", "apply", "-d", str(target), "content", "-cp", expected=1
+            "config", "apply", "-P", "content", "-d", str(target), "-cp", expected=1
         )
 
         self.assertIn("refusing to overwrite existing skill destination", stderr)
@@ -3163,39 +2805,29 @@ class CliTests(unittest.TestCase):
         for link_mode in ("symlink", "junction"):
             with self.subTest(link_mode=link_mode):
                 _stdout, stderr = self.run_cli(
-                    "profile",
-                    "apply",
+                    "config",
+                    "apply", "-P", "content",
                     "-d",
                     str(self.root / "target"),
-                    "content",
                     "-cp",
                     "--link-mode",
                     link_mode,
-                    expected=1,
+                    expected=2,
                 )
 
             self.assertIn(
-                f"-cp cannot be combined with --link-mode {link_mode}", stderr
+                "--copy, --link-mode", stderr
             )
 
-    def test_profile_init_copy_long_option_is_not_registered(self) -> None:
-        _stdout, stderr = self.run_cli(
-            "profile",
-            "apply",
-            "-d",
-            str(self.root / "target"),
-            "content",
-            "--copy",
-            expected=2,
-        )
-
-        self.assertIn("No such option: --copy", stderr)
-        self.assertIn("-cp", stderr)
+    def test_profile_apply_copy_long_and_short_options_are_equivalent(self) -> None:
+        args = ("config", "apply", "-P", "content", "-d", str(self.root / "target"), "-n")
+        self.assertEqual(self.run_cli(*args, "--copy"), self.run_cli(*args, "-cp"))
+        self.assertFalse((self.root / "target").exists())
 
     def test_profile_init_windows_symlink_error_mentions_administrator_mode(
         self,
     ) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3219,11 +2851,10 @@ class CliTests(unittest.TestCase):
             ),
         ):
             _stdout, stderr = self.run_cli(
-                "profile",
-                "apply",
+                "config",
+                "apply", "-P", "content",
                 "-d",
                 str(self.root / "target"),
-                "content",
                 "--link-mode",
                 "symlink",
                 expected=1,
@@ -3237,7 +2868,7 @@ class CliTests(unittest.TestCase):
     def test_duplicate_discovered_skill_names_prompt_for_source(self) -> None:
         selected = self.root / "local-source" / "other" / "external-one"
         self.write_skill(selected)
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3260,7 +2891,7 @@ class CliTests(unittest.TestCase):
             mock.patch("questionary.select", return_value=prompt) as select,
         ):
             stdout, _stderr = self.run_cli(
-                "profile", "apply", "-d", str(self.root / "target"), "content"
+                "config", "apply", "-P", "content", "-d", str(self.root / "target")
             )
 
         installed = self.root / "target" / ".agents" / "skills" / "external-one"
@@ -3279,7 +2910,7 @@ class CliTests(unittest.TestCase):
 
     def test_duplicate_discovered_skill_names_fail_without_terminal(self) -> None:
         self.write_skill(self.root / "local-source" / "other" / "external-one")
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3297,11 +2928,10 @@ class CliTests(unittest.TestCase):
             return_value=False,
         ):
             _stdout, stderr = self.run_cli(
-                "profile",
-                "apply",
+                "config",
+                "apply", "-P", "content",
                 "-d",
                 str(self.root / "target"),
-                "content",
                 expected=1,
             )
 
@@ -3313,7 +2943,7 @@ class CliTests(unittest.TestCase):
     ) -> None:
         other = self.root / "local-source" / "other" / "external-one"
         self.write_skill(other)
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3331,11 +2961,10 @@ class CliTests(unittest.TestCase):
             return_value=False,
         ):
             stdout, stderr = self.run_cli(
-                "profile",
-                "apply",
+                "config",
+                "apply", "-P", "content",
                 "-d",
                 str(self.root / "target"),
-                "content",
                 "--dry-run",
             )
 
@@ -3368,7 +2997,7 @@ class CliTests(unittest.TestCase):
             ).lstrip(),
             encoding="utf-8",
         )
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3392,7 +3021,7 @@ class CliTests(unittest.TestCase):
             ),
             mock.patch("questionary.select", return_value=prompt) as select,
         ):
-            self.run_cli("profile", "apply", "-d", str(self.root / "target"), "content")
+            self.run_cli("config", "apply", "-P", "content", "-d", str(self.root / "target"))
 
         choices = select.call_args.kwargs["choices"]
         self.assertEqual(
@@ -3404,7 +3033,7 @@ class CliTests(unittest.TestCase):
 
     def test_duplicate_discovered_skill_prompt_terminal_error_is_clean(self) -> None:
         self.write_skill(self.root / "local-source" / "other" / "external-one")
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3427,11 +3056,10 @@ class CliTests(unittest.TestCase):
             mock.patch("questionary.select", return_value=prompt),
         ):
             _stdout, stderr = self.run_cli(
-                "profile",
-                "apply",
+                "config",
+                "apply", "-P", "content",
                 "-d",
                 str(self.root / "target"),
-                "content",
                 expected=1,
             )
 
@@ -3441,7 +3069,7 @@ class CliTests(unittest.TestCase):
 
     def test_duplicate_discovered_skill_selection_can_be_cancelled(self) -> None:
         self.write_skill(self.root / "local-source" / "other" / "external-one")
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3464,11 +3092,10 @@ class CliTests(unittest.TestCase):
             mock.patch("questionary.select", return_value=prompt),
         ):
             _stdout, stderr = self.run_cli(
-                "profile",
-                "apply",
+                "config",
+                "apply", "-P", "content",
                 "-d",
                 str(self.root / "target"),
-                "content",
                 expected=1,
             )
 
@@ -3476,7 +3103,7 @@ class CliTests(unittest.TestCase):
         self.assertFalse((self.root / "target").exists())
 
     def test_duplicate_selection_of_same_skill_path_is_deduplicated(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3492,7 +3119,7 @@ class CliTests(unittest.TestCase):
         with mock.patch.object(
             commands_skill_ui_module.QuestionarySkillConflictUI, "select"
         ) as select:
-            self.run_cli("profile", "apply", "-d", str(self.root / "target"), "content")
+            self.run_cli("config", "apply", "-P", "content", "-d", str(self.root / "target"))
 
         installed = self.root / "target" / ".agents" / "skills" / "external-one"
         self.assertEqual(
@@ -3502,7 +3129,7 @@ class CliTests(unittest.TestCase):
         select.assert_not_called()
 
     def test_skill_include_accepts_prefix_path(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3516,13 +3143,13 @@ class CliTests(unittest.TestCase):
         )
         target = self.root / "target"
 
-        stdout, _stderr = self.run_cli("profile", "apply", "-d", str(target), "content")
+        stdout, _stderr = self.run_cli("config", "apply", "-P", "content", "-d", str(target))
         self.assertIn("external-one", stdout)
         self.assert_default_skill_link(target / ".agents" / "skills" / "external-one")
 
     def test_skill_include_star_and_exclude(self) -> None:
         self.write_skill(self.root / "local-source" / "nested" / "external-two")
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3537,7 +3164,7 @@ class CliTests(unittest.TestCase):
         )
         target = self.root / "target"
 
-        stdout, _stderr = self.run_cli("profile", "apply", "-d", str(target), "content")
+        stdout, _stderr = self.run_cli("config", "apply", "-P", "content", "-d", str(target))
         self.assertIn("external-one", stdout)
         self.assertNotIn("external-two", stdout)
         self.assert_default_skill_link(target / ".agents" / "skills" / "external-one")
@@ -3658,7 +3285,7 @@ class CliTests(unittest.TestCase):
         invocation_cwd.mkdir()
 
         with mock.patch.object(Path, "home", return_value=home):
-            self.run_cli("skill", "add", "local-one", "--global", cwd=invocation_cwd)
+            self.run_cli("skill", "add", "local-one", "-g", cwd=invocation_cwd)
 
         destination = home / ".agents" / "skills" / "local-one"
         self.assert_default_skill_link(destination)
@@ -3703,16 +3330,16 @@ class CliTests(unittest.TestCase):
         self.write_skill(self.root / "skills" / "external-one")
         _stdout, stderr = self.run_cli("skill", "add", "external-one", expected=1)
         self.assertIn("skill name 'external-one' is ambiguous. Choose one:", stderr)
-        self.assertIn("hgc skill add workspace:skills/external-one", stderr)
+        self.assertIn("hgc skill add workbench:skills/external-one", stderr)
         self.assertIn("hgc skill add local-source:nested/external-one", stderr)
 
     def test_skill_add_reports_unknown_and_unsynced_references(self) -> None:
         _stdout, stderr = self.run_cli("skill", "add", "missing", expected=1)
         self.assertIn("unknown source or skill: missing", stderr)
 
-        self.append_remote_source("remote-source")
+        self.append_remote_source("acme/ExamplePack")
         stdout, stderr = self.run_cli(
-            "skill", "add", "remote-source:missing", "--dry-run"
+            "skill", "add", "acme/ExamplePack:missing", "--dry-run"
         )
         self.assertIn("not yet verified", stdout)
         self.assertEqual(stderr, "")
@@ -3740,7 +3367,7 @@ class CliTests(unittest.TestCase):
         stdout, _stderr = self.run_cli(
             "skill",
             "add",
-            "workspace:skills/external-one",
+            "workbench:skills/external-one",
             cwd=invocation_cwd,
         )
         self.assertIn(f"remove {destination}", stdout)
@@ -3783,7 +3410,7 @@ class CliTests(unittest.TestCase):
         stdout, stderr = self.run_cli("skill", "list")
         self.assertEqual(
             stdout.splitlines(),
-            ["workspace:skills/local-one", "local-source:nested/external-one"],
+            ["workbench:skills/local-one", "local-source:nested/external-one"],
         )
         self.assertEqual(stderr, "")
         self.assertEqual(self.run_cli("skill", "ls"), (stdout, stderr))
@@ -3817,42 +3444,42 @@ class CliTests(unittest.TestCase):
                 )
 
     def test_skill_list_source_filters(self) -> None:
-        stdout, _stderr = self.run_cli("skill", "list", "--source", "workspace")
+        stdout, _stderr = self.run_cli("skill", "list", "--source", "workbench")
 
-        self.assertIn("workspace:skills/local-one", stdout)
+        self.assertIn("workbench:skills/local-one", stdout)
         self.assertNotIn("local-source:nested/external-one", stdout)
 
-        stdout, _stderr = self.run_cli("skill", "list", "-s", "local-source")
+        stdout, _stderr = self.run_cli("skill", "list", "-S", "local-source")
 
         self.assertIn("local-source:nested/external-one", stdout)
-        self.assertNotIn("workspace:skills/local-one", stdout)
+        self.assertNotIn("workbench:skills/local-one", stdout)
 
     def test_skill_list_multiple_source_filters_preserve_order_and_dedupe(self) -> None:
         stdout, _stderr = self.run_cli(
             "skill",
             "list",
-            "-s",
+            "-S",
             "local-source",
-            "-s",
-            "workspace",
-            "-s",
+            "-S",
+            "workbench",
+            "-S",
             "local-source",
         )
         lines = stdout.strip().splitlines()
 
         self.assertEqual(
-            lines, ["local-source:nested/external-one", "workspace:skills/local-one"]
+            lines, ["local-source:nested/external-one", "workbench:skills/local-one"]
         )
 
     def test_skill_list_profile_applies_include_and_exclude(self) -> None:
         self.write_skill(self.root / "local-source" / "nested" / "external-two")
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
                 name = "content"
 
-                [skill.workspace]
+                [skill.workbench]
                 include = ["skills/local-one"]
 
                 [skill.local-source]
@@ -3865,18 +3492,18 @@ class CliTests(unittest.TestCase):
 
         stdout, _stderr = self.run_cli("skill", "list", "--profile", "content")
 
-        self.assertIn("workspace:skills/local-one", stdout)
+        self.assertIn("workbench:skills/local-one", stdout)
         self.assertIn("local-source:nested/external-one", stdout)
         self.assertNotIn("external-two", stdout)
 
     def test_skill_list_profile_and_source_filter_intersect(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
                 name = "content"
 
-                [skill.workspace]
+                [skill.workbench]
                 include = ["skills/local-one"]
 
                 [skill.local-source]
@@ -3887,15 +3514,21 @@ class CliTests(unittest.TestCase):
         )
 
         stdout, _stderr = self.run_cli(
-            "skill", "list", "-p", "content", "-s", "local-source"
+            "skill", "list", "-P", "content", "-S", "local-source"
+        )
+        self.assertEqual(
+            stdout,
+            self.run_cli(
+                "skill", "list", "--profile", "content", "--source", "local-source"
+            )[0],
         )
 
         self.assertIn("local-source:nested/external-one", stdout)
-        self.assertNotIn("workspace:skills/local-one", stdout)
+        self.assertNotIn("workbench:skills/local-one", stdout)
 
     def test_skill_list_profile_can_show_duplicate_star_matches(self) -> None:
         self.write_skill(self.root / "local-source" / "other" / "external-one")
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -3907,7 +3540,7 @@ class CliTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        stdout, _stderr = self.run_cli("skill", "list", "-p", "content")
+        stdout, _stderr = self.run_cli("skill", "list", "-P", "content")
 
         self.assertIn("local-source:nested/external-one", stdout)
         self.assertIn("local-source:other/external-one", stdout)
@@ -3916,7 +3549,7 @@ class CliTests(unittest.TestCase):
         for folder in ("Archive", "ARCHIVED", "deprecated", "archive-tools"):
             self.write_skill(self.root / "skills" / folder / folder.lower())
         self.write_skill(self.root / "skills/deprecated/local-one")
-        rows, stderr = self.run_cli("skill", "list", "-s", "workspace")
+        rows, stderr = self.run_cli("skill", "list", "-S", "workbench")
         self.assertEqual(stderr, "")
         self.assertIn("archive-tools/archive-tools", rows)
         for folder in ("Archive", "ARCHIVED", "deprecated"):
@@ -3925,20 +3558,20 @@ class CliTests(unittest.TestCase):
             values, stderr = self.complete_bash(words, 3)
             self.assertFalse(any("deprecated" in value for value in values))
             self.assertEqual(stderr, "")
-        for args in (("local-one",), ("workspace", "--all")):
+        for args in (("local-one",), ("workbench", "--all")):
             stdout, stderr = self.run_cli("skill", "add", *args, "--dry-run")
             self.assertNotIn("deprecated", stdout + stderr)
-        for value in ("archived", "./skills/ARCHIVED", "workspace:skills/Archive"):
+        for value in ("archived", "./skills/ARCHIVED", "workbench:skills/Archive"):
             self.run_cli("skill", "add", value, "--dry-run", expected=1)
         for args in (
-            ("workspace:skills/deprecated/local-one",),
-            ("workspace", "--skill", "skills/deprecated/local-one"),
+            ("workbench:skills/deprecated/local-one",),
+            ("workbench", "--skill", "skills/deprecated/local-one"),
             ("./skills/deprecated/local-one",),
         ):
             stdout, stderr = self.run_cli("skill", "add", *args, "--dry-run")
             self.assertIn("local-one", stdout)
             self.assertIn(
-                "Warning: deprecated skill workspace:skills/deprecated/local-one",
+                "Warning: deprecated skill workbench:skills/deprecated/local-one",
                 stderr,
             )
         _, error = self.run_cli(
@@ -3981,46 +3614,30 @@ class CliTests(unittest.TestCase):
             self.assertIn("outside source", error)
             self.assertFalse((self.root / "target").exists())
 
-    def test_profile_list_prunes_archive_and_scans_shared_source_once(self):
-        archive = self.root / "local-source/Archive"
-        self.write_skill(archive / "external-one")
-        for name in ("content", "another"):
-            profile = self.root / "profiles" / name
-            profile.mkdir(exist_ok=True)
-            (profile / "config.toml").write_text(
-                f'name = "{name}"\n[skill.local-source]\ninclude = ["external-one"]\n',
-                encoding="utf-8",
-            )
-        visited = []
-        walk = os.walk
-
-        def track(root):
-            for row in walk(root):
-                visited.append(Path(row[0]))
-                yield row
-
-        with mock.patch.object(workspace_skills_module.os, "walk", track):
-            _, stderr = self.run_cli("profile", "list")
+    def test_profile_summary_lists_declared_sources_without_scanning(self):
+        (self.config_path.parent / "profiles/content/config.toml").write_text(
+            'description="Content"\n[skill.not-yet-mounted]\n', encoding="utf-8"
+        )
+        with mock.patch.object(workspace_skills_module.os, "walk", side_effect=AssertionError("scanned skills")):
+            output, stderr = self.run_cli("config", "ls", "--profiles")
+        self.assertEqual(output.strip(), "content	Content	not-yet-mounted")
         self.assertEqual(stderr, "")
-        self.assertEqual(visited.count(self.root / "local-source"), 1)
-        self.assertNotIn(archive, visited)
 
     def test_profile_reports_all_invalid_references_before_writes(self):
-        self.append_remote_source("not-synced")
+        self.append_remote_source("acme/not-synced")
         self.write_skill(self.root / "skills/deprecated/old")
-        config = self.root / "profiles/content/config.toml"
+        config = self.root / ".agents/config/hagency/profiles/content/config.toml"
         config.write_text(
-            'name = "content"\n[skill.workspace]\n'
+            'name = "content"\n[skill.workbench]\n'
             'include = ["local-one", "skills/deprecated/old", "missing"]\n'
             'exclude = ["../escape"]\n[skill.gone]\ninclude = ["former"]\n'
-            "[skill.not-synced]\n",
+            '[skill."acme/not-synced"]\n',
             encoding="utf-8",
         )
         for args in (
-            ("profile", "list"),
-            ("profile", "show", "content"),
-            ("profile", "apply", "content", "-d", "target", "-cp"),
-            ("profile", "apply", "content", "-d", "target", "--dry-run"),
+            ("config", "show", "-P", "content"),
+            ("config", "apply", "-P", "content", "-d", "target", "-cp"),
+            ("config", "apply", "-P", "content", "-d", "target", "--dry-run"),
         ):
             stdout, stderr = self.run_cli(
                 *args, expected=1 if args[1] == "apply" else 0
@@ -4032,58 +3649,23 @@ class CliTests(unittest.TestCase):
                 "'../escape'",
                 "unknown source: gone",
                 "'former'",
-                "hgc source sync not-synced",
+                "hgc source sync acme/not-synced",
             ):
                 self.assertIn(issue, stderr)
             if args[1] == "show":
-                self.assertEqual(tomllib.loads(stdout), self.read_profile())
+                self.assertEqual(tomllib.loads(stdout)["skill"], self.read_profile()["skill"])
             self.assertFalse((self.root / "target").exists())
-        for ref in ("workspace:missing", "gone", "not-synced"):
-            self.run_cli("profile", "update", "content", "-RS", ref)
-        self.assertEqual(
-            self.read_profile()["skill"],
-            {
-                "workspace": {
-                    "include": ["local-one", "skills/deprecated/old"],
-                    "exclude": ["../escape"],
-                }
-            },
-        )
-
-    def test_remove_stale_include_alongside_wildcard(self):
-        config = self.root / "profiles/content/config.toml"
-        config.write_text(
-            'name = "content"\n[skill.workspace]\ninclude = ["*", "gone"]\n'
-        )
-        self.run_cli("profile", "update", "content", "-RS", "workspace:gone")
-        self.assertEqual(self.read_profile()["skill"]["workspace"], {"include": ["*"]})
-        _, stderr = self.run_cli("profile", "show", "content")
-        self.assertEqual(stderr, "")
-        config.write_text(
-            'name = "content"\n[skill.workspace]\ninclude = ["*", "local-one"]\n'
-        )
-        self.run_cli("profile", "update", "content", "-RS", "workspace:local-one")
-        self.assertEqual(
-            self.read_profile()["skill"]["workspace"],
-            {"include": ["*"], "exclude": ["local-one"]},
-        )
-
     def test_profile_explicit_archive_is_applicable_with_warning(self):
         self.write_skill(self.root / "skills/deprecated/old")
+        self.run_cli("config", "init", "-P", "old")
+        (self.config_path.parent / "profiles/old/config.toml").write_text('[skill.workbench]\ninclude=["skills/deprecated/old"]\n')
         for args in (
-            ("profile", "add", "old", "-AS", "workspace:skills/deprecated/old"),
-            ("profile", "update", "old", "-AS", "workspace:skills/deprecated/old"),
-            ("skill", "list", "-p", "old"),
-            ("profile", "apply", "old", "-cp", "-p", "installed"),
+            ("skill", "list", "-P", "old"),
+            ("config", "apply", "-P", "old", "-cp", "-p", "installed"),
         ):
             _, stderr = self.run_cli(*args)
-            self.assertIn("deprecated skill workspace:skills/deprecated/old", stderr)
+            self.assertIn("deprecated skill workbench:skills/deprecated/old", stderr)
         self.assertTrue((self.root / "installed/old/SKILL.md").is_file())
-        self.append_remote_source("not-synced")
-        _, stderr = self.run_cli("profile", "add", "later", "-AS", "not-synced:item")
-        self.assertIn("unverified", stderr)
-        self.assertIn("hgc source sync not-synced", stderr)
-
     def test_source_inspection_is_offline_and_isolates_invalid_entries(self):
         with self.config_path.open("a", encoding="utf-8") as handle:
             handle.write(
@@ -4091,7 +3673,7 @@ class CliTests(unittest.TestCase):
                 '[source.missing]\npath = "missing"\n[source.file]\npath = "file"\n'
                 '[source.old]\npath = "old"\n[source.marked]\npath = "ARCHIVED/root"\n'
             )
-        self.append_remote_source("not-synced")
+        self.append_remote_source("acme/not-synced")
         (self.root / "empty").mkdir()
         (self.root / "file").touch()
         self.write_skill(self.root / "old/deprecated/example")
@@ -4108,7 +3690,7 @@ class CliTests(unittest.TestCase):
                 "contains no SKILL.md",
                 "deprecated source marked",
                 "contains only archived",
-                "hgc source sync not-synced",
+                "hgc source sync acme/not-synced",
             ):
                 self.assertIn(reason, stderr)
             self.assertNotIn("local-source", stderr)
@@ -4123,7 +3705,7 @@ class CliTests(unittest.TestCase):
             def isatty(self):
                 return True
 
-        self.append_remote_source("not-synced")
+        self.append_remote_source("acme/not-synced")
         with mock.patch.dict(os.environ), contextlib.chdir(self.root):
             os.environ.pop("NO_COLOR", None)
             for stream, mute in (
@@ -4138,7 +3720,7 @@ class CliTests(unittest.TestCase):
                     contextlib.redirect_stderr(stream),
                 ):
                     for args, code in (
-                        (["source", "show", "not-synced"], 0),
+                        (["source", "show", "acme/not-synced"], 0),
                         (["source", "show", "unknown"], 1),
                         (["--bad-option"], 2),
                     ):
@@ -4157,29 +3739,29 @@ class CliTests(unittest.TestCase):
                     self.assertNotIn("\x1b", output)
 
     def test_skill_list_default_skips_missing_sources_with_warning(self) -> None:
-        self.append_remote_source("remote-source")
+        self.append_remote_source("acme/ExamplePack")
 
         stdout, stderr = self.run_cli("skill", "list")
 
-        self.assertIn("workspace:skills/local-one", stdout)
+        self.assertIn("workbench:skills/local-one", stdout)
         self.assertIn("local-source:nested/external-one", stdout)
-        self.assertIn("Warning: skipping missing source remote-source:", stderr)
+        self.assertIn("Warning: skipping missing source acme/ExamplePack:", stderr)
 
     def test_skill_list_rejects_unknown_missing_source_and_unknown_profile(
         self,
     ) -> None:
-        _stdout, stderr = self.run_cli("skill", "list", "-s", "missing", expected=1)
+        _stdout, stderr = self.run_cli("skill", "list", "-S", "missing", expected=1)
         self.assertIn("unknown source: missing", stderr)
 
-        self.append_remote_source("remote-source")
+        self.append_remote_source("acme/ExamplePack")
         _stdout, stderr = self.run_cli(
-            "skill", "list", "-s", "remote-source", expected=1
+            "skill", "list", "-S", "acme/ExamplePack", expected=1
         )
         self.assertIn("source path does not exist:", stderr)
-        self.assertIn("run: hgc source sync remote-source", stderr)
+        self.assertIn("run: hgc source sync acme/ExamplePack", stderr)
 
-        _stdout, stderr = self.run_cli("skill", "list", "-p", "missing", expected=1)
-        self.assertIn("missing config:", stderr)
+        _stdout, stderr = self.run_cli("skill", "list", "-P", "missing", expected=1)
+        self.assertIn("unknown profile:", stderr)
 
     def test_legacy_sources_schema_is_rejected(self) -> None:
         self.config_path.write_text(
@@ -4194,10 +3776,10 @@ class CliTests(unittest.TestCase):
         )
 
         _stdout, stderr = self.run_cli("source", "list", expected=1)
-        self.assertIn("legacy [[sources]]", stderr)
+        self.assertIn("unknown config fields", stderr)
 
     def test_legacy_skills_schema_is_rejected(self) -> None:
-        profile_path = self.root / "profiles" / "content" / "config.toml"
+        profile_path = self.root / ".agents/config/hagency/profiles" / "content" / "config.toml"
         profile_path.write_text(
             textwrap.dedent(
                 """
@@ -4211,13 +3793,13 @@ class CliTests(unittest.TestCase):
         )
 
         _stdout, stderr = self.run_cli(
-            "profile", "apply", "-d", str(self.root / "target"), "content", expected=1
+            "config", "apply", "-P", "content", "-d", str(self.root / "target"), expected=1
         )
-        self.assertIn("legacy [[skills]]", stderr)
+        self.assertIn("unknown config fields", stderr)
 
     def test_profile_skill_subcommand_is_not_registered(self) -> None:
         _stdout, stderr = self.run_cli("profile", "skill", expected=2)
-        self.assertIn("No such command 'skill'", stderr)
+        self.assertIn("No such command 'profile'", stderr)
 
 
 if __name__ == "__main__":

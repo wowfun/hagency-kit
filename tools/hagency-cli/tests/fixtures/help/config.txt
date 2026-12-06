@@ -1,0 +1,14 @@
+Usage: hgc config [OPTIONS] COMMAND [ARGS]...
+
+  Manage recursive configuration layers and apply skills.
+
+Options:
+  --help, -h  Show this message and exit.
+
+Commands:
+  init                 Initialize a configuration node.
+  include, add, a      Mount configuration directories.
+  exclude, remove, rm  Unmount configuration directories.
+  list, ls             List active layers or available profiles.
+  show                 Show effective TOML or participating files.
+  apply, install, i    Install selected skills and optional tools.

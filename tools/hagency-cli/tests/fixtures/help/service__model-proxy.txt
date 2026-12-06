@@ -3,7 +3,7 @@ Usage: hgc service model-proxy [OPTIONS] COMMAND [ARGS]...
   Run the local model proxy.
 
 Options:
-  --help  Show this message and exit.
+  --help, -h  Show this message and exit.
 
 Commands:
   start    Start the model proxy in the background.

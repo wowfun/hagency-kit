@@ -1,3 +1,5 @@
+# Inspect these workspace overrides with: hgc file rule clean.project_default
+# Relative within paths are anchored at the workspace root.
 # Repository cleanup policy. These active overrides intentionally pin today's
 # builtin retention defaults as the repository baseline. Other fields inherit
 # builtin rules unless overridden here.

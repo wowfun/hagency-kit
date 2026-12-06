@@ -25,11 +25,11 @@ Purge selects scan roots in strict precedence order:
 
 Run `hgc file purge --paths` on its own — it is mutually exclusive with `PATH`, `--dry-run`, `--recursive`, `--include-unverified`, `--config`, `--rule`, `--scan-timeout`, and `--yes` — to edit the saved path file in `$VISUAL` -> `$EDITOR` -> platform default (`notepad.exe`, `open -W -t`, or `vi`) and inspect which roots exist.
 
-Use repeatable `-r` / `--rule` (and `--config`) to select specific `purge.*` rules or combine them with `auto`; see [Cleanup rules](cleanup-rules.md#inspecting-rules-and-selecting-rules).
+Use repeatable `--rule, -r` (and `--config`) to select specific `purge.*` rules or combine them with `auto`; see [Cleanup rules](cleanup-rules.md#inspecting-rules-and-selecting-rules).
 
 ## Traversal depth and verification gates
 
-- **Depth limit**: Defaults to **depth 6** (scan root = depth 0); `-R` / `--recursive` removes the depth cap. Traversal deduplicates directory identities, prunes child mount points (including Linux bind mounts), and never descends inside matched whole-directory candidates. Configured rules can also select ordinary files, so always inspect the exact candidate paths in the preview.
+- **Depth limit**: Defaults to **depth 6** (scan root = depth 0); `--recursive, -R` removes the depth cap. Traversal deduplicates directory identities, prunes child mount points (including Linux bind mounts), and never descends inside matched whole-directory candidates. Configured rules can also select ordinary files, so always inspect the exact candidate paths in the preview.
 - **Verified project context (default)**: Candidates must match an enabled `purge.*` rule or valid `CACHEDIR.TAG`, carry enclosing project marker evidence (including Composer confirmation for `vendor/` and `.NET` confirmation for `bin/`), and pass Git/filesystem safety checks. Without `--include-unverified`, protection messages state the missing evidence.
 - **Unverified opt-in (`--include-unverified`)**: Admits rule-matched targets lacking enclosing project markers, non-Composer `vendor/`, and non-`.NET` `bin/`, labeling each in preview (`project context unverified` / `artifact purpose unverified`). `--include-unverified` changes neither automatic root discovery nor the depth limit (pass explicit `PATH...` and `-R` as needed). Unverified items are never preselected by age; select them manually in the TUI or combine `--include-unverified --yes`.
 

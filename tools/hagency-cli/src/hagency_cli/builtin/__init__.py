@@ -1,7 +1,7 @@
+from hagency_cli.builtin.config import CONFIG_PLUGIN
 from hagency_cli.builtin.core import CORE_PLUGIN
 from hagency_cli.builtin.files import FILES_PLUGIN
 from hagency_cli.builtin.model_proxy_extra import MODEL_PROXY_EXTRA_PLUGIN
-from hagency_cli.builtin.profiles import PROFILES_PLUGIN
 from hagency_cli.builtin.service import SERVICE_PLUGIN
 from hagency_cli.builtin.sftp_extra import SFTP_EXTRA_PLUGIN
 from hagency_cli.builtin.skills import SKILLS_PLUGIN
@@ -15,7 +15,7 @@ BUILTIN_PLUGINS = (
     SOURCES_PLUGIN,
     SKILLS_PLUGIN,
     TOOLS_PLUGIN,
-    PROFILES_PLUGIN,
+    CONFIG_PLUGIN,
     FILES_PLUGIN,
     SFTP_EXTRA_PLUGIN,
     SERVICE_PLUGIN,

@@ -1,8 +1,8 @@
 # Tools
 
-[CLI guide](../../README.md) | [Configuration](../configuration.md) | [Profiles](profiles.md)
+[CLI guide](../../README.md) | [Configuration](../configuration.md) | [Configuration commands](config.md)
 
-`hgc tool` declares CLI tools in `hagency-config.toml` and `profiles/<name>/config.toml`, probes `PATH` availability and versions, and manages installations across language package managers, system package managers, portable archives, and plugin-registered installer backends.
+`hgc tool` declares CLI tools in `config.toml` and `profiles/<name>/config.toml`, probes `PATH` availability and versions, and manages installations across language package managers, system package managers, portable archives, and plugin-registered installer backends.
 
 ```sh
 hgc tool ls
@@ -16,7 +16,7 @@ hgc tool i rg
 hgc tool i markitdown --install-dir ./tools -- --offline
 hgc tool update markitdown -- --offline
 hgc tool uninstall playwright --install-dir ./tools
-hgc profile i dev -T --dry-run
+hgc config i -P dev -T --dry-run
 ```
 
 ## Catalog schema and profile inheritance
@@ -45,10 +45,10 @@ package = "markitdown[pdf,docx,pptx]"
 | `version_args` | `["--version"]` (`["-version"]` for `ffmpeg`) | Arguments passed when probing the executable's version. |
 | `install_args` | `[]` | Extra argv tokens passed to the selected package manager on `install` and `upgrade`. |
 
-Profiles inherit all `[tool.*]` declarations from `hagency-config.toml`. Matching tables in `profiles/<name>/config.toml` override individual fields (array fields replace the inherited array).
+Tools inherit declarations from lower-priority nodes. Matching tables in `profiles/<name>/config.toml` override individual fields (array fields replace the inherited array).
 
-- **`tool add` (`a`)**: Creates or updates supplied fields (`--install`/`-i`/`--method`, `--version-arg`, and `--install-arg` are repeatable; supports `--dry-run`).
-- **`tool remove` (`rm`)**: Deletes a declaration from `hagency-config.toml` or a profile-only table, or writes `enabled = false` when removing an inherited tool from a profile (supports `--dry-run`).
+- **`tool add` (`a`)**: Creates or updates supplied fields (`--install, --method, -i`, `--version-arg`, and `--install-arg` are repeatable; supports `--dry-run`).
+- **`tool remove` (`rm`)**: Deletes a declaration from `config.toml` or a profile-only table, or writes `enabled = false` when masking an inherited tool in the writable node (supports `--dry-run`).
 
 ## Probing status (`tool list` / `ls`)
 

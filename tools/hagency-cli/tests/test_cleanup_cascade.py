@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from tests.support import IsolatedConfig
 from unittest import mock
 
 from tests import test_cleanup as fixtures
@@ -12,7 +13,7 @@ from hagency_cli.files.cleanup import inspection, operations, scan
 from hagency_cli.files.cleanup.models import CleanRequest, ItemDisposition
 
 
-class CascadeTests(unittest.TestCase):
+class CascadeTests(IsolatedConfig, unittest.TestCase):
     setUp = fixtures.CleanupTests.setUp
     file = fixtures.CleanupTests.file
     write_rules = fixtures.CleanupTests.write_rules

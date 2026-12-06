@@ -4,14 +4,22 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 import time
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from hagency_cli.paths import expand_path
-from hagency_cli.workspace.errors import SourceNotReadyError, WorkspaceError, fail
+from hagency_cli.workspace.errors import (
+    SourceNotReadyError,
+    WorkspaceError,
+    display_remote_url,
+    fail,
+)
 from hagency_cli.workspace.events import Progress, emit_event
 from hagency_cli.workspace.git import git_ok, git_process, run
 
@@ -68,6 +76,15 @@ def configured_checkout_dir(
     return defaults.get("checkout_dir")
 
 
+def _source_entries(registry: dict) -> dict:
+    if "sources" in registry:
+        fail("legacy [[sources]] config is no longer supported; use [source.<name>]")
+    entries = registry.get("source", {})
+    if not isinstance(entries, dict):
+        fail("source must be a table")
+    return entries
+
+
 def resolve_sources(
     registry: dict,
     *,
@@ -76,17 +93,13 @@ def resolve_sources(
     only: str | None = None,
     invalid: dict[str, str] | None = None,
 ) -> dict[str, Source]:
-    if "sources" in registry:
-        fail("legacy [[sources]] config is no longer supported; use [source.<name>]")
+    source_entries = _source_entries(registry)
     defaults = registry.get("defaults", {})
     if not isinstance(defaults, dict):
         fail("defaults must be a table")
     for field in ("checkout_dir", "checkout_dir_windows", "remote_name", "remote_ref"):
         if field in defaults and not isinstance(defaults[field], str):
             fail(f"defaults.{field} must be a string")
-    source_entries = registry.get("source", {})
-    if not isinstance(source_entries, dict):
-        fail("source must be a table")
     checkout_dir_value = configured_checkout_dir(
         defaults,
         checkout_override=checkout_override,
@@ -100,11 +113,12 @@ def resolve_sources(
     default_remote_ref = defaults.get("remote_ref", "main")
 
     sources: dict[str, Source] = {}
+    checkout_owners: dict[Path, str] = {}
     for name, raw_source in source_entries.items():
         if only is not None and name != only:
             continue
         try:
-            sources[name] = _resolve_source(
+            source = _resolve_source(
                 name,
                 raw_source,
                 repo_root,
@@ -112,6 +126,17 @@ def resolve_sources(
                 default_remote_name,
                 default_remote_ref,
             )
+            if source.remote is not None:
+                try:
+                    destination = source.path.resolve()
+                except (OSError, RuntimeError) as exc:
+                    fail(f"cannot resolve checkout path for {name}: {exc}")
+                owner = checkout_owners.setdefault(destination, name)
+                if owner != name:
+                    fail(
+                        f"repository IDs {owner!r} and {name!r} use the same checkout: {source.path}"
+                    )
+            sources[name] = source
         except WorkspaceError as exc:
             if invalid is None:
                 raise
@@ -146,7 +171,9 @@ def _resolve_source(
         url = raw_remote.get("url")
         if not url:
             fail(f"source {name} remote is missing required field: url")
-        validate_git_url(url, allow_local=True)
+        repository_source_id(url, name)
+        if is_local_git_address(url):
+            url = str(expand_path(url, repo_root).resolve())
         remote = Remote(
             name=raw_remote.get("name") or default_remote_name,
             url=url,
@@ -156,11 +183,14 @@ def _resolve_source(
     raw_path = raw_source.get("path")
     if raw_path:
         path = expand_path(raw_path, repo_root)
+        if remote and Path(*path.parts[-len(Path(name).parts) :]) != Path(name):
+            fail(f"checkout path for {name} must end in {name}: {path}")
     elif remote and checkout_dir:
         path = checkout_dir / name
     else:
         fail(
-            f"source {name} needs path, or remote plus a configured checkout directory"
+            f"source {name} needs path, or a remote with defaults.checkout_dir; "
+            "use source add --checkout-dir DIR to set a per-source checkout"
         )
 
     return Source(name, path, remote)
@@ -192,15 +222,17 @@ def validate_git_url(value: str, *, allow_local: bool = False) -> None:
         hostname = parsed.hostname
         parsed.port  # Validate a malformed authority before registering a source.
     except ValueError as exc:
-        fail(f"invalid Git repository URL: {value}: {exc}")
+        fail(f"invalid Git repository URL: {display_remote_url(value)}: {exc}")
     if parsed.scheme not in {"https", "http", "ssh", "git", "file"}:
-        fail(f"unsupported Git URL: {value}")
+        fail(f"unsupported Git URL: {display_remote_url(value)}")
     if not parsed.path or (parsed.scheme != "file" and not hostname):
-        fail(f"invalid Git repository URL: {value}")
+        fail(f"invalid Git repository URL: {display_remote_url(value)}")
     if parsed.query or parsed.fragment:
         fail("Git repository URLs cannot contain a query or fragment; use --ref")
     if hostname == "github.com" and len(parsed.path.strip("/").split("/")) != 2:
-        fail("use a GitHub repository root URL and --ref/--skill for selection")
+        fail(
+            "use a repository root URL to register a Git source; pass a GitHub skill directory URL to 'hgc skill add'"
+        )
 
 
 def is_git_url(value: str) -> bool:
@@ -211,34 +243,51 @@ def is_git_url(value: str) -> bool:
     )
 
 
-def source_url_path_parts(url: str) -> list[str]:
+def is_local_git_address(url: str) -> bool:
+    return "://" not in url and (
+        bool(PureWindowsPath(url).drive) or not re.match(r"[^\s/:\\]+:", url)
+    )
+
+
+def repository_source_id(url: str, name: str | None = None) -> str:
+    """Use the explicit source ID, or infer owner/repo from the address."""
     validate_git_url(url, allow_local=True)
-    raw = url.rstrip("/")
-    if "://" in raw:
-        path = urlparse(raw).path
-    elif ":" in raw and "/" in raw:
-        path = raw.rsplit(":", 1)[1]
+    if "://" in url:
+        address = urlsplit(url)
+        path = unquote(address.path) if address.scheme == "file" else address.path
+    elif is_local_git_address(url):
+        path = url.replace("\\", "/")
     else:
-        path = raw
+        path = url.partition(":")[2]
+    parts = path.strip("/").removesuffix(".git").split("/")
+    inferred = "/".join(parts[-2:]) if len(parts) >= 2 else None
+    source_id = name if name is not None else inferred
+    if source_id is None:
+        fail(
+            f"cannot infer owner/repo from {display_remote_url(url)}; specify --name ID"
+        )
+    validate_source_name(source_id)
+    if any(part.casefold() == ".git" for part in source_id.split("/")):
+        fail(f"unsafe repository source ID: {source_id!r}")
+    return source_id
 
-    parts = [part for part in path.strip("/").split("/") if part]
-    if parts and parts[-1].endswith(".git"):
-        parts[-1] = parts[-1][:-4]
-    return parts
 
-
-def infer_source_name_from_url(url: str) -> str:
-    parts = source_url_path_parts(url)
-    if not parts or not parts[-1]:
-        fail(f"could not infer source name from URL: {url}")
-    return parts[-1]
-
-
-def infer_owner_source_name_from_url(url: str) -> str | None:
-    parts = source_url_path_parts(url)
-    if len(parts) < 2 or not parts[-2] or not parts[-1]:
-        return None
-    return "/".join(parts[-2:])
+def remote_identity(value: str) -> str:
+    """Normalize GitHub suffixes without merging transports or other Git hosts."""
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        # An existing checkout may contain a malformed URL. It cannot match a
+        # validated registry URL, but should still produce the mismatch diagnostic.
+        return value
+    if parsed.hostname == "github.com":
+        path = parsed.path.rstrip("/").removesuffix(".git")
+        return urlunsplit(
+            (parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment)
+        )
+    if re.match(r"[^\s/@:]+@github\.com:", value):
+        return value.rstrip("/").removesuffix(".git")
+    return value
 
 
 def resolve_source_add_args(
@@ -247,22 +296,18 @@ def resolve_source_add_args(
     if is_git_url(source):
         if url:
             fail("source add URL positional cannot be combined with --url")
-        return (name or infer_source_name_from_url(source), source)
+        return (repository_source_id(source, name), source)
     if name:
         fail("--name can only be used when the positional source is a URL")
     return (source, url)
 
 
 def validate_source_name(name: str) -> None:
-    if (
-        name == "workspace"
-        or not name
-        or any(
-            part in {"", ".", ".."} or not re.fullmatch(r"[A-Za-z0-9_.-]+", part)
-            for part in name.split("/")
-        )
+    if not name or any(
+        part in {"", ".", ".."} or not re.fullmatch(r"[A-Za-z0-9_.-]+", part)
+        for part in name.split("/")
     ):
-        fail(f"unsafe or reserved source name: {name!r}")
+        fail(f"unsafe source name: {name!r}")
 
 
 def build_source_entry(
@@ -283,7 +328,6 @@ def build_source_entry(
     if path:
         entry["path"] = path
     if url:
-        validate_git_url(url, allow_local=True)
         remote: dict[str, str] = {"url": url}
         if remote_name:
             remote["name"] = remote_name
@@ -294,13 +338,16 @@ def build_source_entry(
 
 
 def add_source_entry(registry: dict, name: str, entry: dict) -> None:
-    if raw_source_by_name(registry, name) is not None:
+    sources = registry.setdefault("source", {})
+    if not isinstance(sources, dict):
+        fail("source must be a table")
+    if name in sources:
         fail(f"source already exists: {name}")
-    registry.setdefault("source", {})[name] = entry
+    sources[name] = entry
 
 
 def remove_source_entry(registry: dict, name: str) -> dict:
-    sources = registry.get("source", {})
+    sources = _source_entries(registry)
     if name in sources:
         return sources.pop(name)
     fail(f"unknown source: {name}")
@@ -353,11 +400,10 @@ def run_git_network(
     cwd: Path | None = None,
     dry_run: bool = False,
     progress: Progress | None = None,
-) -> None:
+) -> subprocess.CompletedProcess[str] | None:
     for attempt in range(GIT_NETWORK_RETRIES + 1):
         try:
-            run(cmd, cwd=cwd, dry_run=dry_run, progress=progress)
-            return
+            return run(cmd, cwd=cwd, dry_run=dry_run, progress=progress)
         except subprocess.CalledProcessError:
             if attempt == GIT_NETWORK_RETRIES:
                 raise
@@ -496,6 +542,24 @@ def reanchor_source_branch(
     )
 
 
+def advertised_refs(url: str, *patterns: str, cwd: Path | None = None) -> set[str]:
+    try:
+        result = run_git_network(
+            ["git", "ls-remote", "--refs", "--", url, *patterns], cwd=cwd
+        )
+    except subprocess.CalledProcessError as exc:
+        fail(
+            f"could not read remote refs for {display_remote_url(url)}: git exited {exc.returncode}"
+        )
+    if result is None:
+        fail(f"no Git response for {display_remote_url(url)}")
+    return {
+        ref
+        for line in result.stdout.splitlines()
+        if (ref := line.partition("\t")[2]).startswith(("refs/heads/", "refs/tags/"))
+    }
+
+
 def _source_ref_kind(
     source: Source, remote: Remote, *, dry_run: bool
 ) -> tuple[str, Remote]:
@@ -515,10 +579,7 @@ def _source_ref_kind(
         )
         return ("tags" if local_tag and not tracked_branch else "heads"), remote
 
-    advertised = git_output(
-        ["git", "ls-remote", "--refs", "--", remote.url, branch, tag], cwd=source.path
-    )
-    refs = {line.partition("\t")[2] for line in advertised.splitlines()}
+    refs = advertised_refs(remote.url, branch, tag, cwd=source.path)
     if branch in refs:
         return "heads", remote
     if tag in refs:
@@ -526,7 +587,7 @@ def _source_ref_kind(
     raise SourceSyncError(f"remote ref does not exist: {remote.ref}")
 
 
-def _sync_tag(
+def _fetch_tag(
     source: Source,
     remote: Remote,
     *,
@@ -541,12 +602,90 @@ def _sync_tag(
         dry_run=dry_run,
         progress=progress,
     )
-    run(
-        ["git", "checkout", "--detach", tag],
-        cwd=source.path,
-        dry_run=dry_run,
-        progress=progress,
+
+
+def _first_qualified_checkout(
+    source: Source,
+    remote: Remote,
+    *,
+    dry_run: bool,
+    depth: int | None,
+    progress: Progress | None,
+) -> None:
+    kind, remote = _source_ref_kind(source, remote, dry_run=dry_run)
+    if not dry_run:
+        source.path.parent.mkdir(parents=True, exist_ok=True)
+    # Stage only the initial fetch. Never inspect/delete a destination to guess
+    # whether its Git metadata or working files belong to this invocation.
+    staging = (
+        nullcontext(str(source.path))
+        if dry_run
+        else tempfile.TemporaryDirectory(dir=source.path.parent, prefix=".hgc-fetch-")
     )
+    with staging as directory:
+        staged = replace(source, path=Path(directory))
+        run(["git", "init", str(staged.path)], dry_run=dry_run, progress=progress)
+        run(
+            ["git", "remote", "add", remote.name, remote.url],
+            cwd=staged.path,
+            dry_run=dry_run,
+            progress=progress,
+        )
+        if kind == "tags":
+            _fetch_tag(staged, remote, dry_run=dry_run, depth=depth, progress=progress)
+            checkout = ["git", "checkout", "--detach", f"refs/tags/{remote.ref}"]
+        else:
+            fetch_remote_branch(
+                staged, remote, dry_run=dry_run, depth=depth, progress=progress
+            )
+            checkout = [
+                "git",
+                "checkout",
+                "-b",
+                remote.ref,
+                "--track",
+                remote_tracking_name(remote),
+            ]
+        if not dry_run:
+            source.path.mkdir()  # Claim a fresh destination; never replace a concurrent checkout.
+            (staged.path / ".git").rename(source.path / ".git")
+    run(checkout, cwd=source.path, dry_run=dry_run, progress=progress)
+
+
+def checkout_has_remote(path: Path, remote: Remote) -> bool:
+    if not path.is_dir():
+        fail(f"checkout path is not a directory: {path}")
+    root = git_process(["git", "rev-parse", "--show-toplevel"], cwd=path)
+    if root.returncode != 0:
+        fail(f"remote-bound source exists but is not a git repo: {path}")
+    if Path(root.stdout.rstrip("\r\n")).resolve() != path.resolve():
+        fail(f"remote-bound source is inside a different git checkout: {path}")
+    # Read the stored URL, not the transport rewritten by Git's insteadOf rules.
+    key = f"remote.{remote.name}.url"
+    current = git_process(
+        ["git", "config", "--local", "--null", "--get-all", key], cwd=path
+    )
+    if current.returncode == 1:
+        return False
+    if current.returncode:
+        fail(
+            f"could not read Git remote {remote.name} in {path}: {current.stderr.strip()}"
+        )
+    urls = current.stdout.removesuffix("\0").split("\0")
+    if len(urls) != 1:
+        fail(
+            f"checkout at {path} has multiple URLs for remote {remote.name}; inspect 'git config --get-all {key}' and configure a single fetch URL"
+        )
+    current_url = urls[0]
+    if is_local_git_address(current_url):
+        current_url = str(expand_path(current_url, path).resolve())
+    if remote_identity(current_url) != remote_identity(remote.url):
+        fail(
+            f"checkout at {path} has fetch URL {display_remote_url(current_url)!r} for remote {remote.name}, "
+            f"but the registered URL is {display_remote_url(remote.url)!r}; it will not be retargeted. "
+            "Verify the URL and transport before using git remote set-url."
+        )
+    return True
 
 
 def sync_source(
@@ -556,46 +695,47 @@ def sync_source(
     depth: int | None = None,
     reanchor: bool = False,
     progress: Progress | None = None,
+    on_ready: Callable[[], None] | None = None,
 ) -> None:
     remote = source.remote
-    if source.path.exists():
-        if remote is None:
-            if not source.path.is_dir():
-                fail(f"local source is not a directory: {source.path}")
-            return
-        root = git_process(["git", "rev-parse", "--show-toplevel"], cwd=source.path)
-        if root.returncode != 0:
-            fail(f"remote-bound source exists but is not a git repo: {source.path}")
-        if Path(root.stdout.rstrip("\r\n")).resolve() != source.path.resolve():
+    if remote is None:
+        require_source_path(source)
+        return
+    exists = source.path.exists()
+    if not exists:
+        # Enforce containment at first checkout, not when reading a registry.
+        parts = Path(source.name).parts
+        base = source.path.parents[len(parts) - 1]
+        if source.path.resolve() != base.resolve() / source.name:
             fail(
-                f"remote-bound source is inside a different git checkout: {source.path}"
+                f"checkout path for {source.name} redirects to a different location: {source.path}"
             )
+    has_remote = exists and checkout_has_remote(source.path, remote)
+    # Publish a new registration only after checking ownership, before Git can write.
+    if on_ready is not None:
+        on_ready()
+    if exists:
         if dry_run and not remote.ref.startswith(("refs/heads/", "refs/tags/")):
             emit_event(
                 progress,
                 f"Would resolve {remote.ref!r} on the remote; preview uses local refs",
             )
         kind, remote = _source_ref_kind(source, remote, dry_run=dry_run)
-        current_url = git_process(
-            ["git", "remote", "get-url", remote.name],
-            cwd=source.path,
-        )
-        if current_url.returncode != 0:
+        if not has_remote:
             run(
                 ["git", "remote", "add", remote.name, remote.url],
                 cwd=source.path,
                 dry_run=dry_run,
                 progress=progress,
             )
-        elif current_url.stdout.strip() != remote.url:
+        if kind == "tags":
+            _fetch_tag(source, remote, dry_run=dry_run, depth=depth, progress=progress)
             run(
-                ["git", "remote", "set-url", remote.name, remote.url],
+                ["git", "checkout", "--detach", f"refs/tags/{remote.ref}"],
                 cwd=source.path,
                 dry_run=dry_run,
                 progress=progress,
             )
-        if kind == "tags":
-            _sync_tag(source, remote, dry_run=dry_run, depth=depth, progress=progress)
             return
         fetch_remote_branch(
             source, remote, dry_run=dry_run, depth=depth, progress=progress
@@ -661,36 +801,10 @@ def sync_source(
                 )
         return
 
-    if remote is None:
-        fail(f"local source path does not exist: {source.path}")
     if remote.ref.startswith(("refs/heads/", "refs/tags/")):
-        run(["git", "init", str(source.path)], dry_run=dry_run, progress=progress)
-        run(
-            ["git", "remote", "add", remote.name, remote.url],
-            cwd=source.path,
-            dry_run=dry_run,
-            progress=progress,
+        _first_qualified_checkout(
+            source, remote, dry_run=dry_run, depth=depth, progress=progress
         )
-        kind, remote = _source_ref_kind(source, remote, dry_run=dry_run)
-        if kind == "tags":
-            _sync_tag(source, remote, dry_run=dry_run, depth=depth, progress=progress)
-        else:
-            fetch_remote_branch(
-                source, remote, dry_run=dry_run, depth=depth, progress=progress
-            )
-            run(
-                [
-                    "git",
-                    "checkout",
-                    "-b",
-                    remote.ref,
-                    "--track",
-                    remote_tracking_name(remote),
-                ],
-                cwd=source.path,
-                dry_run=dry_run,
-                progress=progress,
-            )
         return
     run_git_network(
         [

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from tests.support import IsolatedConfig
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -28,11 +29,11 @@ from hagency_cli.files.sync.operations import sync_workspace_files
 from hagency_cli.files.sync.sftp import SFTPRemote
 from hagency_cli.workspace import git
 from hagency_cli.workspace.catalog import source_health_warning
-from hagency_cli.workspace.config import read_toml, write_toml
+from hagency_cli.workspace.config import write_toml
 from hagency_cli.workspace.errors import SourceBatchError, WorkspaceError
 from hagency_cli.workspace.operations.skills import add_skills
 from hagency_cli.workspace.operations.sources import sync_sources_with_progress
-from hagency_cli.workspace.profiles import inspect_profile
+from hagency_cli.workspace.selections import inspect_skill_selections
 from hagency_cli.workspace.skills import SkillScan
 from hagency_cli.workspace.sources import Remote, Source, validate_git_url
 
@@ -42,7 +43,7 @@ else:
     from support import LocalSFTPRemote
 
 
-class ReviewFollowupTests(unittest.TestCase):
+class ReviewFollowupTests(IsolatedConfig, unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -152,16 +153,19 @@ class ReviewFollowupTests(unittest.TestCase):
         self.assertTrue(any("timed out" in event.message for event in events))
         self.assertTrue(any("[2/2] local" in event.message for event in events))
 
-    def test_skill_acquisition_timeout_retains_registration_and_skips_install(self):
-        config = self.root / "hagency-config.toml"
+    def test_skill_acquisition_timeout_without_checkout_restores_registry(self):
+        config = self.root / ".agents/config/hagency/config.toml"
         write_toml(config, {"defaults": {"checkout_dir": "checkouts", "depth": 1}})
+        before = config.read_bytes()
         destination = self.root / "installed"
         with (
             mock.patch(
                 "hagency_cli.workspace.git.subprocess.run",
                 side_effect=subprocess.TimeoutExpired(["git", "clone"], 300),
             ),
-            self.assertRaisesRegex(WorkspaceError, "timed out.*registration.*retained"),
+            self.assertRaisesRegex(
+                WorkspaceError, "timed out.*registration.*rolled back"
+            ),
         ):
             add_skills(
                 skill="owner/repository",
@@ -170,7 +174,7 @@ class ReviewFollowupTests(unittest.TestCase):
                 skills_path=str(destination),
                 all_skills=True,
             )
-        self.assertIn("repository", read_toml(config)["source"])
+        self.assertEqual(config.read_bytes(), before)
         self.assertFalse(destination.exists())
 
     def test_service_config_completion_offers_files_and_directories(self):
@@ -188,15 +192,20 @@ class ReviewFollowupTests(unittest.TestCase):
                 )
 
     def test_name_completion_never_loads_the_skill_catalog(self):
-        ctx = mock.Mock(params={"root": str(self.root)})
-        (self.root / "hagency-config.toml").write_text(
+        command = get_command(cli.app).commands["source"].commands["show"]
+        ctx = command.make_context(
+            "show", ["--root", str(self.root)], resilient_parsing=True
+        )
+        (self.root / ".agents/config/hagency").mkdir(parents=True)
+        (self.root / ".agents/config/hagency/config.toml").write_text(
             '[source.local]\npath = "local"\n', encoding="utf-8"
         )
-        profile = self.root / "profiles" / "default"
+        profile = self.root / ".agents/config/hagency/profiles" / "default"
         profile.mkdir(parents=True)
         (profile / "config.toml").touch()
         with mock.patch.object(completion, "discover_catalog") as load_skills:
-            self.assertEqual(completion.complete_source(ctx, ""), [("local", "source")])
+            self.assertCountEqual(completion.complete_source(ctx, ""), [("local", "source"), (self.root.name, "source")])
+            (self.root / ".agents/config/hagency/config.toml").write_text("tool = false\n")
             self.assertEqual(
                 completion.complete_profile(ctx, ""), [("default", "profile")]
             )
@@ -229,24 +238,6 @@ class ReviewFollowupTests(unittest.TestCase):
             result = CliRunner().invoke(cli.app, ["source", "sync"])
         self.assertEqual(result.exit_code, 1)
         self.assertLess(result.stderr.index("Error:"), result.stderr.index("Tip:"))
-
-    def test_profile_remove_completion_uses_the_profile_catalog(self):
-        write_toml(self.root / "hagency-config.toml", {})
-        profile = self.root / "profiles/demo"
-        profile.mkdir(parents=True)
-        write_toml(profile / "config.toml", {"name": "demo"})
-        tree = get_command(cli.app)
-        for group, action in (("profile", "remove"), ("p", "rm")):
-            command = tree.commands[group].commands[action]
-            context = command.make_context(
-                action, ["--root", str(self.root)], resilient_parsing=True
-            )
-            parameter = next(p for p in command.params if p.name == "name")
-            with mock.patch.dict(os.environ, {"COMP_WORDS": f"hgc {group} {action}"}):
-                self.assertIn(
-                    "demo",
-                    [item.value for item in parameter.shell_complete(context, "d")],
-                )
 
     def test_toml_edit_preserves_unowned_content_and_rejects_stale_writes(self):
         from hagency_cli.workspace.config import read_toml_document, write_toml
@@ -303,7 +294,7 @@ class ReviewFollowupTests(unittest.TestCase):
         source = Source("fixture", self.root, None)
         for include in ([], ["*"]):
             with self.subTest(include=include):
-                result = inspect_profile(
+                result = inspect_skill_selections(
                     "demo",
                     {"skill": {"fixture": {"include": include}}},
                     {"fixture": SkillScan(source)},

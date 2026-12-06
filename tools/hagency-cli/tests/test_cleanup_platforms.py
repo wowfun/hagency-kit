@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import unittest
+from tests.support import IsolatedConfig
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,7 +32,7 @@ def metadata(info, **changes):
     return SimpleNamespace(**values)
 
 
-class ConfigPlatformTests(unittest.TestCase):
+class ConfigPlatformTests(IsolatedConfig, unittest.TestCase):
     setUp = fixtures.CleanupTests.setUp
     file = fixtures.CleanupTests.file
     write_rules = fixtures.CleanupTests.write_rules
@@ -142,7 +143,7 @@ class ConfigPlatformTests(unittest.TestCase):
                 self.assertTrue(config.configuration_unchanged(snapshot))
 
 
-class CleanupPlatformTests(unittest.TestCase):
+class CleanupPlatformTests(IsolatedConfig, unittest.TestCase):
     setUp = fixtures.CleanupTests.setUp
     file = fixtures.CleanupTests.file
     write_rules = fixtures.CleanupTests.write_rules
@@ -230,7 +231,6 @@ class CleanupPlatformTests(unittest.TestCase):
         empty = self.repo / "empty"
         empty.mkdir()
         with (
-            mock.patch.object(config, "_installed_workspace_root", return_value=None),
             mock.patch.object(scan.sys, "platform", "win32"),
         ):
             snapshot = config.load_rules(cwd=self.base)

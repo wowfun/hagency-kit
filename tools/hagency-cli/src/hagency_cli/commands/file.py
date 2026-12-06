@@ -12,7 +12,14 @@ from hagency_cli.commands.cleanup_render import (
     render_paths_edit_report,
 )
 from hagency_cli.commands.completion import complete_directory
-from hagency_cli.commands.shared import command_errors, diagnostic, die, make_app
+from hagency_cli.commands.options import ProfileOption, common_option
+from hagency_cli.commands.shared import (
+    command_errors,
+    diagnostic,
+    die,
+    make_app,
+    require_at_most_one,
+)
 from hagency_cli.files.cleanup.agents import AGENTS
 from hagency_cli.files.cleanup.config import CleanupConfigError, load_rules
 from hagency_cli.files.cleanup.models import (
@@ -42,9 +49,8 @@ file_app = make_app(
 
 SFTPProjectRootOption = Annotated[
     str | None,
-    typer.Option(
+    common_option(
         "--root",
-        "-r",
         help="Project/config root, or local root for a temporary endpoint",
         autocompletion=complete_directory,
     ),
@@ -65,17 +71,16 @@ SFTPProfileOption = Annotated[
     typer.Option(
         "--profile",
         "-p",
-        help=(
-            "Select NAME, CONFIG: (base config), or CONFIG:PROFILE"
-        ),
+        help=("Select NAME, CONFIG: (base config), or CONFIG:PROFILE"),
     ),
 ]
 
 
 SFTPSyncDryRunOption = Annotated[
     bool,
-    typer.Option(
-        "--dry-run", help="Connect and compare both sides without writing or deleting files"
+    common_option(
+        "--dry-run",
+        help="Connect and compare both sides without writing or deleting files",
     ),
 ]
 
@@ -113,7 +118,7 @@ SFTPIdentityOption = Annotated[
 
 SFTPExcludeOption = Annotated[
     list[str] | None,
-    typer.Option(
+    common_option(
         "--exclude",
         help="Gitignore-style pattern; repeatable (temporary endpoint only)",
     ),
@@ -159,9 +164,8 @@ SFTPUpdateOption = Annotated[
 
 SyncBundlePackRootOption = Annotated[
     str | None,
-    typer.Option(
+    common_option(
         "--root",
-        "-r",
         help="Source project root",
         autocompletion=complete_directory,
     ),
@@ -170,9 +174,8 @@ SyncBundlePackRootOption = Annotated[
 
 SyncBundleApplyRootOption = Annotated[
     str | None,
-    typer.Option(
+    common_option(
         "--root",
-        "-r",
         help="Destination root",
         autocompletion=complete_directory,
     ),
@@ -181,7 +184,7 @@ SyncBundleApplyRootOption = Annotated[
 
 SyncBundleExcludeOption = Annotated[
     list[str] | None,
-    typer.Option(
+    common_option(
         "--exclude",
         help="Additional Gitignore-style source pattern; repeatable",
     ),
@@ -190,7 +193,7 @@ SyncBundleExcludeOption = Annotated[
 
 SyncBundleDryRunOption = Annotated[
     bool,
-    typer.Option("--dry-run", help="Build and print the plan without writing files"),
+    common_option("--dry-run", help="Build and print the plan without writing files"),
 ]
 
 
@@ -464,11 +467,11 @@ def bidirectional_sync_cli(
 def init_sftp_config_cli(
     root: SFTPProjectRootOption = None,
     force: Annotated[
-        bool, typer.Option("--force", help="Overwrite an existing SFTP config")
+        bool, common_option("--force", help="Overwrite an existing SFTP config")
     ] = False,
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Print the config without changing files"),
+        common_option("--dry-run", help="Print the config without changing files"),
     ] = False,
 ) -> None:
     """Create .vscode/sftp.json in an existing project.
@@ -494,15 +497,14 @@ def pack_sync_bundle_cli(
     ] = False,
     output: Annotated[
         str | None,
-        typer.Option(
+        common_option(
             "--output",
-            "-o",
             help="Output ZIP path (default: ./hgc-sync.zip)",
         ),
     ] = None,
     force: Annotated[
         bool,
-        typer.Option("--force", help="Overwrite an existing output ZIP"),
+        common_option("--force", help="Overwrite an existing output ZIP"),
     ] = False,
     git_changed: SyncBundleGitChangedOption = False,
     exclude: SyncBundleExcludeOption = None,
@@ -564,9 +566,8 @@ CleanupRuleOption = Annotated[
 
 CleanupYesOption = Annotated[
     bool,
-    typer.Option(
+    common_option(
         "--yes",
-        "-y",
         help="Select every eligible candidate and skip both deletion prompts",
     ),
 ]
@@ -581,18 +582,20 @@ def cleanup_rules_cli(
     command: Annotated[
         str | None, typer.Option("--command", help="Filter rules by clean or purge")
     ] = None,
+    profile: ProfileOption = None,
     config: Annotated[
-        Path | None, typer.Option("--config", help="Explicit cleanup TOML")
+        Path | None, common_option("--config", help="Explicit cleanup TOML")
     ] = None,
 ) -> None:
     """List effective cleanup rules, including disabled rules.
 
     Supply a full rule ID to inspect its settings.
     """
+    require_at_most_one({"--config": config, "--profile": profile})
     if command is not None and command not in CLEANUP_COMMANDS:
         raise typer.BadParameter("choose clean or purge", param_hint="--command")
     try:
-        snapshot = load_rules(config)
+        snapshot = load_rules(config, profile_name=profile)
     except CleanupConfigError as exc:
         die(str(exc))
     rules = tuple(
@@ -634,7 +637,7 @@ def space_purge_cli(
     ] = None,
     dry_run: Annotated[
         bool,
-        typer.Option(
+        common_option(
             "--dry-run", help="Preview selected removals without changing files"
         ),
     ] = False,
@@ -653,11 +656,12 @@ def space_purge_cli(
             help="Include rule-matched artifacts with unverified project context or purpose",
         ),
     ] = False,
+    profile: ProfileOption = None,
     config: Annotated[
         Path | None,
-        typer.Option(
+        common_option(
             "--config",
-            help="Explicit cleanup TOML; otherwise use Hagency repository rules",
+            help="Explicit cleanup TOML; otherwise use cleanup.toml from the active layers",
         ),
     ] = None,
     edit_paths: Annotated[
@@ -672,6 +676,7 @@ def space_purge_cli(
     run previews unless --yes is supplied. --dry-run always previews.
     Use --paths on its own to edit saved scan roots.
     """
+    require_at_most_one({"--config": config, "--profile": profile})
     selected_paths = list(paths or [])
     if any(not value.strip() for value in selected_paths):
         raise typer.BadParameter("scan paths must not be empty", param_hint="PATH")
@@ -680,6 +685,7 @@ def space_purge_cli(
         or dry_run
         or recursive
         or include_unverified
+        or profile is not None
         or config is not None
         or rule is not None
         or scan_timeout is not None
@@ -706,6 +712,7 @@ def space_purge_cli(
                 recursive=recursive,
                 include_unverified=include_unverified,
                 config=config,
+                profile_name=profile,
                 rules=tuple(rule or ()),
                 scan_timeout=scan_timeout or 0,
                 yes=yes,
@@ -769,16 +776,17 @@ def clean_files_cli(
             help="Include referenced purge artifacts with unverified project context or purpose",
         ),
     ] = False,
+    profile: ProfileOption = None,
     config: Annotated[
         Path | None,
-        typer.Option(
+        common_option(
             "--config",
-            help="Explicit cleanup TOML; otherwise use Hagency repository rules",
+            help="Explicit cleanup TOML; otherwise use cleanup.toml from the active layers",
         ),
     ] = None,
     dry_run: Annotated[
         bool,
-        typer.Option(
+        common_option(
             "--dry-run", help="Preview selected removals without changing files"
         ),
     ] = False,
@@ -793,6 +801,7 @@ def clean_files_cli(
     \b
       hgc file clean -r empty_directories ./ --dry-run
     """
+    require_at_most_one({"--config": config, "--profile": profile})
     if agent is not None and rule is not None:
         raise typer.BadParameter("--agent and --rule are mutually exclusive")
     if any(not value.strip() for value in paths or ()):
@@ -815,6 +824,7 @@ def clean_files_cli(
                 yes=yes,
                 dry_run=dry_run,
                 config=config,
+                profile_name=profile,
                 rules=tuple(rule or ()),
                 paths=tuple(
                     Path(os.path.abspath(expand_path(value, Path.cwd())))

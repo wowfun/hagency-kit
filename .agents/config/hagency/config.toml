@@ -1,5 +1,8 @@
+name = "hagency-kit"
+
 [defaults]
 checkout_dir = "~/Projects/references"
+checkout_dir_windows = "/d/Projects/references"
 depth = 1
 
 [tool.playwright]
@@ -14,73 +17,53 @@ package = "ripgrep"
 install = ["uv"]
 package = "markitdown[pdf,docx,pptx]"
 
-[source.baoyu-skills]
-
-[source.baoyu-skills.remote]
+[source."JimLiu/baoyu-skills".remote]
 url = "https://github.com/JimLiu/baoyu-skills.git"
 
-[source.frontend-slides]
-
-[source.frontend-slides.remote]
+[source."zarazhangrui/frontend-slides".remote]
 url = "https://github.com/zarazhangrui/frontend-slides.git"
 
-[source.guizang-ppt-skill]
-
-[source.guizang-ppt-skill.remote]
+[source."op7418/guizang-ppt-skill".remote]
 url = "https://github.com/op7418/guizang-ppt-skill.git"
 
-[source.Waza]
-
-[source.Waza.remote]
+[source."tw93/Waza".remote]
 url = "https://github.com/tw93/Waza.git"
 
-[source.awesome-copilot]
-
-[source.awesome-copilot.remote]
+[source."github/awesome-copilot".remote]
 url = "https://github.com/github/awesome-copilot"
 
-[source.superpowers]
-
-[source.superpowers.remote]
+[source."obra/superpowers".remote]
 url = "https://github.com/obra/superpowers"
 
-[source.skills]
-
-[source.skills.remote]
+[source."anthropics/skills".remote]
 url = "https://github.com/anthropics/skills"
-
-[source."mattpocock/skills"]
 
 [source."mattpocock/skills".remote]
 url = "https://github.com/mattpocock/skills.git"
 
-[source.ljg-skills]
-
-[source.ljg-skills.remote]
+[source."lijigang/ljg-skills".remote]
 url = "https://github.com/lijigang/ljg-skills"
 ref = "md"
 
-[source.archify]
-
-[source.archify.remote]
+[source."tt-a1i/archify".remote]
 url = "https://github.com/tt-a1i/archify"
 
-[source.claude-plugins-official]
-
-[source.claude-plugins-official.remote]
+[source."anthropics/claude-plugins-official".remote]
 url = "https://github.com/anthropics/claude-plugins-official"
 
-[source.ELI5]
-
-[source.ELI5.remote]
+[source."DreambigOu/ELI5".remote]
 url = "https://github.com/DreambigOu/ELI5.git"
 
-[source.reclaim-code-entropy]
-
-[source.reclaim-code-entropy.remote]
+[source."Yevanchen/reclaim-code-entropy".remote]
 url = "https://github.com/Yevanchen/reclaim-code-entropy.git"
 
-[source.guizang-product-video-skill]
-
-[source.guizang-product-video-skill.remote]
+[source."op7418/guizang-product-video-skill".remote]
 url = "https://github.com/op7418/guizang-product-video-skill.git"
+
+[source."cursor/plugins".remote]
+url = "https://github.com/cursor/plugins.git"
+ref = "main"
+
+[source."GoogleChrome/modern-web-guidance".remote]
+url = "https://github.com/GoogleChrome/modern-web-guidance.git"
+ref = "main"

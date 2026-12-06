@@ -8,6 +8,7 @@ Arguments:
   rule_id  Full rule ID to inspect (no shorthand)
 
 Options:
-  --command <str>  Filter rules by clean or purge
-  --config <path>  Explicit cleanup TOML
-  --help           Show this message and exit.
+  --command <str>      Filter rules by clean or purge
+  --profile, -P <str>  Profile layer
+  --config, -c <path>  Explicit cleanup TOML
+  --help, -h           Show this message and exit.

@@ -5,7 +5,7 @@ Usage: hgc file init [OPTIONS]
   Edit the connection settings before syncing.
 
 Options:
-  -r, --root <str>  Project/config root, or local root for a temporary endpoint
-  --force           Overwrite an existing SFTP config
-  --dry-run         Print the config without changing files
-  --help            Show this message and exit.
+  --root, -r <str>  Project/config root, or local root for a temporary endpoint
+  --force, -f       Overwrite an existing SFTP config
+  --dry-run, -n     Print the config without changing files
+  --help, -h        Show this message and exit.

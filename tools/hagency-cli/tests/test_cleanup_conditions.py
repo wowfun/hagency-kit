@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import stat
 import unittest
+from tests.support import IsolatedConfig
 from pathlib import Path
 from unittest import mock
 
@@ -26,7 +27,7 @@ from hagency_cli.files.cleanup.operations import clean_files, purge_space
 from hagency_cli.files.cleanup.selection import CleanupSelectionError
 
 
-class ConditionTests(unittest.TestCase):
+class ConditionTests(IsolatedConfig, unittest.TestCase):
     setUp = fixtures.CleanupTests.setUp
     file = fixtures.CleanupTests.file
     write_rules = fixtures.CleanupTests.write_rules

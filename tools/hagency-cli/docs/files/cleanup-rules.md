@@ -2,14 +2,14 @@
 
 [CLI guide](../../README.md) | [Project artifact purge](purge.md) | [Agent and cache cleanup](clean.md) | [Architecture](../architecture.md)
 
-`hgc file purge`, `file clean`, and `file rule` share `CleanupRule`, `CleanupCandidate`, `CleanupPlan`, `CleanupReport`, `CleanupUI`, and `CleanupSelectionError` in `files/cleanup`. Effective rules merge registered rule packs from `CleanupRulePackRegistry` (starting with packaged [`defaults.toml`](../../src/hagency_cli/files/cleanup/defaults.toml)) with **at most one** repository or explicit override file named [`hagency-cleanup.toml`](../../../../hagency-cleanup.toml) (placed beside `hagency-config.toml` and intended for Git tracking).
+`hgc file purge`, `file clean`, and `file rule` share `CleanupRule`, `CleanupCandidate`, `CleanupPlan`, `CleanupReport`, `CleanupUI`, and `CleanupSelectionError` in `files/cleanup`. Effective rules merge registered rule packs from `CleanupRulePackRegistry` (starting with packaged [`defaults.toml`](../../src/hagency_cli/files/cleanup/defaults.toml)) with each layer's `cleanup.toml` in [configuration order](../configuration.md), or with one explicit `--config FILE`.
 
 ## Rule discovery and frozen-plan revalidation
 
 ### Configuration discovery and file-trust checks
 
-1. **File selection**: `--config PATH` selects an explicit TOML file (a missing explicit file or invalid discovered file stops before scanning). Without `--config`, Hagency checks the nearest current-directory ancestor containing `hagency-config.toml` (or the editable checkout root) without parsing `hagency-config.toml` business contents. Wheel installations outside a workspace and workspaces without `hagency-cleanup.toml` use builtins.
-2. **Target independence**: Rule discovery never searches `PATH...` arguments, saved `space-purge-paths`, or `~/.config`. Selected TOML files are trusted configuration and may be symlinks; relative `within` paths resolve against the selected file's containing directory (even when that file is a symlink), and `~` expands to home.
+1. **File selection**: `-P NAME` activates profile layers. Discovery only needs the top-level include list: malformed `config.toml` contributes no mounts, unrelated settings are ignored, and dangling mounts are skipped. The node’s own `cleanup.toml` still participates. Invalid cleanup rules and include cycles remain errors. Relative `within` conditions use the declaring node's anchor, or the explicit file's directory. Every candidate path, including missing files, participates in frozen-plan revalidation.
+2. **Target independence**: Rule discovery never searches `PATH...` arguments or saved purge scan roots. Selected TOML files are trusted configuration and may be symlinks. `~` expands to the user's home.
 3. **Bounded atomic read**: Rule files must be regular files up to **1 MiB**. Each read compares descriptor `fstat` metadata (including `st_ctime_ns`) before and after reading (`FAIL_CLOSED` on concurrent modification) and records a `ConfigSignature`:
    - **POSIX**: `st_dev`, `st_ino`, `st_mode`, `st_size`, `st_mtime_ns`, `st_ctime_ns`, and SHA-256.
    - **Windows**: `st_dev`, `st_ino`, `st_mode`, `st_size`, `st_mtime_ns`, creation time (`st_birthtime_ns` when available, otherwise `0` to avoid incompatible `stat()`/`fstat()` `ctime` semantics), and SHA-256.
@@ -125,7 +125,7 @@ A generic path branch with a positive `is_empty_directory` predicate (such as `r
 - After deleting selected candidates, `clean` walks only their ancestor chains bottom-up (deepest directories first across sibling branches) and removes directories that became empty, without extra confirmation (included in `--yes`) and without rescanning unrelated directories or deleting unselected pre-existing empty directories.
 - Previews display a cascade notice, while listed paths and byte totals reflect scan-time candidates only (ancestor removals are determined after deletion). Each cascaded ancestor undergoes fresh config, identity, Git, link, and mount verification; any failure is reported while completed removals stay completed.
 
-Repository policy [`clean.project_default`](../../../../hagency-cleanup.toml) (`auto_apply = false`):
+Repository policy [`clean.project_default`](../../../../.agents/config/hagency/cleanup.toml) (`auto_apply = false`):
 
 1. Runs `purge.artifacts` and `purge.cachedirs` (`recursive = true`, `include_unverified = true`) across each supplied project `PATH` (including `.local/`).
 2. Selects untracked lowercase `*.log` regular files anywhere beneath `PATH`, and filters remaining files under `<PATH>/.local/` to retain text/images `<= 1MB` (1,000,000 bytes) and videos `<= 50MB` while selecting everything else.
@@ -161,7 +161,7 @@ hgc file purge ./project -r artifacts -y
 hgc file rule
 hgc file rule --command clean
 hgc file rule clean.project_default
-hgc file rule --config ./hagency-cleanup.toml
+hgc file rule --config ./cleanup.toml
 hgc file clean -r custom-cache --dry-run
 hgc file clean ./target -r custom-cache --dry-run
 hgc file clean -r auto -r custom-cache --dry-run
@@ -169,5 +169,5 @@ hgc file purge ./project -r temp-files -r artifacts -R --dry-run
 ```
 
 - **`file rule [RULE_ID]`**: Lists merged rules (including disabled ones) in load order with full ID, state (`auto`, `explicit-only`, `disabled`), source, and origin (without inspecting cleanup targets or printing the removed `command` field). Passing an exact **full `RULE_ID`** (no shorthand) prints effective fields and a canonical copyable `match` expression.
-- **`-r` / `--rule`**: Defaults to `auto` (`auto_apply = true`). Repeat `-r` to select specific rules (only the initial `clean.` / `purge.` prefix may be omitted — `clean.codex.staging` -> `codex.staging`, never `staging`; case-sensitive without whitespace trimming) and include `-r auto` to keep automatic rules. Rules execute in config load order; unknown, disabled, or cross-command IDs fail before scanning without falling back to `auto`. An empty selection prints `no_rules_selected` and exits `0` (even on platforms where non-empty `clean` rules are unsupported).
+- **`--rule, -r`**: Defaults to `auto` (`auto_apply = true`). Repeat `-r` to select specific rules (only the initial `clean.` / `purge.` prefix may be omitted — `clean.codex.staging` -> `codex.staging`, never `staging`; case-sensitive without whitespace trimming) and include `-r auto` to keep automatic rules. Rules execute in config load order; unknown, disabled, or cross-command IDs fail before scanning without falling back to `auto`. An empty selection prints `no_rules_selected` and exits `0` (even on platforms where non-empty `clean` rules are unsupported).
 - **Preview hygiene**: Previews display exact paths, file/directory type, grouping, allocated size, matched rule IDs, config sources, and protection reasons. Control and bidirectional formatting characters are rejected in candidate paths, rule IDs, and custom roots, and escaped in error output.

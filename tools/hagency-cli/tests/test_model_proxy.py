@@ -8,6 +8,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from tests.support import IsolatedConfig
 from pathlib import Path
 from unittest import mock
 
@@ -21,7 +22,7 @@ from hagency_cli.model_proxy import (
     ModelProxyConfigError,
     ProviderAdapter,
     ProviderAdapterError,
-    load_proxy_config,
+    load_proxy_configs,
 )
 from hagency_cli.model_proxy.conversion import (
     ChatToResponsesStream,
@@ -39,7 +40,7 @@ from hagency_cli.model_proxy.server import create_model_proxy_app
 from hagency_cli.model_proxy.sse import SseDecoder, SseEvent, encode_event, json_event
 
 
-class ModelProxyConfigTests(unittest.TestCase):
+class ModelProxyConfigTests(IsolatedConfig, unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -48,7 +49,7 @@ class ModelProxyConfigTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def write_config(self, content: str) -> Path:
-        path = self.root / "hagency-model-proxy.toml"
+        path = self.root / "model-proxy.toml"
         path.write_text(textwrap.dedent(content).lstrip(), encoding="utf-8")
         return path
 
@@ -73,7 +74,7 @@ class ModelProxyConfigTests(unittest.TestCase):
             """
         )
 
-        config = load_proxy_config(path, environ={"CORP_TOKEN": "secret"})
+        config = load_proxy_configs((path,), environ={"CORP_TOKEN": "secret"})
 
         provider = config.providers["corp"]
         self.assertEqual(provider.adapter.name, "openai_compatible")
@@ -103,9 +104,9 @@ class ModelProxyConfigTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        workspace_config = load_proxy_config(path, environ={})
-        process_config = load_proxy_config(
-            path, environ={"CORP_TOKEN": "process-secret"}
+        workspace_config = load_proxy_configs((path,), environ={})
+        process_config = load_proxy_configs(
+            (path,), environ={"CORP_TOKEN": "process-secret"}
         )
 
         self.assertEqual(
@@ -140,7 +141,7 @@ class ModelProxyConfigTests(unittest.TestCase):
         with mock.patch.dict(
             os.environ, {"HAGENCY_TEST_CORP_TOKEN": "process-secret"}, clear=False
         ):
-            config = load_proxy_config(path)
+            config = load_proxy_configs((path,))
 
         self.assertEqual(
             dict(config.providers["corp"].headers)["Authorization"],
@@ -164,7 +165,7 @@ class ModelProxyConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(
             ModelProxyConfigError, "could not read environment file"
         ):
-            load_proxy_config(path, environ={})
+            load_proxy_configs((path,), environ={})
 
     def test_openai_adapter_supplies_protocol_url_and_api_key_format(self) -> None:
         path = self.write_config(
@@ -177,8 +178,8 @@ class ModelProxyConfigTests(unittest.TestCase):
             """
         )
 
-        provider = load_proxy_config(
-            path, environ={"OPENAI_API_KEY": "secret"}
+        provider = load_proxy_configs(
+            (path,), environ={"OPENAI_API_KEY": "secret"}
         ).providers["openai"]
 
         self.assertEqual(provider.protocol, PROTOCOL_RESPONSES)
@@ -199,7 +200,7 @@ class ModelProxyConfigTests(unittest.TestCase):
             """
         )
         with self.assertRaisesRegex(ModelProxyConfigError, "adapter.*non-empty"):
-            load_proxy_config(missing)
+            load_proxy_configs((missing,))
 
         unknown = self.write_config(
             """
@@ -212,7 +213,7 @@ class ModelProxyConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(
             ModelProxyConfigError, r"providers/corp_gateway\.py exporting ADAPTER"
         ):
-            load_proxy_config(unknown)
+            load_proxy_configs((unknown,))
 
         unsupported_version = self.write_config(
             """
@@ -223,7 +224,7 @@ class ModelProxyConfigTests(unittest.TestCase):
             """
         )
         with self.assertRaisesRegex(ModelProxyConfigError, "version: must be 1"):
-            load_proxy_config(unsupported_version)
+            load_proxy_configs((unsupported_version,))
 
     def test_rejects_missing_env_unknown_fields_and_model_tables(self) -> None:
         missing_env = self.write_config(
@@ -236,7 +237,7 @@ class ModelProxyConfigTests(unittest.TestCase):
             """
         )
         with self.assertRaisesRegex(ModelProxyConfigError, "MISSING_TOKEN"):
-            load_proxy_config(missing_env, environ={})
+            load_proxy_configs((missing_env,), environ={})
 
         model_table = self.write_config(
             """
@@ -251,7 +252,7 @@ class ModelProxyConfigTests(unittest.TestCase):
             """
         )
         with self.assertRaisesRegex(ModelProxyConfigError, "unknown field: models"):
-            load_proxy_config(model_table)
+            load_proxy_configs((model_table,))
 
     def test_rejects_operation_urls_reserved_names_and_non_http_urls(self) -> None:
         cases = (
@@ -273,7 +274,7 @@ class ModelProxyConfigTests(unittest.TestCase):
                     f'base_url = "{base_url}"\n'
                 )
                 with self.assertRaisesRegex(ModelProxyConfigError, message):
-                    load_proxy_config(path)
+                    load_proxy_configs((path,))
 
     def test_rejects_non_finite_timeouts(self) -> None:
         for field, value in (
@@ -290,7 +291,7 @@ class ModelProxyConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(
                     ModelProxyConfigError, f"{field}.*finite positive number"
                 ):
-                    load_proxy_config(path)
+                    load_proxy_configs((path,))
 
     def test_hook_contract_is_validated_before_the_server_can_start(self) -> None:
         hooks = self.root / "hooks"
@@ -315,7 +316,7 @@ class ModelProxyConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(
             ModelProxyConfigError, "authenticate must be async def"
         ):
-            create_model_proxy_app(load_proxy_config(path))
+            create_model_proxy_app(load_proxy_configs((path,)))
 
     def test_hook_module_is_registered_while_postponed_dataclass_is_defined(
         self,
@@ -350,7 +351,7 @@ class ModelProxyConfigTests(unittest.TestCase):
             """
         )
 
-        create_model_proxy_app(load_proxy_config(path))
+        create_model_proxy_app(load_proxy_configs((path,)))
 
     def test_models_path_validation_rejects_invalid_values(self) -> None:
         for path in ("", "/", "/models", "../models", "models/../other", "."):
@@ -361,7 +362,7 @@ class ModelProxyConfigTests(unittest.TestCase):
         ProviderAdapter(name="t", models_path="models").validate()
 
 
-class ConversionTests(unittest.TestCase):
+class ConversionTests(IsolatedConfig, unittest.TestCase):
     def test_model_and_common_request_fields_are_provider_agnostic(self) -> None:
         warnings = ConversionWarnings()
         responses = convert_request(
@@ -908,7 +909,7 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual("".join(fragments), '{"city":"Paris"}')
 
 
-class ModelProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
+class ModelProxyIntegrationTests(IsolatedConfig, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -960,7 +961,7 @@ class ModelProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def write_config(
         self, protocol: str, *, hook: bool = False, forward: str = ""
     ) -> Path:
-        path = self.root / "hagency-model-proxy.toml"
+        path = self.root / "model-proxy.toml"
         hook_line = 'hook = "corp.py"\n' if hook else ""
         path.write_text(
             textwrap.dedent(
@@ -983,8 +984,8 @@ class ModelProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def start_proxy(
         self, protocol: str, *, hook: bool = False, forward: str = ""
     ) -> None:
-        config = load_proxy_config(
-            self.write_config(protocol, hook=hook, forward=forward)
+        config = load_proxy_configs(
+            (self.write_config(protocol, hook=hook, forward=forward),)
         )
         self.proxy_client = TestClient(TestServer(create_model_proxy_app(config)))
         await self.proxy_client.start_server()
@@ -1209,6 +1210,19 @@ class ModelProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(b"[DONE]", body)
 
     async def test_converted_stream_timeout_finishes_with_response_failed(self) -> None:
+        from aiohttp import ServerTimeoutError
+        from hagency_cli.model_proxy import server
+
+        release = asyncio.Event()
+        chunks = server._upstream_chunks
+        upstream_body = None
+
+        async def capture_body(upstream, trace):
+            nonlocal upstream_body
+            upstream_body = upstream.content
+            async for chunk in chunks(upstream, trace):
+                yield chunk
+
         async def stalled_chat_stream(
             request: web.Request, _body: bytes
         ) -> web.StreamResponse:
@@ -1217,17 +1231,23 @@ class ModelProxyIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await response.write(
                 b'data: {"id":"chat_1","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}\n\n'
             )
-            await asyncio.sleep(0.2)
-            await response.write_eof()
+            await release.wait()
             return response
 
         self.behavior = stalled_chat_stream
-        await self.start_proxy(PROTOCOL_CHAT, forward="idle_timeout_seconds = 0.05\n")
-
-        response = await self.proxy_client.post(
-            "/v1/responses", json={"model": "m", "input": "hi", "stream": True}
-        )
-        body = await asyncio.wait_for(response.read(), timeout=1)
+        await self.start_proxy(PROTOCOL_CHAT)
+        # Inject the transport's read timeout only after the downstream
+        # response has started; a slow handshake is a different error (504).
+        try:
+            with mock.patch.object(server, "_upstream_chunks", capture_body):
+                async with asyncio.timeout(20):
+                    response = await self.proxy_client.post(
+                        "/v1/responses", json={"model": "m", "input": "hi", "stream": True}
+                    )
+                    upstream_body.set_exception(ServerTimeoutError("idle upstream"))
+                    body = await response.read()
+        finally:
+            release.set()
 
         self.assertEqual(response.status, 200)
         self.assertIn(b"event: response.created", body)

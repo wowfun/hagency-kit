@@ -5,6 +5,7 @@ import math
 import os
 import re
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -12,6 +13,8 @@ from typing import Any, Mapping, Never
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
+
+from hagency_cli.workspace.discovery import node_for_directory
 
 from .providers import ProviderAdapter, ProviderAdapterError, load_provider_adapter
 
@@ -56,6 +59,8 @@ class ProviderConfig:
     adapter: ProviderAdapter
     protocol: str
     base_url: str
+    hooks_dir: Path
+    env: Mapping[str, str]
     headers: tuple[tuple[str, str], ...] = ()
     query: tuple[tuple[str, str], ...] = ()
     forward_credential_headers: frozenset[str] = frozenset()
@@ -215,9 +220,12 @@ def _freeze(value: Any) -> Any:
 def _workspace_environment(
     path: Path, environ: Mapping[str, str] | None
 ) -> Mapping[str, str]:
-    dotenv_path = path.resolve().parent / ".env"
+    node = node_for_directory(path.parent)
+    workspace_values = {}
     try:
-        workspace_values = dotenv_values(dotenv_path)
+        for directory in dict.fromkeys((node.anchor_root, node.config_dir)):
+            dotenv_path = directory / ".env"
+            workspace_values.update(dotenv_values(dotenv_path))
     except (OSError, UnicodeError) as exc:
         raise ModelProxyConfigError(
             f"could not read environment file: {dotenv_path}"
@@ -229,32 +237,51 @@ def _workspace_environment(
     return MappingProxyType(merged)
 
 
-def load_proxy_config(
-    path: Path, *, environ: Mapping[str, str] | None = None
+def config_paths(entries: Iterable[Path]) -> tuple[Path, ...]:
+    paths = tuple(path.parent.resolve() / path.name for path in entries)
+    if not paths:
+        raise ModelProxyConfigError("no model-proxy.toml in active configuration")
+    return paths
+
+
+def load_proxy_configs(
+    entries: tuple[Path, ...], *, environ: Mapping[str, str] | None = None
 ) -> ProxyConfig:
-    try:
-        with path.open("rb") as handle:
-            raw = tomllib.load(handle)
-    except FileNotFoundError as exc:
-        raise ModelProxyConfigError(f"missing config: {path}") from exc
-    except tomllib.TOMLDecodeError as exc:
-        raise ModelProxyConfigError(f"invalid TOML in {path}: {exc}") from exc
-
-    resolved_environ = _workspace_environment(path, environ)
-
-    _reject_unknown(
-        raw, {"version", "default_provider", "providers", "debug"}, "config"
-    )
+    raw = {}
+    raw_providers = {}
+    origins = {}
+    if not entries:
+        raise ModelProxyConfigError("no model-proxy.toml in active configuration")
+    for index, path in enumerate(entries):
+        try:
+            with path.open("rb") as handle:
+                layer = tomllib.load(handle)
+        except OSError as exc:
+            raise ModelProxyConfigError(
+                f"cannot read proxy configuration {path}: {exc}"
+            ) from exc
+        except (tomllib.TOMLDecodeError, UnicodeError) as exc:
+            raise ModelProxyConfigError(f"invalid TOML in {path}: {exc}") from exc
+        _reject_unknown(
+            layer, {"version", "default_provider", "providers", "debug"}, str(path)
+        )
+        version = layer.get("version", 1 if index else None)
+        if type(version) is not int or version != 1:
+            _fail("version", "must be 1")
+        env = _workspace_environment(path, environ)
+        for name, table in _require_mapping(
+            layer.pop("providers", {}), "providers"
+        ).items():
+            raw_providers[name] = table
+            origins[name] = path.parent / "hooks", env
+        raw.update(layer)
     debug = raw.get("debug", False)
     if not isinstance(debug, bool):
         _fail("debug", "must be a boolean")
-    if raw.get("version") != 1:
-        _fail("version", "must be 1")
     default_provider = raw.get("default_provider")
     if not isinstance(default_provider, str) or not default_provider:
         _fail("default_provider", "must be a non-empty string")
 
-    raw_providers = _require_mapping(raw.get("providers"), "providers")
     if not raw_providers:
         _fail("providers", "must contain at least one provider")
     providers: dict[str, ProviderConfig] = {}
@@ -273,6 +300,7 @@ def load_proxy_config(
         "idle_timeout_seconds",
     }
     for name, provider_raw in raw_providers.items():
+        hooks_dir, resolved_environ = origins[name]
         provider_path = f"providers.{name}"
         if (
             not PROVIDER_NAME_RE.fullmatch(name)
@@ -345,6 +373,8 @@ def load_proxy_config(
         providers[name] = ProviderConfig(
             name=name,
             adapter=adapter,
+            hooks_dir=hooks_dir,
+            env=resolved_environ,
             protocol=protocol,
             base_url=_base_url(base_url, f"{provider_path}.base_url"),
             headers=headers,
@@ -386,6 +416,6 @@ def load_proxy_config(
         path=path.resolve(),
         default_provider=default_provider,
         providers=MappingProxyType(providers),
-        env=resolved_environ,
+        env=env,
         debug=debug,
     )

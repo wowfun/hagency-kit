@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from tests.support import IsolatedConfig
 from pathlib import Path
 from unittest import mock
 
@@ -17,11 +18,11 @@ sys.path.insert(0, str(ROOT / "src"))
 from hagency_cli.model_proxy import daemon
 
 
-class ModelProxyDaemonTests(unittest.TestCase):
+class ModelProxyDaemonTests(IsolatedConfig, unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.config = self.root / "hagency-model-proxy.toml"
+        self.config = self.root / "model-proxy.toml"
         self.config.write_text(
             'version = 1\ndefault_provider = "openai"\n[providers.openai]\n'
             'adapter = "openai"\n',
@@ -33,11 +34,11 @@ class ModelProxyDaemonTests(unittest.TestCase):
 
     def test_state_paths_use_xdg_and_keep_config_identity(self) -> None:
         first = daemon.service_paths(
-            self.config,
+            (self.config,),
             environ={"XDG_STATE_HOME": str(self.root / "xdg")},
         )
         second = daemon.service_paths(
-            self.config,
+            (self.config,),
             environ={"XDG_STATE_HOME": str(self.root / "other")},
         )
 
@@ -52,7 +53,7 @@ class ModelProxyDaemonTests(unittest.TestCase):
         (old / "state.json").write_text("invalid old state", encoding="utf-8")
         with mock.patch.object(Path, "home", return_value=self.root):
             paths = daemon.service_paths(
-                self.config,
+                (self.config,),
                 environ={
                     "XDG_STATE_HOME": "relative/state",
                     "HAGENCY_STATE_HOME": str(old),
@@ -68,13 +69,13 @@ class ModelProxyDaemonTests(unittest.TestCase):
         with mock.patch.dict(
             os.environ, {"XDG_STATE_HOME": str(state_home)}, clear=False
         ):
-            paths = daemon.service_paths(self.config)
+            paths = daemon.service_paths((self.config,))
             paths.directory.mkdir(parents=True)
             paths.state.write_text(
                 json.dumps(
                     {
                         "pid": 999999,
-                        "config": str(self.config),
+                        "config": [str(self.config)],
                         "host": "127.0.0.1",
                         "port": 8765,
                         "started_at": True,
@@ -87,18 +88,18 @@ class ModelProxyDaemonTests(unittest.TestCase):
             with self.assertRaisesRegex(
                 daemon.ModelProxyServiceError, "invalid model proxy state"
             ):
-                daemon.stop_model_proxy(self.config)
+                daemon.stop_model_proxy((self.config,))
 
     def test_stop_timeout_and_unknown_identity_retain_state(self) -> None:
         state_home = self.root / "state"
         with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(state_home)}):
-            paths = daemon.service_paths(self.config)
+            paths = daemon.service_paths((self.config,))
             paths.directory.mkdir(parents=True)
             daemon.write_service_state(
                 paths.state,
                 daemon.ServiceState(
                     pid=12345,
-                    config=self.config,
+                    config=(self.config,),
                     host="127.0.0.1",
                     port=8765,
                     started_at=1,
@@ -114,7 +115,7 @@ class ModelProxyDaemonTests(unittest.TestCase):
                     daemon.ModelProxyServiceError, "could not verify"
                 ),
             ):
-                daemon.stop_model_proxy(self.config)
+                daemon.stop_model_proxy((self.config,))
             kill.assert_not_called()
             self.assertTrue(paths.state.is_file())
 
@@ -129,13 +130,13 @@ class ModelProxyDaemonTests(unittest.TestCase):
                 ),
                 self.assertRaisesRegex(daemon.ModelProxyServiceError, "did not stop"),
             ):
-                daemon.stop_model_proxy(self.config, stop_timeout_seconds=0.0)
+                daemon.stop_model_proxy((self.config,), stop_timeout_seconds=0.0)
             self.assertEqual(kill.call_count, 2)
             self.assertTrue(paths.state.is_file())
 
     def test_service_log_rotates_at_the_size_limit(self) -> None:
         paths = daemon.service_paths(
-            self.config,
+            (self.config,),
             environ={"XDG_STATE_HOME": str(self.root / "state")},
         )
         paths.directory.mkdir(parents=True)
@@ -200,20 +201,20 @@ class ModelProxyDaemonTests(unittest.TestCase):
             mock.patch.object(daemon.sys, "frozen", False, create=True),
             mock.patch("shutil.which", return_value="/usr/bin/python") as which,
         ):
-            command = daemon._worker_command(self.config, "127.0.0.1", 8765)
+            command = daemon._worker_command((self.config,), "127.0.0.1", 8765)
 
         self.assertEqual(command[0], "/opt/venv/bin/pypy3")
         which.assert_not_called()
 
     def test_start_ignores_delayed_state_from_a_previous_attempt(self) -> None:
         paths = daemon.service_paths(
-            self.config,
+            (self.config,),
             environ={"XDG_STATE_HOME": str(self.root / "state")},
         )
         paths.directory.mkdir(parents=True)
         stale = daemon.ServiceState(
             pid=111,
-            config=self.config,
+            config=(self.config,),
             host="127.0.0.1",
             port=8001,
             started_at=1,
@@ -222,7 +223,7 @@ class ModelProxyDaemonTests(unittest.TestCase):
         )
         ready = daemon.ServiceState(
             pid=222,
-            config=self.config,
+            config=(self.config,),
             host="127.0.0.1",
             port=8002,
             started_at=2,
@@ -249,7 +250,7 @@ class ModelProxyDaemonTests(unittest.TestCase):
                 ),
             ):
                 state, _returned_paths = daemon._start_model_proxy_locked(
-                    self.config,
+                    (self.config,),
                     paths,
                     host="127.0.0.1",
                     port=8002,
@@ -264,7 +265,7 @@ class ModelProxyDaemonTests(unittest.TestCase):
         with mock.patch.object(daemon, "_spawn_worker") as spawn:
             with self.assertRaisesRegex(ValueError, "loopback IP address"):
                 daemon.start_model_proxy(
-                    self.config,
+                    (self.config,),
                     host="0.0.0.0",
                     port=8765,
                     start_timeout_seconds=0.01,
@@ -313,7 +314,7 @@ class ModelProxyDaemonTests(unittest.TestCase):
 
         def stop() -> None:
             try:
-                daemon.stop_model_proxy(self.config)
+                daemon.stop_model_proxy((self.config,))
             except BaseException as exc:
                 errors.append(exc)
 
@@ -372,15 +373,15 @@ class ModelProxyDaemonTests(unittest.TestCase):
             os.environ, {"XDG_STATE_HOME": str(state_home)}, clear=False
         ):
             _state, _paths = daemon.start_model_proxy(
-                self.config, host="127.0.0.1", port=port
+                (self.config,), host="127.0.0.1", port=port
             )
             try:
                 self.assertEqual(counter.read_text(encoding="utf-8"), "1")
             finally:
-                daemon.stop_model_proxy(self.config)
+                daemon.stop_model_proxy((self.config,))
 
     @unittest.skipIf(os.name == "nt", "POSIX lifecycle integration test")
-    def test_stop_still_works_after_config_is_removed(self) -> None:
+    def test_stop_uses_original_file_sequence_after_override_is_removed(self) -> None:
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
@@ -388,11 +389,15 @@ class ModelProxyDaemonTests(unittest.TestCase):
         with mock.patch.dict(
             os.environ, {"XDG_STATE_HOME": str(state_home)}, clear=False
         ):
-            _state, _paths = daemon.start_model_proxy(
-                self.config, host="127.0.0.1", port=port
-            )
-            self.config.unlink()
-            stopped, _paths = daemon.stop_model_proxy(self.config)
+            override = self.root / "override.toml"
+            override.write_text("debug = true\n")
+            chain = (self.config, override)
+            state, _paths = daemon.start_model_proxy(chain, host="127.0.0.1", port=port)
+            try:
+                self.assertTrue(state.debug)
+                override.unlink()
+            finally:
+                stopped, _paths = daemon.stop_model_proxy(chain)
         self.assertTrue(stopped)
 
     @unittest.skipIf(os.name == "nt", "POSIX lifecycle integration test")
@@ -407,12 +412,12 @@ class ModelProxyDaemonTests(unittest.TestCase):
             with mock.patch.dict(
                 os.environ, {"XDG_STATE_HOME": str(state_home)}, clear=False
             ):
-                paths = daemon.service_paths(self.config)
+                paths = daemon.service_paths((self.config,))
                 daemon.write_service_state(
                     paths.state,
                     daemon.ServiceState(
                         pid=sleeper.pid,
-                        config=self.config,
+                        config=(self.config,),
                         host="127.0.0.1",
                         port=8765,
                         started_at=0,
@@ -421,7 +426,7 @@ class ModelProxyDaemonTests(unittest.TestCase):
                     ),
                 )
                 stopped, _paths = daemon.stop_model_proxy(
-                    self.config, stop_timeout_seconds=0.01
+                    (self.config,), stop_timeout_seconds=0.01
                 )
             self.assertFalse(stopped)
             self.assertIsNone(sleeper.poll())
@@ -439,7 +444,7 @@ class ModelProxyDaemonTests(unittest.TestCase):
             os.environ, {"XDG_STATE_HOME": str(state_home)}, clear=False
         ):
             first, paths = daemon.start_model_proxy(
-                self.config, host="127.0.0.1", port=port
+                (self.config,), host="127.0.0.1", port=port
             )
             try:
                 self.assertTrue(daemon._pid_alive(first.pid))
@@ -449,14 +454,14 @@ class ModelProxyDaemonTests(unittest.TestCase):
                     daemon, "_control_lock", wraps=real_control_lock
                 ) as lifecycle_lock:
                     second, second_paths = daemon.restart_model_proxy(
-                        self.config, host="127.0.0.1", port=port
+                        (self.config,), host="127.0.0.1", port=port
                     )
                 self.assertEqual(lifecycle_lock.call_count, 1)
                 self.assertNotEqual(first.pid, second.pid)
                 self.assertEqual(paths, second_paths)
                 self.assertTrue(daemon._pid_alive(second.pid))
             finally:
-                stopped, _paths = daemon.stop_model_proxy(self.config)
+                stopped, _paths = daemon.stop_model_proxy((self.config,))
             self.assertTrue(stopped)
             self.assertFalse(paths.state.exists())
 

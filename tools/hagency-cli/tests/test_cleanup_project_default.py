@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import subprocess
 import unittest
+from tests.support import IsolatedConfig
 from pathlib import Path
 from unittest import mock
 
@@ -22,13 +23,14 @@ from hagency_cli.files.cleanup.models import (
 from hagency_cli.files.cleanup.selection import CleanupSelectionError
 
 
-class ProjectDefaultTests(unittest.TestCase):
+class ProjectDefaultTests(IsolatedConfig, unittest.TestCase):
     setUp = fixtures.CleanupTests.setUp
     file = fixtures.CleanupTests.file
     write_rules = fixtures.CleanupTests.write_rules
 
     def repository_policy(self):
-        policy = Path(__file__).resolve().parents[3] / "hagency-cleanup.toml"
+        policy = Path(__file__).parent / "fixtures/project-cleanup.toml"
+        self.rules_file = self.repo / "cleanup.toml"
         self.rules_file.write_text(policy.read_text())
         self.file(self.repo / "package.json", "{}")
 

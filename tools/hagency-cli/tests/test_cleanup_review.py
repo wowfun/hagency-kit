@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import unittest
+from tests.support import IsolatedConfig
 from pathlib import Path
 from unittest import mock
 
@@ -26,7 +27,7 @@ from hagency_cli.files.cleanup.models import CleanRequest, PurgeRequest
 from hagency_cli.files.cleanup.selection import select_rules
 
 
-class CleanupReviewTests(unittest.TestCase):
+class CleanupReviewTests(IsolatedConfig, unittest.TestCase):
     setUp = fixtures.CleanupTests.setUp
     file = fixtures.CleanupTests.file
     write_rules = fixtures.CleanupTests.write_rules
@@ -187,6 +188,7 @@ match='ref="purge.bundles" | ref="purge.retained"'
                 self.assertEqual(read.call_count, len(snapshot.files))
 
     def test_missing_optional_config_must_stay_missing(self):
+        fixtures.CleanupTests.use_workspace_rules(self)
         self.rules_file.unlink(missing_ok=True)
         snapshot = config.load_rules(cwd=self.repo)
         self.assertIn((self.rules_file, None), snapshot.files)
@@ -195,6 +197,7 @@ match='ref="purge.bundles" | ref="purge.retained"'
         self.assertFalse(config.configuration_unchanged(snapshot))
 
     def test_optional_config_becoming_dangling_symlink_is_detected(self):
+        fixtures.CleanupTests.use_workspace_rules(self)
         self.rules_file.unlink()
         snapshot = config.load_rules(cwd=self.repo)
         try:

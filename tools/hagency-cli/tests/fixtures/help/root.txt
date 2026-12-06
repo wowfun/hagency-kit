@@ -5,17 +5,16 @@ Usage: hgc [OPTIONS] COMMAND [ARGS]...
   Guides: https://github.com/wowfun/hagency-kit/tree/main/tools/hagency-cli/docs
 
 Options:
-  --install-completion  Install completion for the current shell.
+  --install-completion  Print the completion script for installation.
   --show-completion     Show completion for the current shell, to copy it or
                         customize the installation.
-  --help                Show this message and exit.
+  --help, -h            Show this message and exit.
 
 Commands:
-  init        Initialize a Hagency workspace.
-  ln          Create a link to a file or directory.
-  source, s   Manage registered skill sources and their checkouts.
-  skill       Discover and install skills from local and Git sources.
-  tool        Manage workspace and profile tools.
-  profile, p  Manage and apply workspace profiles.
-  file        Transfer project files and clean up local artifacts.
-  service     Manage local background services.
+  config, c  Manage recursive configuration layers and apply skills.
+  ln         Create a link to a file or directory.
+  source, s  Manage registered skill sources and their checkouts.
+  skill      Discover and install skills from local and Git sources.
+  tool       Manage workspace and profile tools.
+  file       Transfer project files and clean up local artifacts.
+  service    Manage local background services.

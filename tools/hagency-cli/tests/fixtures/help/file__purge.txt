@@ -11,18 +11,19 @@ Arguments:
   PATH...  Optional directories to scan instead of configured roots
 
 Options:
-  -r, --rule <str>            Rule ID (command prefix optional); repeat or add
+  --rule, -r <str>            Rule ID (command prefix optional); repeat or add
                               auto for automatic rules
-  -y, --yes                   Select every eligible candidate and skip both
+  --yes, -y                   Select every eligible candidate and skip both
                               deletion prompts
   --scan-timeout <int range>  Shared generic scan budget in seconds; 0 or
                               omitted means unlimited  [x>=0]
-  --dry-run                   Preview selected removals without changing files
-  -R, --recursive             Discover candidates without the default depth
+  --dry-run, -n               Preview selected removals without changing files
+  --recursive, -R             Discover candidates without the default depth
                               limit of 6
   --include-unverified        Include rule-matched artifacts with unverified
                               project context or purpose
-  --config <path>             Explicit cleanup TOML; otherwise use Hagency
-                              repository rules
+  --profile, -P <str>         Profile layer
+  --config, -c <path>         Explicit cleanup TOML; otherwise use cleanup.toml
+                              from the active layers
   --paths                     Edit the configured purge scan directories
-  --help                      Show this message and exit.
+  --help, -h                  Show this message and exit.

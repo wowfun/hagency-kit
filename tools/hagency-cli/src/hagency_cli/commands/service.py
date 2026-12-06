@@ -7,7 +7,11 @@ from typing import Annotated
 import typer
 
 from hagency_cli.commands.completion import complete_file
-from hagency_cli.commands.options import WorkspaceRootOption
+from hagency_cli.commands.options import (
+    ProfileOption,
+    WorkspaceRootOption,
+    common_option,
+)
 from hagency_cli.commands.shared import (
     command_errors,
     die,
@@ -15,6 +19,7 @@ from hagency_cli.commands.shared import (
     require_at_most_one,
 )
 from hagency_cli.model_proxy import ModelProxyConfigError
+from hagency_cli.model_proxy.config import config_paths
 from hagency_cli.model_proxy.daemon import (
     ModelProxyServiceError,
     restart_model_proxy,
@@ -22,7 +27,7 @@ from hagency_cli.model_proxy.daemon import (
     stop_model_proxy,
 )
 from hagency_cli.paths import expand_path
-from hagency_cli.workspace.context import workspace_root_arg
+from hagency_cli.workspace.discovery import MODEL_PROXY_TOML, resolve_config_stack
 
 service_app = make_app(
     help_text="Manage local background services.",
@@ -35,11 +40,25 @@ model_proxy_app = make_app(
 service_app.add_typer(model_proxy_app, name="model-proxy")
 
 
-def model_proxy_config_path(*, root: str | None, config: str | None) -> Path:
-    require_at_most_one({"--root": root, "--config": config})
-    if config is not None:
-        return expand_path(config, Path.cwd())
-    return workspace_root_arg(root) / "hagency-model-proxy.toml"
+def model_proxy_config_files(
+    *, root: str | None, config: list[str] | None, profile: str | None = None
+) -> tuple[Path, ...]:
+    require_at_most_one({"--root": root, "--config": config or None})
+    if config:
+        require_at_most_one({"--config": config, "--profile": profile})
+        return config_paths(expand_path(value, Path.cwd()) for value in config)
+    layers = resolve_config_stack(Path.cwd(), root_value=root, profile_name=profile)
+    paths = tuple(
+        node.config_dir / MODEL_PROXY_TOML
+        for node in layers
+        if (node.config_dir / MODEL_PROXY_TOML).is_file()
+    )
+    if not paths:
+        die(
+            "no model-proxy.toml in active configuration; to stop a previous worker, "
+            "repeat --config for the files recorded in its state.json"
+        )
+    return config_paths(paths)
 
 
 def validate_model_proxy_host(host: str) -> None:
@@ -63,12 +82,13 @@ def model_proxy_url(host: str, port: int) -> str:
 def start_model_proxy_command(
     *,
     root: str | None,
-    config: str | None,
+    config: list[str] | None,
+    profile: str | None = None,
     host: str,
     port: int,
     debug: bool = False,
 ) -> None:
-    config_path = model_proxy_config_path(root=root, config=config)
+    config_path = model_proxy_config_files(root=root, config=config, profile=profile)
     validate_model_proxy_host(host)
     try:
         state, paths = start_model_proxy(config_path, host=host, port=port, debug=debug)
@@ -84,24 +104,32 @@ def start_model_proxy_command(
         print(f"debug logs: {paths.debug_directory}")
 
 
-def stop_model_proxy_command(*, root: str | None, config: str | None) -> None:
-    config_path = model_proxy_config_path(root=root, config=config)
+def stop_model_proxy_command(
+    *, root: str | None, config: list[str] | None, profile: str | None = None
+) -> None:
+    config_path = model_proxy_config_files(root=root, config=config, profile=profile)
     try:
         stopped, _paths = stop_model_proxy(config_path)
     except ModelProxyServiceError as exc:
         die(str(exc))
-    print("stopped model proxy" if stopped else "model proxy is not running")
+    print(
+        "stopped model proxy"
+        if stopped
+        else "model proxy is not running for this config chain; "
+        "if mounts changed, repeat --config for the files recorded in the worker's state.json"
+    )
 
 
 def restart_model_proxy_command(
     *,
     root: str | None,
-    config: str | None,
+    config: list[str] | None,
+    profile: str | None = None,
     host: str,
     port: int,
     debug: bool = False,
 ) -> None:
-    config_path = model_proxy_config_path(root=root, config=config)
+    config_path = model_proxy_config_files(root=root, config=config, profile=profile)
     validate_model_proxy_host(host)
     try:
         state, paths = restart_model_proxy(
@@ -123,11 +151,12 @@ def restart_model_proxy_command(
 @command_errors
 def serve_start_cli(
     root: WorkspaceRootOption = None,
+    profile: ProfileOption = None,
     config: Annotated[
-        str | None,
-        typer.Option(
+        list[str] | None,
+        common_option(
             "--config",
-            help="Proxy config file (mutually exclusive with --root)",
+            help="Proxy config file, repeat in layer order (exclusive with --root and --profile)",
             autocompletion=complete_file,
         ),
     ] = None,
@@ -135,7 +164,7 @@ def serve_start_cli(
         str, typer.Option("--host", help="Loopback IP address to listen on")
     ] = "127.0.0.1",
     port: Annotated[
-        int, typer.Option("--port", min=1, max=65535, help="TCP port to listen on")
+        int, common_option("--port", min=1, max=65535, help="TCP port to listen on")
     ] = 8765,
     debug: Annotated[
         bool,
@@ -149,7 +178,7 @@ def serve_start_cli(
     Use the same config path to stop or restart this worker.
     """
     start_model_proxy_command(
-        root=root, config=config, host=host, port=port, debug=debug
+        root=root, config=config, profile=profile, host=host, port=port, debug=debug
     )
 
 
@@ -157,11 +186,12 @@ def serve_start_cli(
 @command_errors
 def serve_stop_cli(
     root: WorkspaceRootOption = None,
+    profile: ProfileOption = None,
     config: Annotated[
-        str | None,
-        typer.Option(
+        list[str] | None,
+        common_option(
             "--config",
-            help="Proxy config file (mutually exclusive with --root)",
+            help="Proxy config file, repeat in layer order (exclusive with --root and --profile)",
             autocompletion=complete_file,
         ),
     ] = None,
@@ -170,18 +200,19 @@ def serve_stop_cli(
 
     An already stopped worker counts as success.
     """
-    stop_model_proxy_command(root=root, config=config)
+    stop_model_proxy_command(root=root, config=config, profile=profile)
 
 
 @model_proxy_app.command("restart", short_help="Restart the background model proxy.")
 @command_errors
 def serve_restart_cli(
     root: WorkspaceRootOption = None,
+    profile: ProfileOption = None,
     config: Annotated[
-        str | None,
-        typer.Option(
+        list[str] | None,
+        common_option(
             "--config",
-            help="Proxy config file (mutually exclusive with --root)",
+            help="Proxy config file, repeat in layer order (exclusive with --root and --profile)",
             autocompletion=complete_file,
         ),
     ] = None,
@@ -189,7 +220,7 @@ def serve_restart_cli(
         str, typer.Option("--host", help="Loopback IP address to listen on")
     ] = "127.0.0.1",
     port: Annotated[
-        int, typer.Option("--port", min=1, max=65535, help="TCP port to listen on")
+        int, common_option("--port", min=1, max=65535, help="TCP port to listen on")
     ] = 8765,
     debug: Annotated[
         bool,
@@ -203,5 +234,5 @@ def serve_restart_cli(
     Repeat custom listener options. If startup fails, the old worker remains stopped.
     """
     restart_model_proxy_command(
-        root=root, config=config, host=host, port=port, debug=debug
+        root=root, config=config, profile=profile, host=host, port=port, debug=debug
     )

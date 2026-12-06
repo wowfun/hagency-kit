@@ -20,12 +20,10 @@ from hagency_cli.workspace.tool_catalog import effective_tools
 
 
 class DefaultToolsService:
-    """Tools capability shared with profile --with-tools orchestration."""
+    """Tools capability shared with config apply --with-tools orchestration."""
 
-    def effective_tools_for_profile(
-        self, registry: dict[str, Any], profile: dict[str, Any]
-    ) -> dict[str, Any]:
-        return effective_tools(registry, profile)
+    def effective_tools(self, config: dict[str, Any]) -> dict[str, Any]:
+        return effective_tools(config)
 
     def install_tool(
         self,
@@ -54,9 +52,7 @@ class BuiltinToolsPlugin:
 
     def apply(self, ctx: PluginContext) -> None:
         ctx.provide(SERVICE_TOOLS, DefaultToolsService())
-        ctx.provide(
-            SERVICE_TOOL_INSTALLERS, tools_ops.build_default_tool_installers()
-        )
+        ctx.provide(SERVICE_TOOL_INSTALLERS, tools_ops.build_default_tool_installers())
 
         commands = cast(CommandSet, ctx.services.require(SERVICE_COMMANDS))
         commands.add(

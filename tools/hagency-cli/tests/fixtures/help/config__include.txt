@@ -1,0 +1,14 @@
+Usage: hgc config include [OPTIONS] {targets}...
+
+  Mount workspaces or config directories, by default in the global node.
+
+Arguments:
+  targets...  Workspace or configuration directories  [required]
+
+Options:
+  --root, -r <str>     Workspace whose configuration to edit
+  --config, -c <str>   Standalone config directory
+  --global, -g         Use the global configuration node
+  --profile, -P <str>  Profile layer
+  --dry-run, -n        Preview the requested change
+  --help, -h           Show this message and exit.

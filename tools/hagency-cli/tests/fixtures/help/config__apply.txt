@@ -1,0 +1,28 @@
+Usage: hgc config apply [OPTIONS]
+
+  Install selected skills into ./.agents/skills by default. Choose either --path
+  or --dir. Existing links may be retargeted. Independent directories and
+  previously installed, unselected skills are kept.
+
+  Source checkouts must already exist. Resolve duplicate-name conflicts
+  interactively or narrow the profile selection. With --with-tools, tool
+  installation follows skill installation and reports failures together.
+
+Options:
+  --profile, -P <str>             Profile layer
+  --config, -c <str>              Standalone config directory
+  --global, -g                    Use the global configuration node
+  --path, -p PATH                 Exact skills directory
+  --with-tools, -T                Also install effective tools
+  --install-dir <str>             Installation root for tools
+  --dir, -d DIR                   Install under DIR/.agents/skills
+  --copy, -cp                     Copy skill directories instead of linking
+  --link-mode <symlink|copy|junction>
+                                  Install method (default: junction on Windows,
+                                  symlink elsewhere)
+  --root, -r <str>                Workspace root (default: nearest local
+                                  workspace)
+  --checkout-dir <str>            Checkout base for sources without an explicit
+                                  path
+  --dry-run, -n                   Preview without writing
+  --help, -h                      Show this message and exit.

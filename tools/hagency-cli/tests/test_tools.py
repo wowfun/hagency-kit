@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from tests.support import IsolatedConfig
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,10 +20,9 @@ from hagency_cli.workspace.operations.tools import manage_tool
 from hagency_cli.workspace.tool_catalog import Status, catalog, effective_tools, probe
 
 
-class ToolTests(unittest.TestCase):
+class ToolTests(IsolatedConfig, unittest.TestCase):
     def test_workspace_rg_uses_native_ripgrep_packages(self):
-        workspace = Path(__file__).resolve().parents[3]
-        tool = catalog(workspace, None)["rg"]
+        tool = effective_tools({"tool": {"rg": {"package": "ripgrep"}}})["rg"]
         self.assertEqual(tool.command, "rg")
         self.assertEqual(
             tool_native.package_id(tool, "winget"), "BurntSushi.ripgrep.MSVC"
@@ -116,15 +116,18 @@ class ToolTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.registry = self.root / "hagency-config.toml"
-        self.profile = self.root / "profiles/dev/config.toml"
+        self.registry = self.root / ".agents/config/hagency/config.toml"
+        self.profile = self.root / ".agents/config/hagency/profiles/dev/config.toml"
         self.profile.parent.mkdir(parents=True)
         write_toml(
             self.registry,
             {"tool": {"demo": {"install": ["npm"], "install_args": ["--flag", "a b"]}}},
         )
         write_toml(self.profile, {"name": "dev"})
-        env = patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})
+        env = patch.dict(os.environ, {
+            "XDG_STATE_HOME": str(self.root / "state"),
+            "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ.get("PATH", ""))),
+        })
         env.start()
         self.addCleanup(env.stop)
 
@@ -146,7 +149,7 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(tool.install_args, ("--flag", "a b"))
         self.assertTrue(tool.accepts(Version("1.0")))
         self.assertFalse(tool.accepts(Version("3")))
-        self.cli("p", "u", "dev", "--description", "edited")
+        write_toml(self.profile, {**read_toml(self.profile), "description": "edited"})
         self.cli("source", "a", "here", "--path", str(self.root))
         self.assertEqual(catalog(self.root, "dev")["demo"], tool)
         self.cli("tool", "rm", "demo", "--profile", "dev")
@@ -161,14 +164,14 @@ class ToolTests(unittest.TestCase):
     def test_explicit_profile_tools_and_dry_run(self):
         with patch("hagency_cli.workspace.operations.tools.manage_tool") as manage:
             for action in ("apply", "install", "i"):
-                self.cli("p", action, "dev", "--dry-run", "--dir", str(self.root))
+                self.cli("c", action, "-P", "dev", "--dry-run", "--dir", str(self.root))
             manage.assert_not_called()
-            self.cli("p", "i", "dev", "-T", "--dry-run", "--install-dir", "my tools")
+            self.cli("c", "i", "-P", "dev", "-T", "--dry-run", "--install-dir", "my tools")
             self.assertEqual(manage.call_count, 1)
             self.assertEqual(manage.call_args.args[0].name, "demo")
             self.assertTrue(manage.call_args.kwargs["dry_run"])
             self.assertEqual(manage.call_args.kwargs["install_dir"], "my tools")
-        self.cli("p", "a", "profile-created")
+        self.cli("c", "init", "-P", "profile-created")
         self.assertTrue(
             (self.profile.parents[1] / "profile-created/config.toml").is_file()
         )

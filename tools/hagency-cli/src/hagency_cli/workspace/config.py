@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import errno
-import hashlib
 import os
 import stat
 import tempfile
+import time
 import tomllib
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -24,28 +25,75 @@ def read_toml_document(path: Path) -> tuple[str, dict]:
 
 
 def read_toml(path: Path) -> dict:
-    return read_toml_document(path)[1]
+    return read_node_document(path)[1]
+
+
+class NodeDocuments:
+    """One command's parsed documents, including the exact text for checked writes."""
+
+    def __init__(self):
+        self._documents: dict[Path, tuple[str | None, dict]] = {}
+
+    def document(self, path: Path) -> tuple[str | None, dict]:
+        if path not in self._documents:
+            self._documents[path] = read_node_document(path)
+        return self._documents[path]
+
+    def data(self, path: Path) -> dict:
+        return self.document(path)[1]
+
+
+def read_node_document(path: Path) -> tuple[str | None, dict]:
+    if not path.exists():
+        return None, {}
+    text, data = read_toml_document(path)
+    if unknown := data.keys() - {
+        "name",
+        "description",
+        "include",
+        "defaults",
+        "source",
+        "skill",
+        "tool",
+    }:
+        fail(f"unknown config fields in {path}: {', '.join(sorted(unknown))}")
+    for field in ("name", "description"):
+        if field in data and not isinstance(data[field], str):
+            fail(f"{field} must be a string: {path}")
+    includes = data.get("include", [])
+    if not isinstance(includes, list) or not all(
+        isinstance(v, str) and v and "\0" not in v for v in includes
+    ):
+        fail(f"include must be an array of paths: {path}")
+    for field in ("defaults", "source", "skill", "tool"):
+        if field in data and not isinstance(data[field], dict):
+            fail(f"{field} must be a table: {path}")
+    return text, data
 
 
 @contextmanager
-def _config_lock(path: Path):
-    directory = user_state_dir() / "config-locks"
+def _config_lock(path: Path, *, wait: bool = False, state_dir: Path | None = None):
+    directory = state_dir or user_state_dir()
     directory.mkdir(parents=True, exist_ok=True)
-    identity = hashlib.sha256(os.fsencode(os.path.normcase(path))).hexdigest()
-    with (directory / identity).open("a+b") as lock:
-        try:
-            if os.name == "nt":
-                import msvcrt
+    deadline = time.monotonic() + (2 if wait else 0)
+    with (directory / "config.lock").open("a+b") as lock:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
 
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
 
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                fail(f"another process is editing {path}; retry after it finishes")
-            raise
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise
+                if time.monotonic() >= deadline:
+                    fail(f"configuration lock is busy; retry the edit to {path}")
+                time.sleep(0.025)
         yield
 
 
@@ -71,17 +119,17 @@ def render_toml(data: dict, *, original: str | None = None) -> str:
 
     try:
         if original is None:
-            return tomlkit.dumps(
-                {
-                    key: value
-                    for key, value in data.items()
-                    if key not in {"defaults", "source", "skill", "tool"} or value != {}
-                }
-            )
-        previous = tomllib.loads(original)
+            return tomlkit.dumps(data)
         document = tomlkit.parse(original)
+        previous = document.unwrap()
+        prefix = ""
+        if "include" in data and "include" not in previous:
+            # Prepend the new top-level scalar rather than separating the
+            # original first table from a comment immediately above it.
+            data = dict(data)
+            prefix = tomlkit.dumps({"include": data.pop("include")})
         _update_document(document, previous, data)
-        return document.as_string()
+        return prefix + document.as_string()
     except (TypeError, ValueError, tomlkit.exceptions.TOMLKitError) as exc:
         fail(f"cannot render TOML: {exc}")
 
@@ -90,23 +138,52 @@ _UNCONDITIONAL = object()
 
 
 def write_toml(
-    path: Path, data: dict, *, original: str | None | object = _UNCONDITIONAL
+    path: Path,
+    data: dict,
+    *,
+    original: str | None | object = _UNCONDITIONAL,
+    preflight: Callable[[], None] | None = None,
+) -> str:
+    """Write atomically and return the committed text for subsequent checked edits."""
+    contents = render_toml(
+        data, original=original if isinstance(original, str) else None
+    )
+    write_toml_document(path, contents, original=original, preflight=preflight)
+    return contents
+
+
+def write_toml_document(
+    path: Path,
+    contents: str | None,
+    *,
+    original: str | bytes | None | object,
+    wait: bool = False,
+    state_dir: Path | None = None,
+    preflight: Callable[[], None] | None = None,
 ) -> None:
-    expected = original if isinstance(original, str) else None
-    contents = render_toml(data, original=expected)
     try:
-        tomllib.loads(contents)
+        if contents is not None:
+            tomllib.loads(contents)
         path = path.resolve()
-        with _config_lock(path):
+        with _config_lock(path, wait=wait, state_dir=state_dir):
             if original is not _UNCONDITIONAL:
                 try:
                     current = path.read_bytes()
                 except FileNotFoundError:
                     current = None
                 if current != (
-                    expected.encode("utf-8") if expected is not None else None
+                    original.encode("utf-8") if isinstance(original, str) else original
                 ):
                     fail(f"config changed while editing {path}; retry")
+            if preflight is not None:
+                preflight()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if contents is None:
+                # Roll back the first registration in a previously absent file.
+                if not isinstance(original, str):
+                    fail("removing a config requires its committed text")
+                path.unlink()
+                return
             try:
                 mode = stat.S_IMODE(path.stat().st_mode)
             except FileNotFoundError:

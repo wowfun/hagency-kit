@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import cast
 
 from hagency_cli.commands.ln import ln_cli
-from hagency_cli.commands.workspace import init_cli
 from hagency_cli.kernel.contributions import (
     SERVICE_COMMANDS,
     CommandContribution,
@@ -13,9 +12,6 @@ from hagency_cli.kernel.manifest import PluginManifest
 from hagency_cli.kernel.plugin import PluginContext
 
 CONTRIBUTIONS = (
-    CommandContribution(
-        "init", init_cli, short_help="Initialize a Hagency workspace.", order=10
-    ),
     CommandContribution(
         "ln",
         ln_cli,

@@ -39,7 +39,7 @@ Each bundle ZIP stores a versioned `manifest.json` alongside raw file payloads u
 ### Write and conflict semantics
 
 - Bundle files win shared-path conflicts by default, skipping writes when raw bytes match or when non-NUL text differs only in `CRLF` vs `LF` line endings; transferred bytes are never rewritten.
-- `--skip-create`, `--ignore-existing`, and `-u` / `--update` match one-way SFTP sync semantics.
+- `--skip-create`, `--ignore-existing`, and `--update, -u` match one-way SFTP sync semantics.
 - **`--delete` scope**:
   - On a **full snapshot** bundle: deletes destination-only, non-ignored paths.
   - On a **`--git-changed` patch** bundle: deletes **only** paths listed in the bundle's explicit deletion markers (never mirroring the full tree).

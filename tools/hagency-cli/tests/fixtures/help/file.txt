@@ -3,7 +3,7 @@ Usage: hgc file [OPTIONS] COMMAND [ARGS]...
   Transfer project files and clean up local artifacts.
 
 Options:
-  --help  Show this message and exit.
+  --help, -h  Show this message and exit.
 
 Commands:
   push   Upload project files over SFTP.

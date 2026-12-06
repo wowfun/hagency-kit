@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import re
 import subprocess
 from typing import Never
+from urllib.parse import urlsplit, urlunsplit
 
 
 class WorkspaceError(RuntimeError):
@@ -16,13 +18,34 @@ def fail(message: str) -> Never:
     raise WorkspaceError(message)
 
 
+def display_remote_url(url: str) -> str:
+    """Show the repository address without user info or query credentials."""
+    if "://" not in url:
+        return url
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return "<invalid URL>"
+    return urlunsplit(
+        (parsed.scheme, parsed.netloc.rsplit("@", 1)[-1], parsed.path, "", "")
+    )
+
+
+def redact_git_text(text: str) -> str:
+    return re.sub(
+        r"""(?:https?|ssh|git|file)://[^\s"']+""",
+        lambda m: display_remote_url(m[0]),
+        text,
+    )
+
+
 def format_called_process_error(error: subprocess.CalledProcessError) -> str:
     cmd = error.cmd
     if isinstance(cmd, list | tuple):
-        rendered_cmd = " ".join(str(part) for part in cmd)
+        rendered_cmd = " ".join(redact_git_text(str(part)) for part in cmd)
     else:
-        rendered_cmd = str(cmd)
-    details = (error.stderr or error.output or "").strip()
+        rendered_cmd = redact_git_text(str(cmd))
+    details = redact_git_text((error.stderr or error.output or "").strip())
     if details:
         return f"command failed with exit {error.returncode}: {rendered_cmd}: {details}"
     return f"command failed with exit {error.returncode}: {rendered_cmd}"

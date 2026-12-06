@@ -1271,8 +1271,7 @@ def create_model_proxy_app(
     service_log: ServiceLog | None = None,
 ) -> web.Application:
     hooks = {
-        name: load_hook(provider, config.path, config.env, LOGGER)
-        for name, provider in config.providers.items()
+        name: load_hook(provider, LOGGER) for name, provider in config.providers.items()
     }
     logs = (
         DebugLogs(debug_directory, config.providers)

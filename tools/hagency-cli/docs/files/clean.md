@@ -7,7 +7,7 @@
 ```sh
 hgc file clean --dry-run
 hgc file clean --agent codex --agent claude
-hgc file clean --config ./hagency-cleanup.toml --dry-run
+hgc file clean --config ./cleanup.toml --dry-run
 hgc file clean -r project_default ./ --dry-run
 hgc file clean -r project_default ./ --yes
 hgc file clean -r empty_directories ./ --dry-run
@@ -22,7 +22,7 @@ hgc file clean -r empty_directories ./ --dry-run
 
 Because builtin automatic rules include Agent sources, running bare `hgc file clean` or `-r auto` on Windows stops before scanning with `unsupported_platform`, lists up to five incompatible rules and sources (with an omitted count and shortened long labels), and exits with status `1` without partially executing supported rules.
 
-`clean.project_default` is defined in this repository's [`hagency-cleanup.toml`](../../../../hagency-cleanup.toml), not in packaged `defaults.toml`. A wheel installation outside a Hagency workspace can use `hgc file purge` for project artifacts or select builtin `clean.empty_directories`; additional `clean` project/path rules require a repository `hagency-cleanup.toml` or `--config`.
+`clean.project_default` is defined in this repository's [`cleanup.toml`](../../../../.agents/config/hagency/cleanup.toml), not in packaged `defaults.toml`. A wheel installation without included cleanup rules can use `hgc file purge` for project artifacts or select builtin `clean.empty_directories`; additional `clean` project/path rules require an included or local `cleanup.toml` or `--config`.
 
 ## Selecting Agent sources vs rules
 

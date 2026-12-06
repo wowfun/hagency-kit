@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from tests.support import IsolatedConfig
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -71,7 +72,7 @@ class CleanupUI:
         return self.confirm
 
 
-class CleanupTests(unittest.TestCase):
+class CleanupTests(IsolatedConfig, unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -80,11 +81,9 @@ class CleanupTests(unittest.TestCase):
         self.home.mkdir()
         self.repo = self.base / "repo"
         self.repo.mkdir()
-        # Workspace identity alone is used; the source registry need not parse.
-        (self.repo / "hagency-config.toml").write_text("invalid = [")
-        self.rules_file = self.repo / "hagency-cleanup.toml"
+        self.rules_file = self.repo / "cleanup.toml"
         self.rules_file.write_text("schema_version = 1\n")
-        environment = {"HOME": str(self.home), "USERPROFILE": str(self.home), "PATH": "/usr/bin:/bin"}
+        environment = {"XDG_CONFIG_HOME": os.environ["XDG_CONFIG_HOME"], "XDG_STATE_HOME": os.environ["XDG_STATE_HOME"], "HOME": str(self.home), "USERPROFILE": str(self.home), "PATH": "/usr/bin:/bin"}
         if sys.platform == "win32":
             git = WHICH("git")
             system_directory = (
@@ -101,11 +100,6 @@ class CleanupTests(unittest.TestCase):
                 os.environ,
                 environment,
                 clear=True,
-            )
-        )
-        self.enterContext(
-            mock.patch.object(
-                config, "_installed_workspace_root", return_value=self.repo
             )
         )
         self.enterContext(
@@ -205,7 +199,13 @@ class CleanupTests(unittest.TestCase):
             launcher.symlink_to(entries[current])
         return entries
 
-    def test_discovery_prefers_ancestor_without_parsing_business_config(self):
+    def use_workspace_rules(self):
+        directory = self.repo / ".agents/config/hagency"
+        directory.mkdir(parents=True)
+        self.rules_file = self.rules_file.replace(directory / "cleanup.toml")
+
+    def test_discovery_prefers_nearest_workspace(self):
+        self.use_workspace_rules()
         child = self.repo / "a/b"
         child.mkdir(parents=True)
         self.write_rules("""[[rules]]
@@ -218,25 +218,26 @@ preselect_after_days=11
         self.assertEqual(rule.preselect_after_days, 11)
         self.assertEqual(rule.origin, str(self.rules_file))
 
-    def test_editable_fallback_and_missing_automatic_file_use_builtins(self):
+    def test_missing_workspace_and_global_rules_use_builtins(self):
+        self.use_workspace_rules()
         self.rules_file.unlink()
-        snapshot = config.load_rules(cwd=self.base)
+        snapshot = config.load_rules(cwd=self.repo)
         self.assertEqual(snapshot.files[-1], (self.rules_file, None))
         self.assertTrue(any(rule.id == "purge.artifacts" for rule in snapshot.rules))
-        with mock.patch.object(config, "_installed_workspace_root", return_value=None):
-            standalone = config.load_rules(cwd=self.base)
-        self.assertEqual(len(standalone.files), 1)
+        standalone = config.load_rules(cwd=self.base)
+        self.assertEqual(len(standalone.files), 2)
 
-    def test_nearest_workspace_missing_file_does_not_read_outer_or_editable_rules(self):
+    def test_nearest_workspace_missing_file_does_not_read_outer_rules(self):
+        self.use_workspace_rules()
         self.write_rules("""[[rules]]
 id="purge.artifacts"
 enabled=false
 """)
         nested = self.repo / "nested"
         nested.mkdir()
-        (nested / "hagency-config.toml").write_text("invalid = [")
+        (nested / ".agents/config/hagency").mkdir(parents=True)
         snapshot = config.load_rules(cwd=nested)
-        self.assertEqual(snapshot.files[-1], (nested / "hagency-cleanup.toml", None))
+        self.assertEqual(snapshot.files[-1], (nested / ".agents/config/hagency/cleanup.toml", None))
         self.assertTrue(
             next(
                 rule for rule in snapshot.rules if rule.id == "purge.artifacts"
@@ -244,9 +245,10 @@ enabled=false
         )
 
     def test_scan_target_never_selects_config_and_no_user_config_is_read(self):
+        self.use_workspace_rules()
         target = self.project()
         artifact = self.artifact(target)
-        self.file(target / "hagency-cleanup.toml", "invalid = [")
+        self.file(target / ".agents/config/hagency/cleanup.toml", "invalid = [")
         self.file(self.home / ".config/hagency/hagency-cleanup.toml", "invalid = [")
         with mock.patch.object(Path, "cwd", return_value=self.repo):
             report = purge_space(
@@ -285,7 +287,7 @@ auto_apply=true
 match = 'within="~/cache" & glob="*.tmp"'
 """
         )
-        snapshot = config.load_rules(Path("hagency-cleanup.toml"), cwd=self.repo)
+        snapshot = config.load_rules(Path("cleanup.toml"), cwd=self.repo)
         self.assertEqual(entries(snapshot.rules[-1].match)[0].root, self.home / "cache")
 
     def test_invalid_configs_fail_before_scan(self):
@@ -372,6 +374,7 @@ match = 'within=false'
                 self.assertEqual(report.issues[0].code, "config_error")
 
     def test_missing_explicit_and_invalid_found_configs_are_errors(self):
+        self.use_workspace_rules()
         self.rules_file.unlink()
         report = self.purge(self.base)
         self.assertEqual(report.exit_code, 1)
@@ -570,6 +573,7 @@ match = 'source="project" & glob="build/payload"'
         self.assertTrue(any(issue.code == "config_changed" for issue in report.issues))
 
     def test_automatic_config_appearing_after_preview_stops_deletion(self):
+        self.use_workspace_rules()
         self.rules_file.unlink()
         root = self.project()
         target = self.artifact(root)

@@ -1,0 +1,18 @@
+name = "content"
+description = "Content creation profile."
+
+[skill."JimLiu/baoyu-skills"]
+
+[skill."zarazhangrui/frontend-slides"]
+
+[skill."op7418/guizang-ppt-skill"]
+
+[skill."tt-a1i/archify"]
+
+[skill."DreambigOu/ELI5"]
+include = ["eli5"]
+
+[skill."tw93/Waza"]
+include = ["skills/write"]
+
+[skill."op7418/guizang-product-video-skill"]

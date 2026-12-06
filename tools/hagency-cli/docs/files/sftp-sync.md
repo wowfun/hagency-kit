@@ -21,13 +21,13 @@ Creates a starter `.vscode/sftp.json` without connecting to a server or embeddin
 | Mode | Invocation | Configuration and options |
 | --- | --- | --- |
 | Config mode | Omit `REMOTE` (`hgc file push`) | Reads `.vscode/sftp.json` under `--root` (or current directory) using the same `context` -> `remotePath` mapping as VSCode-SFTP, plus `ignore`, `ignoreFile`, `remoteTimeOffsetInHours`, `filePerm`, `dirPerm`, and `useTempFile`/`openSsh`. Supports `--profile` (`NAME`, `CONFIG:PROFILE`, or `CONFIG:` for the base config without `defaultProfile`); single configs and `defaultProfile` resolve automatically, and ambiguous short names fail. |
-| Temporary endpoint | Supply `REMOTE` (`[user@]host:path`) | Bypasses `.vscode/sftp.json` completely (even when malformed), using `--root` (or current directory) as local root with safe non-deleting defaults. Requires a non-empty remote path (`host:.` for remote home, `host:~/path`, SSH aliases, `user@host`, IPv6 brackets, Windows drives). Mutually exclusive with `--profile`; accepts `-P/--port`, `-i/--identity`, repeatable `--exclude`, `--skip-create`, `--ignore-existing`, and (on `push`/`pull` only) `--delete` and `-u/--update`. |
+| Temporary endpoint | Supply `REMOTE` (`[user@]host:path`) | Bypasses `.vscode/sftp.json` completely (even when malformed), using `--root` (or current directory) as local root with safe non-deleting defaults. Requires a non-empty remote path (`host:.` for remote home, `host:~/path`, SSH aliases, `user@host`, IPv6 brackets, Windows drives). Mutually exclusive with `--profile, -p`; accepts `--port, -P`, `--identity, -i`, repeatable `--exclude, -e`, `--skip-create`, `--ignore-existing`, and (on `push`/`pull` only) `--delete` and `--update, -u`. |
 
 ```sh
 # Config mode
 hgc file push --dry-run
 hgc file push --git-changed
-hgc file pull --profile staging
+hgc file pull -p staging
 hgc file sync
 
 # Temporary endpoint mode
@@ -61,7 +61,7 @@ Restricts an upload to staged, unstaged, untracked, deleted, and renamed paths i
 ## Security, authentication, and SSH precedence
 
 - **Protected metadata**: `.git` files/directories (including worktree and submodule Git metadata) and `.vscode/sftp.json` at every depth and case variant are unconditionally excluded on both sides; user `!` negation rules cannot re-include them.
-- **Authentication**: Config mode supports password, private key, SSH agent (bound per connection without mutating `SSH_AUTH_SOCK`; Pageant/OpenSSH on Windows), and `~/.ssh/config`. Temporary mode has no password option (preload encrypted keys into the agent); explicit endpoint `user@`, `-P`, and `-i` override `~/.ssh/config` (`HostName`, `User`, `Port`, `IdentityFile`, `ProxyCommand`), with port `22` and the current system user as final fallbacks. Remote host keys must already be trusted in `known_hosts`.
+- **Authentication**: Config mode supports password, private key, SSH agent (bound per connection without mutating `SSH_AUTH_SOCK`; Pageant/OpenSSH on Windows), and `~/.ssh/config`. Temporary mode has no password option (preload encrypted keys into the agent); explicit endpoint `user@`, `--port`, and `--identity` override `~/.ssh/config` (`HostName`, `User`, `Port`, `IdentityFile`, `ProxyCommand`), with port `22` and the current system user as final fallbacks. Remote host keys must already be trusted in `known_hosts`.
 
 ## Remote WSL over SFTP
 

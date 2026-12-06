@@ -7,7 +7,7 @@ __pycache__/
 .references/
 .venv/
 
-profiles/*/.agents/skills/
+/.agents/skills/
 
 # tools/harness-plugins build & staged artifacts
 tools/harness-plugins/**/node_modules/

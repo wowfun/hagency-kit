@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from tests.support import IsolatedConfig
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -19,13 +20,11 @@ from hagency_cli import cli
 from hagency_cli.commands import file as file_commands
 from hagency_cli.commands.shared import CommandGroup, get_command_set
 from hagency_cli.files.sync.models import SyncDirection
-from hagency_cli.workspace.discovery import init_workspace
+from hagency_cli.workspace.discovery import init_config_node, resolve_writable_node
+from hagency_cli.workspace.config import write_toml
 from hagency_cli.workspace.errors import WorkspaceError
 from hagency_cli.workspace.git import run
-from hagency_cli.workspace.operations.profiles import (
-    add_profile,
-    apply_profile_to_directory,
-)
+from hagency_cli.workspace.operations.config import apply_config_to_directory
 from hagency_cli.workspace.operations.skills import add_skills
 from hagency_cli.workspace.operations.sources import add_source
 
@@ -49,7 +48,7 @@ def imported_modules(path: Path, tree: ast.AST) -> set[str]:
     return imported
 
 
-class ArchitectureTests(unittest.TestCase):
+class ArchitectureTests(IsolatedConfig, unittest.TestCase):
     def test_subprocess_output_is_captured_and_forwarded_only_through_progress(self):
         code = "import sys; print('output'); print('diagnostic', file=sys.stderr)"
         events = []
@@ -128,45 +127,25 @@ class ArchitectureTests(unittest.TestCase):
                         (path.name, name),
                     )
 
-    def test_workspace_dependencies_flow_from_profiles_to_skills_to_sources(self):
-        for name, forbidden in (
-            ("sources", {"skills", "profiles", "operations"}),
-            ("skills", {"profiles", "operations"}),
-            ("profiles", {"operations"}),
-        ):
-            tree = ast.parse((PACKAGE / "workspace" / f"{name}.py").read_text())
-            imports = imported_modules(PACKAGE / "workspace" / f"{name}.py", tree)
+    def test_workspace_layers_do_not_depend_on_their_consumers(self):
+        boundaries = {
+            "config": ("context", "discovery", "operations"),
+            "discovery": ("context", "operations", "sources", "skills", "selections"),
+            "sources": ("context", "operations", "skills", "selections"),
+            "skills": ("operations", "selections", "context"),
+            "selections": ("context", "operations"),
+            "context": ("operations", "selections", "tool_catalog"),
+            "operations/config": ("operations.skills", "operations.sources"),
+            "operations/sources": ("operations.config", "operations.skills"),
+            "operations/skills": ("operations.config",),
+        }
+        for module, forbidden in boundaries.items():
+            path = PACKAGE / "workspace" / f"{module}.py"
+            imports = imported_modules(path, ast.parse(path.read_text(encoding="utf-8")))
             for dependency in forbidden:
-                self.assertFalse(
-                    any(
-                        module.startswith(f"hagency_cli.workspace.{dependency}")
-                        for module in imports
-                    ),
-                    (name, imports),
-                )
-        for rel_path in (
-            Path("workspace/operations/sources.py"),
-            Path("workspace/operations/skills.py"),
-            Path("commands/source.py"),
-            Path("commands/skill.py"),
-        ):
-            target = PACKAGE / rel_path
-            imports = imported_modules(
-                target, ast.parse(target.read_text(encoding="utf-8"))
-            )
-            self.assertFalse(
-                any(
-                    module.startswith(
-                        (
-                            "hagency_cli.workspace.profiles",
-                            "hagency_cli.workspace.operations.profiles",
-                            "hagency_cli.commands.profile",
-                        )
-                    )
-                    for module in imports
-                ),
-                (rel_path, imports),
-            )
+                prefix = f"hagency_cli.workspace.{dependency}"
+                self.assertFalse(any(name == prefix or name.startswith(prefix + ".") for name in imports),
+                                 (module, dependency))
 
     def test_business_import_graph_has_no_cycles(self):
         class RuntimeImports(ast.NodeTransformer):
@@ -184,7 +163,7 @@ class ArchitectureTests(unittest.TestCase):
             parts = path.relative_to(PACKAGE.parent).with_suffix("").parts
             name = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
             graph[name] = imported_modules(
-                path, RuntimeImports().visit(ast.parse(path.read_text()))
+                path, RuntimeImports().visit(ast.parse(path.read_text(encoding="utf-8")))
             )
         visited = set()
 
@@ -222,8 +201,9 @@ def paths(command, prefix=()):
 command_paths = list(paths(get_command(app)))
 for invalid_config in (False, True):
     if invalid_config:
-        Path('hagency-config.toml').write_text('invalid = [')
-        Path('hagency-model-proxy.toml').write_text('invalid = [')
+        Path('.agents/config/hagency').mkdir(parents=True)
+        Path('.agents/config/hagency/config.toml').write_text('invalid = [')
+        Path('.agents/config/hagency/model-proxy.toml').write_text('invalid = [')
         Path('.vscode').mkdir()
         Path('.vscode/sftp.json').write_text('{invalid')
     before = {str(p): p.read_bytes() if p.is_file() else None
@@ -232,14 +212,7 @@ for invalid_config in (False, True):
         mock.patch('subprocess.Popen', side_effect=AssertionError('spawned a process')),
         mock.patch('socket.socket', side_effect=AssertionError('opened a socket')),
         mock.patch('builtins.input', side_effect=AssertionError('prompted for input')),
-        mock.patch('hagency_cli.workspace.discovery.resolve_workspace_root',
-                   side_effect=AssertionError('resolved a workspace')),
-        mock.patch('hagency_cli.workspace.context.resolve_workspace_root',
-                   side_effect=AssertionError('resolved a workspace')),
-        mock.patch('hagency_cli.workspace.operations.skills.resolve_workspace_root',
-                   side_effect=AssertionError('resolved a workspace')),
-        mock.patch('hagency_cli.commands.completion.resolve_workspace_root',
-                   side_effect=AssertionError('resolved a workspace')),
+        mock.patch('hagency_cli.workspace.discovery.find_local_workspace', side_effect=AssertionError('resolved a workspace')),
     ):
         for path in command_paths:
             for flag in ('-h', '--help'):
@@ -253,7 +226,7 @@ for invalid_config in (False, True):
                         raise AssertionError(('help did not exit', path))
                 assert stderr.getvalue() == '', (path, stderr.getvalue())
                 assert stdout.getvalue().startswith('Usage: hgc'), path
-                assert '-h, --help' in stdout.getvalue(), path
+                assert '--help, -h' in stdout.getvalue(), path
     after = {str(p): p.read_bytes() if p.is_file() else None
              for p in Path('.').rglob('*')}
     assert before == after, 'help changed files'
@@ -285,9 +258,9 @@ print(json.dumps(sorted(sys.modules)))
             root = Path(directory)
             stdout, stderr = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                result = init_workspace(None, root, force=False, dry_run=False)
-            self.assertEqual(result, root)
-            self.assertTrue((result / "hagency-config.toml").is_file())
+                result = init_config_node(resolve_writable_node(root, root_value=root), force=False, dry_run=False)
+            self.assertIn("initialized config", result)
+            self.assertTrue((root / ".agents/config/hagency/config.toml").is_file())
             self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
 
     def test_source_skill_and_profile_success_and_failure_are_silent_without_progress(
@@ -300,7 +273,7 @@ print(json.dumps(sorted(sys.modules)))
             (source / "demo/SKILL.md").write_text("fixture")
             stdout, stderr = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                init_workspace(None, root, force=False, dry_run=False)
+                init_config_node(resolve_writable_node(root, root_value=root), force=False, dry_run=False)
                 name = add_source(
                     source_value="local",
                     name_value=None,
@@ -318,18 +291,9 @@ print(json.dumps(sorted(sys.modules)))
                     root_value=str(root),
                     skills_path=str(root / "skills"),
                 )
-                profile = add_profile(
-                    name="profile",
-                    description=None,
-                    add_skill="local:demo",
-                    include=None,
-                    exclude=None,
-                    root_value=str(root),
-                    checkout_dir=None,
-                    dry_run=False,
-                )
-                links = apply_profile_to_directory(
-                    name="profile",
+                write_toml(root / ".agents/config/hagency/profiles/profile/config.toml", {"skill": {"local": {"include": ["demo"]}}})
+                links = apply_config_to_directory(
+                    profile_name="profile",
                     cwd=root,
                     skills_path=str(root / "profile-copy"),
                     skills_root=None,
@@ -342,7 +306,6 @@ print(json.dumps(sorted(sys.modules)))
                 with self.assertRaises(WorkspaceError):
                     add_skills(skill="unknown", cwd=root, root_value=str(root))
             self.assertEqual(name, "local")
-            self.assertEqual(profile["name"], "profile")
             self.assertEqual(len(skill_report.selected), 1)
             self.assertEqual(len(links), 1)
             self.assertEqual(
@@ -358,14 +321,14 @@ print(json.dumps(sorted(sys.modules)))
             other_cwd = base / "other"
             invocation_cwd.mkdir(parents=True)
             other_cwd.mkdir()
-            init_workspace(None, root, force=False, dry_run=False)
+            init_config_node(resolve_writable_node(root, root_value=root), force=False, dry_run=False)
             source = root / "skills/demo"
             source.mkdir(parents=True)
             (source / "SKILL.md").write_text("fixture", encoding="utf-8")
-            profile = root / "profiles/demo/config.toml"
+            profile = root / ".agents/config/hagency/profiles/demo/config.toml"
             profile.parent.mkdir(parents=True)
             profile.write_text(
-                '[skill.workspace]\ninclude = ["skills/demo"]\n', encoding="utf-8"
+                '[skill.kit]\ninclude = ["skills/demo"]\n', encoding="utf-8"
             )
 
             for root_value, skills_path, skills_root, destination in (
@@ -375,8 +338,8 @@ print(json.dumps(sorted(sys.modules)))
             ):
                 with self.subTest(destination=destination):
                     with mock.patch.object(Path, "cwd", return_value=other_cwd):
-                        links = apply_profile_to_directory(
-                            name="demo",
+                        links = apply_config_to_directory(
+                            profile_name="demo",
                             cwd=invocation_cwd,
                             root_value=root_value,
                             skills_path=skills_path,
@@ -391,10 +354,10 @@ print(json.dumps(sorted(sys.modules)))
                         (destination / "demo/SKILL.md").read_text(), "fixture"
                     )
             self.assertFalse((other_cwd / ".agents").exists())
-            self.assertFalse((root / ".agents").exists())
+            self.assertFalse((root / ".agents/skills").exists())
 
 
-class CommandTreeTests(unittest.TestCase):
+class CommandTreeTests(IsolatedConfig, unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -420,14 +383,13 @@ class CommandTreeTests(unittest.TestCase):
         self.assertEqual(
             set(command.commands),
             {
-                "init",
+                "config",
                 "ln",
                 "source",
                 "s",
                 "skill",
                 "tool",
-                "profile",
-                "p",
+                "c",
                 "file",
                 "service",
             },
@@ -449,20 +411,7 @@ class CommandTreeTests(unittest.TestCase):
                 "uninstall",
             },
             "skill": {"list", "ls", "add", "install", "a", "i"},
-            "profile": {
-                "list",
-                "ls",
-                "show",
-                "add",
-                "update",
-                "u",
-                "remove",
-                "rm",
-                "apply",
-                "install",
-                "a",
-                "i",
-            },
+            "config": {"init", "list", "ls", "show", "include", "add", "a", "exclude", "remove", "rm", "apply", "install", "i"},
             "file": {
                 "init",
                 "push",
@@ -484,7 +433,7 @@ class CommandTreeTests(unittest.TestCase):
             {"start", "stop", "restart"},
         )
         self.assertEqual(set(command.commands["s"].commands), expected["source"])
-        self.assertEqual(set(command.commands["p"].commands), expected["profile"])
+        self.assertEqual(set(command.commands["c"].commands), expected["config"])
 
     def test_help_alias_map_matches_registered_callbacks_and_groups(self):
         found_aliases = {}
@@ -549,7 +498,7 @@ class CommandTreeTests(unittest.TestCase):
                 # The invoked spelling appears in Usage; all operational help is shared.
                 self.assertEqual(stdout.split("\n\n", 1)[1], full.split("\n\n", 1)[1])
 
-        for path in ((), ("source",), ("skill",), ("profile",), ("tool",)):
+        for path in ((), ("source",), ("skill",), ("config",), ("tool",)):
             with self.subTest(group=path):
                 stdout, _stderr = self.run_main(*path, "--help")
                 command_list = stdout.split("Commands:\n", 1)[1]
@@ -578,11 +527,11 @@ class CommandTreeTests(unittest.TestCase):
             (): (
                 "https://github.com/wowfun/hagency-kit/tree/main/tools/hagency-cli/docs",
             ),
-            ("init",): ("replaces the entire config", "--force", "--dry-run"),
+            ("config", "init"): ("replaces the entire config", "--force", "--dry-run"),
             ("source", "sync"): ("1-based", "local-only commits", "without fetching"),
             ("source", "remove"): ("keep its checkout", "retain their references"),
             ("skill", "add"): ("./.agents/skills", "without network access or writes"),
-            ("profile", "apply"): (
+            ("config", "apply"): (
                 "./.agents/skills",
                 "--with-tools",
                 "links may be retargeted",
@@ -624,14 +573,13 @@ class CommandTreeTests(unittest.TestCase):
         for path in (
             ("skill", "list"),
             ("source", "list"),
-            ("profile", "list"),
+            ("config", "list"),
             ("service", "model-proxy", "stop"),
             ("tool", "list"),
         ):
             cases[path] = (
                 *cases.get(path, ()),
-                "current directory",
-                "editable checkout",
+                "nearest local workspace",
             )
         for path, phrases in cases.items():
             with self.subTest(path=path):
@@ -644,7 +592,7 @@ class CommandTreeTests(unittest.TestCase):
     def test_old_entrypoints_are_rejected(self):
         cases = [
             (name,)
-            for name in ("sync", "space", "serve", "push", "pull", "l2r", "r2l", "both")
+            for name in ("init", "profile", "p", "sync", "space", "serve", "push", "pull", "l2r", "r2l", "both")
         ]
         cases += [
             ("file", name)
@@ -704,42 +652,3 @@ class CommandTreeTests(unittest.TestCase):
                             self.assertEqual(
                                 sync.call_args.kwargs["exclude"], ["*.tmp", "cache/"]
                             )
-
-    def test_legacy_multi_values_are_limited_to_profile_mutations(self):
-        suffix = [
-            "content",
-            "-AS",
-            "workspace",
-            "-i",
-            "one",
-            "two",
-            "--exclude=old",
-            "draft",
-        ]
-        expanded = [
-            "content",
-            "-AS",
-            "workspace",
-            "-i",
-            "one",
-            "-i",
-            "two",
-            "--exclude=old",
-            "--exclude",
-            "draft",
-        ]
-        for group in ("profile", "p"):
-            for action in ("add", "a", "update", "u"):
-                self.assertEqual(
-                    cli.normalize_legacy_multi_value_options([group, action, *suffix]),
-                    [group, action, *expanded],
-                )
-        for prefix in (
-            ["file", "push"],
-            ["file", "pull"],
-            ["file", "sync"],
-            ["skill", "add"],
-            ["profile", "apply"],
-        ):
-            args = [*prefix, "--exclude", "*.tmp", "host:/remote"]
-            self.assertEqual(cli.normalize_legacy_multi_value_options(args), args)

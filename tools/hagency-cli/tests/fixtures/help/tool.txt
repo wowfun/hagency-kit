@@ -3,7 +3,7 @@ Usage: hgc tool [OPTIONS] COMMAND [ARGS]...
   Manage workspace and profile tools.
 
 Options:
-  --help  Show this message and exit.
+  --help, -h  Show this message and exit.
 
 Commands:
   list, ls            List tools and their status on PATH.

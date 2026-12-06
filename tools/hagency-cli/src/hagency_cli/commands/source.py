@@ -9,7 +9,13 @@ from hagency_cli.commands.completion import (
     complete_profile,
     complete_source,
 )
-from hagency_cli.commands.options import WorkspaceRootOption
+from hagency_cli.commands.options import (
+    ConfigDir,
+    GlobalScope,
+    ProfileOption,
+    WorkspaceRootOption,
+    common_option,
+)
 from hagency_cli.commands.shared import (
     aliased_command,
     command_errors,
@@ -17,19 +23,17 @@ from hagency_cli.commands.shared import (
     die,
     make_app,
     render_event,
+    require_at_most_one,
 )
 from hagency_cli.workspace.catalog import source_health_warning
-from hagency_cli.workspace.context import (
-    load_registry,
-    load_sources,
-    workspace_root_arg,
-)
+from hagency_cli.workspace.context import effective_config
+from hagency_cli.workspace.errors import display_remote_url
 from hagency_cli.workspace.operations.sources import (
     add_source,
     remove_source,
     sync_selected_sources,
 )
-from hagency_cli.workspace.sources import raw_source_by_name, resolve_sources
+from hagency_cli.workspace.sources import raw_source_by_name
 
 source_app = make_app(
     help_text="Manage registered skill sources and their checkouts.",
@@ -41,10 +45,12 @@ def source_kind(source) -> str:
     return "remote" if source.remote else "local"
 
 
-def source_list_command(*, root_value: str | None, checkout_dir: str | None) -> None:
-    root = workspace_root_arg(root_value)
+def source_list_command(
+    *, root_value: str | None, checkout_dir: str | None, **scope
+) -> None:
+    config = effective_config(root_value=root_value, progress=render_event, **scope)
     invalid: dict[str, str] = {}
-    sources = load_sources(root, checkout_dir, invalid=invalid)
+    sources = config.sources(checkout_dir, invalid=invalid)
     for name, issue in invalid.items():
         diagnostic(f"Warning: invalid source {name}: {issue}", "warning")
     print("name\ttype\tpath\turl\tref")
@@ -58,7 +64,7 @@ def source_list_command(*, root_value: str | None, checkout_dir: str | None) -> 
                     name,
                     source_kind(source),
                     str(source.path),
-                    remote.url if remote else "-",
+                    display_remote_url(remote.url) if remote else "-",
                     remote.ref if remote else "-",
                 ]
             )
@@ -66,13 +72,11 @@ def source_list_command(*, root_value: str | None, checkout_dir: str | None) -> 
 
 
 def source_show_command(
-    *, name: str, root_value: str | None, checkout_dir: str | None
+    *, name: str, root_value: str | None, checkout_dir: str | None, **scope
 ) -> None:
-    root = workspace_root_arg(root_value)
-    registry = load_registry(root)
-    sources = resolve_sources(
-        registry, repo_root=root, checkout_override=checkout_dir, only=name
-    )
+    config = effective_config(root_value=root_value, progress=render_event, **scope)
+    registry = config.data
+    sources = config.sources(checkout_dir, only=name)
     source = sources.get(name)
     if source is None:
         die(f"unknown source: {name}")
@@ -88,7 +92,7 @@ def source_show_command(
     if "path" in raw_source:
         print(f"path: {raw_source['path']}")
     if remote:
-        print(f"remote.url: {raw_remote.get('url', remote.url)}")
+        print(f"remote.url: {display_remote_url(remote.url)}")
         print(f"remote.name: {raw_remote.get('name', remote.name)}")
         print(f"remote.ref: {raw_remote.get('ref', remote.ref)}")
 
@@ -99,6 +103,9 @@ def source_show_command(
 @command_errors
 def source_list_cli(
     root: WorkspaceRootOption = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
+    profile: ProfileOption = None,
     checkout_dir: Annotated[
         str | None,
         typer.Option(
@@ -109,7 +116,13 @@ def source_list_cli(
     ] = None,
 ) -> None:
     """List registered sources and their resolved local paths, including missing checkouts."""
-    source_list_command(root_value=root, checkout_dir=checkout_dir)
+    source_list_command(
+        root_value=root,
+        config_value=config,
+        global_scope=global_scope,
+        profile_name=profile,
+        checkout_dir=checkout_dir,
+    )
 
 
 @source_app.command("show", short_help="Show one configured source.")
@@ -119,6 +132,9 @@ def source_show_cli(
         str, typer.Argument(help="Source name", autocompletion=complete_source)
     ],
     root: WorkspaceRootOption = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
+    profile: ProfileOption = None,
     checkout_dir: Annotated[
         str | None,
         typer.Option(
@@ -129,7 +145,14 @@ def source_show_cli(
     ] = None,
 ) -> None:
     """Show the selected source's settings, resolved path and local availability."""
-    source_show_command(name=name, root_value=root, checkout_dir=checkout_dir)
+    source_show_command(
+        name=name,
+        root_value=root,
+        config_value=config,
+        global_scope=global_scope,
+        profile_name=profile,
+        checkout_dir=checkout_dir,
+    )
 
 
 @aliased_command(
@@ -141,20 +164,31 @@ def source_show_cli(
 @command_errors
 def source_add_cli(
     source: Annotated[
-        str, typer.Argument(help="Source name, or Git URL to infer the name from")
+        str,
+        typer.Argument(
+            help="Local source name, repository ID (owner/repo), or Git URL"
+        ),
     ],
     name: Annotated[
         str | None,
         typer.Option(
-            "--name", help="Override inferred source name when source is a Git URL"
+            "--name", help="Source ID to use instead of the inferred owner/repo"
         ),
     ] = None,
     url: Annotated[str | None, typer.Option("--url", help="Git remote URL")] = None,
-    path: Annotated[
+    checkout_dir: Annotated[
         str | None,
         typer.Option(
+            "--checkout-dir",
+            help="Save a checkout under DIR/<source-id>",
+            autocompletion=complete_directory,
+        ),
+    ] = None,
+    path: Annotated[
+        str | None,
+        common_option(
             "--path",
-            help="Explicit local or checkout path",
+            help="Explicit local path or checkout ending in the source ID",
             autocompletion=complete_directory,
         ),
     ] = None,
@@ -169,20 +203,26 @@ def source_add_cli(
         typer.Option("--sync", help="Sync the added source after writing the config"),
     ] = False,
     root: WorkspaceRootOption = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
+    profile: ProfileOption = None,
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Preview without writing"),
+        common_option("--dry-run", help="Preview without writing"),
     ] = False,
 ) -> None:
     """Register a local directory or Git repository. Relative source paths resolve
-    from the workspace root. With --sync, a failed checkout leaves the source
-    registered. A dry run previews registration and sync without fetching.
+    from the declaring node's path anchor. With --sync, a failed first fetch rolls back the
+    registration if no checkout was created and the registry is unchanged.
+    A dry run previews registration and sync without fetching.
 
     \b
       hgc source add my-skills --path ./shared/skills
       hgc source add https://github.com/owner/repo.git --sync
     """
+    require_at_most_one({"--checkout-dir": checkout_dir, "--path": path})
     add_source(
+        checkout_dir=checkout_dir,
         source_value=source,
         name_value=name,
         url_value=url,
@@ -191,6 +231,9 @@ def source_add_cli(
         remote_name=remote_name,
         sync=sync,
         root_value=root,
+        config_value=config,
+        global_scope=global_scope,
+        profile_name=profile,
         dry_run=dry_run,
         progress=render_event,
     )
@@ -209,19 +252,29 @@ def source_remove_cli(
     ],
     force: Annotated[
         bool,
-        typer.Option("--force", help="Remove even if profiles reference the source"),
+        common_option("--force", help="Remove even if profiles reference the source"),
     ] = False,
     root: WorkspaceRootOption = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
+    profile: ProfileOption = None,
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Preview without writing"),
+        common_option("--dry-run", help="Preview without writing"),
     ] = False,
 ) -> None:
     """Unregister a source and keep its checkout and installed skills. With
     --force, any profiles using the source retain their references.
     """
     remove_source(
-        name=name, force=force, root_value=root, dry_run=dry_run, progress=render_event
+        name=name,
+        force=force,
+        root_value=root,
+        config_value=config,
+        global_scope=global_scope,
+        profile_name=profile,
+        dry_run=dry_run,
+        progress=render_event,
     )
 
 
@@ -230,13 +283,11 @@ def source_remove_cli(
 def source_sync_cli(
     names: Annotated[
         list[str] | None,
-        typer.Argument(
-            help="Source names to sync", autocompletion=complete_source
-        ),
+        typer.Argument(help="Source names to sync", autocompletion=complete_source),
     ] = None,
     profile: Annotated[
         str | None,
-        typer.Option(
+        common_option(
             "--profile",
             help="Include sources selected by this profile",
             autocompletion=complete_profile,
@@ -264,6 +315,8 @@ def source_sync_cli(
         ),
     ] = False,
     root: WorkspaceRootOption = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
     checkout_dir: Annotated[
         str | None,
         typer.Option(
@@ -274,7 +327,9 @@ def source_sync_cli(
     ] = None,
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Preview Git operations without fetching or writing"),
+        common_option(
+            "--dry-run", help="Preview Git operations without fetching or writing"
+        ),
     ] = False,
 ) -> None:
     """Sync all registered sources or the union of the given names and profile
@@ -288,6 +343,8 @@ def source_sync_cli(
         source_slice=source_slice,
         reanchor=reanchor,
         root_value=root,
+        config_value=config,
+        global_scope=global_scope,
         checkout_dir=checkout_dir,
         dry_run=dry_run,
         progress=render_event,

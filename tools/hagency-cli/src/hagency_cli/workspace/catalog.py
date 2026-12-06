@@ -5,15 +5,14 @@ from pathlib import Path
 
 from hagency_cli.workspace.errors import fail
 from hagency_cli.workspace.events import Progress, emit_event
-from hagency_cli.workspace.profiles import inspect_profile
+from hagency_cli.workspace.selections import inspect_skill_selections
 from hagency_cli.workspace.skills import (
     discover_skill_dirs,
     is_archived_location,
+    skill_scans,
     skill_skip_roots,
     source_relative_selector,
     source_skill_content,
-    workspace_skill_scans,
-    workspace_source,
 )
 from hagency_cli.workspace.sources import (
     Source,
@@ -60,11 +59,10 @@ def source_health_warning(source: Source) -> str | None:
 
 
 def list_all_skill_rows(
-    root: Path, sources: dict[str, Source], *, progress: Progress | None = None
+    sources: dict[str, Source], *, progress: Progress | None = None
 ) -> list[SkillCatalogEntry]:
     rows = []
-    candidates = [("workspace", workspace_source(root)), *sources.items()]
-    for source_name, source in candidates:
+    for source_name, source in sources.items():
         if not source.path.exists():
             emit_event(
                 progress,
@@ -86,12 +84,11 @@ def list_all_skill_rows(
 
 
 def validate_skill_source_filters(
-    source_filters: list[str], sources: dict[str, Source], root: Path
+    source_filters: list[str], sources: dict[str, Source]
 ) -> list[str]:
     selected = dedupe_preserve_order(source_filters)
-    available = {"workspace": workspace_source(root), **sources}
     for source_name in selected:
-        source = available.get(source_name)
+        source = sources.get(source_name)
         if source is None:
             fail(f"unknown source: {source_name}")
         require_source_path(source)
@@ -99,39 +96,38 @@ def validate_skill_source_filters(
 
 
 def list_filtered_skill_rows(
-    root: Path, sources: dict[str, Source], source_filters: list[str]
+    sources: dict[str, Source], source_filters: list[str]
 ) -> list[SkillCatalogEntry]:
     rows = []
-    available = {"workspace": workspace_source(root), **sources}
-    for source_name in validate_skill_source_filters(source_filters, sources, root):
-        source = available[source_name]
+    for source_name in validate_skill_source_filters(source_filters, sources):
+        source = sources[source_name]
         skip_roots = skill_skip_roots(source_name, sources)
         for target in discover_skill_dirs(source.path, skip_roots=skip_roots):
             rows.append(catalog_entry(source_name, source, target.name, target))
     return rows
 
 
-def list_profile_skill_rows(
-    root: Path,
+def list_selected_skill_rows(
     sources: dict[str, Source],
-    profile: dict,
+    profile_name: str | None,
+    config: dict,
     source_filters: list[str],
     progress: Progress | None,
 ) -> list[SkillCatalogEntry]:
     if source_filters:
-        selected = validate_skill_source_filters(source_filters, sources, root)
-        profile = {
-            **profile,
+        selected = validate_skill_source_filters(source_filters, sources)
+        config = {
+            **config,
             "skill": {
-                name: config
-                for name, config in profile.get("skill", {}).items()
+                name: selectors
+                for name, selectors in config.get("skill", {}).items()
                 if name in selected
             },
         }
-    scans = workspace_skill_scans(root, sources)
-    result = inspect_profile(
-        profile.get("name", "<profile>"),
-        profile,
+    scans = skill_scans(sources)
+    result = inspect_skill_selections(
+        profile_name,
+        config,
         scans,
         progress=progress,
     )
@@ -146,18 +142,20 @@ def list_profile_skill_rows(
 
 
 def discover_catalog(
-    root: Path,
     sources: dict[str, Source],
     *,
-    profile: dict | None = None,
+    selected_config: dict | None = None,
+    profile_name: str | None = None,
     source_filters: list[str] | None = None,
     progress: Progress | None = None,
 ) -> tuple[SkillCatalogEntry, ...]:
     filters = source_filters or []
-    if profile is not None:
-        entries = list_profile_skill_rows(root, sources, profile, filters, progress)
+    if selected_config is not None:
+        entries = list_selected_skill_rows(
+            sources, profile_name, selected_config, filters, progress
+        )
     elif filters:
-        entries = list_filtered_skill_rows(root, sources, filters)
+        entries = list_filtered_skill_rows(sources, filters)
     else:
-        entries = list_all_skill_rows(root, sources, progress=progress)
+        entries = list_all_skill_rows(sources, progress=progress)
     return tuple(entries)

@@ -10,9 +10,11 @@ from typing import get_type_hints
 import typer
 
 # Typer 0.27 vendors Click and raises this exception even without a top-level click package.
+from typer._click.core import Command, Context
 from typer._click.exceptions import ClickException
+from typer._click.formatting import HelpFormatter, join_options
 from typer._click.globals import get_current_context
-from typer.core import TyperGroup
+from typer.core import TyperCommand, TyperGroup
 
 from hagency_cli.kernel.capabilities import SERVICE_ERRORS
 from hagency_cli.kernel.contributions import SERVICE_COMMANDS, CommandSet
@@ -103,6 +105,65 @@ def require_at_most_one(options: dict[str, object]) -> None:
         )
 
 
+def _format_parameters(
+    command: Command, ctx: Context, formatter: HelpFormatter
+) -> None:
+    arguments = []
+    options = []
+    for param in command.get_params(ctx):
+        record = param.get_help_record(ctx)
+        if record is None:
+            continue
+        if param.param_type_name == "argument":
+            arguments.append(record)
+            continue
+        label, description = record
+        # Typer sorts short names first. Change just the alias list, keeping its
+        # metavar, flag pairs, defaults, ranges and help text intact.
+        for names in (param.opts, param.secondary_opts):
+            if len(names) > 1:
+                original, _ = join_options(names)
+                ordered = sorted(names, key=lambda name: not name.startswith("--"))
+                label = label.replace(original, ", ".join(ordered), 1)
+        options.append((label, description))
+    for title, rows in (("Arguments", arguments), ("Options", options)):
+        if rows:
+            with formatter.section(title):
+                formatter.write_dl(rows)
+
+
+class _Command(TyperCommand):
+    def invoke(self, ctx):
+        from hagency_cli.workspace.discovery import ensure_global_config
+
+        if "global_scope" in ctx.params or "global_install" in ctx.params:
+            require_at_most_one(
+                {
+                    "--root": ctx.params.get("root"),
+                    "--config": ctx.params.get("config"),
+                    "--global": ctx.params.get("global_scope")
+                    or ctx.params.get("global_install"),
+                }
+            )
+        # Config init itself decides whether its target is the global node.
+        if not ctx.resilient_parsing and _active_command_path() != ("config", "init"):
+            try:
+                ensure_global_config()
+            except WorkspaceError as exc:
+                die(str(exc))
+        return super().invoke(ctx)
+
+    def format_options(self, ctx, formatter) -> None:
+        _format_parameters(self, ctx, formatter)
+
+
+class _App(typer.Typer):
+    """Use the hgc help layout for leaf commands as well as groups."""
+
+    def command(self, name=None, *, cls=None, **kwargs):
+        return super().command(name, cls=cls or _Command, **kwargs)
+
+
 class CommandGroup(TyperGroup):
     """Group registered command aliases in help without hiding them from completion."""
 
@@ -115,6 +176,22 @@ class CommandGroup(TyperGroup):
         return get_command_set().command_names(group, name)
 
     hgc_services: Services | None = None
+
+    def get_params(self, ctx):
+        params = super().get_params(ctx)
+        if ctx.parent is None:
+            # Both completion entry points emit a script. Sourcing or installing
+            # it is the shell owner's choice; parsing must not edit their rc file.
+            show = next((p for p in params if p.name == "show_completion"), None)
+            install = next((p for p in params if p.name == "install_completion"), None)
+            if show is not None and install is not None:
+                install.callback = show.callback
+                install.help = "Print the completion script for installation."
+        return params
+
+    def format_options(self, ctx, formatter) -> None:
+        _format_parameters(self, ctx, formatter)
+        self.format_commands(ctx, formatter)
 
     def main(self, *args, standalone_mode=True, **kwargs):
         with use_app_services(self.hgc_services):
@@ -161,7 +238,12 @@ class CommandGroup(TyperGroup):
                 for alias, name in self.aliases_for(group_key).items()
                 if alias in commands and name in commands
             }
-        rows = []
+            rows = []
+            if ctx.parent is None:
+                order = {item.name: item.order for item in get_command_set()}
+                commands = dict(
+                    sorted(commands.items(), key=lambda pair: order.get(pair[0], 100))
+                )
         for name, command in commands.items():
             if name in aliases:
                 continue
@@ -190,11 +272,11 @@ def make_app(
             hgc_services = services
 
         group = AppCommandGroup
-    app = typer.Typer(
+    app = _App(
         cls=group,
         help=help_text,
         add_completion=add_completion,
-        context_settings={"help_option_names": ["-h", "--help"]},
+        context_settings={"help_option_names": ["--help", "-h"]},
         rich_markup_mode=None,
         pretty_exceptions_enable=False,
         no_args_is_help=False,

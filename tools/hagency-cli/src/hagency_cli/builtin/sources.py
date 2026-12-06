@@ -9,7 +9,6 @@ from hagency_cli.commands.source import source_app
 from hagency_cli.kernel.capabilities import (
     SERVICE_ERRORS,
     SERVICE_SOURCES,
-    GroupSourceResolver,
     ReferenceFinder,
 )
 from hagency_cli.kernel.contributions import (
@@ -21,41 +20,47 @@ from hagency_cli.kernel.errors import ErrorRenderContext, ErrorRendererRegistry
 from hagency_cli.kernel.manifest import PluginManifest
 from hagency_cli.kernel.plugin import PluginContext
 from hagency_cli.kernel.registration import append_registration
+from hagency_cli.workspace.config import read_toml
+from hagency_cli.workspace.discovery import CONFIG_TOML
 from hagency_cli.workspace.errors import (
     SourceBatchError,
     SourceNotReadyError,
-    fail,
 )
 
 
 class DefaultSourcesService:
-    """Sources capability with pluggable reference guards and group resolvers."""
+    """Check a writable node's selections and any plugin reference guards."""
 
     def __init__(self) -> None:
         self._reference_finders: list[ReferenceFinder] = []
-        self._profile_resolvers: list[GroupSourceResolver] = []
 
     def register_reference_finder(self, finder: ReferenceFinder) -> None:
         append_registration(self._reference_finders, finder)
 
-    def find_references(self, repo_root: Path, source_name: str) -> list[Path]:
-        found: list[Path] = []
+    def find_references(self, config_dir: Path, source_name: str) -> list[Path]:
+        pending = [config_dir]
+        visited = set()
+        found = []
+        while pending:
+            directory = pending.pop()
+            identity = directory.resolve()
+            if identity in visited:
+                continue
+            visited.add(identity)
+            path = directory / CONFIG_TOML
+            if source_name in read_toml(path).get("skill", {}):
+                found.append(path)
+            pending.extend(
+                sorted(
+                    (p for p in (directory / "profiles").glob("*") if p.is_dir()),
+                    reverse=True,
+                )
+            )
         for finder in self._reference_finders:
-            for item in finder(repo_root, source_name):
+            for item in finder(config_dir, source_name):
                 if item not in found:
                     found.append(item)
         return found
-
-    def register_profile_sources_resolver(self, resolver: GroupSourceResolver) -> None:
-        append_registration(self._profile_resolvers, resolver)
-
-    def resolve_profile_sources(self, repo_root: Path, profile_name: str) -> list[str]:
-        if not self._profile_resolvers:
-            fail("profile support is not enabled")
-        names: list[str] = []
-        for resolver in self._profile_resolvers:
-            names.extend(resolver(repo_root, profile_name))
-        return names
 
 
 def _render_source_not_ready(error: Exception, _ctx: ErrorRenderContext) -> str | None:

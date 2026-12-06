@@ -1,14 +1,14 @@
 # Sources
 
-[CLI guide](../../README.md) | [Configuration](../configuration.md) | [Skills](skills.md) | [Profiles](profiles.md)
+[CLI guide](../../README.md) | [Configuration](../configuration.md) | [Skills](skills.md) | [Configuration commands](config.md)
 
-`hgc source` (alias `s`) registers local directories and Git repositories in `hagency-config.toml`, inspects checkout health, and synchronizes remote checkouts.
+`hgc source` (alias `s`) registers local directories and Git repositories in `config.toml`, inspects checkout health, and synchronizes remote checkouts.
 
 ```sh
 hgc source add local-skills --path ./skills --dry-run
 hgc source add https://github.com/owner/repo.git --ref main --sync
 hgc source list
-hgc source show repo
+hgc source show owner/repo
 hgc source sync --profile dev --depth 1 --dry-run
 hgc source sync --profile dev --depth 1
 hgc source sync --profile dev --slice 1,3:
@@ -17,22 +17,25 @@ hgc source remove local-skills
 
 ## Registering sources (`source add` / `a`)
 
-Requires an existing Hagency workspace.
+The [write target](../configuration.md#write-targets) determines which node is edited.
 
 | Input form | Behavior |
 | --- | --- |
-| `NAME --path PATH` | Registers a local directory source (`PATH` resolves relative to the workspace root). |
-| `NAME --url URL` | Registers a remote Git source under `NAME`. |
-| `GIT_URL` | Infers the source name from the repository basename; if occupied, retries `owner/repo` unless overridden with `--name`. |
+| `NAME --path PATH` | Registers a local directory source (`PATH` resolves relative to the declaring node’s path anchor). |
+| `OWNER/REPO --url URL` | Registers the repository under its [repository ID](../configuration.md#defaults-and-sourcename). |
+| `GIT_URL` | Infers `owner/repo`. Supply `--name ID` to choose a different ID. An occupied ID is an error. |
 
-- `--ref` and `--remote-name` require a remote URL.
-- `--sync` writes `hagency-config.toml` first and then runs synchronization; if checkout fails, the registration remains saved.
+- For a first Git source, set `defaults.checkout_dir` or pass `--checkout-dir DIR` to store the checkout path for this source. `--ref` and `--remote-name` require a remote URL.
+- Unrelated invalid source entries do not prevent registration. The proposed entry, global defaults, and checkout collisions with valid sources are still checked.
+- An existing checkout can be registered in place if it is the Git root and its configured fetch URL matches. `--sync` can add a missing named remote; it never replaces a conflicting fetch URL.
+- `--sync` follows the [source acquisition rules](skills.md#accepted-input-forms-and-source-reuse): a failed first fetch with no checkout rolls back this command's registration; partial checkouts and intervening registry edits are preserved.
 - `--dry-run` previews both the TOML entry and planned Git operations without fetching or writing.
 
 ## Inspecting sources (`source list` / `ls`, `source show`)
 
 - **`source list`** prints a tab-separated table (`name`, `type`, `path`, `url`, `ref`) for valid entries and emits stderr warnings for malformed individual entries while still listing healthy ones.
 - **`source show NAME`** resolves only `NAME` and exits with status `1` if `NAME` is unknown or malformed. Invalid TOML syntax or invalid `[defaults]` stops both commands.
+- Source inspection, registration previews and Git diagnostics omit URL credentials. `config show` prints the effective configuration itself.
 
 ### Health diagnostics
 
@@ -53,12 +56,12 @@ Both commands inspect local paths on stderr without fetching:
 Normal sync verifies that the configured path is the root of the Git checkout before changing it. Branches fast-forward and diverged histories are refused. Tags stay detached and updates to an existing tag are refused. Use `refs/tags/NAME` when a branch and tag share a name. Config edits preserve unrelated TOML and report a retryable conflict if another writer changes the file. When upstream rewrites history on a clean, disposable checkout, `--reanchor` resets the branch to fetched upstream history without creating backup refs:
 
 ```sh
-hgc source sync repo --reanchor --dry-run
-hgc source sync repo --reanchor
+hgc source sync owner/repo --reanchor --dry-run
+hgc source sync owner/repo --reanchor
 ```
 
 `--reanchor` requires a clean working tree (no staged, unstaged, or untracked files). Because `--dry-run` does not fetch, it describes reanchoring conditionally.
 
 ## Removing sources (`source remove` / `rm`)
 
-`source remove NAME` deletes only the `[source.NAME]` table in `hagency-config.toml`, preserving local checkouts and already installed skills. If any saved profile references `NAME`, removal fails unless `--force` is passed; `--force` leaves profile files untouched so they can be updated separately.
+`source remove NAME` deletes only the `[source.NAME]` table in `config.toml`, even if that entry or another entry is invalid. Local checkouts and installed skills are preserved. If any saved profile references `NAME`, removal fails unless `--force` is passed; `--force` leaves profile files untouched so they can be updated separately.

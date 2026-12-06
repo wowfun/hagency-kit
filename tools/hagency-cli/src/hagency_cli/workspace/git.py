@@ -4,10 +4,18 @@ import shlex
 import subprocess
 from pathlib import Path
 
-from hagency_cli.workspace.errors import GitCommandError
+from hagency_cli.workspace.errors import (
+    GitCommandError,
+    display_remote_url,
+    redact_git_text,
+)
 from hagency_cli.workspace.events import Progress, emit_event
 
 GIT_COMMAND_TIMEOUT = 300.0
+
+
+def _display_command(cmd: list[str]) -> str:
+    return shlex.join(display_remote_url(part) for part in cmd)
 
 
 def git_process(
@@ -24,10 +32,10 @@ def git_process(
         )
     except subprocess.TimeoutExpired as exc:
         raise GitCommandError(
-            f"command timed out after {timeout:g}s: {shlex.join(cmd)}"
+            f"command timed out after {timeout:g}s: {_display_command(cmd)}"
         ) from exc
     except OSError as exc:
-        raise GitCommandError(f"could not run {shlex.join(cmd)}: {exc}") from exc
+        raise GitCommandError(f"could not run {_display_command(cmd)}: {exc}") from exc
 
 
 def run(
@@ -40,14 +48,14 @@ def run(
 ) -> subprocess.CompletedProcess[str] | None:
     if cwd:
         emit_event(progress, f"+ cwd: {cwd}")
-    emit_event(progress, "+ cmd: " + " ".join(shlex.quote(part) for part in cmd))
+    emit_event(progress, "+ cmd: " + _display_command(cmd))
     if dry_run:
         return None
     result = git_process(cmd, cwd=cwd, check=True, timeout=timeout)
     if result.stdout:
-        emit_event(progress, result.stdout.rstrip())
+        emit_event(progress, redact_git_text(result.stdout.rstrip()))
     if result.stderr:
-        emit_event(progress, result.stderr.rstrip(), error=True)
+        emit_event(progress, redact_git_text(result.stderr.rstrip()), error=True)
     return result
 
 

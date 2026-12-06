@@ -2,24 +2,22 @@
 
 from __future__ import annotations
 
-import subprocess
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
-from hagency_cli.workspace.config import read_toml_document, write_toml
-from hagency_cli.workspace.discovery import (
-    resolve_workspace_root,
-    workspace_config_path,
-)
+from hagency_cli.workspace.config import NodeDocuments
+from hagency_cli.workspace.context import effective_config
+from hagency_cli.workspace.discovery import resolve_writable_node
 from hagency_cli.workspace.errors import (
     GitCommandError,
     SourceNotReadyError,
-    WorkspaceError,
     fail,
-    format_called_process_error,
 )
 from hagency_cli.workspace.events import Progress, emit_event
+from hagency_cli.workspace.git import git_process
+from hagency_cli.workspace.operations.sources import apply_source_registration
 from hagency_cli.workspace.skills import (
     SkillConflictUI,
     SkillLinkCandidate,
@@ -31,13 +29,12 @@ from hagency_cli.workspace.skills import (
     resolve_selector,
     resolve_skill_install_dir,
     resolve_skill_reference,
+    skill_scans,
     skill_skip_roots,
     skill_source,
     source_relative_selector,
     validate_skill_selector,
     validate_skills_dir,
-    workspace_skill_scans,
-    workspace_source,
 )
 from hagency_cli.workspace.source_inputs import (
     SourceSelection,
@@ -47,12 +44,9 @@ from hagency_cli.workspace.source_inputs import (
 )
 from hagency_cli.workspace.sources import (
     Source,
-    SourceSyncError,
     add_source_entry,
     default_sync_depth,
     require_source_path,
-    resolve_sources,
-    sync_source,
 )
 
 
@@ -73,44 +67,40 @@ class SkillAddReport:
 
 
 def _check_requested_ref(source: Source, ref: str) -> None:
-    if source.remote is None or source.remote.ref != ref:
-        fail(
-            f"source {source.name} does not match --ref {ref!r}; existing sources are never retargeted"
-        )
+    # Do not let Git discover a parent repository for a missing .git directory.
+    git = ["git", "--git-dir=.git"]
     try:
-        branch = subprocess.run(
-            ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
+        branch = git_process(
+            [*git, "symbolic-ref", "--quiet", "HEAD"],
             cwd=source.path,
-            capture_output=True,
-            text=True,
             timeout=10,
         )
+        if branch.returncode not in {0, 1}:
+            if not (source.path / ".git").exists():
+                fail(f"source {source.name} is not a Git checkout: {source.path}")
+            fail(f"cannot inspect HEAD in {source.path}: {branch.stderr.strip()}")
         if (
             not ref.startswith("refs/tags/")
             and branch.returncode == 0
-            and branch.stdout.strip() == ref.removeprefix("refs/heads/")
+            and branch.stdout.strip() == f"refs/heads/{ref.removeprefix('refs/heads/')}"
         ):
             return
         # Tags are valid clone refs and yield detached HEADs. Do not accept a
         # different checked-out branch just because its commit happens to match.
-        if branch.returncode != 0 and not ref.startswith("refs/heads/"):
-            tag = subprocess.run(
+        if branch.returncode == 1 and not ref.startswith("refs/heads/"):
+            tag = git_process(
                 [
-                    "git",
+                    *git,
                     "rev-parse",
                     "--verify",
                     f"refs/tags/{ref.removeprefix('refs/tags/')}^{{commit}}",
                 ],
                 cwd=source.path,
-                capture_output=True,
-                text=True,
                 timeout=10,
             )
-            head = subprocess.run(
-                ["git", "rev-parse", "--verify", "HEAD"],
+            head = git_process(
+                [*git, "rev-parse", "--verify", "HEAD"],
                 cwd=source.path,
-                capture_output=True,
-                text=True,
                 timeout=10,
             )
             if (
@@ -118,11 +108,71 @@ def _check_requested_ref(source: Source, ref: str) -> None:
                 and tag.stdout.strip() == head.stdout.strip()
             ):
                 return
-    except (OSError, subprocess.SubprocessError) as exc:
+    except GitCommandError as exc:
         fail(f"cannot inspect source {source.name} ref: {exc}")
     raise SourceNotReadyError(
         f"source {source.name} is not checked out at {ref!r}", (source.name,)
     )
+
+
+def obtain_skill_source(
+    selection: SourceSelection,
+    *,
+    config_path: Path,
+    original: str | None,
+    registry: dict,
+    defaults: dict,
+    ref: str | None,
+    selectors: Iterable[str],
+    dry_run: bool,
+    progress: Progress | None,
+) -> bool:
+    """Register and obtain the checkout; return False for an unverified preview."""
+    source = selection.source
+    if selection.directory is not None:
+        ref = selection.directory.ref
+    if ref is not None:
+        if source.remote is None:
+            fail("--ref is only supported with a remote source")
+        if source.remote.ref != ref:
+            fail(
+                f"source {source.name} is registered at {source.remote.ref!r}, not --ref {ref!r}; existing sources are never retargeted. Use {source.name}:<selector> without --ref to select from the registered source."
+            )
+    depth = default_sync_depth(defaults) if source.remote is not None else None
+    missing = not source.path.exists()
+    if missing or selection.new_entry is not None:
+        for selector in selectors:
+            validate_skill_selector(source, selector)
+        if selection.new_entry is not None:
+            if dry_run:
+                emit_event(
+                    progress, f"Would register source {source.name}: {source.path}"
+                )
+            else:
+                add_source_entry(registry, source.name, selection.new_entry)
+        apply_source_registration(
+            source,
+            config_path=config_path,
+            original=original,
+            new_registry=registry if selection.new_entry is not None else None,
+            sync=missing,
+            dry_run=dry_run,
+            depth=depth,
+            progress=progress,
+        )
+        if dry_run and missing:
+            return False
+        if selection.new_entry is not None and not dry_run:
+            emit_event(progress, f"registered source {source.name}: {source.path}")
+    require_source_path(source)
+    if ref is not None:
+        _check_requested_ref(source, ref)
+    if selection.directory is not None:
+        selector = selection.directory.selector
+        target = validate_skill_selector(source, selector)
+        if not (target / "SKILL.md").is_file():
+            fail(f"skill directory {selector!r} does not contain SKILL.md")
+    return True
 
 
 def _select_candidates(
@@ -161,15 +211,16 @@ def _select_candidates(
         selected = []
         allowed = {path.resolve() for path in available_paths}
         for selector in selectors:
-            explicit = (source.path / selector / "SKILL.md").is_file()
-            for name, path in resolve_selector(
+            matches = resolve_selector(
                 source,
                 selector,
                 scan=scan,
                 allow_name_conflicts=True,
                 name_scope=selection.scope_root,
                 progress=progress,
-            ):
+            )
+            explicit = (source.path / selector / "SKILL.md").is_file()
+            for name, path in matches:
                 target = path.resolve()
                 archived = is_archived_location(path)
                 if not target.is_relative_to(scope) or (
@@ -236,6 +287,8 @@ def add_skills(
     skills_root: str | None = None,
     global_install: bool = False,
     root_value: str | None = None,
+    config_value: str | None = None,
+    profile_name: str | None = None,
     checkout_dir: str | None = None,
     dry_run: bool = False,
     selectors: tuple[str, ...] = (),
@@ -254,38 +307,64 @@ def add_skills(
         not ref or ref.startswith("-") or any(c.isspace() for c in ref)
     ):
         fail("--ref must be a nonempty Git branch or tag")
-    root = resolve_workspace_root(root_value, cwd)
-    config_path = workspace_config_path(root)
-    original, registry = read_toml_document(config_path)
-    sources = resolve_sources(registry, repo_root=root, checkout_override=checkout_dir)
+    scope = dict(
+        root_value=root_value,
+        config_value=config_value,
+        profile_name=profile_name,
+        global_scope=global_install,
+    )
+    node = resolve_writable_node(cwd, create_profile=True, **scope)
+    root = node.anchor_root
+    config_path = node.path
+    documents = NodeDocuments()
+    original, writable = documents.document(config_path)
+    config = effective_config(
+        cwd,
+        root_value=root_value,
+        config_value=config_value,
+        profile_name=profile_name,
+        writable_profile=node,
+        progress=progress,
+        read_layer=documents.data,
+    )
+    registry = config.data
+    sources = config.sources(checkout_dir)
     destination = resolve_skill_install_dir(
         skills_path, skills_root, global_install, cwd
     )
     validate_skills_dir(destination)
-    scans = workspace_skill_scans(root, sources)
+    scans = skill_scans(sources)
     parsed = classify_skill_input(skill, sources)
     exact = parsed.selector
-    if parsed.kind in {"selector", "name"} and (selectors or all_skills):
+    if (parsed.kind in {"selector", "name"} or parsed.directory is not None) and (
+        selectors or all_skills
+    ):
         fail("an exact skill reference cannot be combined with --skill or --all")
     if parsed.kind in {"source", "selector", "name"}:
-        if source_name is not None:
-            fail("--source-name is only supported with a URL or local path")
         if parsed.kind == "name":
-            name, exact = resolve_skill_reference(skill, sources, root, scans=scans)
+            name, exact = resolve_skill_reference(skill, sources, scans=scans)
         else:
             name = parsed.value
-        source = skill_source(name, sources, workspace_source(root))
+        source = skill_source(name, sources)
+        if source_name is not None and source_name != source.name:
+            fail(
+                f"--source-name {source_name!r} does not match the selected source {source.name!r}"
+            )
         selection = SourceSelection(source, source.path)
     elif parsed.kind == "url":
         selection = resolve_remote_input(
-            parsed.value,
+            parsed,
             source_name=source_name,
             ref=ref,
             sources=sources,
             registry=registry,
             root=root,
             checkout_dir=checkout_dir,
+            dry_run=dry_run,
+            progress=progress,
         )
+        if selection.directory is not None:
+            exact = selection.directory.selector
     else:
         selection = resolve_local_input(
             parsed.value,
@@ -296,56 +375,28 @@ def add_skills(
             root=root,
         )
     source = selection.source
-    if ref is not None:
-        if source.remote is None:
-            fail("--ref is only supported with a remote source")
-        if source.remote.ref != ref:
-            fail(
-                f"source {source.name} does not match --ref {ref!r}; existing sources are never retargeted"
-            )
-    depth = default_sync_depth(registry) if source.remote is not None else None
-    for selector in (exact,) if exact is not None else selectors:
-        validate_skill_selector(source, selector)
-    registered = False
-    if selection.new_entry is not None:
-        if dry_run:
-            emit_event(progress, f"Would register source {source.name}: {source.path}")
-        else:
-            add_source_entry(registry, source.name, selection.new_entry)
-            write_toml(config_path, registry, original=original)
-            registered = True
-            emit_event(progress, f"registered source {source.name}: {source.path}")
-        sources = {**sources, source.name: source}
-    if not source.path.exists():
-        if source.remote is None:
-            require_source_path(source)
-        try:
-            sync_source(source, dry_run=dry_run, depth=depth, progress=progress)
-        except (
-            OSError,
-            SourceSyncError,
-            GitCommandError,
-            subprocess.SubprocessError,
-        ) as exc:
-            detail = (
-                format_called_process_error(exc)
-                if isinstance(exc, subprocess.CalledProcessError)
-                else str(exc)
-            )
-            raise WorkspaceError(
-                f"could not obtain source {source.name}: {detail}; source registration and any checkout are retained"
-            ) from exc
-        if dry_run:
-            emit_event(
-                progress,
-                "Source is not available locally; candidate list and installation plan are not yet verified",
-            )
-            return SkillAddReport(
-                source, False, (), destination, True, provisional=True
-            )
-    require_source_path(source)
-    if ref is not None:
-        _check_requested_ref(source, ref)
+    available = obtain_skill_source(
+        selection,
+        config_path=config_path,
+        original=original,
+        registry=writable,
+        defaults=registry,
+        ref=ref,
+        selectors=(exact,) if exact is not None else selectors,
+        dry_run=dry_run,
+        progress=progress,
+    )
+    if not available:
+        planned = (
+            f"selection {source.name}:{exact}"
+            if exact is not None
+            else "candidate list"
+        )
+        emit_event(
+            progress,
+            f"Source is not available locally; {planned} and installation plan are not yet verified",
+        )
+        return SkillAddReport(source, False, (), destination, True, provisional=True)
     # A local directory naming the archived skill itself is an exact selection.
     if (
         parsed.kind == "path"
@@ -384,7 +435,7 @@ def add_skills(
     )
     return SkillAddReport(
         source,
-        registered,
+        selection.new_entry is not None and not dry_run,
         selected,
         destination,
         dry_run,

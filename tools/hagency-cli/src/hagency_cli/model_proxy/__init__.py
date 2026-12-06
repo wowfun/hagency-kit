@@ -2,7 +2,7 @@ from .config import (
     ModelProxyConfigError,
     ProviderConfig,
     ProxyConfig,
-    load_proxy_config,
+    load_proxy_configs,
 )
 from .daemon import (
     ModelProxyServiceError,
@@ -57,7 +57,7 @@ __all__ = [
     "ResponsePatch",
     "ServicePaths",
     "ServiceState",
-    "load_proxy_config",
+    "load_proxy_configs",
     "load_provider_adapter",
     "restart_model_proxy",
     "start_model_proxy",

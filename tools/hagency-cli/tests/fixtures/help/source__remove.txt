@@ -7,8 +7,10 @@ Arguments:
   name  Source name  [required]
 
 Options:
-  --force           Remove even if profiles reference the source
-  -r, --root <str>  Workspace root. By default, search the current directory and
-                    its parents, then the editable checkout.
-  --dry-run         Preview without writing
-  --help            Show this message and exit.
+  --force, -f          Remove even if profiles reference the source
+  --root, -r <str>     Workspace root (default: nearest local workspace)
+  --config, -c <str>   Standalone config directory
+  --global, -g         Use the global configuration node
+  --profile, -P <str>  Profile layer
+  --dry-run, -n        Preview without writing
+  --help, -h           Show this message and exit.

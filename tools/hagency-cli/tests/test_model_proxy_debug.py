@@ -11,6 +11,7 @@ import socket
 import tempfile
 import threading
 import unittest
+from tests.support import IsolatedConfig
 import urllib.request
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,7 +23,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from multidict import CIMultiDict
 
-from hagency_cli.model_proxy import ModelProxyConfigError, daemon, load_proxy_config
+from hagency_cli.model_proxy import ModelProxyConfigError, daemon, load_proxy_configs
 from hagency_cli.model_proxy.debug import (
     CHUNK_BYTES,
     LOGS_KEY,
@@ -60,7 +61,7 @@ def body(events: list[dict], stage: str) -> bytes:
     )
 
 
-class DebugLogTests(unittest.IsolatedAsyncioTestCase):
+class DebugLogTests(IsolatedConfig, unittest.IsolatedAsyncioTestCase):
     async def test_writer_crash_releases_waiting_emits_and_shutdown(self):
         with tempfile.TemporaryDirectory() as tmp:
             logs = DebugLogs(Path(tmp), ["corp"], queue_size=1)
@@ -410,8 +411,8 @@ class DebugIntegrationTests(proxy_tests.ModelProxyIntegrationTests):
         self.debug_directory = self.root / "debug"
 
     async def start_proxy(self, protocol, *, hook=False, forward=""):
-        config = load_proxy_config(
-            self.write_config(protocol, hook=hook, forward=forward)
+        config = load_proxy_configs(
+            (self.write_config(protocol, hook=hook, forward=forward),)
         )
         self.proxy_client = TestClient(
             TestServer(
@@ -439,7 +440,7 @@ class DebugIntegrationTests(proxy_tests.ModelProxyIntegrationTests):
         self.assertEqual((await self.events())[-1]["reason"], "upstream_timeout")
 
     async def test_unmatched_routes_use_unrouted_file_and_preserve_http_errors(self):
-        config = load_proxy_config(self.write_config(proxy_tests.PROTOCOL_CHAT))
+        config = load_proxy_configs((self.write_config(proxy_tests.PROTOCOL_CHAT),))
         plain = TestClient(TestServer(create_model_proxy_app(config)))
         await plain.start_server()
         await self.start_proxy(proxy_tests.PROTOCOL_CHAT)
@@ -611,7 +612,7 @@ class DebugIntegrationTests(proxy_tests.ModelProxyIntegrationTests):
         self.assertEqual(body(events, "client_response"), result)
 
     async def test_concurrent_providers_have_separate_files_and_request_ids(self):
-        config = load_proxy_config(self.write_config(proxy_tests.PROTOCOL_RESPONSES))
+        config = load_proxy_configs((self.write_config(proxy_tests.PROTOCOL_RESPONSES),))
         config = replace(
             config,
             providers={
@@ -642,7 +643,7 @@ class DebugIntegrationTests(proxy_tests.ModelProxyIntegrationTests):
             self.assertEqual(len({event["request_id"] for event in events}), 5)
 
     async def test_factory_uses_explicit_debug_directory(self):
-        config = load_proxy_config(self.write_config(proxy_tests.PROTOCOL_CHAT))
+        config = load_proxy_configs((self.write_config(proxy_tests.PROTOCOL_CHAT),))
         config = replace(config, debug=True)
         for directory in (None, self.debug_directory):
             with self.subTest(directory=directory):
@@ -663,10 +664,10 @@ class DebugIntegrationTests(proxy_tests.ModelProxyIntegrationTests):
             with self.assertRaisesRegex(
                 ModelProxyConfigError, "debug: must be a boolean"
             ):
-                load_proxy_config(path)
+                load_proxy_configs((path,))
 
     async def test_internal_error_logs_frames_without_exception_text(self):
-        config = load_proxy_config(self.write_config(proxy_tests.PROTOCOL_RESPONSES))
+        config = load_proxy_configs((self.write_config(proxy_tests.PROTOCOL_RESPONSES),))
 
         async def unexpected_failure(*args):
             raise KeyError("private-message")
@@ -752,7 +753,7 @@ class Hook:
         self.assertIn("ticket=ticket-secret", self.requests[0]["query"])
 
     async def test_debug_initialization_failure_is_explicit(self):
-        config = load_proxy_config(self.write_config(proxy_tests.PROTOCOL_CHAT))
+        config = load_proxy_configs((self.write_config(proxy_tests.PROTOCOL_CHAT),))
         with (
             mock.patch(
                 "hagency_cli.model_proxy.debug._TraceHandler._open",
@@ -822,7 +823,7 @@ class Hook:
             await logs.close()
 
 
-class DebugLifecycleTests(unittest.TestCase):
+class DebugLifecycleTests(IsolatedConfig, unittest.TestCase):
     def test_real_worker_debug_cli_config_restart_and_access_redaction(self):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -844,7 +845,7 @@ class DebugLifecycleTests(unittest.TestCase):
             with socket.socket() as listener:
                 listener.bind(("127.0.0.1", 0))
                 port = listener.getsockname()[1]
-            config = root / "hagency-model-proxy.toml"
+            config = root / "model-proxy.toml"
             original = (
                 f'version = 1\ndefault_provider = "corp"\n[providers.corp]\n'
                 f'adapter = "openai_compatible"\nbase_url = "http://127.0.0.1:{upstream.server_port}/v1"\n'
@@ -856,7 +857,7 @@ class DebugLifecycleTests(unittest.TestCase):
                 ):
                     try:
                         first, paths = daemon.start_model_proxy(
-                            config, host="127.0.0.1", port=port, debug=True
+                            (config,), host="127.0.0.1", port=port, debug=True
                         )
                         self.assertTrue(first.debug)
                         with urllib.request.urlopen(
@@ -866,12 +867,12 @@ class DebugLifecycleTests(unittest.TestCase):
                             self.assertIn(b"local-model", response.read())
                         config.write_text("debug = true\n" + original)
                         second, _ = daemon.restart_model_proxy(
-                            config, host="127.0.0.1", port=port
+                            (config,), host="127.0.0.1", port=port
                         )
                         self.assertTrue(second.debug)
                         config.write_text("debug = false\n" + original)
                         third, _ = daemon.restart_model_proxy(
-                            config, host="127.0.0.1", port=port
+                            (config,), host="127.0.0.1", port=port
                         )
                         self.assertFalse(third.debug)
                         self.assertNotEqual(first.pid, third.pid)
@@ -880,7 +881,7 @@ class DebugLifecycleTests(unittest.TestCase):
                             body(records(paths.debug_directory), "client_response")
                         )
                     finally:
-                        daemon.stop_model_proxy(config)
+                        daemon.stop_model_proxy((config,))
             finally:
                 upstream.shutdown()
                 upstream.server_close()
@@ -891,7 +892,7 @@ class DebugLifecycleTests(unittest.TestCase):
             path = Path(tmp) / "state.json"
             state = daemon.ServiceState(
                 pid=123,
-                config=Path(tmp) / "config.toml",
+                config=(Path(tmp) / "config.toml",),
                 host="127.0.0.1",
                 port=8765,
                 started_at=1,

@@ -15,67 +15,6 @@ def __getattr__(name: str):
     raise AttributeError(name)
 
 
-def normalize_legacy_multi_value_options(args: Sequence[str]) -> list[str]:
-    from hagency_cli.commands.shared import CommandGroup
-
-    if (
-        len(args) < 2
-        or args[0] not in CommandGroup.command_names(None, "profile")
-        or CommandGroup.aliases_for("profile").get(args[1], args[1])
-        not in {"add", "update"}
-    ):
-        return list(args)
-    value_options = {
-        "--root",
-        "-r",
-        "--description",
-        "-AS",
-        "--add-skill",
-        "-RS",
-        "--remove-skill",
-        "-i",
-        "--include",
-        "-e",
-        "--exclude",
-    }
-    multi_options = {"-i", "--include", "-e", "--exclude"}
-    converted: list[tuple[str | None, str]] = []
-    legacy: list[int] = []
-    positionals = 0
-    index = 2
-    while index < len(args):
-        token = args[index]
-        converted.append((None, token))
-        index += 1
-        if token == "--":
-            converted.extend((None, operand) for operand in args[index:])
-            positionals += len(args) - index
-            break
-        option, equals, _ = token.partition("=")
-        if option not in value_options:
-            positionals += int(not token.startswith("-"))
-            continue
-        if not equals and index < len(args) and args[index] != "--":
-            converted.append((None, args[index]))
-            index += 1
-        if option in multi_options:
-            while index < len(args) and not args[index].startswith("-"):
-                legacy.append(len(converted))
-                converted.append((option, args[index]))
-                index += 1
-    if positionals + len(legacy) <= 1 or positionals > 1:
-        return list(args)
-    if positionals == 0:
-        last = legacy[-1]
-        converted[last] = (None, converted[last][1])
-    normalized = list(args[:2])
-    for option, value in converted:
-        if option is not None:
-            normalized.append(option)
-        normalized.append(value)
-    return normalized
-
-
 def explicit_completion_shell(args: Sequence[str]) -> str | None:
     for index, arg in enumerate(args):
         if arg == "--":
@@ -105,9 +44,7 @@ def main(args: Sequence[str] | None = None) -> None:
         registry = build_registry()
         try:
             with use_app_services(registry.services):
-                create_app(registry)(
-                    args=normalize_legacy_multi_value_options(raw_args), prog_name="hgc"
-                )
+                create_app(registry)(args=raw_args, prog_name="hgc")
         finally:
             registry.dispose_all()
     finally:

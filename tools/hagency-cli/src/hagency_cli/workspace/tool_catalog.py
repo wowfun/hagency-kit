@@ -19,18 +19,13 @@ from hagency_cli.kernel.capabilities import (
 )
 from hagency_cli.kernel.services import active_services
 from hagency_cli.workspace.config import (
-    read_toml,
-    read_toml_document,
+    NodeDocuments,
     render_toml,
     write_toml,
 )
-from hagency_cli.workspace.discovery import workspace_config_path
+from hagency_cli.workspace.context import effective_config
+from hagency_cli.workspace.discovery import resolve_config_stack, resolve_writable_node
 from hagency_cli.workspace.errors import WorkspaceError, fail
-from hagency_cli.workspace.profiles import (
-    profile_config_path,
-    read_profile_config,
-    require_profile_schema,
-)
 from hagency_cli.workspace.tool_process import process
 
 LANGUAGE_METHODS = {"pnpm", "npm", "uv"}
@@ -107,11 +102,17 @@ def _table(doc: dict) -> dict:
     return table
 
 
-def effective_tools(registry: dict, profile: dict) -> dict[str, Tool]:
-    base, overrides = _table(registry), _table(profile)
+def _merged_entries(layers) -> dict[str, dict]:
+    merged = {}
+    for layer in layers:
+        for name, entry in _table(layer).items():
+            merged.setdefault(name, {}).update(entry)
+    return merged
+
+
+def effective_tools(*layers: dict) -> dict[str, Tool]:
     result = {}
-    for name in dict.fromkeys((*base, *overrides)):
-        entry = {**base.get(name, {}), **overrides.get(name, {})}
+    for name, entry in _merged_entries(layers).items():
         fields = {
             "enabled",
             "command",
@@ -177,10 +178,9 @@ def effective_tools(registry: dict, profile: dict) -> dict[str, Tool]:
     return result
 
 
-def catalog(root: Path, profile: str | None) -> dict[str, Tool]:
+def catalog(root: Path | str | None, profile: str | None, **scope) -> dict[str, Tool]:
     return effective_tools(
-        read_toml(workspace_config_path(root)),
-        read_profile_config(root, profile) if profile else {},
+        effective_config(root_value=root, profile_name=profile, **scope).data
     )
 
 
@@ -193,35 +193,51 @@ def select_tools(tools: dict[str, Tool], name: str | None) -> list[Tool]:
 
 
 def edit_tool(
-    root: Path, profile: str | None, name: str, updates: dict | None, dry_run: bool
+    root: Path | str | None,
+    profile: str | None,
+    name: str,
+    updates: dict | None,
+    dry_run: bool,
+    **scope,
 ) -> str:
-    path = (
-        profile_config_path(root, profile) if profile else workspace_config_path(root)
+    node = resolve_writable_node(
+        Path.cwd(), root_value=root, profile_name=profile, create_profile=True, **scope
     )
-    original, doc = read_toml_document(path)
-    if profile:
-        require_profile_schema(doc)
-    registry = read_toml(workspace_config_path(root)) if profile else doc
+    documents = NodeDocuments()
+    layers = resolve_config_stack(
+        Path.cwd(),
+        root_value=root,
+        profile_name=profile,
+        config_value=scope.get("config_value"),
+        global_only=scope.get("global_scope", False),
+        writable_profile=node,
+        read_layer=documents.data,
+    )
+    inherited = _merged_entries(
+        documents.data(n.path) for n in layers if n.config_dir != node.config_dir
+    )
+    path = node.path
+    original, doc = documents.document(path)
     table = doc.setdefault("tool", {})
     _table(doc)
     if updates is None:
-        inherited = profile is not None and name in _table(registry)
-        if name not in table and not inherited:
+        inherited_enabled = name in inherited and inherited[name].get("enabled", True)
+        if name not in table and not inherited_enabled:
             fail(f"tool is not in the effective catalog: {name}")
-        if inherited:
+        if inherited_enabled:
             table[name] = {"enabled": False}
         else:
             del table[name]
     else:
         entry = table.setdefault(name, {})
-        if profile and not _table(registry).get(name, {}).get("enabled", True):
+        if name in inherited:
             entry["enabled"] = True
         elif entry.get("enabled") is False:
             entry.pop("enabled")
         entry.update(
             {key: value for key, value in updates.items() if value is not None}
         )
-    effective_tools(registry, doc if profile else {})
+    effective_tools({"tool": inherited}, doc)
     if not dry_run:
         write_toml(path, doc, original=original)
     return render_toml(doc, original=original) if dry_run else str(path)

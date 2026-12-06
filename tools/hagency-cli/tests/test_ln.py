@@ -4,6 +4,7 @@ import contextlib
 import os
 import tempfile
 import unittest
+from tests.support import IsolatedConfig
 from pathlib import Path
 from unittest import mock
 
@@ -14,7 +15,7 @@ from hagency_cli.workspace.skills import is_junction
 from tests.support import directory_link, file_symlink
 
 
-class LinkTests(unittest.TestCase):
+class LinkTests(IsolatedConfig, unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(contextlib.chdir(self.root))
@@ -29,7 +30,7 @@ class LinkTests(unittest.TestCase):
     def test_help_and_usage(self) -> None:
         help_text = self.run_ln("-h").stdout
         self.assertIn("Usage: hgc ln [OPTIONS] {TARGET} [DEST]", help_text)
-        self.assertIn("-s, --symbolic", help_text)
+        self.assertIn("--symbolic, -s", help_text)
         self.assertIn("junction", help_text)
         for args in [("assets", "link"), ("-s",), ("-s", "a", "b", "c")]:
             with self.subTest(args=args):

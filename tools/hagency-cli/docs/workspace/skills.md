@@ -1,6 +1,6 @@
 # Skills
 
-[CLI guide](../../README.md) | [Configuration](../configuration.md) | [Sources](sources.md) | [Profiles](profiles.md)
+[CLI guide](../../README.md) | [Configuration](../configuration.md) | [Sources](sources.md) | [Configuration commands](config.md)
 
 `hgc skill` discovers `SKILL.md` directories across workspace and external sources and installs them into target `.agents/skills` containers.
 
@@ -9,30 +9,31 @@
 `skill list` prints locally available skills as exact `SOURCE:selector` lines ready to pass to `skill add` (`.` denotes a skill at the source root):
 
 ```text
-$ hgc skill ls --source workspace
-workspace:skills/analyze-diff
-workspace:skills/diagnose-ai-workflow
-workspace:skills/log-analyzer
+$ hgc skill ls --source hagency-kit
+hagency-kit:skills/analyze-diff
+hagency-kit:skills/diagnose-ai-workflow
+hagency-kit:skills/log-analyzer
 ```
 
 ```sh
-hgc skill list --source repo --root ./kit
+hgc skill list --source owner/repo --root ./kit
 hgc skill list --profile dev
-hgc skill list --source repo --profile dev
+hgc skill list --source owner/repo --profile dev
 ```
 
-- **Filtering**: Repeat `--source` / `-s` (`workspace` or registered source names) to restrict sources; combine with `--profile` / `-p` to list their intersection. Empty matches print nothing to stdout; missing-checkout warnings go to stderr.
-- **Archive exclusion**: Discovery, bare-name lookup, subtree selectors, `--all`, interactive pickers, and shell completion skip directory segments named `archive`, `archived`, or `deprecated` (case-insensitive; names like `archive-tools` remain active). Selecting an archived skill requires its exact directory reference (for example, `workspace:skills/deprecated/git-collab-flow`), which emits a warning; pointing at an archive parent never selects its children.
+- **Filtering**: Repeat `--source, -S` (registered source names) to restrict sources; combine with `--profile, -P` to list their intersection. Empty matches print nothing to stdout; missing-checkout warnings go to stderr.
+- **Archive exclusion**: Discovery, bare-name lookup, subtree selectors, `--all`, interactive pickers, and shell completion skip directory segments named `archive`, `archived`, or `deprecated` (case-insensitive; names like `archive-tools` remain active). Selecting an archived skill requires its exact directory reference (for example, `hagency-kit:skills/deprecated/git-collab-flow`), which emits a warning; pointing at an archive parent never selects its children.
 - `skill list` inspects discoverable source content, not installed target directories.
 
 ## Installing skills (`skill add` / `a` / `install` / `i`)
 
-Requires a resolvable Hagency workspace (`skill add` never initializes a workspace implicitly) and installs into `./.agents/skills` unless overridden by [destination flags](../configuration.md#skill-installation-destinations) (`--dir/-d`, `--path/-p`, `--global`).
+Reads the effective configuration and installs into `./.agents/skills` unless overridden by [destination flags](../configuration.md#skill-installation-destinations) (`--dir/-d`, `--path/-p`, `--global`).
 
 ```sh
-hgc skill add workspace:skills/analyze-diff
+hgc skill add hagency-kit:skills/analyze-diff
 hgc skill add owner/repo --skill code-review --skill tools/testing -d ./project
 hgc skill add https://github.com/owner/repo.git --ref main --all
+hgc skill add https://github.com/cursor/plugins/tree/main/pstack/skills/reframe
 hgc skill add ./local-skills --all --dry-run
 ```
 
@@ -40,18 +41,20 @@ hgc skill add ./local-skills --all --dry-run
 
 | Input | Resolution and registration behavior |
 | --- | --- |
-| Exact `SOURCE:selector` or unique skill name | Resolves against registered sources and `workspace` (takes precedence over GitHub `owner/repo` shorthand). Cannot be combined with `--skill` or `--all`. |
-| Registered source name | Selects from that source without modifying `hagency-config.toml`. |
-| Git URL or GitHub `owner/repo` | Reuses a unique registered source matching the URL (GitHub `owner/repo` matches GitHub remotes; other URLs match after trailing `/` and `.git` normalization within the same transport — HTTPS is never equated with SSH) and any explicit `--ref`. Multiple matches require `--source-name`. Otherwise registers a new source named `<repo>` (or `<owner>/<repo>` on collision, else requires `--source-name`) using workspace default ref/depth and fetches if missing. |
-| Explicit local path (`./`, `../`, `~`, absolute, Windows drive) | Resolves from the invocation directory; reuses the most specific containing registered source (or `workspace`) scoped to that subtree (a local subdirectory inside an existing remote checkout also accepts `--ref` when it matches that checkout), or registers a new local source named after the directory unless tied matches require `--source-name`. |
+| Exact `SOURCE:selector` or unique skill name | Resolves against registered sources (takes precedence over GitHub `owner/repo` shorthand). Cannot be combined with `--skill` or `--all`. |
+| Registered source name | Selects from that source without modifying `config.toml`. |
+| Git repository URL or GitHub `owner/repo` | Registers or reuses the [repository ID and checkout](../configuration.md#defaults-and-sourcename). An existing ID must match the URL and any explicit `--ref`; the command never registers a second alias or switches the checkout. GitHub URL matching ignores a trailing `/` and `.git` within the same transport. |
+| GitHub skill directory URL | Installs the directory containing `SKILL.md` at the selected branch or tag. The URL supplies both ref and selector; omit `--ref`, `--skill`, and `--all`. |
+| Explicit local path (`./`, `../`, `~`, absolute, Windows drive) | Resolves from the invocation directory; reuses the most specific containing registered source scoped to that subtree (a local subdirectory inside an existing remote checkout also accepts `--ref` when it matches that checkout), or registers a new local source named after the directory unless tied matches require `--source-name`. |
 
 Acquisition rules for URL/path inputs:
 
-- New source names cannot be `workspace` or contain path traversal or selector delimiters.
-- Existing source checkouts and URL/ref settings are never overwritten or switched automatically; an explicit `--ref` mismatch requires running `hgc source sync` first, and an occupied unregistered checkout path aborts before registration.
+- New source names cannot contain path traversal or selector delimiters.
+- `--source-name` may confirm the source selected by a repository ID, `SOURCE:selector`, or unique skill name. A mismatch is an error.
+- Existing source checkouts and URL/ref settings are never switched automatically. If the local checkout is off its configured ref, run `hgc source sync OWNER/REPO`. If the input requests a different ref from the registration, use `OWNER/REPO:selector` without `--ref` to select from the registered checkout. An occupied unregistered checkout path aborts before registration.
 - `--checkout-dir` sets the saved checkout path when registering a new remote source, and overrides checkout lookup for the current run on existing sources.
-- Execution proceeds in order: validate -> register source -> fetch missing checkout -> select & resolve conflicts -> link skills. Cancellation or fetch failure retains completed source registration and checkouts.
-- `--dry-run` performs zero network calls or writes (using read-only local Git checks when a checkout already exists, and marking missing checkouts as unverified).
+- Execution proceeds in order: validate, register, fetch a missing checkout, select skills, then install. For a qualified branch or tag, the first fetch happens in a temporary repository; no checkout is published if that fetch fails. A failed fetch with no checkout restores this command's new registration unless another writer changed the registry. Pre-existing registrations, partial checkouts at the destination, and repositories already fetched before a later failure are retained.
+- `--dry-run` does not register, fetch, or install skills. It can inspect a local Git checkout; missing checkouts are marked unverified. [First-run global initialization](../configuration.md#configuration-nodes) still applies.
 
 ### Selector filtering
 
@@ -68,5 +71,5 @@ When multiple selected skills share the same final skill name, all conflicts are
 
 ## Materialization modes
 
-- `skill add` creates symbolic links on Linux, macOS, and WSL, and directory junctions on native Windows (`profile apply` additionally supports `-cp` / `--link-mode`; see [Profiles](profiles.md#materialization-and-tool-installation)).
+- `skill add` creates symbolic links on Linux, macOS, and WSL, and directory junctions on native Windows (`config apply` additionally supports `--copy, -cp` and `--link-mode`; see [Configuration commands](config.md#materialization-and-tool-installation)).
 - Independent (non-link) directories at the destination are never overwritten. Existing links of the selected type may be retargeted, and unselected skills in the destination remain untouched. Installation has no tracking or pruning, is not transactional, and does not roll back earlier links if a later write fails.

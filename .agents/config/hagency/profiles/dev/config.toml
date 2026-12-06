@@ -1,0 +1,22 @@
+name = "dev"
+
+[skill."github/awesome-copilot"]
+include = ["refactor"]
+
+[skill."obra/superpowers"]
+include = ["systematic-debugging"]
+
+[skill."anthropics/skills"]
+include = ["frontend-design"]
+
+[skill."tw93/Waza"]
+include = ["skills/write"]
+
+[skill."mattpocock/skills"]
+include = ["prototype", "tdd", "codebase-design", "diagnosing-bugs"]
+
+[skill."cursor/plugins"]
+include = ["pstack/skills/reframe"]
+
+[skill."GoogleChrome/modern-web-guidance"]
+include = ["skills/modern-web-guidance"]

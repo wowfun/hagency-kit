@@ -13,7 +13,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from .config import load_proxy_config, validate_loopback_host
+from .config import config_paths, load_proxy_configs, validate_loopback_host
 from .daemon import (
     LOG_ROTATION_BACKUPS,
     LOG_ROTATION_BYTES,
@@ -31,7 +31,7 @@ from .server import create_model_proxy_app
 
 async def serve(
     app: web.Application,
-    config_path: Path,
+    config_path: tuple[Path, ...],
     paths: ServicePaths,
     host: str,
     port: int,
@@ -94,7 +94,7 @@ async def serve(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Hagency model proxy worker")
-    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--config", type=Path, action="append", required=True)
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--debug", action="store_true")
@@ -104,12 +104,12 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
     validate_loopback_host(args.host)
-    config_path = args.config.resolve()
+    config_path = config_paths(args.config)
     startup_nonce = os.environ.get(STARTUP_NONCE_ENV)
     if not startup_nonce:
         raise RuntimeError("missing model proxy startup nonce")
     paths = service_paths(config_path)
-    config = load_proxy_config(config_path)
+    config = load_proxy_configs(config_path)
     service_log = ServiceLog(paths.log, LOG_ROTATION_BYTES, LOG_ROTATION_BACKUPS)
 
     def release_startup_capture() -> None:

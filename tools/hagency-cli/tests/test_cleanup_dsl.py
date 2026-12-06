@@ -4,6 +4,7 @@ import json
 import stat
 import tomllib
 import unittest
+from tests.support import IsolatedConfig
 from unittest import mock
 
 from typer.testing import CliRunner
@@ -24,7 +25,7 @@ from hagency_cli.files.cleanup.models import CleanRequest
 from hagency_cli.files.cleanup.operations import clean_files
 
 
-class ExpressionTests(unittest.TestCase):
+class ExpressionTests(IsolatedConfig, unittest.TestCase):
     setUp = fixtures.CleanupTests.setUp
     write_rules = fixtures.CleanupTests.write_rules
 

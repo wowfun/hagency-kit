@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 import shlex
-from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 from hagency_cli.commands.shared import subcommand_aliases_of
 from hagency_cli.commands.skill import skill_app
 from hagency_cli.kernel.capabilities import (
     SERVICE_ERRORS,
-    SERVICE_SKILLS,
-    ProfileConfigLoader,
 )
 from hagency_cli.kernel.contributions import (
     SERVICE_COMMANDS,
@@ -19,30 +16,11 @@ from hagency_cli.kernel.contributions import (
 from hagency_cli.kernel.errors import ErrorRenderContext, ErrorRendererRegistry
 from hagency_cli.kernel.manifest import PluginManifest
 from hagency_cli.kernel.plugin import PluginContext
-from hagency_cli.kernel.registration import record_undo
 from hagency_cli.workspace.errors import (
     SkillNameConflictError,
     SkillReferenceError,
     SkillSymlinkError,
-    fail,
 )
-
-
-class DefaultSkillsService:
-    """Skills capability with pluggable profile loader hook."""
-
-    def __init__(self) -> None:
-        self._profile_loader: ProfileConfigLoader | None = None
-
-    def register_profile_loader(self, loader: ProfileConfigLoader) -> None:
-        previous = self._profile_loader
-        record_undo(lambda: setattr(self, "_profile_loader", previous))
-        self._profile_loader = loader
-
-    def load_profile(self, repo_root: Path, profile_name: str) -> dict[str, Any]:
-        if self._profile_loader is None:
-            fail("profile support is not enabled")
-        return self._profile_loader(repo_root, profile_name)
 
 
 def _render_skill_conflict(error: Exception, ctx: ErrorRenderContext) -> str | None:
@@ -78,13 +56,10 @@ class BuiltinSkillsPlugin:
     manifest = PluginManifest(
         id="hgc.builtin.skills",
         requires=(SERVICE_COMMANDS, SERVICE_ERRORS),
-        provides=(SERVICE_SKILLS,),
         essential=True,
     )
 
     def apply(self, ctx: PluginContext) -> None:
-        ctx.provide(SERVICE_SKILLS, DefaultSkillsService())
-
         errors = cast(ErrorRendererRegistry, ctx.services.require(SERVICE_ERRORS))
         errors.register(SkillNameConflictError, _render_skill_conflict)
         errors.register(SkillSymlinkError, _render_skill_symlink)

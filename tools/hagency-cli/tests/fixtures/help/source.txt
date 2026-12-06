@@ -3,7 +3,7 @@ Usage: hgc source [OPTIONS] COMMAND [ARGS]...
   Manage registered skill sources and their checkouts.
 
 Options:
-  --help  Show this message and exit.
+  --help, -h  Show this message and exit.
 
 Commands:
   list, ls    List configured sources.

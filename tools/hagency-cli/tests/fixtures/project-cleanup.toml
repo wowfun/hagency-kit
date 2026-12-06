@@ -1,0 +1,23 @@
+schema_version = 1
+
+[[rules]]
+id = "purge.artifacts"
+auto_apply = true
+preselect_after_days = 7
+
+[[rules]]
+id = "clean.project_default"
+auto_apply = false
+recursive = true
+include_unverified = true
+
+match = '''
+  ref="purge.artifacts"
+  | ref="purge.cachedirs"
+  | ref="clean.empty_directories"
+  | (glob="*.log" & is_text)
+  | (glob="/.local/**" & !(
+      ((is_text | is_image) & file_size <= 1MB)
+      | (is_video & file_size <= 50MB)
+    ))
+'''

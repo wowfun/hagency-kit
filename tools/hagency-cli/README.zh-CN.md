@@ -2,7 +2,7 @@
 
 语言：简体中文 | [English](README.md)
 
-`hgc` 用于统一管理 Hagency 工作区、技能源、技能、场景 Profile、命令行工具、在线/离线项目文件同步、构建产物与 Agent 清理，以及本地 OpenAI 兼容模型代理。所有命令均支持在无网络、无副作用的前提下离线运行 `-h` / `--help`，且 `hgc --help` 直接附带对应指南链接。
+`hgc` 用于统一管理 Hagency 工作区、技能源、技能、场景 Profile、命令行工具、在线/离线项目文件同步、构建产物与 Agent 清理，以及本地 OpenAI 兼容模型代理。所有命令均支持在无网络、无副作用的前提下离线运行 `--help, -h`，且 `hgc --help` 直接附带对应指南链接。
 
 诊断输出统一写入 `stderr`（TTY 下警告为黄色、错误为红色；设置 `NO_COLOR` 或重定向 `stderr` 时输出纯文本）。
 
@@ -14,13 +14,13 @@
 # 编辑态完整安装（在 hagency-kit 仓库内开发/使用时推荐）
 uv tool install -e 'tools/hagency-cli[all]'
 
-# 非编辑态安装（在工作区外运行时需显式传 --root）
+# 非编辑态安装
 uv tool install 'tools/hagency-cli[all]'
 ```
 
 | 安装目标 | 包含能力 |
 | --- | --- |
-| `tools/hagency-cli`（基础版） | 工作区 `init`、`ln`、`source`、`skill`、`tool`、`profile`、`file init/pack/apply/rule/purge/clean`、`service model-proxy stop`，以及全部 `--help` 与补全路径 |
+| `tools/hagency-cli`（基础版） | `config`、`ln`、`source`、`skill`、`tool`、`file init/pack/apply/rule/purge/clean`、`service model-proxy stop`，以及全部 `--help` 与补全路径 |
 | `tools/hagency-cli[sftp]` | 安装 `paramiko`，启用 `hgc file push`、`pull` 与 `sync` |
 | `tools/hagency-cli[model-proxy]` | 安装 `aiohttp` 与 `multidict`，启用 `hgc service model-proxy start` 与 `restart` |
 | `tools/hagency-cli[all]` | 安装全部可选依赖 |
@@ -30,42 +30,44 @@ uv tool install 'tools/hagency-cli[all]'
 ## 命令树与别名
 
 ```text
-hgc init
 hgc ln -s TARGET [DEST]
 hgc source (s)   list|show|add|remove|sync
 hgc skill        add|list
 hgc tool         list|add|remove|install|upgrade|uninstall
-hgc profile (p)  list|add|update|remove|show|apply
+hgc config (c)   init|list|show|include|exclude|apply
 hgc file         push|pull|sync|init|pack|apply|rule|purge|clean
 hgc service      model-proxy start|stop|restart
 ```
 
 | 作用域 | 标准命令 -> 别名 |
 | --- | --- |
-| 顶层命令组 | `source -> s`、`profile -> p` |
+| 顶层命令组 | `source -> s`、`config -> c` |
 | 通用子命令 | `list -> ls`、`add -> a`、`remove -> rm`、`install -> i` |
 | `skill` | `add -> a, install, i` |
 | `tool` | `upgrade -> update, u` |
-| `profile` | `update -> u`、`apply -> install, i`（`a` 为 `profile add` 的别名） |
+| `config` | `include -> add, a`; `exclude -> remove, rm`; `apply -> install, i` |
 
 `--help` 与命令行补全均覆盖所有别名。注意：`source sync` 用于更新外部 Git 技能源检出目录（不提供 `--install/-i` 或 `--update/-u` 参数），而 `file push`、`pull` 与 `sync` 用于通过 SFTP 同步项目文件。
 
 ## 常用工作流
 
+选项别名区分大小写：`hgc skill list -S cursor/plugins -P dev` 同时指定来源（`--source, -S`）和 Profile（`--profile, -P`）。SFTP 用 `--profile, -p` 指定端点配置，用 `--port, -P` 指定端口；模型代理用 `--port, -p` 指定端口。
+
 ```sh
 # 发现并安装技能
-hgc skill ls --source workspace
-hgc skill add workspace:skills/analyze-diff --dry-run
-hgc skill add workspace:skills/analyze-diff
+hgc config include .
+hgc skill ls --source hagency-kit
+hgc skill add hagency-kit:skills/analyze-diff --dry-run
+hgc skill add hagency-kit:skills/analyze-diff
 
 # 同步 Profile 关联的技能源，并将技能与工具一并物化到目标项目
 hgc source sync --profile dev
-hgc profile apply dev --dir ./my-project --with-tools
+hgc config apply -P dev --dir ./my-project --with-tools
 
 # 创建跨平台链接（Windows 目录使用 PowerShell junction，其余场景使用符号链接）
 hgc ln -s ../assets ./public
 
-# 安装命令行补全或打印初始化脚本
+# 打印命令行补全脚本
 hgc --install-completion
 hgc --show-completion bash
 ```
@@ -81,7 +83,7 @@ hgc --show-completion bash
 
 | 指南 | 内容概览 |
 | --- | --- |
-| [配置与目录规范](docs/configuration.md) | XDG 持久化路径、工作区定位规则、`hagency-config.toml` 与 Profile 配置结构、技能安装目标位置。 |
+| [配置与目录规范](docs/configuration.md) | XDG 持久化路径、工作区定位规则、`config.toml` 与 Profile 配置结构、技能安装目标位置。 |
 | [故障排查](docs/troubleshooting.md) | 常见问题定位、各命令族 `--dry-run` 行为边界与退出码约定。 |
 
 ### 工作区、技能、Profile 与工具
@@ -90,7 +92,7 @@ hgc --show-completion bash
 | --- | --- |
 | [技能源（Sources）](docs/workspace/sources.md) | 注册、查看、切片同步、`--reanchor` 重置与移除本地或 Git 技能源。 |
 | [技能（Skills）](docs/workspace/skills.md) | 发现 `SKILL.md` 条目、归档过滤规则、URL/路径快捷获取与重名消歧。 |
-| [场景配置（Profiles）](docs/workspace/profiles.md) | 编写可复用的技能/工具组合配置，并通过链接/复制模式与 `--with-tools` 应用到项目。 |
+| [配置命令](docs/workspace/config.md) | 编写可复用的技能/工具组合配置，并通过链接/复制模式与 `--with-tools` 应用到项目。 |
 | [工具管理（Tools）](docs/workspace/tools.md) | 探测 `PATH` 状态（`--strict`、`--no-probe`），管理 `uv`、`pnpm`、`npm`、系统包管理器及便携版 FFmpeg。 |
 
 ### 文件传输与清理
@@ -101,7 +103,7 @@ hgc --show-completion bash
 | [离线同步包](docs/files/sync-bundles.md) | 离线打包、SHA-256 校验并应用便携式 ZIP 快照或 Git 补丁包。 |
 | [项目构建产物清理（Purge）](docs/files/purge.md) | 在深度、根目录与二次校验保护下扫描并删除可重建的项目缓存与产物。 |
 | [Agent 与缓存清理（Clean）](docs/files/clean.md) | 清理过期的 Codex、Claude Code、Copilot 历史版本、暂存目录与规则匹配文件。 |
-| [清理规则语法](docs/files/cleanup-rules.md) | 编写 `hagency-cleanup.toml` 匹配表达式、体积/媒体过滤、级联规则与冻结计划校验。 |
+| [清理规则语法](docs/files/cleanup-rules.md) | 编写 `cleanup.toml` 匹配表达式、体积/媒体过滤、级联规则与冻结计划校验。 |
 
 ### 服务与架构设计
 

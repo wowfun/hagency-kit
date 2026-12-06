@@ -8,6 +8,8 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from tests.support import IsolatedConfig
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -22,6 +24,7 @@ from hagency_cli.app import (
     create_app,
 )
 from hagency_cli.builtin import BUILTIN_PLUGINS
+from hagency_cli.commands.options import SHORT_OPTIONS
 from hagency_cli.commands.shared import CommandGroup, render_command_error
 from hagency_cli.files.cleanup.config import (
     DEFAULTS_PATH,
@@ -73,17 +76,16 @@ from hagency_cli.model_proxy.providers.base import (
     PROTOCOL_CHAT,
     ProviderAdapter,
 )
-from hagency_cli.workspace.discovery import init_workspace
+from hagency_cli.workspace.discovery import init_config_node, resolve_writable_node
+from hagency_cli.workspace.config import write_toml
 from hagency_cli.workspace.errors import (
     SkillNameConflictError,
-    SkillReferenceError,
     SkillSymlinkError,
     SourceBatchError,
     SourceNotReadyError,
     WorkspaceError,
 )
 from hagency_cli.workspace.operations import tools as tools_ops
-from hagency_cli.workspace.operations.profiles import add_profile
 from hagency_cli.workspace.operations.sources import add_source, remove_source
 from hagency_cli.workspace.tool_catalog import Status, effective_tools
 
@@ -112,38 +114,27 @@ class _DummyPlugin:
             self._on_dispose()
 
 
-def _collect_help_snapshots(root_command) -> dict[str, str]:
-    rendered: dict[str, str] = {}
-
-    def walk(command, ctx: Context, path: tuple[str, ...]) -> None:
-        filename = ("__".join(path) if path else "root") + ".txt"
-        rendered[filename] = ctx.get_help() + "\n"
-        if not hasattr(command, "list_commands"):
-            return
-        aliases = CommandGroup.aliases_for(path[0] if path else None)
-        for name in command.list_commands(ctx):
-            if name in aliases:
-                continue
-            child = command.get_command(ctx, name)
-            if child is None or child.hidden:
-                continue
-            child_ctx = Context(
-                child,
-                info_name=name,
-                parent=ctx,
-                terminal_width=80,
-                color=False,
-            )
-            walk(child, child_ctx, (*path, name))
-
-    if not hasattr(root_command, "list_commands"):
-        return rendered
-    root_ctx = Context(root_command, info_name="hgc", terminal_width=80, color=False)
-    walk(root_command, root_ctx, ())
-    return rendered
+def _command_contexts(
+    command, path: tuple[str, ...] = (), parent: Context | None = None
+) -> Iterator[tuple[tuple[str, ...], Context]]:
+    with command.make_context(
+        path[-1] if path else "hgc",
+        [],
+        parent=parent,
+        terminal_width=80,
+        color=False,
+        resilient_parsing=True,
+    ) as ctx:
+        yield path, ctx
+        if hasattr(command, "list_commands"):
+            aliases = CommandGroup.aliases_for(path[-1] if path else None)
+            for name in command.list_commands(ctx):
+                child = command.get_command(ctx, name)
+                if name not in aliases and child is not None and not child.hidden:
+                    yield from _command_contexts(child, (*path, name), ctx)
 
 
-class PluginRegistryTests(unittest.TestCase):
+class PluginRegistryTests(IsolatedConfig, unittest.TestCase):
     def test_applies_in_registration_order(self) -> None:
         order: list[str] = []
         registry = PluginRegistry()
@@ -360,7 +351,7 @@ class PluginRegistryTests(unittest.TestCase):
             )
 
 
-class CommandAssemblyTests(unittest.TestCase):
+class CommandAssemblyTests(IsolatedConfig, unittest.TestCase):
     def test_builtin_registry_and_command_ordering_are_deterministic(
         self,
     ) -> None:
@@ -392,7 +383,7 @@ class CommandAssemblyTests(unittest.TestCase):
         ]
         self.assertEqual(
             forward_commands,
-            ["init", "ln", "source", "skill", "tool", "profile", "file", "service"],
+            ["config", "ln", "source", "skill", "tool", "file", "service"],
         )
         self.assertEqual(reversed_commands, forward_commands)
 
@@ -494,8 +485,34 @@ class CommandAssemblyTests(unittest.TestCase):
         self.assertNotIn("partial", get_command(create_app(registry)).commands)
         self.assertIsNone(registry.services.require(SERVICE_PROVIDERS).get("partial"))
 
+    def test_common_option_aliases_are_consistent_unique_and_long_first(self) -> None:
+        for path, ctx in _command_contexts(get_command(cli.app)):
+            with self.subTest(path=path):
+                used = set()
+                help_text = ctx.get_help()
+                for param in ctx.command.get_params(ctx):
+                    if param.param_type_name != "option":
+                        continue
+                    for name in (*param.opts, *param.secondary_opts):
+                        self.assertNotIn(name, used)
+                        used.add(name)
+                    longs = [name for name in param.opts if name.startswith("--")]
+                    shorts = [name for name in param.opts if not name.startswith("--")]
+                    self.assertTrue(longs, param.opts)
+                    if longs[0] in SHORT_OPTIONS:
+                        aliases = SHORT_OPTIONS
+                        if path[:1] == ("file",) and path[-1] in {"push", "pull", "sync", "pack"}:
+                            aliases = {**aliases, "--profile": "-p", "--port": "-P"}
+                        self.assertEqual(shorts, [aliases[longs[0]]])
+                    if not param.hidden:
+                        self.assertIn(", ".join([*longs, *shorts]), help_text)
+                self.assertTrue({"--help", "-h"} <= used)
+
     def test_command_tree_help_matches_snapshots(self) -> None:
-        rendered = _collect_help_snapshots(get_command(cli.app))
+        rendered = {
+            ("__".join(path) or "root") + ".txt": ctx.get_help() + "\n"
+            for path, ctx in _command_contexts(get_command(cli.app))
+        }
         self.assertGreater(len(rendered), 0)
 
         if os.environ.get("HGC_UPDATE_HELP_SNAPSHOTS") == "1":
@@ -504,9 +521,9 @@ class CommandAssemblyTests(unittest.TestCase):
                 if existing.name not in rendered:
                     existing.unlink()
             for filename, content in rendered.items():
-                (FIXTURES / filename).write_text(
-                    content, encoding="utf-8", newline="\n"
-                )
+                target = FIXTURES / filename
+                if not target.is_file() or target.read_bytes() != content.encode("utf-8"):
+                    target.write_text(content, encoding="utf-8", newline="\n")
 
         existing_files = {path.name for path in FIXTURES.iterdir() if path.is_file()}
         self.assertEqual(
@@ -521,7 +538,7 @@ class CommandAssemblyTests(unittest.TestCase):
                 self.assertEqual(actual, expected)
 
 
-class CapabilitySeamTests(unittest.TestCase):
+class CapabilitySeamTests(IsolatedConfig, unittest.TestCase):
     def test_dispose_withdraws_services_and_reaches_consumers(self) -> None:
         registry = build_registry(include_external=False)
         with use_services(registry.services), tempfile.TemporaryDirectory() as tmp:
@@ -550,7 +567,7 @@ class CapabilitySeamTests(unittest.TestCase):
             alpha = root / "alpha-src"
             (alpha / "demo").mkdir(parents=True)
             (alpha / "demo" / "SKILL.md").write_text("fixture", encoding="utf-8")
-            init_workspace(None, root, force=False, dry_run=False)
+            init_config_node(resolve_writable_node(root, root_value=root), force=False, dry_run=False)
             add_source(
                 source_value="alpha",
                 name_value=None,
@@ -562,16 +579,7 @@ class CapabilitySeamTests(unittest.TestCase):
                 root_value=str(root),
                 dry_run=False,
             )
-            add_profile(
-                name="content",
-                description=None,
-                add_skill="alpha:demo",
-                include=None,
-                exclude=None,
-                root_value=str(root),
-                checkout_dir=None,
-                dry_run=False,
-            )
+            write_toml(root / ".agents/config/hagency/profiles/content/config.toml", {"skill": {"alpha": {}}})
 
             # 1. Empty Services fails closed instead of silently skipping reference checks.
             with use_services(Services()):
@@ -624,7 +632,7 @@ class CapabilitySeamTests(unittest.TestCase):
             self.assertIn("is referenced by", err.getvalue())
 
             remove_source(name="alpha", force=True, root_value=str(root), dry_run=False)
-            self.assertTrue((root / "profiles/content/config.toml").is_file())
+            self.assertTrue((root / ".agents/config/hagency/profiles/content/config.toml").is_file())
 
     def test_cleanup_rule_pack_is_fail_closed_and_tracks_signatures(
         self,
@@ -765,9 +773,9 @@ class CapabilitySeamTests(unittest.TestCase):
         )
         for sub in ("list", "add", "update", "remove", "show", "apply"):
             self.assertIn(
-                "narrow the profile's include selector",
+                "narrow the skill include selector",
                 render_command_error(
-                    conflict, ErrorRenderContext(command_path=("profile", sub))
+                    conflict, ErrorRenderContext(command_path=("config", sub))
                 ),
             )
         self.assertEqual(
@@ -777,29 +785,16 @@ class CapabilitySeamTests(unittest.TestCase):
         # Verify Click context derives canonical command_path even through root + subcommand aliases!
         with (
             mock.patch(
-                "hagency_cli.commands.profile.apply_profile_to_directory",
+                "hagency_cli.commands.config.apply_config_to_directory",
                 side_effect=SkillSymlinkError("denied", windows=True),
             ),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()) as err,
         ):
             with self.assertRaises(SystemExit) as exited:
-                cli.main(["p", "i", "dev"])
+                cli.main(["c", "i", "-P", "dev"])
         self.assertEqual(exited.exception.code, 1)
         self.assertIn("--link-mode junction, or use -cp", err.getvalue())
-
-        with (
-            mock.patch(
-                "hagency_cli.commands.profile.update_profile",
-                side_effect=SkillReferenceError("demo", ("s1:demo", "s2:demo")),
-            ),
-            contextlib.redirect_stdout(io.StringIO()),
-            contextlib.redirect_stderr(io.StringIO()) as err,
-        ):
-            with self.assertRaises(SystemExit) as exited:
-                cli.main(["p", "u", "dev", "-RS", "demo"])
-        self.assertEqual(exited.exception.code, 1)
-        self.assertIn("hgc profile update dev -RS s1:demo", err.getvalue())
 
         not_ready = SourceNotReadyError("missing checkout", ("alpha",))
         self.assertIn(
@@ -844,7 +839,7 @@ class CapabilitySeamTests(unittest.TestCase):
         self.assertEqual(renderers.render(ValueError("plain")), "plain")
 
 
-class OptionalExtraIsolationTests(unittest.TestCase):
+class OptionalExtraIsolationTests(IsolatedConfig, unittest.TestCase):
     def _run_isolated(self, script: str, cwd: Path) -> subprocess.CompletedProcess[str]:
         result = subprocess.run(
             [sys.executable, "-c", script],
@@ -968,7 +963,7 @@ class OptionalExtraIsolationTests(unittest.TestCase):
 
             sys.meta_path.insert(0, BlockModules())
 
-            cfg = Path('hagency-model-proxy.toml')
+            cfg = Path('model-proxy.toml')
             cfg.write_text(
                 'version = 1\\ndefault_provider = "openai"\\n'
                 '[providers.openai]\\nadapter = "openai"\\napi_key = "sk-test"\\n',

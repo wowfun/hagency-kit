@@ -1,0 +1,11 @@
+Usage: hgc config list [OPTIONS]
+
+  List active configuration nodes in increasing priority order.
+
+Options:
+  --root, -r <str>     Workspace root (default: nearest local workspace)
+  --config, -c <str>   Standalone config directory
+  --global, -g         Use the global configuration node
+  --profile, -P <str>  Profile layer
+  --profiles           List available profiles
+  --help, -h           Show this message and exit.

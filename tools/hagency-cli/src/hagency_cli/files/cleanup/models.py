@@ -173,6 +173,7 @@ class PurgeRequest:
     dry_run: bool = False
     recursive: bool = False
     config: Path | None = None
+    profile_name: str | None = None
     include_unverified: bool = False
     rules: tuple[str, ...] = ()
     scan_timeout: int = 0
@@ -184,6 +185,7 @@ class CleanRequest:
     agents: tuple[str, ...] = ()
     dry_run: bool = False
     config: Path | None = None
+    profile_name: str | None = None
     rules: tuple[str, ...] = ()
     paths: tuple[Path, ...] = ()
     scan_timeout: int = 0

@@ -3,16 +3,17 @@ from __future__ import annotations
 import contextlib
 import tempfile
 import unittest
+from tests.support import IsolatedConfig
 from pathlib import Path
 from unittest import mock
 
 from typer.testing import CliRunner
 
 from hagency_cli import cli
-from hagency_cli.workspace.config import read_toml, write_toml
+from hagency_cli.workspace.config import write_toml
 from hagency_cli.workspace.errors import SkillNameConflictError, SkillReferenceError
 from hagency_cli.workspace.operations.skills import add_skills
-from hagency_cli.workspace.profiles import apply_profile
+from hagency_cli.workspace.selections import apply_skill_selections
 from hagency_cli.workspace.skills import (
     resolve_selector,
     resolve_skill_reference,
@@ -20,11 +21,11 @@ from hagency_cli.workspace.skills import (
 from hagency_cli.workspace.sources import Source
 
 
-class SkillPreferenceTests(unittest.TestCase):
+class SkillPreferenceTests(IsolatedConfig, unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name) / "workspace"
+        self.root = Path(self.tmp.name) / "workbench"
         # The source root's name must not affect source-relative classification.
         self.source = Source("design", self.root / "plugin-checkouts/design", None)
         self.source.path.mkdir(parents=True)
@@ -34,7 +35,7 @@ class SkillPreferenceTests(unittest.TestCase):
         self.consumer.mkdir()
         self.profile = {"name": "content", "skill": {"design": {}}}
         write_toml(
-            self.root / "hagency-config.toml",
+            self.root / ".agents/config/hagency/config.toml",
             {"source": {"design": {"path": str(self.source.path)}}},
         )
 
@@ -56,10 +57,9 @@ class SkillPreferenceTests(unittest.TestCase):
         return ordinary, plugins
 
     def apply(self, **kwargs):
-        return apply_profile(
+        return apply_skill_selections(
             self.profile,
             self.sources,
-            self.root,
             self.destination,
             link_mode="copy",
             dry_run=kwargs.pop("dry_run", False),
@@ -227,7 +227,7 @@ class SkillPreferenceTests(unittest.TestCase):
     def test_bare_name_and_source_selector_resolve_ordinary_skill(self):
         ordinary, _plugins = self.dataviz()
         self.assertEqual(
-            resolve_skill_reference("dataviz", self.sources, self.root),
+            resolve_skill_reference("dataviz", self.sources),
             ("design", "dataviz"),
         )
         self.assertEqual(
@@ -240,20 +240,10 @@ class SkillPreferenceTests(unittest.TestCase):
         self.skill("plugins/dataviz", other)
         self.sources[other.name] = other
         with self.assertRaises(SkillReferenceError) as error:
-            resolve_skill_reference("dataviz", self.sources, self.root)
+            resolve_skill_reference("dataviz", self.sources)
         self.assertIn("design:skills/dataviz", str(error.exception))
         self.assertIn("other:plugins/dataviz", str(error.exception))
         self.assertNotIn("chatgpt-plugins", str(error.exception))
-
-    def test_profile_add_and_update_resolve_names(self):
-        self.dataviz()
-        self.invoke("profile", "add", "content", "-AS", "dataviz")
-        path = self.root / "profiles/content/config.toml"
-        self.assertEqual(read_toml(path)["skill"]["design"]["include"], ["dataviz"])
-        self.invoke(
-            "profile", "update", "content", "-AS", "design", "-i", "dataviz"
-        )
-        self.assertEqual(read_toml(path)["skill"]["design"]["include"], ["dataviz"])
 
     def test_skill_add_all_and_selectors_use_ordinary_candidate(self):
         ordinary, _plugins = self.dataviz()
@@ -328,8 +318,8 @@ class SkillPreferenceTests(unittest.TestCase):
 
     def test_skill_list_retains_plugin_selectors(self):
         ordinary, plugins = self.dataviz()
-        (self.root / "profiles/content").mkdir(parents=True)
-        write_toml(self.root / "profiles/content/config.toml", self.profile)
+        (self.root / ".agents/config/hagency/profiles/content").mkdir(parents=True)
+        write_toml(self.root / ".agents/config/hagency/profiles/content/config.toml", self.profile)
         for filters in (("--source", "design"), ("--profile", "content")):
             with self.subTest(filters=filters):
                 result = self.invoke("skill", "list", *filters)
@@ -341,8 +331,8 @@ class SkillPreferenceTests(unittest.TestCase):
     def test_skill_list_profile_name_retains_all_candidates(self):
         ordinary, plugins = self.dataviz()
         self.profile["skill"]["design"] = {"include": ["dataviz"]}
-        (self.root / "profiles/content").mkdir(parents=True)
-        write_toml(self.root / "profiles/content/config.toml", self.profile)
+        (self.root / ".agents/config/hagency/profiles/content").mkdir(parents=True)
+        write_toml(self.root / ".agents/config/hagency/profiles/content/config.toml", self.profile)
         result = self.invoke("skill", "list", "--profile", "content")
         self.assertCountEqual(
             result.stdout.splitlines(),

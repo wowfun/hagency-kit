@@ -1,18 +1,25 @@
 from __future__ import annotations
 
+import os
 import subprocess
+from pathlib import Path
 
 from hagency_cli.kernel.capabilities import SERVICE_SOURCES, SourcesService
 from hagency_cli.kernel.services import active_services
-from hagency_cli.workspace.config import read_toml_document, render_toml, write_toml
-from hagency_cli.workspace.context import (
-    load_registry,
-    workspace_root_arg,
+from hagency_cli.paths import expand_path
+from hagency_cli.workspace.config import (
+    NodeDocuments,
+    read_node_document,
+    render_toml,
+    write_toml,
+    write_toml_document,
 )
-from hagency_cli.workspace.discovery import workspace_config_path
+from hagency_cli.workspace.context import effective_config, merge_nodes
+from hagency_cli.workspace.discovery import resolve_config_stack, resolve_writable_node
 from hagency_cli.workspace.errors import (
     SourceBatchError,
     WorkspaceError,
+    display_remote_url,
     fail,
     format_called_process_error,
 )
@@ -23,13 +30,11 @@ from hagency_cli.workspace.sources import (
     SourceSyncError,
     add_source_entry,
     build_source_entry,
+    checkout_has_remote,
     default_sync_depth,
-    infer_owner_source_name_from_url,
-    is_git_url,
-    raw_source_by_name,
     remove_source_entry,
+    require_source_path,
     resolve_source_add_args,
-    resolve_sources,
     select_sources,
     sync_source,
 )
@@ -140,22 +145,28 @@ def sync_selected_sources(
     profile_name: str | None,
     depth: int | None,
     source_slice: str | None,
+    config_value: str | None = None,
+    global_scope: bool = False,
     reanchor: bool,
     root_value: str | None,
     checkout_dir: str | None,
     dry_run: bool,
     progress: Progress | None = None,
 ) -> tuple[Source, ...]:
-    root = workspace_root_arg(root_value)
-    registry = load_registry(root)
-    sources = resolve_sources(registry, repo_root=root, checkout_override=checkout_dir)
+    config = effective_config(
+        root_value=root_value,
+        config_value=config_value,
+        global_scope=global_scope,
+        profile_name=profile_name,
+        progress=progress,
+    )
+    registry = config.data
+    sources = config.sources(checkout_dir)
     sync_depth = depth if depth is not None else default_sync_depth(registry)
 
     selected_names = list(names)
     if profile_name:
-        selected_names.extend(
-            _require_sources_service().resolve_profile_sources(root, profile_name)
-        )
+        selected_names.extend(registry["skill"])
 
     selected = (
         select_sources(sources, selected_names)
@@ -173,9 +184,82 @@ def sync_selected_sources(
     )
 
 
+def apply_source_registration(
+    source: Source,
+    *,
+    config_path: Path,
+    original: str | None,
+    new_registry: dict | None,
+    sync: bool,
+    depth: int | None,
+    dry_run: bool,
+    progress: Progress | None,
+) -> None:
+    """Publish the proposed registry and optionally sync, rolling back an empty first fetch."""
+    committed = None
+
+    def register() -> None:
+        nonlocal committed
+        if new_registry is not None and not dry_run:
+            committed = write_toml(config_path, new_registry, original=original)
+
+    if not sync or source.remote is None:
+        if sync:
+            require_source_path(source)
+        elif (
+            source.remote
+            and os.path.lexists(source.path)
+            and not checkout_has_remote(source.path, source.remote)
+        ):
+            fail(
+                f"checkout at {source.path} has no matching remote {source.remote.name}"
+            )
+        register()
+        return
+
+    try:
+        sync_source(
+            source,
+            depth=depth,
+            dry_run=dry_run,
+            progress=progress,
+            on_ready=register if new_registry is not None and not dry_run else None,
+        )
+    except SourceCannotFastForwardError as exc:
+        emit_event(
+            progress, f"Error: source {source.name} failed: {exc}", severity="error"
+        )
+        raise SourceBatchError((source.name,), (source.name,)) from exc
+    except (
+        OSError,
+        SourceSyncError,
+        WorkspaceError,
+        subprocess.SubprocessError,
+    ) as exc:
+        detail = (
+            format_called_process_error(exc)
+            if isinstance(exc, subprocess.CalledProcessError)
+            else str(exc)
+        )
+        if new_registry is not None and committed is None:
+            raise WorkspaceError(detail) from exc
+        outcome = "source registration and any checkout are retained"
+        if committed is not None and not os.path.lexists(source.path):
+            try:
+                write_toml_document(config_path, original, original=committed)
+            except WorkspaceError as rollback_error:
+                outcome = f"new registration could not be rolled back: {rollback_error}"
+            else:
+                outcome = "new registration rolled back"
+        raise WorkspaceError(
+            f"could not obtain source {source.name}: {detail}; {outcome}"
+        ) from exc
+
+
 def add_source(
     *,
     source_value: str,
+    checkout_dir: str | None = None,
     name_value: str | None,
     url_value: str | None,
     path_value: str | None,
@@ -183,32 +267,23 @@ def add_source(
     remote_name: str | None,
     sync: bool,
     root_value: str | None,
+    config_value: str | None = None,
+    profile_name: str | None = None,
+    global_scope: bool = False,
     dry_run: bool,
     progress: Progress | None = None,
 ) -> str:
-    root = workspace_root_arg(root_value)
-    config_path = workspace_config_path(root)
-    original, registry = read_toml_document(config_path)
-    resolve_sources(registry, repo_root=root, checkout_override=None)
+    scope = dict(
+        root_value=root_value,
+        config_value=config_value,
+        global_scope=global_scope,
+        profile_name=profile_name,
+    )
+    node = resolve_writable_node(Path.cwd(), create_profile=True, **scope)
+    config_path = node.path
+    documents = NodeDocuments()
+    original, registry = documents.document(config_path)
     name, url = resolve_source_add_args(source_value, name=name_value, url=url_value)
-    if (
-        is_git_url(source_value)
-        and name_value is None
-        and url_value is None
-        and raw_source_by_name(registry, name) is not None
-    ):
-        owner_name = infer_owner_source_name_from_url(source_value)
-        if not owner_name or owner_name == name:
-            fail(
-                f"source already exists: {name}; could not infer owner/repo name from URL; "
-                "pass --name <custom-name>"
-            )
-        if raw_source_by_name(registry, owner_name) is not None:
-            fail(
-                f"source already exists: {name}; owner-prefixed source also exists: {owner_name}; "
-                "pass --name <custom-name>"
-            )
-        name = owner_name
     source_name, entry = build_source_entry(
         name=name,
         url=url,
@@ -216,39 +291,48 @@ def add_source(
         ref=ref_value,
         remote_name=remote_name,
     )
+    if checkout_dir is not None:
+        if not url or path_value is not None:
+            fail("--checkout-dir requires a Git URL and cannot be combined with --path")
+        entry["path"] = str(expand_path(checkout_dir, node.anchor_root) / source_name)
     add_source_entry(registry, source_name, entry)
-    sync_source_entry = None
-    sync_depth = None
-    if sync:
-        sync_depth = default_sync_depth(registry)
-        sync_source_entry = select_sources(
-            resolve_sources(registry, repo_root=root, checkout_override=None),
-            [source_name],
-        )[0]
-
+    invalid: dict[str, str] = {}
+    layers = resolve_config_stack(
+        Path.cwd(),
+        root_value=root_value,
+        config_value=config_value,
+        global_only=global_scope,
+        writable_profile=node,
+        read_layer=documents.data,
+        profile_name=profile_name,
+    )
+    config = merge_nodes(layers, documents.data, progress=progress)
+    sources = config.sources(invalid=invalid)
+    if source_name in invalid:
+        fail(invalid[source_name])
+    source = sources[source_name]
     if dry_run:
         emit_event(progress, "Would add source:")
+        if url:
+            entry = {
+                **entry,
+                "remote": {**entry["remote"], "url": display_remote_url(url)},
+            }
         emit_event(progress, render_toml({"source": {source_name: entry}}).rstrip())
-        if sync_source_entry is not None:
-            sync_sources_with_progress(
-                [(1, sync_source_entry)],
-                total=1,
-                dry_run=True,
-                depth=sync_depth,
-                progress=progress,
-            )
-        return source_name
-
-    write_toml(config_path, registry, original=original)
-    emit_event(progress, f"added source: {source_name}")
-    if sync_source_entry is not None:
-        sync_sources_with_progress(
-            [(1, sync_source_entry)],
-            total=1,
-            dry_run=False,
-            depth=sync_depth,
-            progress=progress,
-        )
+    if sync:
+        emit_event(progress, f"sync source [1/1] {source_name}")
+    apply_source_registration(
+        source,
+        config_path=config_path,
+        original=original,
+        new_registry=registry,
+        sync=sync,
+        dry_run=dry_run,
+        depth=default_sync_depth(config.data),
+        progress=progress,
+    )
+    if not dry_run:
+        emit_event(progress, f"added source: {source_name}")
     return source_name
 
 
@@ -257,22 +341,30 @@ def remove_source(
     name: str,
     force: bool,
     root_value: str | None,
+    config_value: str | None = None,
+    profile_name: str | None = None,
+    global_scope: bool = False,
     dry_run: bool,
     progress: Progress | None = None,
 ) -> str:
-    root = workspace_root_arg(root_value)
-    config_path = workspace_config_path(root)
-    original, registry = read_toml_document(config_path)
-    resolve_sources(registry, repo_root=root, checkout_override=None)
+    scope = dict(
+        root_value=root_value,
+        config_value=config_value,
+        global_scope=global_scope,
+        profile_name=profile_name,
+    )
+    node = resolve_writable_node(Path.cwd(), **scope)
+    config_path = node.path
+    original, registry = read_node_document(config_path)
+    remove_source_entry(registry, name)
 
-    references = _require_sources_service().find_references(root, name)
+    references = _require_sources_service().find_references(node.config_dir, name)
     if references and not force:
-        refs = ", ".join(str(path.relative_to(root)) for path in references)
+        refs = ", ".join(str(path.relative_to(node.config_dir)) for path in references)
         fail(
             f"source {name} is referenced by {refs}; pass --force to remove only the config entry"
         )
 
-    remove_source_entry(registry, name)
     if dry_run:
         emit_event(progress, f"Would remove source: {name}")
         return name

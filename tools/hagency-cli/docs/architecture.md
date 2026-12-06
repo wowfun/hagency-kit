@@ -9,7 +9,7 @@
 ```text
 ┌────────────────────────────────────────────────────────────────────┐
 │ Entrypoint & Root Assembly (cli.py, app.py)                        │
-│ Entry-point discovery · Legacy arg normalization · Typer root app  │
+│ Entry-point discovery · Command contributions    · Typer root app  │
 └───────────────────────────────┬────────────────────────────────────┘
                                 │
 ┌───────────────────────────────▼────────────────────────────────────┐
@@ -22,7 +22,7 @@
 │ Builtin Plugins      │ │ Optional Extra Plugins   │ │ Entry Points     │
 │ core · sources ·     │ │ sftp (paramiko)          │ │ hagency_cli.     │
 │ skills · tools ·     │ │ model_proxy (aiohttp)    │ │ plugins          │
-│ profiles · files ·   │ │                          │ │                  │
+│ config · files   ·   │ │                          │ │                  │
 │ service              │ │                          │ │                  │
 └──────────┬───────────┘ └─────────────┬────────────┘ └───┬──────────────┘
            └───────────────────────────┼──────────────────┘
@@ -43,7 +43,7 @@ AST and subprocess tests in `tests/test_architecture.py` and `tests/test_kernel.
 | Kernel purity | Importing `hagency_cli.kernel` or its submodules in a fresh Python process loads none of `typer`, `questionary`, `rich`, `aiohttp`, `paramiko`, or `multidict`. `kernel` cannot import `commands`, `cli`, `app`, `builtin`, `workspace`, `files`, or `model_proxy`. |
 | Domain silence | `workspace` and `files` cannot call `print`, `sys.exit`, `SystemExit`, or `__import__`, and cannot import `typer`, `questionary`, `rich`, `importlib`, `commands`, `cli`, `app`, or `builtin`. Operations return typed reports and emit optional `OperationEvent` callbacks. |
 | Plugin isolation | Modules under `builtin/*.py` (aside from the `BUILTIN_PLUGINS` tuple in `builtin/__init__.py`) never import each other, `app`, or `cli`. |
-| One-way workspace flow | `sources` and `skills` (across domain, operation, and command modules) never import `profiles`. `kernel`, `workspace`, and `files` contain no runtime import cycles. |
+| One-way workspace flow | Skill selections depend on skill discovery and sources; neither depends on selections or operations. `kernel`, `workspace`, and `files` contain no runtime import cycles. |
 | Cold `--help` | Every `--help` path runs without spawning processes, opening sockets, prompting for input, resolving a workspace root, or importing `aiohttp`, `paramiko`, `questionary`, or `model_proxy.server`. |
 
 ## Plugin model and lifecycle
@@ -85,35 +85,31 @@ The host pre-provides `commands` (`CommandSet`) and `errors` (`ErrorRendererRegi
 
 | Order | Plugin ID | Origin | `requires` | `provides` | Essential | Role |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `hgc.builtin.core` | `builtin` | `commands` | — | yes | Leaf commands `init` and `ln`. |
+| 1 | `hgc.builtin.core` | `builtin` | `commands` | — | yes | Leaf command `ln` (order 20). |
 | 2 | `hgc.builtin.sources` | `builtin` | `commands`, `errors` | `sources` | yes | `source` (`s`) group, `DefaultSourcesService`, source error renderers. |
-| 3 | `hgc.builtin.skills` | `builtin` | `commands`, `errors` | `skills` | yes | `skill` group, `DefaultSkillsService`, skill error renderers. |
+| 3 | `hgc.builtin.skills` | `builtin` | `commands`, `errors` | none | yes | `skill` group and skill error renderers. |
 | 4 | `hgc.builtin.tools` | `builtin` | `commands` | `tools`, `tool-installers` | yes | `tool` group, `DefaultToolsService`, default `ToolInstallerRegistry`. |
-| 5 | `hgc.builtin.profiles` | `builtin` | `commands`, `errors`, `sources`, `skills`, `tools` | — | yes | `profile` (`p`) group, profile error renderers; registers source reference guards and profile loaders onto `sources` and `skills`. |
+| 5 | `hgc.builtin.config` | `builtin` | `commands`, `errors` | none | yes | `config` (`c`) group, order 10. |
 | 6 | `hgc.builtin.files` | `builtin` | `commands` | `cleanup-rules`, `sync-transports` | yes | `file` group, builtin `defaults.toml` rule pack, default unavailable `"sftp"` transport hint. |
 | 7 | `hgc.extra.sftp` | `python_extra` | `sync-transports` | — | no | Registers `SFTPRemote` for `"sftp"` when `paramiko` is importable. |
 | 8 | `hgc.builtin.service` | `builtin` | `commands` | `providers`, `model-proxy-runtime` | yes | `service` group, lazy `ProviderRegistry` (`openai`, `openai_compatible`), unbound `ModelProxyRuntimeSlot`. |
 | 9 | `hgc.extra.model_proxy` | `python_extra` | `model-proxy-runtime` | — | no | Binds `hagency_cli.model_proxy.worker` when `aiohttp` is importable. |
 
-### Breaking the `sources` / `skills` ↔ `profiles` cycle
+### Workspace data flow
 
-`source remove` checks whether profiles reference a source, `source sync --profile` expands a profile's sources, and `skill list --profile` filters by a profile's skill table, while `profile` itself depends on `sources`, `skills`, and `tools`. To preserve a strict DAG without failing open in standalone Python calls:
-
-1. `SourcesService` exposes `register_reference_finder()` and `register_profile_sources_resolver()`; `DefaultSourcesService`, `DefaultSkillsService`, and `DefaultToolsService` live alongside their owning plugins in `builtin/`.
-2. When `hgc.builtin.profiles` activates, it registers `find_profile_source_references` and `read_profile_config` onto `sources` and `skills`.
-3. `remove_source` and `sync_selected_sources` require `SourcesService` (failing closed if withdrawn) and receive the full builtin registry automatically through `active_services()`.
+Discovery expands configuration nodes. Context merges their declarations; catalog, selection and operation modules consume the effective configuration. Commands and completion share these domain operations.
 
 ## Contributions and error dispatch
 
 ### Commands and aliases (`CommandContribution`, `CommandSet`)
 
-- Root groups, leaf commands, root aliases (`s -> source`, `p -> profile`), and group-scoped subcommand aliases are stored in `CommandSet`. Each `CommandContribution` carries an explicit `order` (`10..80` for builtins, `100` default for external plugins) so root `--help` ordering never depends on plugin registration or `reconcile()` order.
+- Root groups, leaf commands, root aliases (`s -> source`, `c -> config`), and group-scoped subcommand aliases are stored in `CommandSet`. Each `CommandContribution` carries an explicit `order` (`10..80` for builtins, `100` default for external plugins) so root `--help` ordering never depends on plugin registration or `reconcile()` order.
 - `@aliased_command` records subcommand alias pairs next to each group command; `CommandContribution` transfers them into `CommandSet`, rejecting duplicate names or self-aliases.
-- `CommandGroup.format_commands()`, legacy `profile add/update` option normalization, `@command_errors` path canonicalization, and shell completion all read from `CommandSet`.
+- `CommandGroup.format_commands()`, `@command_errors` path canonicalization, and shell completion all read from `CommandSet`.
 
 ### Typed error rendering (`ErrorRendererRegistry`)
 
-- CLI callbacks decorated with `@command_errors` catch `WorkspaceError`, derive the canonical `command_path` dynamically from Click's active `Context` (normalizing root and subcommand aliases such as `hgc p i` -> `("profile", "apply")`), and pass `ErrorRenderContext(command_path, params)` to `render_command_error`.
+- CLI callbacks decorated with `@command_errors` catch `WorkspaceError`, derive the canonical `command_path` dynamically from Click's active `Context` (normalizing root and subcommand aliases such as `hgc c i` -> `("config", "apply")`), and pass `ErrorRenderContext(command_path, params)` to `render_command_error`.
 - `ErrorRendererRegistry.render()` walks the exception's MRO and invokes registered renderers in reverse registration order. Each renderer inspects `ctx.command_path` and `ctx.params` as needed and returns `None` when it does not apply; if all matching renderers decline, rendering falls through to `str(error)`.
 
 ## Capability registries and failure semantics

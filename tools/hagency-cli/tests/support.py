@@ -1,12 +1,34 @@
-"""Filesystem-backed SFTP fixtures shared by regression suites."""
+"""Isolated test environments and filesystem-backed fixtures."""
 
+import contextlib
 import os
 import shutil
+import tempfile
 import unittest
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
+from unittest import mock
 
 from hagency_cli.files.sync.sftp import SFTPRemote
+
+
+class IsolatedConfig:
+    """Give each test and its subprocesses a private config, state and working directory."""
+
+    def run(self, result=None):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "XDG_CONFIG_HOME": str(base / "config"),
+                        "XDG_STATE_HOME": str(base / "state"),
+                    },
+                ),
+                contextlib.chdir(base),
+            ):
+                return super().run(result)
 
 
 def directory_link(link: Path, target: Path) -> None:
@@ -30,7 +52,9 @@ def try_file_symlink(link: Path, target: str | Path) -> bool:
 
 def file_symlink(link: Path, target: str | Path) -> None:
     if not try_file_symlink(link, target):
-        raise unittest.SkipTest("creating file symbolic links requires Windows symlink privilege")
+        raise unittest.SkipTest(
+            "creating file symbolic links requires Windows symlink privilege"
+        )
 
 
 class LocalSFTPAdapter:

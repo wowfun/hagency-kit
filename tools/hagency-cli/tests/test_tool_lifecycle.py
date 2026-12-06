@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from tests.support import IsolatedConfig
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -26,7 +27,7 @@ from hagency_cli.workspace.tool_catalog import Status, effective_tools
 from hagency_cli.workspace.tool_process import process
 
 
-class ToolLifecycleTests(unittest.TestCase):
+class ToolLifecycleTests(IsolatedConfig, unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -35,7 +36,7 @@ class ToolLifecycleTests(unittest.TestCase):
         self.enterContext(
             patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})
         )
-        self.registry = self.root / "hagency-config.toml"
+        self.registry = self.root / ".agents/config/hagency/config.toml"
         self.declare({"demo": {"install": "uv"}})
 
     def declare(self, entries):
@@ -422,7 +423,7 @@ class ToolLifecycleTests(unittest.TestCase):
 
     def test_profile_continues_after_one_tool_fails(self):
         self.declare({name: {"install": "uv"} for name in ("first", "second", "last")})
-        profile = self.root / "profiles/dev/config.toml"
+        profile = self.root / ".agents/config/hagency/profiles/dev/config.toml"
         profile.parent.mkdir(parents=True)
         write_toml(profile, {"name": "dev"})
         with patch.object(
@@ -431,7 +432,7 @@ class ToolLifecycleTests(unittest.TestCase):
             side_effect=[WorkspaceError("denied"), None, WorkspaceError("offline")],
         ) as manage:
             out = self.cli(
-                "p", "i", "dev", "-T", "--dry-run", "--dir", str(self.root), code=1
+                "c", "i", "-P", "dev", "-T", "--dry-run", "--dir", str(self.root), code=1
             )
         self.assertEqual(
             [call.args[0].name for call in manage.call_args_list],

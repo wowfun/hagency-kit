@@ -4,7 +4,9 @@ Usage: hgc source list [OPTIONS]
   checkouts.
 
 Options:
-  -r, --root <str>      Workspace root. By default, search the current directory
-                        and its parents, then the editable checkout.
+  --root, -r <str>      Workspace root (default: nearest local workspace)
+  --config, -c <str>    Standalone config directory
+  --global, -g          Use the global configuration node
+  --profile, -P <str>   Profile layer
   --checkout-dir <str>  Checkout base for sources without an explicit path
-  --help                Show this message and exit.
+  --help, -h            Show this message and exit.

@@ -4,6 +4,7 @@ import contextlib
 import json
 import tempfile
 import unittest
+from tests.support import IsolatedConfig
 from pathlib import Path
 from unittest import mock
 
@@ -14,7 +15,8 @@ from hagency_cli.files.sync.operations import sync_workspace_files
 from hagency_cli.workspace.config import read_toml, write_toml
 from hagency_cli.workspace.errors import WorkspaceError
 from hagency_cli.workspace.operations import skills as skill_operations
-from hagency_cli.workspace.profiles import apply_profile
+from hagency_cli.workspace.operations import sources as source_operations
+from hagency_cli.workspace.selections import apply_skill_selections
 from hagency_cli.workspace.skills import resolve_selector
 from hagency_cli.workspace.sources import Source
 from typer.testing import CliRunner
@@ -26,16 +28,16 @@ else:
     from support import LocalSFTPRemote, directory_link
 
 
-class ReviewRegressionTests(unittest.TestCase):
+class ReviewRegressionTests(IsolatedConfig, unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
-        self.root = self.base / "workspace"
+        self.root = self.base / "workbench"
         self.root.mkdir()
         self.source = self.root / "source"
         self.source.mkdir()
-        self.config = self.root / "hagency-config.toml"
+        self.config = self.root / ".agents/config/hagency/config.toml"
         self.registry = {
             "defaults": {"checkout_dir": "checkouts", "depth": 1},
             "source": {"local": {"path": str(self.source)}},
@@ -94,45 +96,19 @@ class ReviewRegressionTests(unittest.TestCase):
     def test_profile_mutations_and_apply_reject_outside_selectors(self):
         self.skill(self.root / "secret")
         self.skill(self.source / "inside")
-        for option in ("--include", "--exclude"):
-            with self.subTest(option=option):
-                self.invoke(
-                    "profile",
-                    "add",
-                    "bad",
-                    "-AS",
-                    "local",
-                    option,
-                    "../secret",
-                    expected=1,
-                )
-                self.assertFalse((self.root / "profiles/bad").exists())
-        self.invoke("profile", "add", "valid", "-AS", "local")
-        profile_path = self.root / "profiles/valid/config.toml"
-        before = profile_path.read_bytes()
-        self.invoke(
-            "profile",
-            "update",
-            "valid",
-            "-AS",
-            "local",
-            "--include",
-            "../secret",
-            expected=1,
-        )
-        self.assertEqual(profile_path.read_bytes(), before)
+        profile_path = self.config.parent / "profiles/valid/config.toml"
         write_toml(
             profile_path,
             {"name": "valid", "skill": {"local": {"include": ["../secret"]}}},
         )
         self.invoke(
-            "profile", "apply", "valid", "-p", str(self.destination), expected=1
+            "config", "apply", "-P", "valid", "-p", str(self.destination), expected=1
         )
         self.assertFalse(self.destination.exists())
 
     def test_static_selector_escape_fails_before_registration_or_acquisition(self):
         before = self.config.read_bytes()
-        with mock.patch.object(skill_operations, "sync_source") as fetch:
+        with mock.patch.object(source_operations, "sync_source") as fetch:
             for value, selectors in (
                 ("acme/repo", ("../secret",)),
                 ("acme/repo", ("C:/secret",)),
@@ -149,25 +125,21 @@ class ReviewRegressionTests(unittest.TestCase):
             fetch.assert_not_called()
 
     def test_missing_checkout_rejects_exact_and_profile_escapes_before_fetch(self):
-        self.registry["source"]["remote"] = {
+        self.registry["source"]["acme/repo"] = {
             "remote": {"url": "https://github.com/acme/repo.git"}
         }
         write_toml(self.config, self.registry)
         before = self.config.read_bytes()
-        with mock.patch.object(skill_operations, "sync_source") as fetch:
+        with mock.patch.object(source_operations, "sync_source") as fetch:
             self.invoke(
                 "skill",
                 "add",
-                "remote:../secret",
+                "acme/repo:../secret",
                 "-p",
                 str(self.destination),
                 expected=1,
             )
             fetch.assert_not_called()
-        self.invoke(
-            "profile", "add", "bad", "-AS", "remote", "-i", "../secret", expected=1
-        )
-        self.assertFalse((self.root / "profiles/bad").exists())
         self.assertFalse(self.destination.exists())
         self.assertEqual(self.config.read_bytes(), before)
 
@@ -178,10 +150,9 @@ class ReviewRegressionTests(unittest.TestCase):
         ui = mock.Mock()
         ui.is_interactive.return_value = True
         events = []
-        apply_profile(
+        apply_skill_selections(
             {"skill": {"local": {}}},
             {"local": source},
-            self.root,
             self.destination,
             link_mode="symlink",
             dry_run=True,
@@ -218,8 +189,8 @@ class ReviewRegressionTests(unittest.TestCase):
 
     def test_source_add_preserves_local_git_addresses_and_scp_transport(self):
         for name, url in (
-            ("on-disk", str(self.base / "repo with spaces")),
-            ("scp", "git@example.invalid:owner/repo.git"),
+            ("local/on-disk", str(self.base / "repo with spaces")),
+            ("owner/repo", "git@example.invalid:owner/repo.git"),
         ):
             self.invoke("source", "add", name, "--url", url)
             self.assertEqual(

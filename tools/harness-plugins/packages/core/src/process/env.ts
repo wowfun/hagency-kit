@@ -74,9 +74,9 @@ function shouldScrubEnvironmentKey(key: string): boolean {
 
 /**
  * Detects loopback proxy endpoints (`127.0.0.1`, `localhost`, `::1`, `[::1]`) across
- * URL and bare `host:port` forms: inherited WSL loopback proxies break Windows
- * NAT routing and invalidate Codex elevated Windows firewall markers, whereas non-loopback
- * corporate proxies (`http://proxy.corp.example:8080`) and `NO_PROXY` bypass lists are preserved.
+ * URL, bracketed IPv6, and bare IPv4/IPv6 forms. On `WSL -> Windows`, loopback proxies are
+ * preserved when WSL2 uses mirrored networking (`/sys/class/net/loopback0`) or explicit target
+ * `env`, and stripped for isolated NAT-mode WSL-local proxy ports.
  */
 export function isLoopbackProxyValue(raw: string): boolean {
   const trimmed = raw.trim();
@@ -89,9 +89,12 @@ export function isLoopbackProxyValue(raw: string): boolean {
       clean === '::1' ||
       clean === '0:0:0:0:0:0:0:1' ||
       clean === '127.0.0.1' ||
-      /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)
+      /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean) ||
+      /^::ffff:127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)
     );
   };
+
+  if (checkHost(trimmed)) return true;
 
   try {
     const parsed = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`);
@@ -202,8 +205,11 @@ export function captureSanitizedCallerEnv(
   return captured;
 }
 
+const PROXY_PASS_ENV_KEYS = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']);
+
 /**
- * Retains ONLY configuration-directory lookup keys (`XDG_CONFIG_HOME`, `HOME`, `USERPROFILE`)
+ * Retains configuration-directory lookup keys (`XDG_CONFIG_HOME`, `HOME`, `USERPROFILE`) and
+ * credential-free proxy routing variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`)
  * so `SessionPool` and `resume` RPCs never hold or retransmit caller API keys or tokens.
  */
 export function captureCallerConfigEnv(
@@ -213,7 +219,10 @@ export function captureCallerConfigEnv(
   const captured: Record<string, string> = {};
   for (const [key, value] of Object.entries(sourceEnv)) {
     if (typeof value !== 'string') continue;
-    if (CONFIG_LOCATION_ENV_KEYS.has(key.toUpperCase())) {
+    const upper = key.toUpperCase();
+    if (CONFIG_LOCATION_ENV_KEYS.has(upper)) {
+      captured[key] = value;
+    } else if (PROXY_PASS_ENV_KEYS.has(upper) && !value.includes('@')) {
       captured[key] = value;
     }
   }
@@ -230,7 +239,10 @@ export function buildMinimalSystemEnv(
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(sourceEnv)) {
     if (typeof value !== 'string') continue;
-    if (MINIMAL_SYSTEM_ENV_KEYS.has(key.toUpperCase())) {
+    const upper = key.toUpperCase();
+    if (MINIMAL_SYSTEM_ENV_KEYS.has(upper)) {
+      out[key] = value;
+    } else if (PROXY_PASS_ENV_KEYS.has(upper) && !value.includes('@')) {
       out[key] = value;
     }
   }
@@ -255,11 +267,18 @@ export function buildChildEnvironment(options: BuildChildEnvOptions): Record<str
   const explicitUpperKeys = new Set(
     Object.keys(options.explicitEnv ?? {}).map((k) => k.toUpperCase()),
   );
+  const preserveSharedLoopbackProxy = hostEnv.wslMirroredNetworking === true;
 
   const setKey = (key: string, value: string): void => {
     const lookup = caseInsensitive ? key.toUpperCase() : key;
     const existing = result.get(lookup);
-    result.set(lookup, { actualKey: existing?.actualKey ?? key, value });
+    const preferredKey =
+      existing === undefined
+        ? key
+        : caseInsensitive && lookup !== 'PATH' && key === lookup
+          ? key
+          : existing.actualKey;
+    result.set(lookup, { actualKey: preferredKey, value });
   };
 
   for (const [key, value] of Object.entries(baseEnv)) {
@@ -274,6 +293,7 @@ export function buildChildEnvironment(options: BuildChildEnvOptions): Record<str
       if (
         PROXY_VALUE_KEYS.has(upper) &&
         !explicitUpperKeys.has(upper) &&
+        !preserveSharedLoopbackProxy &&
         isLoopbackProxyValue(value)
       ) {
         strippedCrossOsKeys.add(upper);

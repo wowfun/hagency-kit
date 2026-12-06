@@ -404,13 +404,14 @@ export class PanelStateService {
     );
 
     const sessions = this.deps.listConversationSessions(params.callerOwnerId, driver.driverId);
+    const effectiveCwd = params.cwd ?? sessions[0]?.cwd;
 
     return {
       ...globalBase,
       scopeMode: 'conversation',
       ...(configError ? { configError } : {}),
       ownerConversationId: params.callerOwnerId,
-      ...(params.cwd ? { cwd: params.cwd } : {}),
+      ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
       ...(convOverrides ? { conversationOverrides: convOverrides } : {}),
       activeTargetId,
       maxPermissionTier: effective.effectiveMaxTier,

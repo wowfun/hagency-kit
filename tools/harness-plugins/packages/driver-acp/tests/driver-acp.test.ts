@@ -9,6 +9,7 @@ import {
   createTolerantAcpStream,
   extractVerifiedTargetScope,
   inspectSessionControls,
+  resolveAcpTargetSpecAsync,
 } from '../src/index.js';
 
 const tempDirs: string[] = [];
@@ -160,6 +161,25 @@ const app = agent({ name: 'mock-acp-agent' })
         update: {
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: 'dshOutcome=' + JSON.stringify(perm.outcome) },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    }
+
+    if (text === 'REJECT_ALWAYS_ONLY_PERMISSION') {
+      const perm = await connRef.client.request(methods.client.session.requestPermission, {
+        sessionId: params.sessionId,
+        toolCall: { toolCallId: 'tc-no-reject-once', title: 'Dangerous op', kind: 'execute' },
+        options: [
+          { optionId: 'always-allow', name: 'Allow always', kind: 'allow_always' },
+          { optionId: 'always-reject', name: 'Reject always', kind: 'reject_always' },
+        ],
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'noRejectOnceOutcome=' + JSON.stringify(perm.outcome) },
         },
       });
       return { stopReason: 'end_turn' };
@@ -448,7 +468,8 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         callerOwnerId: 'owner-acp',
         waitMs: 30_000,
       });
-      expect(r1.status).toBe('completed');
+      expect(r1.status).toBe('settled');
+      expect(r1.stopReason).toBe('completed');
       expect(r1.output).toBe('mode=auto;picked=once-1');
       expect(r1.session.capabilities.steer).toBe(false);
 
@@ -483,8 +504,35 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         callerOwnerId: 'owner-acp',
         waitMs: 30_000,
       });
-      expect(dshResolved.status).toBe('completed');
+      expect(dshResolved.status).toBe('settled');
+      expect(dshResolved.stopReason).toBe('completed');
       expect(dshResolved.output).toContain('"optionId":"reject-only"');
+
+      // 3b. `onApprovalRequest: 'deny'` selects `reject_once` (`reject-only`) without prompting and falls back to `cancelled` when only `reject_always` exists!
+      const autoDeniedOnce = await pool.resume({
+        sessionId: r1.session.sessionId,
+        prompt: 'DSH_SPLIT_TOOL_PERMISSION',
+        onApprovalRequest: 'deny',
+        callerOwnerId: 'owner-acp',
+        waitMs: 30_000,
+      });
+      expect(autoDeniedOnce.status).toBe('settled');
+      expect(autoDeniedOnce.stopReason).toBe('completed');
+      expect(autoDeniedOnce.autoDeniedCount).toBe(1);
+      expect(autoDeniedOnce.output).toContain('"optionId":"reject-only"');
+
+      const autoDeniedCancelled = await pool.resume({
+        sessionId: r1.session.sessionId,
+        prompt: 'REJECT_ALWAYS_ONLY_PERMISSION',
+        onApprovalRequest: 'deny',
+        callerOwnerId: 'owner-acp',
+        waitMs: 30_000,
+      });
+      expect(autoDeniedCancelled.status).toBe('settled');
+      expect(autoDeniedCancelled.stopReason).toBe('completed');
+      expect(autoDeniedCancelled.autoDeniedCount).toBe(1);
+      expect(autoDeniedCancelled.output).toContain('"outcome":"cancelled"');
+      expect(autoDeniedCancelled.output).not.toContain('always-reject');
 
       // 4. Downgrading permissionTier on resume switches native ACP mode to `plan`
       const r2 = await pool.resume({
@@ -513,7 +561,8 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         callerOwnerId: 'owner-acp',
         waitMs: 30_000,
       });
-      expect(dshGranted.status).toBe('completed');
+      expect(dshGranted.status).toBe('settled');
+      expect(dshGranted.stopReason).toBe('completed');
       expect(dshGranted.output).toContain('"optionId":"always-only"');
 
       await expect(
@@ -533,7 +582,8 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         callerOwnerId: 'owner-acp',
         waitMs: 30_000,
       });
-      expect(rBig.status).toBe('completed');
+      expect(rBig.status).toBe('settled');
+      expect(rBig.stopReason).toBe('completed');
       expect(rBig.output).toBe(`len=${8 * 1024 * 1024}`);
       await pool.close(r1.session.sessionId, 'owner-acp', 'acp');
 
@@ -597,7 +647,8 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         'owner-acp',
         'acp',
       );
-      expect(steerDone.status).toBe('completed');
+      expect(steerDone.status).toBe('settled');
+      expect(steerDone.stopReason).toBe('completed');
       expect(steerDone.output).toBe('steered=FOCUS_SECURITY;idleBehavior=promptRequired');
 
       // HP-5 regression: non-cooperative ACP child ignoring `session/cancel` is terminated within bounded grace!
@@ -859,7 +910,8 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         callerEnv: { PATH: pathEnv },
         waitMs: 10_000,
       });
-      expect(dshRo.status).toBe('completed');
+      expect(dshRo.status).toBe('settled');
+      expect(dshRo.stopReason).toBe('completed');
       expect(dshRo.output).toBe(
         'dshPerm=read-only;model=["deepseek-official","deepseek-v4-flash"]',
       );
@@ -882,7 +934,8 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         callerOwnerId: 'owner-dsh',
         waitMs: 15_000,
       });
-      expect(bigMulti.status).toBe('completed');
+      expect(bigMulti.status).toBe('settled');
+      expect(bigMulti.stopReason).toBe('completed');
       expect(bigMulti.outputTruncated).toBe(true);
       expect(bigMulti.outputTotalChars).toBe(36 * 65_536 + '__TAIL_2_25MB__'.length);
       const tailPeek = pool.peek(
@@ -908,7 +961,8 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         callerOwnerId: 'owner-dsh',
         waitMs: 10_000,
       });
-      expect(slowModeInit.status).toBe('completed');
+      expect(slowModeInit.status).toBe('settled');
+      expect(slowModeInit.stopReason).toBe('completed');
 
       const midSwitchResume = await pool.resume({
         sessionId: slowModeInit.session.sessionId,
@@ -1164,11 +1218,149 @@ let connRef;
 const app = agent({ name: 'opencode-mock' })
   .onRequest(methods.agent.initialize, async () => ({
     protocolVersion: PROTOCOL_VERSION,
-    agentCapabilities: { loadSession: false },
+    agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, list: {} } },
     authMethods: [],
   }))
+  .onRequest(methods.agent.session.list, async ({ params }) => ({
+    sessions: [
+      {
+        sessionId: 'ses_ext_history_1',
+        cwd: params.cwd ?? process.cwd(),
+        title: 'Refactor hgc recursive config',
+        updatedAt: '2026-12-06T06:00:00Z',
+      },
+      {
+        sessionId: 'oc-sess-1',
+        cwd: params.cwd ?? process.cwd(),
+        title: 'Live OpenCode session',
+        updatedAt: '2026-12-06T05:00:00Z',
+        _meta: { 'opencode.ai/child': { id: 'oc-sess-1', parentID: 'ses_parent_0' } },
+      },
+    ],
+    nextCursor: params.cursor ? undefined : 'cursor-page-2',
+  }))
+  .onRequest(methods.agent.session.load, async ({ params }) => {
+    if (params.sessionId === 'ses_load_throws_fallback') {
+      throw new Error('corrupt history index');
+    }
+    if (params.sessionId === 'ses_70_turns') {
+      for (let i = 1; i <= 70; i++) {
+        await connRef.client.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'user_message_chunk',
+            messageId: 'u_' + i,
+            content: { type: 'text', text: 'Prompt #' + i },
+          },
+        });
+        if (i === 70) {
+          await connRef.client.notify(methods.client.session.update, {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'tc_unclosed_70',
+              title: 'Interrupted grep',
+              kind: 'search',
+              status: 'in_progress',
+            },
+          });
+        }
+        await connRef.client.notify(methods.client.session.update, {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'a_' + i,
+            content: { type: 'text', text: 'Answer #' + i },
+          },
+        });
+      }
+      return {
+        sessionId: params.sessionId,
+        configOptions: [
+          {
+            id: 'model',
+            category: 'model',
+            currentValue: 'openai/gpt-5.4',
+            options: [{ value: 'openai/gpt-5.4', name: 'GPT-5.4' }],
+          },
+        ],
+      };
+    }
+    await connRef.client.notify(methods.client.session.update, {
+      sessionId: params.sessionId,
+      update: {
+        sessionUpdate: 'user_message_chunk',
+        messageId: 'msg_u_1',
+        content: { type: 'text', text: 'Implement recursive hgc config stack' },
+      },
+    });
+    await connRef.client.notify(methods.client.session.update, {
+      sessionId: params.sessionId,
+      update: {
+        sessionUpdate: 'agent_thought_chunk',
+        messageId: 'msg_a_1:reasoning:0',
+        content: { type: 'text', text: 'Checking config merge ' },
+      },
+    });
+    await connRef.client.notify(methods.client.session.update, {
+      sessionId: params.sessionId,
+      update: {
+        sessionUpdate: 'agent_thought_chunk',
+        messageId: 'msg_a_1:reasoning:0',
+        content: { type: 'text', text: 'precedence rules.' },
+      },
+    });
+    await connRef.client.notify(methods.client.session.update, {
+      sessionId: params.sessionId,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_hist_edit_1',
+        title: 'Edit config.rs',
+        kind: 'edit',
+        status: 'pending',
+        locations: [{ path: (params.cwd ?? process.cwd()) + '/src/config.rs' }],
+      },
+    });
+    await connRef.client.notify(methods.client.session.update, {
+      sessionId: params.sessionId,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_hist_edit_1',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'Applied 42 lines' } }],
+      },
+    });
+    await connRef.client.notify(methods.client.session.update, {
+      sessionId: params.sessionId,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'msg_a_1',
+        content: { type: 'text', text: 'Completed turn-1 recursive config refactor.' },
+      },
+    });
+    return {
+      sessionId: params.sessionId,
+      modes: {
+        currentModeId: 'build',
+        availableModes: [
+          { id: 'plan', name: 'Plan' },
+          { id: 'build', name: 'Build' },
+        ],
+      },
+    };
+  })
   .onRequest(methods.agent.session.new, async () => ({
     sessionId: 'oc-sess-1',
+    modes: {
+      currentModeId: 'build',
+      availableModes: [
+        { id: 'plan', name: 'Plan' },
+        { id: 'build', name: 'Build' },
+      ],
+    },
+  }))
+  .onRequest(methods.agent.session.resume, async ({ params }) => ({
+    sessionId: params.sessionId,
     modes: {
       currentModeId: 'build',
       availableModes: [
@@ -1180,6 +1372,67 @@ const app = agent({ name: 'opencode-mock' })
   .onRequest(methods.agent.session.setMode, async () => ({}))
   .onNotification(methods.agent.session.cancel, async () => {})
   .onRequest(methods.agent.session.prompt, async ({ params }) => {
+    const promptText = params.prompt?.[0]?.text ?? '';
+    if (promptText === 'COLD_RESUME_CHECK') {
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Resumed native=' + params.sessionId },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    }
+    if (promptText === 'TRAJECTORY_CHECK') {
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'session_info_update',
+          _meta: {
+            'opencode/retry': {
+              attempt: 1,
+              nextRetryAt: '2026-12-05T12:00:00Z',
+              error: { name: 'ConnectionError', data: { message: 'ECONNREFUSED' } },
+            },
+          },
+        },
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_thought_chunk',
+          content: { type: 'text', text: 'Inspecting package metadata...' },
+        },
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_read_1',
+          title: 'read',
+          kind: 'read',
+          status: 'pending',
+        },
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call_read_1',
+          status: 'completed',
+          locations: [{ path: ${JSON.stringify(join(workspaceDir, 'package.json'))} }],
+          content: [{ type: 'content', content: { type: 'text', text: 'Read 12 lines' } }],
+        },
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Trajectory OK' },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    }
     const elic = await connRef.client.request(methods.client.elicitation.create, {
       sessionId: params.sessionId,
       mode: 'form',
@@ -1315,7 +1568,8 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
-      expect(sDeferred.status).toBe('completed');
+      expect(sDeferred.status).toBe('settled');
+      expect(sDeferred.stopReason).toBe('completed');
       expect(sDeferred.output).toBe('all-36-settled;autoUpdateDisabled=true');
 
       // 5. Scoped `agy` trailing executor error detection: fenced code block is `completed`, unquoted trailing error fails (`failed`)!
@@ -1325,7 +1579,8 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
-      expect(sFencedOk.status).toBe('completed');
+      expect(sFencedOk.status).toBe('settled');
+      expect(sFencedOk.stopReason).toBe('completed');
 
       const sUnquotedErr = await pool.resume({
         sessionId: sChooser.session.sessionId,
@@ -1333,19 +1588,32 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
-      expect(sUnquotedErr.status).toBe('failed');
+      expect(sUnquotedErr.status).toBe('settled');
+      expect(sUnquotedErr.session.state).toBe('failed');
       expect(sUnquotedErr.stopReason).toBe('error');
 
-      // 6. Scoped OpenCode `q0` + `q0_custom` elicitation pairing: maps custom answer cleanly!
-      const sOc = await pool.run({
+      // 6. Scoped OpenCode `q0` + `q0_custom` elicitation pairing: `onApprovalRequest: 'deny'` auto-cancels Turn 1 without leaking to Turn 2!
+      const sOcAutoDenied = await pool.run({
         driver: 'acp',
         target: 'opencode',
         prompt: 'ASK_Q',
         permissionTier: 'workspace-write',
+        onApprovalRequest: 'deny',
         cwd: workspaceDir,
         pluginDataDir,
         callerOwnerId: 'owner-v7',
         callerEnv: { PATH: pathEnv },
+        waitMs: 10_000,
+      });
+      expect(sOcAutoDenied.status).toBe('settled');
+      expect(sOcAutoDenied.autoDeniedCount).toBe(1);
+      expect(sOcAutoDenied.output).toContain('"action":"cancel"');
+
+      const sOc = await pool.resume({
+        sessionId: sOcAutoDenied.session.sessionId,
+        prompt: 'ASK_Q',
+        permissionTier: 'workspace-write',
+        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sOc.status).toBe('requires_action');
@@ -1359,6 +1627,208 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       });
       expect(sOcDone.output).toContain('"q0":"Other (specify)"');
       expect(sOcDone.output).toContain('"q0_custom":"Node test runner"');
+
+      const sOcTraj = await pool.resume({
+        sessionId: sOc.session.sessionId,
+        prompt: 'TRAJECTORY_CHECK',
+        permissionTier: 'workspace-write',
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(sOcTraj.output).toBe('Trajectory OK');
+      const ocTranscript = pool.readTranscript({
+        sessionId: sOc.session.sessionId,
+        afterSeq: 0,
+        callerOwnerId: 'owner-v7',
+        scope: 'full',
+      });
+      expect(
+        ocTranscript.events.some(
+          (e) =>
+            e.payload.type === 'status_note' &&
+            e.payload.text.includes('attempt #1') &&
+            e.payload.text.includes('ECONNREFUSED'),
+        ),
+      ).toBe(true);
+      expect(
+        ocTranscript.events.some(
+          (e) =>
+            e.payload.type === 'thought_delta' &&
+            e.payload.text.includes('Inspecting package metadata'),
+        ),
+      ).toBe(true);
+      expect(
+        ocTranscript.events.some(
+          (e) =>
+            e.payload.type === 'tool_call' &&
+            e.payload.toolCallId === 'call_read_1' &&
+            e.payload.status === 'completed' &&
+            e.payload.outputSnapshot === 'Read 12 lines',
+        ),
+      ).toBe(true);
+
+      // Cold-resume over real ACP `session/resume` wire after `close()`!
+      await pool.close(sOc.session.sessionId, 'owner-v7', 'acp');
+      const sOcColdResumed = await pool.resume({
+        sessionId: sOc.session.sessionId,
+        prompt: 'COLD_RESUME_CHECK',
+        permissionTier: 'workspace-write',
+        callerOwnerId: 'owner-v7',
+        callerEnv: { PATH: pathEnv },
+        pluginDataDir,
+        waitMs: 10_000,
+      });
+      expect(sOcColdResumed.output).toBe('Resumed native=oc-sess-1');
+
+      // 6b. On-demand ACP `session/list` (`listNativeSessions`) + `session/load` native history import!
+      const nativePage = await pool.listNativeSessions({
+        driver: 'acp',
+        target: 'opencode',
+        cwd: workspaceDir,
+        callerOwnerId: 'owner-v7',
+        callerEnv: { PATH: pathEnv },
+        pluginDataDir,
+      });
+      expect(nativePage.targetId).toBe('opencode');
+      expect(nativePage.nextCursor).toBe('cursor-page-2');
+      expect(nativePage.sessions).toHaveLength(2);
+      expect(nativePage.sessions[0]?.nativeSessionId).toBe('ses_ext_history_1');
+      expect(nativePage.sessions[0]?.boundSessionId).toBeUndefined();
+      expect(nativePage.sessions[1]?.boundSessionId).toBe(sOc.session.sessionId);
+      expect(nativePage.sessions[1]?.historyHydrated).toBe(true);
+      expect(nativePage.sessions[1]?.parentSessionId).toBe('ses_parent_0');
+
+      const importedSummary = await pool.importNativeSession({
+        driver: 'acp',
+        target: 'opencode',
+        nativeSessionId: 'ses_ext_history_1',
+        cwd: workspaceDir,
+        label: 'Refactor hgc recursive config',
+        callerOwnerId: 'owner-v7',
+        callerEnv: { PATH: pathEnv },
+        pluginDataDir,
+      });
+      expect(importedSummary.nativeSessionId).toBe('ses_ext_history_1');
+      expect(importedSummary.state).toBe('closed');
+      expect(importedSummary.turnCount).toBe(1);
+
+      const importedTr = pool.readTranscript({
+        sessionId: importedSummary.sessionId,
+        afterSeq: 0,
+        callerOwnerId: 'owner-v7',
+        scope: 'full',
+      });
+      expect(importedTr.status).toBe('retained');
+      expect(importedTr.turns).toHaveLength(1);
+      expect(importedTr.turns[0]?.turnId).toBe('turn-1');
+      expect(importedTr.turns[0]?.promptText).toBe('Implement recursive hgc config stack');
+      expect(importedTr.turns[0]?.outputText).toBe('Completed turn-1 recursive config refactor.');
+      expect(
+        importedTr.events.some(
+          (e) =>
+            e.payload.type === 'thought_delta' &&
+            e.payload.text === 'Checking config merge precedence rules.',
+        ),
+      ).toBe(true);
+      expect(
+        importedTr.events.some(
+          (e) =>
+            e.payload.type === 'tool_call' &&
+            e.payload.toolCallId === 'call_hist_edit_1' &&
+            e.payload.title === 'Edit config.rs' &&
+            e.payload.status === 'completed' &&
+            e.payload.outputSnapshot === 'Applied 42 lines',
+        ),
+      ).toBe(true);
+
+      // Follow-up `resume` on imported session runs as `turn-2` over fast `session/resume` without duplicating `turn-1`!
+      const importedTurn2 = await pool.resume({
+        sessionId: importedSummary.sessionId,
+        prompt: 'COLD_RESUME_CHECK',
+        permissionTier: 'workspace-write',
+        callerOwnerId: 'owner-v7',
+        callerEnv: { PATH: pathEnv },
+        pluginDataDir,
+        waitMs: 10_000,
+      });
+      expect(importedTurn2.turnId).toBe('turn-2');
+      expect(importedTurn2.output).toBe('Resumed native=ses_ext_history_1');
+
+      // 6c. Failed `session/load` handshake with invalid model does NOT invoke `onHistoryHydrated` or leave ghost retained records!
+      await expect(
+        pool.run({
+          driver: 'acp',
+          target: 'opencode',
+          prompt: 'COLD_RESUME_CHECK',
+          resumeNativeSessionId: 'ses_70_turns',
+          cwd: workspaceDir,
+          model: 'nonexistent-model-xyz',
+          callerOwnerId: 'owner-v7',
+          callerEnv: { PATH: pathEnv },
+          pluginDataDir,
+        }),
+      ).rejects.toThrow(/not advertised/i);
+      const afterFailedImport = pool.listSessions(true, 'owner-v7', 'acp');
+      expect(afterFailedImport.some((s) => s.nativeSessionId === 'ses_70_turns')).toBe(false);
+
+      // 6d. Bounded `session/load` replay (`70` turns -> retains sliding window `turn-7..turn-70`, preserves `turnCount=70`, finalizes open tool calls to `completed`)!
+      const imported70 = await pool.importNativeSession({
+        driver: 'acp',
+        target: 'opencode',
+        nativeSessionId: 'ses_70_turns',
+        cwd: workspaceDir,
+        callerOwnerId: 'owner-v7',
+        callerEnv: { PATH: pathEnv },
+        pluginDataDir,
+      });
+      expect(imported70.turnCount).toBe(70);
+      expect(imported70.lastTurnId).toBe('turn-70');
+      const tr70 = pool.readTranscript({
+        sessionId: imported70.sessionId,
+        afterSeq: 0,
+        callerOwnerId: 'owner-v7',
+        scope: 'full',
+        turnsLimit: 64,
+      });
+      expect(tr70.turns[0]?.turnId).toBe('turn-7');
+      expect(tr70.turns[tr70.turns.length - 1]?.turnId).toBe('turn-70');
+      expect(
+        tr70.events.some(
+          (e) =>
+            e.payload.type === 'tool_call' &&
+            e.payload.toolCallId === 'tc_unclosed_70' &&
+            e.payload.status === 'completed',
+        ),
+      ).toBe(true);
+
+      // 6e. When `session/load` fails on a target advertising `sessionCapabilities.resume`, `driver-acp` falls back to `session/resume` and emits a warning `status_note`!
+      const fallbackResumed = await pool.run({
+        driver: 'acp',
+        target: 'opencode',
+        prompt: 'COLD_RESUME_CHECK',
+        cwd: workspaceDir,
+        resumeNativeSessionId: 'ses_load_throws_fallback',
+        callerOwnerId: 'owner-v7',
+        callerEnv: { PATH: pathEnv },
+        pluginDataDir,
+        waitMs: 10_000,
+      });
+      expect(fallbackResumed.status).toBe('settled');
+      expect(fallbackResumed.output).toBe('Resumed native=ses_load_throws_fallback');
+      const fallbackTr = pool.readTranscript({
+        sessionId: fallbackResumed.session.sessionId,
+        afterSeq: 0,
+        callerOwnerId: 'owner-v7',
+        scope: 'full',
+      });
+      expect(
+        fallbackTr.events.some(
+          (e) =>
+            e.payload.type === 'status_note' &&
+            e.payload.tone === 'warn' &&
+            e.payload.text.includes('fell back to session/resume'),
+        ),
+      ).toBe(true);
 
       // 7. ACP `models` (`availableModels` + `currentModelId` preserved via `_meta.__acpRawModels`) builds selectable catalog!
       const legacyControls = inspectSessionControls({
@@ -1379,6 +1849,77 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         'gemini-3-pro',
         'gemini-3-flash',
       ]);
+
+      // 8. Windows OpenCode auto-injects Git Bash (`OPENCODE_GIT_BASH_PATH` + `SHELL`) while skipping `WindowsApps` aliases!
+      const fakeMnt = makeTempDir('fake-win-mnt-');
+      const fakeWinApps = join(fakeMnt, 'c', 'Users', 'alice', 'AppData', 'Local', 'Microsoft', 'WindowsApps');
+      const fakeGitBashDir = join(fakeMnt, 'd', 'Program Files', 'Git', 'bin');
+      const fakeNpmDir = join(fakeMnt, 'c', 'Users', 'alice', 'AppData', 'Roaming', 'npm');
+      mkdirSync(fakeWinApps, { recursive: true });
+      mkdirSync(fakeGitBashDir, { recursive: true });
+      mkdirSync(fakeNpmDir, { recursive: true });
+      writeFileSync(join(fakeWinApps, 'bash.exe'), 'alias');
+      writeFileSync(join(fakeGitBashDir, 'bash.exe'), 'MZ-gitbash');
+      writeFileSync(join(fakeNpmDir, 'opencode.cmd'), '@echo off\r\n');
+      if (process.platform !== 'win32') {
+        chmodSync(join(fakeNpmDir, 'opencode.cmd'), 0o755);
+      }
+
+      const fakeWslHost = detectHostEnvironment({
+        platform: 'linux',
+        isWsl: true,
+        hostRuntime: 'wsl',
+        windowsMountRoot: fakeMnt,
+        windowsUserDirs: [join(fakeMnt, 'c', 'Users', 'alice')],
+      });
+      const resolvedOcWin = await resolveAcpTargetSpecAsync({
+        targetId: 'opencode',
+        runtimePreference: 'windows',
+        permissionTier: 'workspace-write',
+        hostEnv: fakeWslHost,
+        envPath: `${fakeWinApps}:${fakeNpmDir}`,
+        callerEnv: { XDG_CONFIG_HOME: join(dir, 'empty-xdg'), HOME: dir },
+      });
+      expect(resolvedOcWin.runtime).toBe('windows');
+      expect(resolvedOcWin.env.OPENCODE_GIT_BASH_PATH).toBe('D:\\Program Files\\Git\\bin\\bash.exe');
+      expect(resolvedOcWin.env.SHELL).toBe('D:\\Program Files\\Git\\bin\\bash.exe');
+
+      // Explicit Windows-compatible `callerEnv.SHELL` is preserved while WSL `/bin/bash` is overridden!
+      const resolvedCustomWinShell = await resolveAcpTargetSpecAsync({
+        targetId: 'opencode',
+        runtimePreference: 'windows',
+        permissionTier: 'workspace-write',
+        hostEnv: fakeWslHost,
+        envPath: `${fakeWinApps}:${fakeNpmDir}`,
+        callerEnv: {
+          XDG_CONFIG_HOME: join(dir, 'empty-xdg'),
+          HOME: dir,
+          SHELL: 'C:\\Custom\\Shell\\bash.exe',
+        },
+      });
+      expect(resolvedCustomWinShell.env.SHELL).toBe('C:\\Custom\\Shell\\bash.exe');
+      expect(resolvedCustomWinShell.env.OPENCODE_GIT_BASH_PATH).toBe(
+        'D:\\Program Files\\Git\\bin\\bash.exe',
+      );
+
+      // Bare `pwsh.exe` in `SHELL` and POSIX `/bin/bash` in `OPENCODE_GIT_BASH_PATH` are rejected and replaced with valid Windows Git Bash!
+      const resolvedRejectedCallerShells = await resolveAcpTargetSpecAsync({
+        targetId: 'opencode',
+        runtimePreference: 'windows',
+        permissionTier: 'workspace-write',
+        hostEnv: fakeWslHost,
+        envPath: `${fakeWinApps}:${fakeNpmDir}`,
+        callerEnv: {
+          XDG_CONFIG_HOME: join(dir, 'empty-xdg'),
+          HOME: dir,
+          SHELL: 'pwsh.exe',
+          OPENCODE_GIT_BASH_PATH: '/bin/bash',
+        },
+      });
+      expect(resolvedRejectedCallerShells.env.SHELL).toBe('D:\\Program Files\\Git\\bin\\bash.exe');
+      expect(resolvedRejectedCallerShells.env.OPENCODE_GIT_BASH_PATH).toBe(
+        'D:\\Program Files\\Git\\bin\\bash.exe',
+      );
     } finally {
       await pool.disposeAll();
     }

@@ -1,3 +1,5 @@
+import { statSync } from 'node:fs';
+import { dirname, join, win32 } from 'node:path';
 import {
   detectHostEnvironment,
   findBinaryCandidatesAsync,
@@ -6,6 +8,7 @@ import {
   loadSubagentConfig,
   resolveCallerHomeDir,
   selectCandidateByPreference,
+  translatePathForTargetAsync,
   type AcpTargetConfig,
   type CandidateBinary,
   type HostEnvironment,
@@ -205,6 +208,169 @@ export interface ResolvedAcpLaunchSpec {
   getSpawnIsolationBucket?(tier: PermissionTier): string;
 }
 
+const WINDOWS_APPS_PATH_RE = /[/\\]WindowsApps[/\\]/i;
+const GIT_BASH_CACHE_TTL_MS = 120_000;
+const gitBashDiscoveryCache = new Map<
+  string,
+  { readonly resolvedPath: string | undefined; readonly expiresAt: number }
+>();
+
+function isRegularNonAliasFile(filePath: string): boolean {
+  if (WINDOWS_APPS_PATH_RE.test(filePath)) return false;
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveWindowsGitBashPathAsync(options: {
+  readonly hostEnv: HostEnvironment;
+  readonly envPath: string;
+  readonly homeDir: string;
+}): Promise<string | undefined> {
+  const { hostEnv, envPath, homeDir } = options;
+  if (hostEnv.platform !== 'win32' && !hostEnv.isWsl) return undefined;
+
+  const cacheKey = `${hostEnv.platform}::${hostEnv.windowsMountRoot}::${envPath}::${homeDir}`;
+  const now = Date.now();
+  const cached = gitBashDiscoveryCache.get(cacheKey);
+  if (cached && now < cached.expiresAt) {
+    return cached.resolvedPath;
+  }
+
+  const candidateHostPaths: string[] = [];
+  const gitBins = await findBinaryCandidatesAsync('git', hostEnv, envPath, 'windows', homeDir).catch(
+    () => [] as CandidateBinary[],
+  );
+  for (const g of gitBins) {
+    if (g.runtime !== 'windows') continue;
+    const sepJoin = hostEnv.platform === 'win32' ? win32.join : join;
+    const sepDir = hostEnv.platform === 'win32' ? win32.dirname : dirname;
+    const gitDir = sepDir(g.path);
+    candidateHostPaths.push(
+      sepJoin(gitDir, '..', 'bin', 'bash.exe'),
+      sepJoin(gitDir, '..', '..', 'bin', 'bash.exe'),
+    );
+  }
+
+  if (hostEnv.platform === 'win32') {
+    for (const root of [
+      process.env.ProgramFiles,
+      process.env['ProgramFiles(x86)'],
+      process.env.LOCALAPPDATA ? win32.join(process.env.LOCALAPPDATA, 'Programs') : undefined,
+      'C:\\Program Files',
+      'D:\\Program Files',
+    ]) {
+      if (root) candidateHostPaths.push(win32.join(root, 'Git', 'bin', 'bash.exe'));
+    }
+  } else if (hostEnv.isWsl) {
+    const mnt = hostEnv.windowsMountRoot.replace(/\/+$/, '') || '/mnt';
+    for (const drive of ['c', 'd', 'e']) {
+      candidateHostPaths.push(
+        `${mnt}/${drive}/Program Files/Git/bin/bash.exe`,
+        `${mnt}/${drive}/Program Files (x86)/Git/bin/bash.exe`,
+      );
+    }
+    for (const winUserDir of hostEnv.windowsUserDirs) {
+      candidateHostPaths.push(join(winUserDir, 'AppData', 'Local', 'Programs', 'Git', 'bin', 'bash.exe'));
+    }
+  }
+
+  let resolvedPath: string | undefined;
+  for (const cand of candidateHostPaths) {
+    if (isRegularNonAliasFile(cand)) {
+      resolvedPath = await translatePathForTargetAsync(cand, 'windows', hostEnv);
+      break;
+    }
+  }
+  gitBashDiscoveryCache.set(cacheKey, {
+    resolvedPath,
+    expiresAt: now + GIT_BASH_CACHE_TTL_MS,
+  });
+  return resolvedPath;
+}
+
+function isWindowsCompatibleCallerShell(raw: string, hostEnv: HostEnvironment): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (WINDOWS_APPS_PATH_RE.test(trimmed)) return false;
+  if (/^[a-zA-Z]:[/\\]/.test(trimmed) || /^\\\\/.test(trimmed)) return true;
+  if (hostEnv.isWsl) {
+    const mnt = hostEnv.windowsMountRoot.replace(/\/+$/, '') || '/mnt';
+    if (trimmed.startsWith(`${mnt}/`)) return true;
+  }
+  return false;
+}
+
+function looksLikeOpenCodeBinary(spec: ResolvedAcpLaunchSpec): boolean {
+  return (
+    spec.id === 'opencode' ||
+    /(?:^|[/\\])opencode(?:\.(?:exe|cmd|bat|ps1))?$/i.test(spec.command.trim())
+  );
+}
+
+async function enrichOpenCodeWindowsLaunchSpecAsync(
+  spec: ResolvedAcpLaunchSpec,
+  hostEnv: HostEnvironment,
+  envPath: string,
+  homeDir: string,
+  callerEnv?: Readonly<Record<string, string>>,
+): Promise<ResolvedAcpLaunchSpec> {
+  if (!looksLikeOpenCodeBinary(spec) || spec.runtime !== 'windows') return spec;
+
+  const rawTargetShell = getEnvCaseInsensitive(spec.env, 'SHELL')?.trim();
+  const hasTargetShell = Boolean(rawTargetShell);
+  const rawTargetGitBash = getEnvCaseInsensitive(spec.env, 'OPENCODE_GIT_BASH_PATH')?.trim();
+  const hasTargetGitBash = Boolean(rawTargetGitBash);
+  if (hasTargetShell && hasTargetGitBash) {
+    return spec;
+  }
+
+  const targetWinGitBash =
+    rawTargetGitBash && isWindowsCompatibleCallerShell(rawTargetGitBash, hostEnv)
+      ? await translatePathForTargetAsync(rawTargetGitBash, 'windows', hostEnv)
+      : undefined;
+
+  const rawCallerShell = getEnvCaseInsensitive(callerEnv, 'SHELL')?.trim();
+  const callerWinShell =
+    rawCallerShell && isWindowsCompatibleCallerShell(rawCallerShell, hostEnv)
+      ? await translatePathForTargetAsync(rawCallerShell, 'windows', hostEnv)
+      : undefined;
+
+  const rawCallerGitBash = getEnvCaseInsensitive(callerEnv, 'OPENCODE_GIT_BASH_PATH')?.trim();
+  const callerGitBash =
+    rawCallerGitBash && isWindowsCompatibleCallerShell(rawCallerGitBash, hostEnv)
+      ? await translatePathForTargetAsync(rawCallerGitBash, 'windows', hostEnv)
+      : undefined;
+
+  const needsAutoProbe =
+    (!hasTargetGitBash && !callerGitBash) ||
+    (!hasTargetShell && !callerWinShell && !targetWinGitBash && !callerGitBash);
+  const autoGitBash = needsAutoProbe
+    ? await resolveWindowsGitBashPathAsync({
+        hostEnv,
+        envPath,
+        homeDir,
+      })
+    : undefined;
+
+  const nextGitBash = !hasTargetGitBash ? (callerGitBash ?? autoGitBash) : undefined;
+  const nextShell = !hasTargetShell
+    ? (callerWinShell ?? targetWinGitBash ?? callerGitBash ?? autoGitBash)
+    : undefined;
+
+  if (!nextGitBash && !nextShell) return spec;
+  return {
+    ...spec,
+    env: {
+      ...spec.env,
+      ...(nextGitBash ? { OPENCODE_GIT_BASH_PATH: nextGitBash } : {}),
+      ...(nextShell ? { SHELL: nextShell } : {}),
+    },
+  };
+}
+
 function buildPresetLaunchSpec(
   preset: BuiltinAcpPreset,
   picked: CandidateBinary,
@@ -397,7 +563,7 @@ export async function resolveAcpTargetSpecAsync(options: {
   const tryResolveById = async (id: string): Promise<ResolvedAcpLaunchSpec | undefined> => {
     const customCfg = config.acp.targets[id];
     if (customCfg) {
-      return resolveConfiguredTargetAsync(
+      const resolvedCustom = await resolveConfiguredTargetAsync(
         id,
         customCfg,
         options.runtimePreference,
@@ -405,6 +571,15 @@ export async function resolveAcpTargetSpecAsync(options: {
         envPath,
         homeDir,
       );
+      return resolvedCustom
+        ? enrichOpenCodeWindowsLaunchSpecAsync(
+            resolvedCustom,
+            hostEnv,
+            envPath,
+            homeDir,
+            options.callerEnv,
+          )
+        : undefined;
     }
     const preset = BUILTIN_ACP_PRESETS.find((p) => p.id === id);
     if (!preset) return undefined;
@@ -415,7 +590,13 @@ export async function resolveAcpTargetSpecAsync(options: {
     );
     const picked = selectCandidateByPreference(nested.flat(), options.runtimePreference, hostEnv);
     if (!picked) return undefined;
-    return buildPresetLaunchSpec(preset, picked, options.permissionTier);
+    return enrichOpenCodeWindowsLaunchSpecAsync(
+      buildPresetLaunchSpec(preset, picked, options.permissionTier),
+      hostEnv,
+      envPath,
+      homeDir,
+      options.callerEnv,
+    );
   };
 
   const explicitTargetId = options.targetId ?? config.acp.defaultTarget;
@@ -424,7 +605,7 @@ export async function resolveAcpTargetSpecAsync(options: {
     const knownPreset = BUILTIN_ACP_PRESETS.some((p) => p.id === explicitTargetId);
     if (!knownCustom && !knownPreset) {
       throw new Error(
-        `Unknown ACP target "${explicitTargetId}". Call list_targets to inspect available presets or add it to ~/.config/hagency/harness-plugins.json.`,
+        `Unknown ACP target "${explicitTargetId}". Call inspect(action="targets") to inspect available presets or add it to ~/.config/hagency/harness-plugins.json.`,
       );
     }
     const exact = await tryResolveById(explicitTargetId);

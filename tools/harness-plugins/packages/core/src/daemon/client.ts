@@ -24,6 +24,7 @@ import {
 } from '../process/env.js';
 import type { ConversationDefaultsPatch } from '../state/panel-stores.js';
 import type {
+  CancelScope,
   ConversationPanelSnapshot,
   GlobalPanelSnapshot,
   ReadTranscriptResult,
@@ -43,6 +44,7 @@ import {
   ensureDaemonStateDir,
   MAX_IPC_LINE_BYTES,
   resolveDaemonPaths,
+  verifyPosixStateDirBeforeConnect,
   type DaemonPaths,
   type DaemonRpcResponse,
 } from './protocol.js';
@@ -72,9 +74,13 @@ export interface PeekCallOptions extends DaemonCallOptions {
   readonly requestId?: string;
   readonly detailsOffset?: number;
   readonly detailsLimit?: number;
+  readonly origin?: 'mcp' | 'ui';
+  readonly waitToken?: string;
+  readonly viewToken?: string;
 }
 
 interface PendingRpc {
+  readonly socket: Socket;
   readonly method: string;
   readonly timer: NodeJS.Timeout;
   readonly cleanupAbort?: () => void;
@@ -179,6 +185,65 @@ export class DaemonClient {
     )) as SessionSummary[];
   }
 
+  async listNativeSessions(
+    driver: string,
+    callOpts?: DaemonCallOptions & {
+      readonly target?: string;
+      readonly cwd?: string;
+      readonly cursor?: string;
+      readonly pluginDataDir?: string;
+    },
+  ): Promise<import('../types.js').NativeSessionListPage> {
+    const callerEnv = this.defaultCallerEnv(callOpts?.callerEnv);
+    return (await this.call(
+      'sessions.listNative',
+      this.withSessionContext(
+        {
+          driver,
+          ...(callOpts?.target ? { target: callOpts.target } : {}),
+          ...(callOpts?.cwd ? { cwd: callOpts.cwd } : {}),
+          ...(callOpts?.cursor ? { cursor: callOpts.cursor } : {}),
+          ...(callOpts?.pluginDataDir ? { pluginDataDir: callOpts.pluginDataDir } : {}),
+          callerEnv,
+        },
+        callOpts,
+      ),
+      undefined,
+      20_000,
+      callOpts?.signal,
+    )) as import('../types.js').NativeSessionListPage;
+  }
+
+  async importNativeSession(
+    input: {
+      readonly driver: string;
+      readonly nativeSessionId: string;
+      readonly cwd: string;
+      readonly target?: string;
+      readonly name?: string;
+      readonly label?: string;
+      readonly runtime?: import('../types.js').RuntimePreference;
+      readonly permissionTier?: import('../types.js').PermissionTier;
+      readonly pluginDataDir?: string;
+    },
+    callOpts?: DaemonCallOptions,
+  ): Promise<SessionSummary> {
+    const callerEnv = this.defaultCallerEnv(callOpts?.callerEnv);
+    return (await this.call(
+      'sessions.importNative',
+      this.withSessionContext(
+        {
+          ...input,
+          callerEnv,
+        },
+        callOpts,
+      ),
+      undefined,
+      70_000,
+      callOpts?.signal,
+    )) as SessionSummary;
+  }
+
   async run(input: RunSessionInput): Promise<WaitSnapshot> {
     const { waitSignal, ...rest } = input;
     const payload = this.withSessionContext({
@@ -196,15 +261,17 @@ export class DaemonClient {
 
   async resume(input: ResumeSessionInput): Promise<WaitSnapshot> {
     const { waitSignal, callerEnv, configEnv, ...rest } = input;
+    const effectiveCallerEnv = this.defaultCallerEnv(callerEnv);
     const payload = this.withSessionContext({
       ...(rest as unknown as Record<string, unknown>),
-      configEnv: configEnv ?? this.defaultConfigEnv(callerEnv),
+      callerEnv: effectiveCallerEnv,
+      configEnv: configEnv ?? this.defaultConfigEnv(effectiveCallerEnv),
     });
     return (await this.call(
       'sessions.resume',
       payload,
       undefined,
-      waitRpcTimeout(input.waitMs),
+      waitRpcTimeout(input.waitMs, 45_000),
       waitSignal,
     )) as WaitSnapshot;
   }
@@ -250,21 +317,30 @@ export class DaemonClient {
     afterSeq?: number,
     callOpts?: DaemonCallOptions & {
       readonly turnId?: string;
-      readonly origin?: 'mcp' | 'ui';
+      readonly origin?: 'mcp' | 'ui' | 'observer';
+      readonly waitToken?: string;
     },
   ): Promise<WaitSnapshot> {
+    const baseParams: Record<string, unknown> = {
+      sessionId,
+      waitMs,
+      afterSeq,
+      ...(callOpts?.turnId ? { turnId: callOpts.turnId } : {}),
+      ...(callOpts?.origin ? { origin: callOpts.origin } : {}),
+      ...(callOpts?.waitToken ? { waitToken: callOpts.waitToken } : {}),
+    };
+    const useUnscopedRpc =
+      !callOpts?.callerOwnerId &&
+      (callOpts?.origin === 'observer' || Boolean(callOpts?.waitToken));
+    const rpcParams = useUnscopedRpc
+      ? {
+          ...baseParams,
+          ...(this.options.expectedDriver ? { expectedDriver: this.options.expectedDriver } : {}),
+        }
+      : this.withSessionContext(baseParams, callOpts);
     return (await this.call(
       'sessions.wait',
-      this.withSessionContext(
-        {
-          sessionId,
-          waitMs,
-          afterSeq,
-          ...(callOpts?.turnId ? { turnId: callOpts.turnId } : {}),
-          ...(callOpts?.origin ? { origin: callOpts.origin } : {}),
-        },
-        callOpts,
-      ),
+      rpcParams,
       undefined,
       waitRpcTimeout(waitMs),
       callOpts?.signal,
@@ -277,24 +353,33 @@ export class DaemonClient {
     limit?: number,
     callOpts?: PeekCallOptions,
   ): Promise<PeekSessionResult> {
+    const baseParams: Record<string, unknown> = {
+      sessionId,
+      afterSeq,
+      limit,
+      ...(callOpts?.turnId !== undefined ? { turnId: callOpts.turnId } : {}),
+      ...(callOpts?.outputOffset !== undefined ? { outputOffset: callOpts.outputOffset } : {}),
+      ...(callOpts?.outputLimit !== undefined ? { outputLimit: callOpts.outputLimit } : {}),
+      ...(callOpts?.requestId !== undefined ? { requestId: callOpts.requestId } : {}),
+      ...(callOpts?.detailsOffset !== undefined
+        ? { detailsOffset: callOpts.detailsOffset }
+        : {}),
+      ...(callOpts?.detailsLimit !== undefined ? { detailsLimit: callOpts.detailsLimit } : {}),
+      ...(callOpts?.origin ? { origin: callOpts.origin } : {}),
+      ...(callOpts?.waitToken ? { waitToken: callOpts.waitToken } : {}),
+      ...(callOpts?.viewToken ? { viewToken: callOpts.viewToken } : {}),
+    };
+    const useTokenRpc =
+      !callOpts?.callerOwnerId && Boolean(callOpts?.waitToken || callOpts?.viewToken);
+    const rpcParams = useTokenRpc
+      ? {
+          ...baseParams,
+          ...(this.options.expectedDriver ? { expectedDriver: this.options.expectedDriver } : {}),
+        }
+      : this.withSessionContext(baseParams, callOpts);
     return (await this.call(
       'sessions.peek',
-      this.withSessionContext(
-        {
-          sessionId,
-          afterSeq,
-          limit,
-          ...(callOpts?.turnId !== undefined ? { turnId: callOpts.turnId } : {}),
-          ...(callOpts?.outputOffset !== undefined ? { outputOffset: callOpts.outputOffset } : {}),
-          ...(callOpts?.outputLimit !== undefined ? { outputLimit: callOpts.outputLimit } : {}),
-          ...(callOpts?.requestId !== undefined ? { requestId: callOpts.requestId } : {}),
-          ...(callOpts?.detailsOffset !== undefined
-            ? { detailsOffset: callOpts.detailsOffset }
-            : {}),
-          ...(callOpts?.detailsLimit !== undefined ? { detailsLimit: callOpts.detailsLimit } : {}),
-        },
-        callOpts,
-      ),
+      rpcParams,
       undefined,
       undefined,
       callOpts?.signal,
@@ -304,43 +389,134 @@ export class DaemonClient {
   async readTranscript(
     sessionId: string,
     afterSeq?: number,
-    callOpts?: DaemonCallOptions & import('../types.js').ReadTranscriptRequestOptions,
+    callOpts?: DaemonCallOptions &
+      import('../types.js').ReadTranscriptRequestOptions & {
+        readonly viewToken?: string;
+      },
   ): Promise<ReadTranscriptResult> {
+    const baseParams: Record<string, unknown> = {
+      sessionId,
+      ...(afterSeq !== undefined ? { afterSeq } : {}),
+      ...(callOpts?.scope ? { scope: callOpts.scope } : {}),
+      ...(callOpts?.focusTurnId ? { focusTurnId: callOpts.focusTurnId } : {}),
+      ...(callOpts?.turnsLimit !== undefined ? { turnsLimit: callOpts.turnsLimit } : {}),
+      ...(callOpts?.includeOutputForTurnId
+        ? { includeOutputForTurnId: callOpts.includeOutputForTurnId }
+        : {}),
+      ...(callOpts?.knownTurnsVersion ? { knownTurnsVersion: callOpts.knownTurnsVersion } : {}),
+      ...(callOpts?.viewToken ? { viewToken: callOpts.viewToken } : {}),
+    };
+    const rpcParams =
+      callOpts?.viewToken && !callOpts.callerOwnerId
+        ? {
+            ...baseParams,
+            ...(this.options.expectedDriver ? { expectedDriver: this.options.expectedDriver } : {}),
+          }
+        : this.withSessionContext(baseParams, callOpts);
     return (await this.call(
       'sessions.readTranscript',
-      this.withSessionContext(
-        {
-          sessionId,
-          ...(afterSeq !== undefined ? { afterSeq } : {}),
-          ...(callOpts?.scope ? { scope: callOpts.scope } : {}),
-          ...(callOpts?.focusTurnId ? { focusTurnId: callOpts.focusTurnId } : {}),
-          ...(callOpts?.turnsLimit !== undefined ? { turnsLimit: callOpts.turnsLimit } : {}),
-          ...(callOpts?.includeOutputForTurnId
-            ? { includeOutputForTurnId: callOpts.includeOutputForTurnId }
-            : {}),
-          ...(callOpts?.knownTurnsVersion
-            ? { knownTurnsVersion: callOpts.knownTurnsVersion }
-            : {}),
-        },
-        callOpts,
-      ),
+      rpcParams,
       undefined,
       15_000,
       callOpts?.signal,
     )) as ReadTranscriptResult;
   }
 
-  async acknowledgeWake(
+  async resolvePromptRoots(
     sessionId: string,
     callOpts?: DaemonCallOptions,
-  ): Promise<{ ok: boolean }> {
+  ): Promise<{
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly additionalDirectories: readonly string[];
+  }> {
     return (await this.call(
-      'sessions.ackWake',
+      'sessions.promptRoots',
       this.withSessionContext({ sessionId }, callOpts),
       undefined,
       10_000,
       callOpts?.signal,
-    )) as { ok: boolean };
+    )) as {
+      readonly sessionId: string;
+      readonly cwd: string;
+      readonly additionalDirectories: readonly string[];
+    };
+  }
+
+  async focusTranscriptSession(
+    driver: string,
+    sessionId: string,
+    callOpts?: DaemonCallOptions,
+  ): Promise<{ readonly ok: boolean; readonly sessionId: string }> {
+    return (await this.call(
+      'sessions.focusTranscript',
+      {
+        driver,
+        sessionId,
+        ...(callOpts?.callerOwnerId ? { callerOwnerId: callOpts.callerOwnerId } : {}),
+        ...(this.options.expectedDriver ? { expectedDriver: this.options.expectedDriver } : {}),
+      },
+      undefined,
+      10_000,
+      callOpts?.signal,
+    )) as { readonly ok: boolean; readonly sessionId: string };
+  }
+
+  async getTranscriptViewerBootstrap(
+    driver: string,
+    options?: {
+      readonly callerOwnerId?: string;
+      readonly requestedSessionId?: string;
+      readonly viewToken?: string;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<{
+    readonly sessionId?: string;
+    readonly viewToken?: string;
+    readonly recentSessions: readonly SessionSummary[];
+  }> {
+    return (await this.call(
+      'sessions.viewerBootstrap',
+      {
+        driver,
+        ...(options?.callerOwnerId ? { callerOwnerId: options.callerOwnerId } : {}),
+        ...(options?.requestedSessionId ? { requestedSessionId: options.requestedSessionId } : {}),
+        ...(options?.viewToken ? { viewToken: options.viewToken } : {}),
+        ...(this.options.expectedDriver ? { expectedDriver: this.options.expectedDriver } : {}),
+      },
+      undefined,
+      10_000,
+      options?.signal,
+    )) as {
+      readonly sessionId?: string;
+      readonly viewToken?: string;
+      readonly recentSessions: readonly SessionSummary[];
+    };
+  }
+
+  async acknowledgeWake(
+    sessionId: string,
+    callOpts?: DaemonCallOptions & {
+      readonly turnId?: string;
+      readonly lease?: boolean;
+      readonly release?: boolean;
+    },
+  ): Promise<{ ok: boolean; claimed: boolean; turnId?: string }> {
+    return (await this.call(
+      'sessions.ackWake',
+      this.withSessionContext(
+        {
+          sessionId,
+          ...(callOpts?.turnId ? { turnId: callOpts.turnId } : {}),
+          ...(callOpts?.lease ? { lease: true } : {}),
+          ...(callOpts?.release ? { release: true } : {}),
+        },
+        callOpts,
+      ),
+      undefined,
+      10_000,
+      callOpts?.signal,
+    )) as { ok: boolean; claimed: boolean; turnId?: string };
   }
 
   async respond(input: RespondSessionInput): Promise<WaitSnapshot> {
@@ -358,6 +534,20 @@ export class DaemonClient {
     return (await this.call(
       'sessions.interrupt',
       this.withSessionContext({ sessionId }, callOpts),
+      undefined,
+      15_000,
+      callOpts?.signal,
+    )) as SessionSummary;
+  }
+
+  async cancelSession(
+    sessionId: string,
+    scope: CancelScope = 'session',
+    callOpts?: DaemonCallOptions,
+  ): Promise<SessionSummary> {
+    return (await this.call(
+      'sessions.cancel',
+      this.withSessionContext({ sessionId, scope }, callOpts),
       undefined,
       15_000,
       callOpts?.signal,
@@ -625,7 +815,7 @@ export class DaemonClient {
         cleanupAbort = () => signal.removeEventListener('abort', onAbort);
       }
 
-      this.pendingRpcs.set(id, { method, timer, cleanupAbort, resolve, reject });
+      this.pendingRpcs.set(id, { socket, method, timer, cleanupAbort, resolve, reject });
       this.updateSocketRefState();
 
       socket.write(line, (err) => {
@@ -638,7 +828,14 @@ export class DaemonClient {
 
   private updateSocketRefState(): void {
     if (!this.activeSocket || this.activeSocket.destroyed) return;
-    if (this.pendingRpcs.size > 0) {
+    let hasActivePending = false;
+    for (const entry of this.pendingRpcs.values()) {
+      if (entry.socket === this.activeSocket) {
+        hasActivePending = true;
+        break;
+      }
+    }
+    if (hasActivePending) {
       this.activeSocket.ref();
     } else {
       this.activeSocket.unref();
@@ -646,14 +843,22 @@ export class DaemonClient {
   }
 
   private attachMultiplexedSocket(socket: Socket): void {
-    const failAllPending = (err: Error): void => {
+    const failSocketPending = (err: Error): void => {
       if (this.activeSocket === socket) {
         this.activeSocket = undefined;
       }
-      if (this.pendingRpcs.size === 0) return;
-      const entries = [...this.pendingRpcs.values()];
-      this.pendingRpcs.clear();
-      for (const entry of entries) {
+      const matching: Array<[number, PendingRpc]> = [];
+      for (const [reqId, entry] of this.pendingRpcs.entries()) {
+        if (entry.socket === socket) {
+          matching.push([reqId, entry]);
+        }
+      }
+      if (matching.length === 0) return;
+      for (const [reqId] of matching) {
+        this.pendingRpcs.delete(reqId);
+      }
+      this.updateSocketRefState();
+      for (const [, entry] of matching) {
         clearTimeout(entry.timer);
         entry.cleanupAbort?.();
         entry.reject(err);
@@ -675,13 +880,13 @@ export class DaemonClient {
 
         if ('error' in msg && msg.id === null) {
           socket.destroy();
-          failAllPending(new Error(msg.error.message));
+          failSocketPending(new Error(msg.error.message));
           return;
         }
 
         const numId = typeof msg.id === 'number' ? msg.id : Number(msg.id);
         const entry = this.pendingRpcs.get(numId);
-        if (!entry) return;
+        if (!entry || entry.socket !== socket) return;
         clearTimeout(entry.timer);
         entry.cleanupAbort?.();
         this.pendingRpcs.delete(numId);
@@ -695,7 +900,7 @@ export class DaemonClient {
       },
       (err) => {
         socket.destroy();
-        failAllPending(err);
+        failSocketPending(err);
       },
     );
 
@@ -704,11 +909,11 @@ export class DaemonClient {
     });
     socket.on('error', (err) => {
       framer.clear();
-      failAllPending(err);
+      failSocketPending(err);
     });
     socket.on('close', () => {
       framer.clear();
-      failAllPending(new Error('Daemon closed IPC socket before replying'));
+      failSocketPending(new Error('Daemon closed IPC socket before replying'));
     });
 
     this.activeSocket = socket;
@@ -815,6 +1020,15 @@ export class DaemonClient {
   }
 
   private tryConnectOnce(): Promise<Socket | undefined> {
+    let dirReady = false;
+    try {
+      dirReady = verifyPosixStateDirBeforeConnect(this.paths);
+    } catch (err: unknown) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
+    if (!dirReady) {
+      return Promise.resolve(undefined);
+    }
     return new Promise<Socket | undefined>((resolve) => {
       const sock = connect(this.paths.socketPath);
       const timer = setTimeout(() => {

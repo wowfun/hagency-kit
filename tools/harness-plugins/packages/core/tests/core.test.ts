@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -28,6 +29,7 @@ import {
   ConversationDefaultsStore,
   DaemonClient,
   DAEMON_PROTOCOL_VERSION,
+  DAEMON_STORE_SCHEMA_VERSION,
   DEFAULT_HOST_WAIT_MS,
   DEFAULT_SUBAGENT_CONFIG,
   detectHostEnvironment,
@@ -43,6 +45,7 @@ import {
   mergeWslEnv,
   NdjsonLineFramer,
   parseComparableVersion,
+  parseRoutingStubInfo,
   parseSessionIdFromStubOrUri,
   parseWindowsPathRoot,
   readGlobalConfigWithRevision,
@@ -50,11 +53,13 @@ import {
   resolveDaemonPaths,
   resolveEffectiveSessionChoices,
   resolveWindowsUserDirsAsync,
+  RETAINED_TTL_MS,
   RetainedTranscriptStore,
   selectCompatibleEffortForModel,
   SessionPool,
   spawnSupervisedProcess,
   startDaemonServer,
+  sweepObsoleteDaemonVersionState,
   translatePathFromTargetChecked,
   truncateUtf8Safe,
   tryAcquireDaemonLock,
@@ -186,6 +191,43 @@ describe('WSL <-> Windows interop, UNC distro verification, & callerEnv hygiene'
     expect(env.WSLENV).toContain('NO_PROXY/w');
     expect(env.WSLENV).toContain('HAGENCY_TEST_VAR/w');
     expect(env.WSLENV).toContain('NO_BROWSER/w');
+
+    // Mirrored WSL2 networking (`/sys/class/net/loopback0`) preserves shared loopback proxies & prefers uppercase keys:
+    const mirroredEnv = buildChildEnvironment({
+      baseEnv: {
+        https_proxy: 'http://127.0.0.1:7897',
+        HTTPS_PROXY: 'http://127.0.0.1:7897',
+        NO_PROXY: 'localhost,127.0.0.1',
+      },
+      targetRuntime: 'windows',
+      hostEnv: { ...fakeWslHost, wslMirroredNetworking: true },
+    });
+    expect(mirroredEnv.HTTPS_PROXY).toBe('http://127.0.0.1:7897');
+    expect(mirroredEnv.WSLENV).toContain('HTTPS_PROXY/w');
+
+    // In NAT mode (`wslMirroredNetworking: false`), `<local>` in `NO_PROXY` does NOT bypass loopback stripping, and bare `::1` is detected as loopback:
+    const autoProxyEnv = buildChildEnvironment({
+      baseEnv: {
+        HTTP_PROXY: 'http://127.0.0.1:7897',
+        ALL_PROXY: '::1',
+        no_proxy: 'localhost,127.*,<local>',
+      },
+      targetRuntime: 'windows',
+      hostEnv: fakeWslHost,
+    });
+    expect(autoProxyEnv.HTTP_PROXY).toBeUndefined();
+    expect(autoProxyEnv.ALL_PROXY).toBeUndefined();
+    expect(autoProxyEnv.WSLENV ?? '').not.toContain('HTTP_PROXY');
+
+    // Explicit env still passes caller-intended proxy values through:
+    const explicitProxyEnv = buildChildEnvironment({
+      baseEnv: {},
+      explicitEnv: { HTTP_PROXY: 'http://127.0.0.1:7897' },
+      targetRuntime: 'windows',
+      hostEnv: fakeWslHost,
+    });
+    expect(explicitProxyEnv.HTTP_PROXY).toBe('http://127.0.0.1:7897');
+    expect(explicitProxyEnv.WSLENV).toContain('HTTP_PROXY/w');
 
     if (
       process.env.HAGENCY_RUN_LIVE_TESTS === '1' &&
@@ -783,7 +825,8 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
         resolution: { outcome: 'denied' },
         waitMs: 5_000,
       });
-      expect(afterSecond.status).toBe('completed');
+      expect(afterSecond.status).toBe('settled');
+      expect(afterSecond.stopReason).toBe('completed');
       expect(afterSecond.output).toBe('A=approved;B=denied');
 
       const checkScope = await clientA.resume({
@@ -876,7 +919,9 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
           cwd: wsDir,
           waitMs: 2_000,
         });
-        expect(failedSnap.status).toBe('failed');
+        expect(failedSnap.status).toBe('settled');
+        expect(failedSnap.stopReason).toBe('error');
+        expect(failedSnap.session.state).toBe('failed');
       }
       expect(daemon.pool.activeSessionCount).toBe(1);
       expect(unhandled).toHaveLength(0);
@@ -1046,7 +1091,8 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
         callerOwnerId: 'owner-1',
         waitMs: 5_000,
       });
-      expect(paged.status).toBe('completed');
+      expect(paged.status).toBe('settled');
+      expect(paged.stopReason).toBe('completed');
       expect(paged.outputTruncated).toBe(true);
       expect(paged.outputTotalChars).toBe(320_000);
       expect(paged.outputReturnedChars).toBe(16_384);
@@ -1124,7 +1170,8 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
       expect(pool.activeSessionCount).toBe(0);
 
       const afterCloseSnap = await pool.wait(running.session.sessionId, 0, 0, 'owner-1', 'lc');
-      expect(afterCloseSnap.status).toBe('closed');
+      expect(afterCloseSnap.status).toBe('settled');
+      expect(afterCloseSnap.session.state).toBe('closed');
       expect(afterCloseSnap.output).toBeUndefined();
     } finally {
       const disposePromise = pool.disposeAll();
@@ -1288,10 +1335,12 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
       releaseSlowClose1?.();
 
       const [, resumedS2] = await Promise.all([reapPromise, resumeS2Promise]);
-      expect(resumedS2.status).toBe('completed');
+      expect(resumedS2.status).toBe('settled');
+      expect(resumedS2.stopReason).toBe('completed');
       expect(resumedS2.output).toBe('turn-2:ok');
       const s1AfterReap = await pool.wait(s1.session.sessionId, 0, 0, 'owner-r5', 'r5');
-      expect(s1AfterReap.status).toBe('closed');
+      expect(s1AfterReap.status).toBe('settled');
+      expect(s1AfterReap.session.state).toBe('closed');
 
       // 2. P2 #15 + Round 6 Finding #10: Unexpected child exit while session is `idle` awaits `handle.close()` and then releases pool slot!
       expect(pool.activeSessionCount).toBe(1);
@@ -1299,7 +1348,8 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
       await new Promise((r) => setTimeout(r, 10));
       expect(pool.activeSessionCount).toBe(0);
       const s2AfterCrash = await pool.wait(s2.session.sessionId, 0, 0, 'owner-r5', 'r5');
-      expect(s2AfterCrash.status).toBe('failed');
+      expect(s2AfterCrash.status).toBe('settled');
+      expect(s2AfterCrash.session.state).toBe('failed');
       expect(s2AfterCrash.diagnostic).toContain('Simulated idle crash');
     } finally {
       releaseSlowClose1?.();
@@ -1350,7 +1400,8 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
         callerOwnerId: 'owner-r5',
         waitMs: 5_000,
       });
-      expect(elicDone.status).toBe('completed');
+      expect(elicDone.status).toBe('settled');
+      expect(elicDone.stopReason).toBe('completed');
       expect(elicDone.pendingRequests).toBeUndefined();
       const trElic = pool2.readTranscript({
         sessionId: elicSnap.session.sessionId,
@@ -1463,7 +1514,8 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
         }),
       ).rejects.toThrow(/cannot downgrade/);
       const retiredSnap = await pool2.wait(sDynFull.session.sessionId, 0, 0, 'owner-r5', 'r5');
-      expect(retiredSnap.status).toBe('closed');
+      expect(retiredSnap.status).toBe('settled');
+      expect(retiredSnap.session.state).toBe('closed');
 
       // 6. P1 #6: `disposeAll()` blocks concurrent `run()` admissions immediately and shares teardown promise!
       await pool2.run({
@@ -1669,7 +1721,7 @@ describe('Process supervisor, SessionPool single-deadline wait, reaper resilienc
   });
 
   it('covers Round 6 Windows UNC roots, live symlink re-canonicalization, credential-free probes, lifecycle invariants, and lock ownership', async () => {
-    expect(DEFAULT_HOST_WAIT_MS).toBe(45_000);
+    expect(DEFAULT_HOST_WAIT_MS).toBe(90_000);
 
     // 1. Finding #1: Unified Windows root parser recognizes forward-slash UNC and rejects invalid forms
     expect(parseWindowsPathRoot('//evil/share/dir/secret.txt')).toEqual({
@@ -1953,7 +2005,8 @@ process.stdout.write(${JSON.stringify(ver + '\n')});`,
         callerOwnerId: 'owner-r6',
         waitMs: 5_000,
       });
-      expect(errInit.status).toBe('completed');
+      expect(errInit.status).toBe('settled');
+      expect(errInit.stopReason).toBe('completed');
       const errTurnPromise = pool.resume({
         sessionId: errInit.session.sessionId,
         prompt: 'ERROR_TURN',
@@ -1971,7 +2024,9 @@ process.stdout.write(${JSON.stringify(ver + '\n')});`,
       ).rejects.toThrow(/already closed/);
       releaseErrorClose();
       const errSnap = await errTurnPromise;
-      expect(errSnap.status).toBe('failed');
+      expect(errSnap.status).toBe('settled');
+      expect(errSnap.stopReason).toBe('error');
+      expect(errSnap.session.state).toBe('failed');
       expect(pool.activeSessionCount).toBe(0);
       await expect(
         pool.resume({
@@ -1990,7 +2045,8 @@ process.stdout.write(${JSON.stringify(ver + '\n')});`,
         callerOwnerId: 'owner-r6',
         waitMs: 5_000,
       });
-      expect(crashInit.status).toBe('completed');
+      expect(crashInit.status).toBe('settled');
+      expect(crashInit.stopReason).toBe('completed');
       sinks.get('crash-close')!.onClosed!('peer died');
       await new Promise((r) => setTimeout(r, 30));
       expect(crashClosedCalled).toBe(false);
@@ -2005,16 +2061,16 @@ process.stdout.write(${JSON.stringify(ver + '\n')});`,
   });
 });
 
-describe('Milestone 1-4 Core Contracts (v7)', () => {
-  it('enforces LegacyConfigHoldError cutover, protocol v7 custom Windows pipe versioning, and DaemonClient daemon.hello version handshake', async () => {
-    expect(DAEMON_PROTOCOL_VERSION).toBe(7);
+describe('Milestone 1-4 Core Contracts (v8)', () => {
+  it('enforces LegacyConfigHoldError cutover, protocol v10 custom Windows pipe versioning, and DaemonClient daemon.hello version handshake', async () => {
+    expect(DAEMON_PROTOCOL_VERSION).toBe(10);
 
-    // 1. Custom Windows pipe gets `-v7` suffix when customStateDir is provided
-    const customPaths = resolveDaemonPaths(makeTempDir('custom-paths-v7-'));
+    // 1. Custom Windows pipe gets `-v10` suffix when customStateDir is provided
+    const customPaths = resolveDaemonPaths(makeTempDir('custom-paths-v10-'));
     if (process.platform === 'win32') {
-      expect(customPaths.socketPath).toMatch(/-v7$/);
+      expect(customPaths.socketPath).toMatch(/-v10$/);
     } else {
-      expect(customPaths.socketPath).toContain('daemon-v7.sock');
+      expect(customPaths.socketPath).toContain('daemon-v10.sock');
     }
 
     // 2. Global-only retired `subagents.json` throws LegacyConfigHoldError
@@ -2529,7 +2585,8 @@ describe('Milestone 1-4 Core Contracts (v7)', () => {
         callerOwnerId: 'owner-v7',
         waitMs: 5_000,
       });
-      expect(burstDone.status).toBe('completed');
+      expect(burstDone.status).toBe('settled');
+      expect(burstDone.stopReason).toBe('completed');
       expect(burstDone.output).toBe('resolved=28');
 
       // Batch `respond` atomic pre-commit rejection when batch includes a chooser-guarded request or `rememberForSession`!
@@ -2601,7 +2658,8 @@ describe('Milestone 1-4 Core Contracts (v7)', () => {
         waitMs: 5_000,
       });
       expect(dupWorkerRespond.alreadyResolved).toBe(true);
-      expect(dupWorkerRespond.status).toBe('completed');
+      expect(dupWorkerRespond.status).toBe('settled');
+      expect(dupWorkerRespond.stopReason).toBe('completed');
       expect(dupWorkerRespond.output).toBe('wake=approved');
 
       // Close session -> BOTH `wait(..., turnId)` within the 60s retention window AND `peek` serve retained outputs!
@@ -2615,7 +2673,8 @@ describe('Milestone 1-4 Core Contracts (v7)', () => {
         undefined,
         'turn-1',
       );
-      expect(waitTurn1AfterClose.status).toBe('closed');
+      expect(waitTurn1AfterClose.status).toBe('settled');
+      expect(waitTurn1AfterClose.session.state).toBe('closed');
       expect(waitTurn1AfterClose.output).toBe('Turn-1-🚀-FIRST');
 
       const turn1AfterClose = pool1.peek(
@@ -2860,7 +2919,8 @@ describe('Milestone 1-4 Core Contracts (v7)', () => {
         undefined,
         'turn-1',
       );
-      expect(histTurn1Snap.status).toBe('completed');
+      expect(histTurn1Snap.status).toBe('settled');
+      expect(histTurn1Snap.stopReason).toBe('completed');
       expect(histTurn1Snap.turnId).toBe('turn-1');
       expect(histTurn1Snap.outputByteLength).toBe(16 * 1024);
       expect(histTurn1Snap.pendingRequests).toBeUndefined();
@@ -3238,7 +3298,7 @@ describe('Milestone 1-4 Core Contracts (v7)', () => {
         ),
       ).toBe(false);
 
-      // P2.3b: Expired retained record on disk (`closedAt` > 24h ago) is evicted lazily on access before any reaper sweep!
+      // P2.3b: Expired retained record on disk (`closedAt` > RETAINED_TTL_MS ago) is evicted lazily on access before any reaper sweep!
       const freshStore = new RetainedTranscriptStore(
         resolveDaemonPaths(poolStateDir).transcriptsDir,
       );
@@ -3247,8 +3307,8 @@ describe('Milestone 1-4 Core Contracts (v7)', () => {
       })!;
       await freshStore.saveSessionRecord({
         ...staleRec,
-        closedAt: Date.now() - 25 * 60 * 60_000,
-        updatedAt: Date.now() - 25 * 60 * 60_000,
+        closedAt: Date.now() - RETAINED_TTL_MS - 60 * 60_000,
+        updatedAt: Date.now() - RETAINED_TTL_MS - 60 * 60_000,
       });
       const restartedStore = new RetainedTranscriptStore(
         resolveDaemonPaths(poolStateDir).transcriptsDir,
@@ -3315,8 +3375,1545 @@ describe('Milestone 1-4 Core Contracts (v7)', () => {
       // `readSingleTurnRecord` reads only 1 turn's files without scanning the other turns!
       const singleRec = bigStore.readSingleTurnRecord('sess-20m', 't-6', 2 * 1024 * 1024)!;
       expect(singleRec.outputText?.length).toBe(oneMib.length);
+
+      // v8 regression: workerConversationId persists across turn settlement & close(), unscoped UUIDv4 read succeeds while alias/other-conv fails, and failed turns stay state="failed" in retention!
+      const failWorkerPool = new SessionPool({
+        drivers: new Map<string, SubagentDriver>([
+          [
+            'acp',
+            {
+              driverId: 'acp',
+              async listTargets() {
+                return [
+                  {
+                    id: 'opencode',
+                    label: 'OpenCode',
+                    driver: 'acp',
+                    runtime: 'wsl',
+                    available: true,
+                    isDefault: true,
+                  },
+                ];
+              },
+              async openSession() {
+                return {
+                  nativeSessionId: 'nat-fail-1',
+                  resolvedRuntime: 'wsl',
+                  targetId: 'opencode',
+                  effectivePermissionTier: 'workspace-write',
+                  capabilities: { steer: false, resume: true },
+                  async startTurn(_prompt, _tier, _sig) {
+                    return {
+                      stopReason: 'error',
+                      finalText: '',
+                      diagnostic: 'ECONNREFUSED upstream',
+                      handleClosed: true,
+                    };
+                  },
+                  async interruptTurn() {},
+                  async close() {},
+                };
+              },
+            },
+          ],
+        ]),
+        stateDir: makeTempDir('worker-auth-failed-state-'),
+      });
+      try {
+        const failedSnap = await failWorkerPool.run({
+          driver: 'acp',
+          prompt: 'RUN_FAIL',
+          cwd: wsDir,
+          name: 'acp-fail-alias',
+          callerOwnerId: 'root-conv-1',
+          workerConversationId: 'worker-sub-1',
+        });
+        expect(failedSnap.status).toBe('settled');
+        expect(failedSnap.stopReason).toBe('error');
+        expect(failedSnap.session.state).toBe('failed');
+        const fid = failedSnap.session.sessionId;
+
+        // Worker conversation can read live transcript after turn settlement even though activeTurnWorkerId was cleared
+        const liveByWorker = failWorkerPool.readTranscript({
+          sessionId: fid,
+          callerOwnerId: 'worker-sub-1',
+          expectedDriver: 'acp',
+          scope: 'card',
+        });
+        expect(liveByWorker.session?.state).toBe('failed');
+
+        // Reap/close into RetainedTranscriptStore preserves `state: "failed"` AND `authorizedWorkerIds`
+        await failWorkerPool.close(fid, 'root-conv-1', 'acp');
+        const retainedByWorker = failWorkerPool.readTranscript({
+          sessionId: fid,
+          callerOwnerId: 'worker-sub-1',
+          expectedDriver: 'acp',
+          scope: 'card',
+        });
+        expect(retainedByWorker.status).toBe('retained');
+        expect(retainedByWorker.session?.state).toBe('failed');
+        expect(retainedByWorker.turns[0]?.diagnostic).toContain('ECONNREFUSED');
+
+        // Capability-gated `viewToken` from the `0600` routing stub allows `_meta`-less fileView reads,
+        // whereas bare UUID without `callerOwnerId` or `viewToken`, unscoped alias, and wrong explicit conversation all fail!
+        const stubFilePath = fileURLToPath(retainedByWorker.session!.transcriptFileUri!);
+        const parsedStub = parseRoutingStubInfo(readFileSync(stubFilePath, 'utf8'));
+        expect(parsedStub.viewToken).toBeDefined();
+
+        expect(() =>
+          failWorkerPool.readTranscript({
+            sessionId: fid,
+            expectedDriver: 'acp',
+            scope: 'full',
+          }),
+        ).toThrow(/different host conversation/i);
+
+        const stubTokenRead = failWorkerPool.readTranscript({
+          sessionId: fid,
+          expectedDriver: 'acp',
+          viewToken: parsedStub.viewToken,
+          scope: 'full',
+        });
+        expect(stubTokenRead.session?.sessionId).toBe(fid);
+        expect(() =>
+          failWorkerPool.readTranscript({
+            sessionId: 'acp-fail-alias',
+            expectedDriver: 'acp',
+            viewToken: parsedStub.viewToken,
+          }),
+        ).toThrow(/not found|different host conversation/i);
+        expect(() =>
+          failWorkerPool.readTranscript({
+            sessionId: fid,
+            callerOwnerId: 'intruder-conv-9',
+            expectedDriver: 'acp',
+            viewToken: parsedStub.viewToken,
+          }),
+        ).toThrow(/different host conversation/i);
+      } finally {
+        await failWorkerPool.disposeAll();
+      }
     } finally {
       await pool.disposeAll();
+    }
+  });
+});
+
+describe('Direct-MCP Lifecycle, Wake Leases, Security, & Delivery Invariants', () => {
+  function createLifecycleMockDriver(): SubagentDriver {
+    return {
+      driverId: 'acp',
+      async listTargets() {
+        return [
+          {
+            id: 'opencode',
+            label: 'OpenCode',
+            driver: 'acp',
+            runtime: 'wsl',
+            available: true,
+            isDefault: true,
+          },
+        ];
+      },
+      async openSession(spec, sink) {
+        const key = spec.target ?? 'opencode';
+        return {
+          nativeSessionId: `nat-${key}`,
+          resolvedRuntime: 'wsl',
+          targetId: key,
+          effectivePermissionTier: spec.permissionTier,
+          capabilities: { steer: true, resume: true },
+          async startTurn(prompt, _tier, sig) {
+            if (prompt.startsWith('STOP:')) {
+              const reason = prompt.slice('STOP:'.length) as
+                | 'completed'
+                | 'cancelled'
+                | 'max_tokens'
+                | 'max_turn_requests'
+                | 'refusal'
+                | 'error';
+              return {
+                stopReason: reason,
+                finalText: `out:${reason}`,
+                ...(reason === 'error' ? { diagnostic: 'fatal-stop', handleClosed: true } : {}),
+              };
+            }
+            if (prompt === 'FORCE_CLOSE_CANCEL') {
+              return {
+                stopReason: 'cancelled',
+                finalText: 'partial-before-force-close',
+                handleClosed: true,
+              };
+            }
+            if (prompt === 'CRASH_MID_TURN') {
+              return {
+                stopReason: 'error',
+                finalText: 'partial-before-crash',
+                diagnostic: 'peer died mid-turn',
+                handleClosed: true,
+              };
+            }
+            if (prompt === 'HOLD_UNTIL_ABORT') {
+              sink.emit({ type: 'text_delta', text: 'partial-before-abort' });
+              await new Promise<void>((resolveHold) => {
+                if (sig.aborted) resolveHold();
+                else sig.addEventListener('abort', () => resolveHold(), { once: true });
+              });
+              return { stopReason: 'cancelled', finalText: 'partial-before-abort' };
+            }
+            if (prompt === 'ASYNC_DETACHED_TURN') {
+              await new Promise((r) => setTimeout(r, 40));
+              return { stopReason: 'completed', finalText: 'detached-final-answer' };
+            }
+            if (prompt === 'BIG_32K') {
+              await new Promise((r) => setTimeout(r, 25));
+              return { stopReason: 'completed', finalText: 'L'.repeat(32_000) };
+            }
+            return { stopReason: 'completed', finalText: `done:${prompt}` };
+          },
+          async interruptTurn() {},
+          async close() {},
+        };
+      },
+    };
+  }
+
+  it('enforces stopReason/canSend matrix and persists partial output across force-close cancel and mid-turn crash', async () => {
+    const root = makeTempDir('v10-stop-matrix-');
+    const stateDir = join(root, 'state');
+    const wsOk = join(root, 'ws-ok');
+    mkdirSync(wsOk, { recursive: true });
+
+    const pool = new SessionPool({
+      drivers: new Map([['acp', createLifecycleMockDriver()]]),
+      stateDir,
+      globalConfigPath: join(root, 'isolated-global.json'),
+    });
+
+    try {
+      for (const reason of [
+        'completed',
+        'cancelled',
+        'max_tokens',
+        'max_turn_requests',
+        'refusal',
+      ] as const) {
+        const snap = await pool.run({
+          driver: 'acp',
+          prompt: `STOP:${reason}`,
+          cwd: wsOk,
+          callerOwnerId: 'conv-v9',
+        });
+        expect(snap.status).toBe('settled');
+        expect(snap.stopReason).toBe(reason);
+        expect(snap.session.state).toBe('idle');
+        expect(snap.session.canSend).toBe(true);
+        const closed = await pool.close(snap.session.sessionId, 'conv-v9', 'acp');
+        expect(closed.state).toBe('closed');
+        expect(closed.canSend).toBe(false);
+        expect(closed.lastStopReason).toBe(reason);
+      }
+
+      const errSnap = await pool.run({
+        driver: 'acp',
+        prompt: 'STOP:error',
+        cwd: wsOk,
+        callerOwnerId: 'conv-v9',
+      });
+      expect(errSnap.status).toBe('settled');
+      expect(errSnap.stopReason).toBe('error');
+      expect(errSnap.session.state).toBe('failed');
+      expect(errSnap.session.canSend).toBe(false);
+
+      const forceCancelRun = await pool.run({
+        driver: 'acp',
+        target: 'force-cancel-target',
+        prompt: 'FORCE_CLOSE_CANCEL',
+        cwd: wsOk,
+        callerOwnerId: 'conv-v9',
+        waitMs: 5_000,
+      });
+      expect(forceCancelRun.stopReason).toBe('cancelled');
+      expect(forceCancelRun.session.state).toBe('closed');
+      expect(
+        pool.readTranscript({
+          sessionId: forceCancelRun.session.sessionId,
+          callerOwnerId: 'conv-v9',
+          expectedDriver: 'acp',
+        }).turns[0]?.outputText,
+      ).toBe('partial-before-force-close');
+
+      const crashRun = await pool.run({
+        driver: 'acp',
+        target: 'crash-target',
+        prompt: 'CRASH_MID_TURN',
+        cwd: wsOk,
+        callerOwnerId: 'conv-v9',
+        waitMs: 5_000,
+      });
+      expect(crashRun.session.state).toBe('failed');
+      expect(
+        pool.readTranscript({
+          sessionId: crashRun.session.sessionId,
+          callerOwnerId: 'conv-v9',
+          expectedDriver: 'acp',
+        }).turns[0]?.outputText,
+      ).toBe('partial-before-crash');
+    } finally {
+      await pool.disposeAll();
+    }
+  });
+
+  it('reclaims delivered ephemeral idle sessions at capacity and keeps plain interrupt() ephemeral unless preserveKeepOpen=true', async () => {
+    const root = makeTempDir('v10-ephemeral-linger-');
+    const stateDir = join(root, 'state');
+    const wsOk = join(root, 'ws-ok');
+    mkdirSync(wsOk, { recursive: true });
+
+    const pool = new SessionPool({
+      drivers: new Map([['acp', createLifecycleMockDriver()]]),
+      stateDir,
+      globalConfigPath: join(root, 'isolated-global.json'),
+      maxActiveSessions: 1,
+      ephemeralIdleLingerMs: 30,
+      sessionIdleTtlMs: 60_000,
+    });
+
+    try {
+      const eph1 = await pool.run({
+        driver: 'acp',
+        prompt: 'EPH_1',
+        cwd: wsOk,
+        callerOwnerId: 'conv-v9',
+      });
+      expect(eph1.session.state).toBe('idle');
+
+      // Starting `pinned` (`keepOpen: true`) automatically reclaims `eph1`
+      const pinned = await pool.run({
+        driver: 'acp',
+        prompt: 'PINNED_1',
+        keepOpen: true,
+        cwd: wsOk,
+        callerOwnerId: 'conv-v9',
+      });
+      expect(pinned.status).toBe('settled');
+      expect(
+        pool.readTranscript({
+          sessionId: eph1.session.sessionId,
+          callerOwnerId: 'conv-v9',
+          expectedDriver: 'acp',
+        }).status,
+      ).toBe('retained');
+
+      await expect(
+        pool.run({
+          driver: 'acp',
+          prompt: 'BLOCKED_BY_PINNED',
+          cwd: wsOk,
+          callerOwnerId: 'conv-v9',
+        }),
+      ).rejects.toThrow(/capacity reached/);
+
+      await new Promise((r) => setTimeout(r, 45));
+      await pool.reapIdleSessions();
+      expect(pool.activeSessionCount).toBe(1);
+      await pool.close(pinned.session.sessionId, 'conv-v9', 'acp');
+
+      // Plain `interrupt()` (Stop button / Stop hook) keeps `keepOpen: false`, so short linger reaps it!
+      const stopSession = await pool.run({
+        driver: 'acp',
+        prompt: 'HOLD_UNTIL_ABORT',
+        cwd: wsOk,
+        callerOwnerId: 'conv-v9',
+        waitMs: 15,
+      });
+      expect(stopSession.status).toBe('running');
+      await pool.interrupt(stopSession.session.sessionId, 'conv-v9', 'acp');
+      await pool.wait(stopSession.session.sessionId, 2_000, 0, 'conv-v9', 'acp');
+      await new Promise((r) => setTimeout(r, 45));
+      await pool.reapIdleSessions();
+      expect(pool.activeSessionCount).toBe(0);
+
+      // `cancel(scope="turn")` (`interrupt` with `{ preserveKeepOpen: true }`) opts the session into `sessionIdleTtlMs`!
+      const turnCancelSession = await pool.run({
+        driver: 'acp',
+        prompt: 'HOLD_UNTIL_ABORT',
+        cwd: wsOk,
+        callerOwnerId: 'conv-v9',
+        waitMs: 15,
+      });
+      await pool.cancel(turnCancelSession.session.sessionId, 'turn', 'conv-v9', 'acp');
+      await pool.wait(turnCancelSession.session.sessionId, 2_000, 0, 'conv-v9', 'acp');
+      await new Promise((r) => setTimeout(r, 45));
+      await pool.reapIdleSessions();
+      expect(pool.activeSessionCount).toBe(1);
+    } finally {
+      await pool.disposeAll();
+    }
+  });
+
+  it('buffers unretained transcripts in RAM past 60s until MCP delivery and blocks idle daemon expiry until multi-page output is paged', async () => {
+    const root = makeTempDir('v10-unretained-ram-');
+    const stateDir = join(root, 'state');
+    const wsNoRetain = join(root, 'ws-no-retain');
+    mkdirSync(join(wsNoRetain, '.agents', 'config', 'hagency'), { recursive: true });
+    writeFileSync(
+      join(wsNoRetain, '.agents', 'config', 'hagency', 'harness-plugins.json'),
+      JSON.stringify({ retainTranscripts: false }),
+    );
+
+    let idleExpiredCount = 0;
+    const pool = new SessionPool({
+      drivers: new Map([['acp', createLifecycleMockDriver()]]),
+      stateDir,
+      globalConfigPath: join(root, 'isolated-global.json'),
+      daemonIdleTtlMs: 5,
+      onIdleEmpty: () => {
+        idleExpiredCount += 1;
+      },
+    });
+
+    try {
+      const unret = await pool.run({
+        driver: 'acp',
+        prompt: 'ASYNC_DETACHED_TURN',
+        cwd: wsNoRetain,
+        callerOwnerId: 'conv-v9',
+        waitMs: 0,
+      });
+      await new Promise((r) => setTimeout(r, 75));
+      await pool.close(unret.session.sessionId, 'conv-v9', 'acp');
+
+      const sessionsMap = (
+        pool as unknown as {
+          sessions: Map<
+            string,
+            { updatedAt: number; idleTtlMs: number; firstDeliveredAt?: number }
+          >;
+        }
+      ).sessions;
+      const closedRec = sessionsMap.get(unret.session.sessionId)!;
+      expect(closedRec.firstDeliveredAt).toBeUndefined();
+      closedRec.idleTtlMs = 300_000;
+      closedRec.updatedAt = Date.now() - 120_000;
+      await pool.reapIdleSessions();
+      expect(sessionsMap.has(unret.session.sessionId)).toBe(true);
+
+      const deliveredLate = await pool.wait(unret.session.sessionId, 0, 0, 'conv-v9', 'acp');
+      expect(deliveredLate.output).toBe('detached-final-answer');
+      expect(deliveredLate.session.transcriptFileUri).toBeUndefined();
+      expect(closedRec.firstDeliveredAt).toBeDefined();
+      closedRec.firstDeliveredAt = Date.now() - 65_000;
+      await pool.reapIdleSessions();
+      expect(sessionsMap.has(unret.session.sessionId)).toBe(false);
+      expect(
+        existsSync(join(resolveDaemonPaths(stateDir).transcriptsDir, unret.session.sessionId)),
+      ).toBe(false);
+
+      // Multi-page (`32 KiB`) unretained output blocks `checkIdleDaemonExpiry()` until final `peek` page!
+      const unretPaged = await pool.run({
+        driver: 'acp',
+        prompt: 'BIG_32K',
+        cwd: wsNoRetain,
+        callerOwnerId: 'conv-v9',
+        waitMs: 0,
+      });
+      await new Promise((r) => setTimeout(r, 65));
+      await pool.close(unretPaged.session.sessionId, 'conv-v9', 'acp');
+      const page1 = await pool.wait(
+        unretPaged.session.sessionId,
+        0,
+        0,
+        undefined,
+        'acp',
+        undefined,
+        undefined,
+        'mcp',
+        unretPaged.waitToken,
+      );
+      expect(page1.outputTruncated).toBe(true);
+      idleExpiredCount = 0;
+      await new Promise((r) => setTimeout(r, 15));
+      pool.checkIdleDaemonExpiry();
+      expect(idleExpiredCount).toBe(0);
+
+      const page2 = pool.peek(
+        unretPaged.session.sessionId,
+        0,
+        0,
+        undefined,
+        'acp',
+        page1.output!.length,
+        20_000,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          origin: 'mcp',
+          waitToken: unretPaged.waitToken,
+        },
+      );
+      expect(page2.outputHasMore).toBe(false);
+      expect(page1.output!.length + page2.outputSlice!.length).toBe(32_000);
+      await new Promise((r) => setTimeout(r, 15));
+      pool.checkIdleDaemonExpiry();
+      expect(idleExpiredCount).toBeGreaterThanOrEqual(1);
+    } finally {
+      await pool.disposeAll();
+    }
+  });
+
+  it('verifies POSIX stateDir ownership/permissions before connect and sweeps obsolete v<old> daemon state & routing stubs', async () => {
+    if (process.platform !== 'win32') {
+      const parentDir = makeTempDir('posix-pre-conn-');
+      const openDir = join(parentDir, 'open-state');
+      mkdirSync(openDir, { mode: 0o777 });
+      chmodSync(openDir, 0o777);
+      const sockPath = resolveDaemonPaths(openDir).socketPath;
+      const rogueSrv = createServer((s) => s.destroy());
+      await new Promise<void>((r) => rogueSrv.listen(sockPath, () => r()));
+      try {
+        const client = new DaemonClient({
+          daemonEntryScript: '/nonexistent/daemon.js',
+          customStateDir: openDir,
+          autoStart: false,
+        });
+        await expect(client.listTargets('acp')).rejects.toThrow(/non-private directory/i);
+
+        const symDir = join(parentDir, 'sym-state');
+        symlinkSync(openDir, symDir);
+        const symClient = new DaemonClient({
+          daemonEntryScript: '/nonexistent/daemon.js',
+          customStateDir: symDir,
+          autoStart: false,
+        });
+        await expect(symClient.listTargets('acp')).rejects.toThrow(/symlink/i);
+      } finally {
+        await new Promise<void>((r) => rogueSrv.close(() => r()));
+      }
+    }
+
+    // Sweep retired `v7` artifacts + unlink referenced `.subagent` routing stubs while preserving `v${DAEMON_PROTOCOL_VERSION}`
+    const sweepRoot = makeTempDir('sweep-v-old-');
+    const stateDir = join(sweepRoot, 'state');
+    const stubBaseDir = join(sweepRoot, 'plugin-data');
+    const paths = ensureDaemonStateDir(resolveDaemonPaths(stateDir));
+    mkdirSync(paths.transcriptsDir, { recursive: true });
+
+    const oldStub = writeSessionRoutingStub({
+      baseDir: stubBaseDir,
+      sessionId: '77777777-7777-4777-8777-777777777777',
+      driver: 'acp',
+      viewToken: 'oldtoken1234',
+    });
+    const currentStub = writeSessionRoutingStub({
+      baseDir: stubBaseDir,
+      sessionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      driver: 'acp',
+      viewToken: 'curtoken1234',
+    });
+    const oldTranscriptSessionDir = join(
+      stateDir,
+      'transcripts-v7',
+      '77777777-7777-4777-8777-777777777777',
+    );
+    mkdirSync(oldTranscriptSessionDir, { recursive: true });
+    writeFileSync(
+      join(oldTranscriptSessionDir, 'session.json'),
+      JSON.stringify({ transcriptFileUri: oldStub.fileUri }),
+    );
+    writeFileSync(join(stateDir, 'daemon-v7.lock'), '12345');
+
+    sweepObsoleteDaemonVersionState(paths);
+    expect(existsSync(join(stateDir, 'transcripts-v7'))).toBe(false);
+    expect(existsSync(join(stateDir, 'daemon-v7.lock'))).toBe(false);
+    expect(existsSync(oldStub.filePath)).toBe(false);
+    expect(existsSync(paths.transcriptsDir)).toBe(true);
+    expect(existsSync(currentStub.filePath)).toBe(true);
+  });
+
+  it('enforces onApprovalRequest="deny" over rememberedScopes, prefers decline over cancel, and records user_input auto-denials as status_note', async () => {
+    const stateDir = makeTempDir('v10-deny-policy-');
+    const wsRetain = makeTempDir('v10-deny-ws-');
+    const globalCfgPath = join(stateDir, 'isolated-global.json');
+    writeFileSync(
+      globalCfgPath,
+      JSON.stringify({
+        defaultPermissionTier: 'workspace-write',
+        maxPermissionTier: 'full-access',
+      }),
+    );
+
+    const approvalDriver: SubagentDriver = {
+      driverId: 'acp',
+      async listTargets() {
+        return [
+          {
+            id: 'opencode',
+            displayName: 'OpenCode',
+            available: true,
+            supportedRuntimes: ['posix'],
+            capabilities: { steer: true, resume: true },
+          },
+        ];
+      },
+      async openSession(spec: DriverOpenSpec, sink: DriverSessionSink): Promise<DriverSessionHandle> {
+        let tier = spec.permissionTier;
+        return {
+          nativeSessionId: 'v10-approval-native',
+          resolvedRuntime: 'posix',
+          capabilities: { steer: true, resume: true },
+          get effectivePermissionTier() {
+            return tier;
+          },
+          validateTierChange(next) {
+            tier = next;
+          },
+          async startTurn(prompt, nextTier, signal) {
+            tier = nextTier;
+            if (prompt === 'ASK_USER_INPUT') {
+              sink.emit({ type: 'thought_delta', text: 'Real model reasoning.' });
+              const res = await sink.requestAction(
+                {
+                  requestId: `ui-req-${Date.now()}`,
+                  kind: 'user_input',
+                  title: 'Clarify deployment target',
+                },
+                signal,
+              );
+              return { stopReason: 'completed', finalText: `user_input:${res.outcome}` };
+            }
+            const outsidePath = join(stateDir, 'outside-secret.txt');
+            const access = sink.evaluateAccess({
+              operation: 'write',
+              paths: [outsidePath],
+              scopeKey: 'outside-write',
+            });
+            if (access === 'escalate') {
+              const res = await sink.requestAction(
+                {
+                  requestId: `req-${Date.now()}`,
+                  kind: 'permission',
+                  title: 'Write outside workspace',
+                  scopeKey: 'outside-write',
+                  operation: 'write',
+                  paths: [outsidePath],
+                  options: [
+                    { optionId: 'cancel', label: 'Cancel turn', kind: 'reject_once' },
+                    { optionId: 'decline', label: 'Decline command', kind: 'reject_once' },
+                    { optionId: 'accept', label: 'Accept once', kind: 'allow_once' },
+                  ],
+                },
+                signal,
+              );
+              const chosen = res.outcome === 'selected' ? res.optionId : res.outcome;
+              return { stopReason: 'completed', finalText: `resolved:${chosen}` };
+            }
+            return { stopReason: 'completed', finalText: 'allowed-from-remembered' };
+          },
+          async steer() {},
+          async interruptTurn() {},
+          async close() {},
+        };
+      },
+    };
+
+    const pool = new SessionPool({
+      drivers: new Map([['acp', approvalDriver]]),
+      stateDir,
+      globalConfigPath: globalCfgPath,
+    });
+
+    try {
+      const askRun = await pool.run({
+        driver: 'acp',
+        prompt: 'ESCALATE_OUTSIDE',
+        cwd: wsRetain,
+        callerOwnerId: 'owner-A',
+        waitMs: 5_000,
+      });
+      expect(askRun.status).toBe('requires_action');
+
+      const rememberedDone = await pool.respond({
+        sessionId: askRun.session.sessionId,
+        requestId: askRun.pendingRequests![0]!.requestId,
+        resolution: { outcome: 'approved', rememberForSession: true },
+        callerOwnerId: 'owner-A',
+        expectedDriver: 'acp',
+        waitMs: 5_000,
+      });
+      expect(rememberedDone.output).toBe('resolved:approved');
+
+      const reusedGrant = await pool.resume({
+        sessionId: askRun.session.sessionId,
+        prompt: 'ESCALATE_OUTSIDE',
+        callerOwnerId: 'owner-A',
+        waitMs: 5_000,
+      });
+      expect(reusedGrant.output).toBe('allowed-from-remembered');
+
+      const deniedTurn = await pool.resume({
+        sessionId: askRun.session.sessionId,
+        prompt: 'ESCALATE_OUTSIDE',
+        onApprovalRequest: 'deny',
+        callerOwnerId: 'owner-A',
+        waitMs: 5_000,
+      });
+      expect(deniedTurn.output).toBe('resolved:decline');
+      expect(deniedTurn.autoDeniedCount).toBe(1);
+
+      // Auto-denied `user_input` records a `status_note` and NEVER contaminates `thought_delta`!
+      const userInputDenied = await pool.run({
+        driver: 'acp',
+        prompt: 'ASK_USER_INPUT',
+        onApprovalRequest: 'deny',
+        cwd: wsRetain,
+        callerOwnerId: 'owner-A',
+        waitMs: 5_000,
+      });
+      expect(userInputDenied.output).toBe('user_input:denied');
+      expect(userInputDenied.autoDeniedCount).toBe(1);
+      const tr = pool.readTranscript({
+        sessionId: userInputDenied.session.sessionId,
+        callerOwnerId: 'owner-A',
+        expectedDriver: 'acp',
+        scope: 'full',
+      });
+      const thoughts = tr.events.filter((e) => e.payload.type === 'thought_delta');
+      const notes = tr.events.filter((e) => e.payload.type === 'status_note');
+      expect(thoughts).toHaveLength(1);
+      expect((thoughts[0]!.payload as { text: string }).text).toBe('Real model reasoning.');
+      expect(
+        notes.some((e) => (e.payload as { text: string }).text.includes('auto-denied user_input')),
+      ).toBe(true);
+    } finally {
+      await pool.disposeAll();
+    }
+  });
+
+  it('isolates observer/UI/MCP delivery, enforces 15s wake claim leases with release & expiry, and scopes viewer focus per owner', async () => {
+    const stateDir = makeTempDir('v10-wake-lease-');
+    const wsRetain = makeTempDir('v10-wake-ws-');
+    const pool = new SessionPool({
+      drivers: new Map([['acp', createLifecycleMockDriver()]]),
+      stateDir,
+      globalConfigPath: join(stateDir, 'isolated-global.json'),
+      ephemeralIdleLingerMs: 30,
+    });
+
+    try {
+      const det = await pool.run({
+        driver: 'acp',
+        prompt: 'BIG_32K',
+        cwd: wsRetain,
+        callerOwnerId: 'owner-A',
+        waitMs: 0,
+      });
+      expect(det.waitToken).toBeDefined();
+      await new Promise((r) => setTimeout(r, 70));
+
+      // Observer wait sees settled status WITHOUT leaking output or clearing needsConversationWake
+      const obsSettled = await pool.wait(
+        det.session.sessionId,
+        0,
+        0,
+        undefined,
+        'acp',
+        undefined,
+        undefined,
+        'observer',
+      );
+      expect(obsSettled.status).toBe('settled');
+      expect(obsSettled.output).toBeUndefined();
+
+      // UI `peek` reads slice WITHOUT marking turn delivered to MCP
+      const uiPeek = pool.peek(
+        det.session.sessionId,
+        0,
+        0,
+        'owner-A',
+        'acp',
+        0,
+        1024,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { origin: 'ui' },
+      );
+      expect(uiPeek.outputSlice?.length).toBe(1024);
+      expect(
+        pool.readTranscript({
+          sessionId: det.session.sessionId,
+          callerOwnerId: 'owner-A',
+          expectedDriver: 'acp',
+          scope: 'card',
+        }).needsConversationWake,
+      ).toBe(true);
+
+      // Viewer focus isolation per owner
+      expect(pool.resolveTranscriptViewerBootstrap({ driver: 'acp' }).recentSessions).toEqual([]);
+      expect(() => pool.focusTranscriptSession('acp', det.session.sessionId)).toThrow(
+        /verified callerOwnerId/i,
+      );
+      pool.focusTranscriptSession('acp', det.session.sessionId, 'owner-A');
+      expect(
+        pool.resolveTranscriptViewerBootstrap({ driver: 'acp', callerOwnerId: 'owner-B' }).sessionId,
+      ).toBeUndefined();
+      expect(
+        pool.resolveTranscriptViewerBootstrap({ driver: 'acp', callerOwnerId: 'owner-A' }).sessionId,
+      ).toBe(det.session.sessionId);
+
+      // Phase 1 lease (`lease: true`): deduplicates concurrent claims, hides banner during lease, and auto-recovers on expiry!
+      const lease1 = await pool.acknowledgeConversationWake(
+        det.session.sessionId,
+        'owner-A',
+        'acp',
+        { turnId: 'turn-1', lease: true },
+      );
+      expect(lease1).toEqual({ ok: true, claimed: true, turnId: 'turn-1' });
+      expect(
+        pool.readTranscript({
+          sessionId: det.session.sessionId,
+          callerOwnerId: 'owner-A',
+          expectedDriver: 'acp',
+          scope: 'card',
+        }).needsConversationWake,
+      ).toBeFalsy();
+
+      const concurrentLease = await pool.acknowledgeConversationWake(
+        det.session.sessionId,
+        'owner-A',
+        'acp',
+        { turnId: 'turn-1', lease: true },
+      );
+      expect(concurrentLease.claimed).toBe(false);
+
+      // Simulate iframe crash before confirm/release by backdating the in-memory lease past 15s!
+      const leasesMap = (
+        pool as unknown as {
+          wakeClaimLeases: Map<string, { turnId: string; expiresAt: number }>;
+        }
+      ).wakeClaimLeases;
+      leasesMap.set(det.session.sessionId, { turnId: 'turn-1', expiresAt: Date.now() - 1 });
+      expect(
+        pool.readTranscript({
+          sessionId: det.session.sessionId,
+          callerOwnerId: 'owner-A',
+          expectedDriver: 'acp',
+          scope: 'card',
+        }).needsConversationWake,
+      ).toBe(true);
+
+      // Explicit release (`release: true`) also restores `needsConversationWake` immediately
+      const lease2 = await pool.acknowledgeConversationWake(
+        det.session.sessionId,
+        'owner-A',
+        'acp',
+        { turnId: 'turn-1', lease: true },
+      );
+      expect(lease2.claimed).toBe(true);
+      await pool.acknowledgeConversationWake(det.session.sessionId, 'owner-A', 'acp', {
+        turnId: 'turn-1',
+        release: true,
+      });
+      expect(
+        pool.readTranscript({
+          sessionId: det.session.sessionId,
+          callerOwnerId: 'owner-A',
+          expectedDriver: 'acp',
+          scope: 'card',
+        }).needsConversationWake,
+      ).toBe(true);
+
+      // Background `reapIdleSessions()` into `RetainedTranscriptStore` preserves `needsConversationWake` AND `outputTruncated` metadata,
+      // and permanent `acknowledgeConversationWake` clears it on disk too!
+      await new Promise((r) => setTimeout(r, 40));
+      await pool.reapIdleSessions();
+      const retainedBeforeAck = pool.readTranscript({
+        sessionId: det.session.sessionId,
+        callerOwnerId: 'owner-A',
+        expectedDriver: 'acp',
+        scope: 'card',
+      });
+      expect(retainedBeforeAck.status).toBe('retained');
+      expect(retainedBeforeAck.needsConversationWake).toBe(true);
+      await pool.acknowledgeConversationWake(det.session.sessionId, 'owner-A', 'acp', {
+        turnId: 'turn-1',
+      });
+      expect(
+        pool.readTranscript({
+          sessionId: det.session.sessionId,
+          callerOwnerId: 'owner-A',
+          expectedDriver: 'acp',
+          scope: 'card',
+        }).needsConversationWake,
+      ).toBeFalsy();
+
+      const retainedClosedWait = await pool.wait(
+        det.session.sessionId,
+        0,
+        0,
+        undefined,
+        'acp',
+        undefined,
+        undefined,
+        'mcp',
+        det.waitToken,
+      );
+      expect(retainedClosedWait.outputTruncated).toBe(true);
+      expect(retainedClosedWait.outputTotalChars).toBe(32_000);
+    } finally {
+      await pool.disposeAll();
+    }
+  });
+
+  it('reserves active session capacity across concurrent run() startup and preserves partial cancelled text on mid-turn close()', async () => {
+    const stateDir = makeTempDir('v10-cap-close-');
+    const wsRetain = makeTempDir('v10-cap-ws-');
+    const globalCfgPath = join(stateDir, 'isolated-global.json');
+
+    const closePool = new SessionPool({
+      drivers: new Map([['acp', createLifecycleMockDriver()]]),
+      stateDir,
+      globalConfigPath: globalCfgPath,
+    });
+    try {
+      const streamCloseRun = await closePool.run({
+        driver: 'acp',
+        prompt: 'HOLD_UNTIL_ABORT',
+        cwd: wsRetain,
+        callerOwnerId: 'owner-A',
+        waitMs: 20,
+      });
+      await closePool.close(streamCloseRun.session.sessionId, 'owner-A', 'acp');
+      const cancelledSnap = await closePool.wait(
+        streamCloseRun.session.sessionId,
+        0,
+        0,
+        'owner-A',
+        'acp',
+      );
+      expect(cancelledSnap.stopReason).toBe('cancelled');
+      expect(cancelledSnap.output).toBe('partial-before-abort');
+    } finally {
+      await closePool.disposeAll();
+    }
+
+    let releaseGate!: () => void;
+    const gatePromise = new Promise<void>((r) => {
+      releaseGate = r;
+    });
+    const baseDriver = createLifecycleMockDriver();
+    const gatedDriver: SubagentDriver = {
+      ...baseDriver,
+      driverId: 'gated',
+      async listTargets(opts) {
+        await gatePromise;
+        return baseDriver.listTargets(opts);
+      },
+    };
+    const capPool = new SessionPool({
+      drivers: new Map([['gated', gatedDriver]]),
+      stateDir: makeTempDir('v10-cap-only-'),
+      globalConfigPath: globalCfgPath,
+      maxActiveSessions: 1,
+    });
+    try {
+      const p1 = capPool.run({ driver: 'gated', prompt: '1', cwd: wsRetain, waitMs: 0 });
+      const p2 = capPool.run({ driver: 'gated', prompt: '2', cwd: wsRetain, waitMs: 0 });
+      await expect(p2).rejects.toThrow(/capacity reached/i);
+      releaseGate();
+      const r1 = await p1;
+      expect(r1.session.sessionId).toBeDefined();
+    } finally {
+      releaseGate?.();
+      await capPool.disposeAll();
+    }
+  });
+
+  it('preserves schema-versioned transcripts-s1 across sweeps, resolves retained aliases, and cold-resumes closed ACP sessions', async () => {
+    const root = makeTempDir('v10-cold-resume-');
+    const stateDir = join(root, 'state');
+    const wsDir = join(root, 'ws');
+    const globalCfgPath = join(root, 'isolated-global.json');
+    mkdirSync(wsDir, { recursive: true });
+
+    const paths = resolveDaemonPaths(stateDir);
+    expect(paths.transcriptsDir).toContain(`transcripts-s${DAEMON_STORE_SCHEMA_VERSION}`);
+
+    const seenResumeSpecs: Array<string | undefined> = [];
+    const coldAcpDriver: SubagentDriver = {
+      driverId: 'acp',
+      supportsColdResume: true,
+      async listTargets() {
+        return [
+          {
+            id: 'opencode',
+            driver: 'acp',
+            label: 'OpenCode',
+            runtime: 'wsl',
+            available: true,
+            isDefault: true,
+          },
+        ];
+      },
+      async openSession(spec) {
+        seenResumeSpecs.push(spec.resumeNativeSessionId);
+        const natId = spec.resumeNativeSessionId ?? 'ses_mock_persisted_1';
+        return {
+          nativeSessionId: natId,
+          resolvedRuntime: 'wsl',
+          targetId: spec.target ?? 'opencode',
+          effectivePermissionTier: spec.permissionTier,
+          capabilities: { steer: true, resume: true },
+          async startTurn(prompt) {
+            return {
+              stopReason: 'completed',
+              finalText: `nat=${natId}:${prompt}`,
+            };
+          },
+          async interruptTurn() {},
+          async close() {},
+        };
+      },
+    };
+
+    const pool1 = new SessionPool({
+      drivers: new Map([['acp', coldAcpDriver]]),
+      stateDir,
+      globalConfigPath: globalCfgPath,
+    });
+    let originalSessionId = '';
+    try {
+      const turn1 = await pool1.run({
+        driver: 'acp',
+        target: 'opencode',
+        name: 'hgc-refactor',
+        label: 'Refactor hgc config',
+        prompt: 'TURN_ONE',
+        cwd: wsDir,
+        callerOwnerId: 'conv-owner-1',
+      });
+      expect(turn1.output).toBe('nat=ses_mock_persisted_1:TURN_ONE');
+      originalSessionId = turn1.session.sessionId;
+      await pool1.close(originalSessionId, 'conv-owner-1', 'acp');
+    } finally {
+      await pool1.disposeAll();
+    }
+
+    // Simulate daemon restart + startup sweep: `transcripts-s1` and recent sessions survive!
+    sweepObsoleteDaemonVersionState(paths);
+    const pool2 = new SessionPool({
+      drivers: new Map([['acp', coldAcpDriver]]),
+      stateDir,
+      globalConfigPath: globalCfgPath,
+    });
+    try {
+      const listed = pool2.listSessions(true, 'conv-owner-1', 'acp');
+      expect(listed).toHaveLength(1);
+      expect(listed[0]?.sessionId).toBe(originalSessionId);
+      expect(listed[0]?.name).toBe('hgc-refactor');
+
+      // `resolveAuthorizedPromptRoots` + `resume` (`send`) work by `name` alias on a retained closed session!
+      const roots = pool2.resolveAuthorizedPromptRoots('hgc-refactor', 'conv-owner-1', 'acp');
+      expect(roots.sessionId).toBe(originalSessionId);
+      expect(roots.cwd).toBe(wsDir);
+
+      const turn2 = await pool2.resume({
+        sessionId: 'hgc-refactor',
+        prompt: 'TURN_TWO_FOLLOWUP',
+        callerOwnerId: 'conv-owner-1',
+        expectedDriver: 'acp',
+      });
+      expect(turn2.session.sessionId).toBe(originalSessionId);
+      expect(turn2.turnId).toBe('turn-2');
+      expect(turn2.output).toBe('nat=ses_mock_persisted_1:TURN_TWO_FOLLOWUP');
+      expect(seenResumeSpecs).toEqual([undefined, 'ses_mock_persisted_1']);
+
+      const fullTr = pool2.readTranscript({
+        sessionId: originalSessionId,
+        callerOwnerId: 'conv-owner-1',
+        expectedDriver: 'acp',
+        scope: 'full',
+      });
+      expect(fullTr.turns.map((t) => t.turnId)).toEqual(['turn-1', 'turn-2']);
+    } finally {
+      await pool2.disposeAll();
+    }
+  });
+
+  it('hydrates missing local history via session/load on cold-resume and repairs stub sessions without leaking cross-conversation bindings', async () => {
+    const root = makeTempDir('v11-hydrate-');
+    const stateDir = join(root, 'state');
+    const wsDir = join(root, 'ws');
+    const globalCfgPath = join(root, 'isolated-global.json');
+    mkdirSync(wsDir, { recursive: true });
+
+    const seenOpenHydrateFlags: Array<boolean | undefined> = [];
+    const hydratingDriver: SubagentDriver = {
+      driverId: 'acp',
+      supportsColdResume: true,
+      async listTargets() {
+        return [
+          {
+            id: 'opencode',
+            driver: 'acp',
+            label: 'OpenCode',
+            runtime: 'wsl',
+            available: true,
+            isDefault: true,
+          },
+        ];
+      },
+      async probeCatalog() {
+        return {
+          driver: 'acp',
+          targetId: 'opencode',
+          origin: 'unknown',
+          supportsModelSelection: true,
+          supportsEffortSelection: true,
+          models: [],
+        };
+      },
+      async listNativeSessions() {
+        return {
+          targetId: 'opencode',
+          cwd: wsDir,
+          sessions: [
+            {
+              nativeSessionId: 'ses_stub_missing_events',
+              targetId: 'opencode',
+              cwd: wsDir,
+              title: 'Stub session missing local events',
+            },
+          ],
+        };
+      },
+      async openSession(spec) {
+        seenOpenHydrateFlags.push(spec.hydrateHistory);
+        if (spec.hydrateHistory && spec.onHistoryHydrated) {
+          spec.onHistoryHydrated([
+            {
+              promptText: 'Original turn-1 prompt from native DB',
+              outputText: 'Original turn-1 full answer from native DB',
+              stopReason: 'completed',
+              events: [
+                { type: 'thought_delta', text: 'Hydrated thought' },
+                {
+                  type: 'tool_call',
+                  toolCallId: 'tc_hyd_1',
+                  title: 'Read src/lib.rs',
+                  kind: 'read',
+                  status: 'completed',
+                  outputSnapshot: 'ok',
+                },
+              ],
+            },
+          ]);
+        }
+        return {
+          nativeSessionId: spec.resumeNativeSessionId ?? 'ses_new',
+          resolvedRuntime: 'wsl',
+          targetId: spec.target ?? 'opencode',
+          effectivePermissionTier: spec.permissionTier,
+          capabilities: { steer: true, resume: true },
+          async startTurn(prompt) {
+            return {
+              stopReason: 'completed',
+              finalText: `followup:${prompt}`,
+            };
+          },
+          async interruptTurn() {},
+          async close() {},
+        };
+      },
+    };
+
+    const paths = ensureDaemonStateDir(resolveDaemonPaths(stateDir));
+    const store = new RetainedTranscriptStore(paths.transcriptsDir);
+    const stubSessionId = '5749e0b6-68af-428e-b454-6281910ffd3b';
+    await store.saveSessionRecord({
+      version: 1,
+      sessionId: stubSessionId,
+      name: 'hgc-config-refactor-v2',
+      ownerConversationId: 'owner-A',
+      driver: 'acp',
+      targetId: 'opencode',
+      nativeSessionId: 'ses_stub_missing_events',
+      cwd: wsDir,
+      permissionTier: 'full-access',
+      state: 'failed',
+      turnCount: 1,
+      latestSeq: 0,
+      lastStopReason: 'error',
+      lastDiagnostic: 'ECONNREFUSED',
+      createdAt: Date.now() - 10_000,
+      updatedAt: Date.now() - 5_000,
+    });
+
+    const pool = new SessionPool({
+      drivers: new Map([['acp', hydratingDriver]]),
+      daemonPaths: paths,
+      globalConfigPath: globalCfgPath,
+    });
+    try {
+      // Owner-B must NOT see Owner-A's boundSessionId or alias!
+      const ownerBList = await pool.listNativeSessions({
+        driver: 'acp',
+        cwd: wsDir,
+        callerOwnerId: 'owner-B',
+      });
+      expect(ownerBList.sessions[0]?.boundSessionId).toBeUndefined();
+      expect(ownerBList.sessions[0]?.boundSessionName).toBeUndefined();
+
+      // Owner-A sees boundSessionId with `historyHydrated: false` before hydration!
+      const ownerAListBefore = await pool.listNativeSessions({
+        driver: 'acp',
+        cwd: wsDir,
+        callerOwnerId: 'owner-A',
+      });
+      expect(ownerAListBefore.sessions[0]?.boundSessionId).toBe(stubSessionId);
+      expect(ownerAListBefore.sessions[0]?.boundSessionName).toBe('hgc-config-refactor-v2');
+      expect(ownerAListBefore.sessions[0]?.historyHydrated).toBe(false);
+
+      // Cold-resuming the failed multi-turn stub hydrates `turn-1` via `session/load` and runs `turn-2`!
+      const resumed = await pool.resume({
+        sessionId: 'hgc-config-refactor-v2',
+        prompt: 'Process .local/review/new.md',
+        callerOwnerId: 'owner-A',
+        expectedDriver: 'acp',
+      });
+      expect(resumed.turnId).toBe('turn-2');
+      expect(resumed.output).toBe('followup:Process .local/review/new.md');
+      expect(seenOpenHydrateFlags).toEqual([true]);
+
+      await pool.close(stubSessionId, 'owner-A', 'acp');
+
+      const tr = pool.readTranscript({
+        sessionId: stubSessionId,
+        callerOwnerId: 'owner-A',
+        expectedDriver: 'acp',
+        scope: 'full',
+      });
+      expect(tr.turns.map((t) => t.turnId)).toEqual(['turn-1', 'turn-2']);
+      expect(tr.turns[0]?.promptText).toBe('Original turn-1 prompt from native DB');
+      expect(
+        tr.events.some(
+          (e) => e.turnId === 'turn-1' && e.payload.type === 'tool_call' && e.payload.toolCallId === 'tc_hyd_1',
+        ),
+      ).toBe(true);
+
+      // Subsequent cold-resume sees local events intact and skips `hydrateHistory` (`session/resume` fast path)!
+      const turn3 = await pool.resume({
+        sessionId: stubSessionId,
+        prompt: 'Turn 3',
+        callerOwnerId: 'owner-A',
+        expectedDriver: 'acp',
+      });
+      expect(turn3.turnId).toBe('turn-3');
+      expect(seenOpenHydrateFlags).toEqual([true, undefined]);
+    } finally {
+      await pool.disposeAll();
+    }
+  });
+
+  it('enforces single-owner native binding, waitMs=0 resumeNativeSessionId turn alignment, concurrent repair serialization, post-restart alias immunity, observer redaction, and live daemon lock preservation', async () => {
+    const stateDir = makeTempDir('core-review-regressions-');
+    const wsDir = makeTempDir('core-review-ws-');
+    const globalCfgPath = join(stateDir, 'harness-plugins.json');
+    writeFileSync(
+      globalCfgPath,
+      JSON.stringify({
+        defaultPermissionTier: 'full-access',
+        maxPermissionTier: 'full-access',
+        retainTranscripts: true,
+      }),
+    );
+
+    // 1. `sweepObsoleteDaemonVersionState` preserves live older daemon locks (`daemon-v9.lock` with current PID) while removing dead `daemon-v8.*`!
+    const paths = ensureDaemonStateDir(resolveDaemonPaths(stateDir));
+    writeFileSync(join(stateDir, 'daemon-v9.sock'), '');
+    writeFileSync(
+      join(stateDir, 'daemon-v9.lock'),
+      JSON.stringify({ pid: process.pid, version: 9 }),
+    );
+    mkdirSync(join(stateDir, 'pids-v9'), { recursive: true });
+    writeFileSync(join(stateDir, 'daemon-v8.sock'), '');
+    writeFileSync(join(stateDir, 'daemon-v8.lock'), JSON.stringify({ pid: 99999999, version: 8 }));
+    mkdirSync(join(stateDir, 'pids-v8'), { recursive: true });
+
+    sweepObsoleteDaemonVersionState(paths);
+    expect(existsSync(join(stateDir, 'daemon-v9.sock'))).toBe(true);
+    expect(existsSync(join(stateDir, 'daemon-v9.lock'))).toBe(true);
+    expect(existsSync(join(stateDir, 'pids-v9'))).toBe(true);
+    expect(existsSync(join(stateDir, 'daemon-v8.sock'))).toBe(false);
+    expect(existsSync(join(stateDir, 'daemon-v8.lock'))).toBe(false);
+    expect(existsSync(join(stateDir, 'pids-v8'))).toBe(false);
+
+    let slowRepairGate: (() => void) | undefined;
+    let slowTurnGate: (() => void) | undefined;
+
+    const mockDriver: SubagentDriver = {
+      driverId: 'acp',
+      supportsColdResume: true,
+      async listTargets() {
+        return [
+          {
+            id: 'opencode',
+            displayName: 'OpenCode',
+            available: true,
+            supportedRuntimes: ['wsl'],
+            capabilities: { steer: true, resume: true },
+          },
+        ];
+      },
+      async listNativeSessions() {
+        return {
+          targetId: 'opencode',
+          cwd: wsDir,
+          sessions: [
+            {
+              nativeSessionId: 'ses_shared_1',
+              targetId: 'opencode',
+              cwd: wsDir,
+              title: 'Owner A Native Work',
+            },
+          ],
+        };
+      },
+      async openSession(spec) {
+        if (spec.resumeNativeSessionId === 'ses_slow_repair' && slowRepairGate === undefined) {
+          await new Promise<void>((r) => {
+            slowRepairGate = r;
+          });
+        }
+        if (spec.hydrateHistory && spec.onHistoryHydrated) {
+          spec.onHistoryHydrated(
+            [
+              {
+                promptText: 'Historical native turn 1',
+                outputText: 'HISTORICAL_TURN_1_ANSWER',
+                stopReason: 'completed',
+                events: [],
+              },
+            ],
+            1,
+          );
+        }
+        return {
+          nativeSessionId: spec.resumeNativeSessionId ?? `ses_gen_${Math.random().toString(36).slice(2, 8)}`,
+          resolvedRuntime: 'wsl',
+          targetId: spec.target ?? 'opencode',
+          effectivePermissionTier: spec.permissionTier,
+          capabilities: { steer: true, resume: true },
+          async startTurn(prompt) {
+            if (prompt === 'SLOW_RESUME_TURN') {
+              await new Promise<void>((r) => {
+                slowTurnGate = r;
+              });
+            }
+            return {
+              stopReason: 'completed',
+              finalText: `LIVE_TURN_ANSWER:${prompt}`,
+            };
+          },
+          async interruptTurn() {},
+          async close() {},
+        };
+      },
+    };
+
+    const initStore = new RetainedTranscriptStore(paths.transcriptsDir);
+    const unhydratedUuid = '66666666-7777-4888-9999-aaaaaaaaaaaa';
+    await initStore.saveSessionRecord({
+      version: 1,
+      sessionId: unhydratedUuid,
+      name: 'repair-target',
+      ownerConversationId: 'owner-A',
+      driver: 'acp',
+      targetId: 'opencode',
+      nativeSessionId: 'ses_slow_repair',
+      cwd: wsDir,
+      permissionTier: 'full-access',
+      state: 'closed',
+      turnCount: 1,
+      latestSeq: 5,
+      createdAt: Date.now() - 5_000,
+      updatedAt: Date.now() - 1_000,
+    });
+
+    const pool = new SessionPool({
+      drivers: new Map([['acp', mockDriver]]),
+      daemonPaths: paths,
+      globalConfigPath: globalCfgPath,
+    });
+
+    try {
+      // 2. `run(resumeNativeSessionId, waitMs: 0)` does NOT preset `turn-1` before hydration,
+      //    and subsequent `wait` settles on `turn-2` (`LIVE_TURN_ANSWER`), never historical `turn-1`!
+      const bgResumed = await pool.run({
+        driver: 'acp',
+        prompt: 'SLOW_RESUME_TURN',
+        cwd: wsDir,
+        resumeNativeSessionId: 'ses_shared_1',
+        callerOwnerId: 'owner-A',
+        label: 'Private Owner A Label',
+        waitMs: 0,
+      });
+      expect(bgResumed.status).toBe('running');
+      expect(bgResumed.turnId).not.toBe('turn-1');
+
+      // Observer wait redacts `transcriptFileUri`, `nativeSessionId`, `name`, and `label`!
+      const obsSnap = await pool.wait(
+        bgResumed.session.sessionId,
+        0,
+        0,
+        undefined,
+        'acp',
+        undefined,
+        undefined,
+        'observer',
+      );
+      expect(obsSnap.session.transcriptFileUri).toBeUndefined();
+      expect(obsSnap.session.nativeSessionId).toBe('');
+      expect(obsSnap.session.name).toBeUndefined();
+      expect(obsSnap.session.label).toBeUndefined();
+
+      for (let i = 0; i < 40 && !slowTurnGate; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      slowTurnGate?.();
+
+      const settledBg = await pool.wait(bgResumed.session.sessionId, 5_000, 0, 'owner-A', 'acp');
+      expect(settledBg.status).toBe('settled');
+      expect(settledBg.turnId).toBe('turn-2');
+      expect(settledBg.output).toBe('LIVE_TURN_ANSWER:SLOW_RESUME_TURN');
+
+      // 3. Q1 Strict Single-Owner Binding:
+      //    - `owner-B` sees `boundElsewhere: true` without leaking `owner-A`'s `sessionId` or `name`
+      //    - `owner-B` `run(resumeNativeSessionId)` & `importNativeSession` are strictly rejected without leaking `owner-A` identifiers
+      //    - `owner-A` duplicate `run(resumeNativeSessionId)` is rejected with a hint to call `send(...)`
+      const bListed = await pool.listNativeSessions({
+        driver: 'acp',
+        cwd: wsDir,
+        callerOwnerId: 'owner-B',
+      });
+      expect(bListed.sessions[0]?.boundElsewhere).toBe(true);
+      expect(bListed.sessions[0]?.boundSessionId).toBeUndefined();
+      expect(bListed.sessions[0]?.boundSessionName).toBeUndefined();
+
+      let crossRunErr = '';
+      try {
+        await pool.run({
+          driver: 'acp',
+          prompt: 'Hijack attempt',
+          cwd: wsDir,
+          resumeNativeSessionId: 'ses_shared_1',
+          callerOwnerId: 'owner-B',
+        });
+      } catch (e: unknown) {
+        crossRunErr = e instanceof Error ? e.message : String(e);
+      }
+      expect(crossRunErr).toMatch(/already bound to another conversation/i);
+      expect(crossRunErr).not.toContain(bgResumed.session.sessionId);
+      expect(crossRunErr).not.toContain('acp-1');
+
+      await expect(
+        pool.importNativeSession({
+          driver: 'acp',
+          nativeSessionId: 'ses_shared_1',
+          cwd: wsDir,
+          callerOwnerId: 'owner-B',
+        }),
+      ).rejects.toThrow(/already bound to another conversation/i);
+
+      await expect(
+        pool.run({
+          driver: 'acp',
+          prompt: 'Duplicate same-owner run',
+          cwd: wsDir,
+          resumeNativeSessionId: 'ses_shared_1',
+          callerOwnerId: 'owner-A',
+        }),
+      ).rejects.toThrow(/call send\(sessionId=/i);
+
+      await pool.close(bgResumed.session.sessionId, 'owner-A', 'acp');
+
+      // Even after `owner-A` closes `ses_shared_1` (retained on disk), `owner-B` STILL cannot attach it!
+      await expect(
+        pool.importNativeSession({
+          driver: 'acp',
+          nativeSessionId: 'ses_shared_1',
+          cwd: wsDir,
+          callerOwnerId: 'owner-B',
+        }),
+      ).rejects.toThrow(/already bound to another conversation/i);
+
+      // 4. Concurrent `importNativeSession` repair serializes against concurrent `resume` (`send`)!
+      const repairPromise = pool.importNativeSession({
+        driver: 'acp',
+        nativeSessionId: 'ses_slow_repair',
+        cwd: wsDir,
+        callerOwnerId: 'owner-A',
+      });
+      for (let i = 0; i < 40 && !slowRepairGate; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await expect(
+        pool.resume({
+          sessionId: unhydratedUuid,
+          prompt: 'Concurrent send while repairing',
+          callerOwnerId: 'owner-A',
+          expectedDriver: 'acp',
+        }),
+      ).rejects.toThrow(/currently starting/i);
+
+      slowRepairGate?.();
+      const repaired = await repairPromise;
+      expect(repaired.state).toBe('closed');
+      expect(repaired.latestSeq).toBeGreaterThan(5);
+      const repairedTr = pool.readTranscript({
+        sessionId: unhydratedUuid,
+        callerOwnerId: 'owner-A',
+        expectedDriver: 'acp',
+        scope: 'full',
+      });
+      expect(repairedTr.turnsVersion).toMatch(/^retained:1:/);
+    } finally {
+      await pool.disposeAll();
+    }
+
+    // 5. Post-restart auto-alias collision immunity: new `SessionPool` seeds `aliasCounters` from retained `acp-1`,
+    //    assigns `acp-2` to a new session, AND cold-resumes retained `acp-1` by UUID cleanly!
+    const poolAfterRestart = new SessionPool({
+      drivers: new Map([['acp', mockDriver]]),
+      daemonPaths: paths,
+      globalConfigPath: globalCfgPath,
+    });
+    try {
+      const freshAfterRestart = await poolAfterRestart.run({
+        driver: 'acp',
+        prompt: 'Fresh post-restart turn',
+        cwd: wsDir,
+        callerOwnerId: 'owner-A',
+      });
+      expect(freshAfterRestart.session.name).toBe('acp-2');
+
+      const retainedAcp1Id = poolAfterRestart
+        .listSessions(true, 'owner-A', 'acp')
+        .find((s) => s.name === 'acp-1')!.sessionId;
+      const coldResumedAcp1 = await poolAfterRestart.resume({
+        sessionId: retainedAcp1Id,
+        prompt: 'Cold resume old acp-1 after restart',
+        callerOwnerId: 'owner-A',
+        expectedDriver: 'acp',
+      });
+      expect(coldResumedAcp1.status).toBe('settled');
+      expect(coldResumedAcp1.turnId).toBe('turn-3');
+    } finally {
+      await poolAfterRestart.disposeAll();
     }
   });
 });

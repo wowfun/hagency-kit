@@ -12,6 +12,7 @@ export interface HostEnvironment {
   readonly platform: NodeJS.Platform;
   readonly isWsl: boolean;
   readonly wslDistroName?: string;
+  readonly wslMirroredNetworking?: boolean;
   readonly hostRuntime: ResolvedRuntime;
   readonly windowsMountRoot: string;
   readonly windowsUserDirs: readonly string[];
@@ -117,6 +118,9 @@ export function detectHostEnvironment(overrides?: Partial<HostEnvironment>): Hos
       platform,
       isWsl,
       ...(overrides.wslDistroName ? { wslDistroName: overrides.wslDistroName } : {}),
+      ...(overrides.wslMirroredNetworking !== undefined
+        ? { wslMirroredNetworking: overrides.wslMirroredNetworking }
+        : {}),
       hostRuntime,
       windowsMountRoot: overrides.windowsMountRoot ?? '/mnt',
       windowsUserDirs: overrides.windowsUserDirs ?? [],
@@ -144,6 +148,7 @@ export function detectHostEnvironment(overrides?: Partial<HostEnvironment>): Hos
 
   const windowsMountRoot = '/mnt';
   const windowsUserDirs = isWsl ? detectImmediateWindowsUserDirs(windowsMountRoot) : [];
+  const wslMirroredNetworking = isWsl ? existsSync('/sys/class/net/loopback0') : undefined;
 
   const hostRuntime: ResolvedRuntime =
     platform === 'win32' ? 'windows' : platform === 'darwin' ? 'darwin' : isWsl ? 'wsl' : 'linux';
@@ -152,6 +157,7 @@ export function detectHostEnvironment(overrides?: Partial<HostEnvironment>): Hos
     platform,
     isWsl,
     ...(wslDistroName ? { wslDistroName } : {}),
+    ...(wslMirroredNetworking !== undefined ? { wslMirroredNetworking } : {}),
     hostRuntime,
     windowsMountRoot,
     windowsUserDirs,

@@ -8,7 +8,9 @@ import {
 } from '../config.js';
 import { NdjsonLineFramer } from '../framing/ndjson-framer.js';
 import {
+  assertCancelScope,
   assertEffortIdentifier,
+  assertOnApprovalRequest,
   assertPermissionTier,
   assertRuntimePreference,
   assertSessionAliasName,
@@ -30,6 +32,7 @@ import {
   ensureDaemonStateDir,
   MAX_IPC_LINE_BYTES,
   resolveDaemonPaths,
+  sweepObsoleteDaemonVersionState,
   type DaemonPaths,
   type DaemonRpcRequest,
   type DaemonRpcResponse,
@@ -103,6 +106,10 @@ function validateRunRpc(
       ? assertPermissionTier(p.permissionTier, 'permissionTier')
       : undefined;
   const intent = p.intent !== undefined ? assertTurnIntent(p.intent, 'intent') : undefined;
+  const onApprovalRequest =
+    p.onApprovalRequest !== undefined
+      ? assertOnApprovalRequest(p.onApprovalRequest, 'onApprovalRequest')
+      : undefined;
   const runtime =
     p.runtime !== undefined ? assertRuntimePreference(p.runtime, 'runtime') : undefined;
   const effort =
@@ -127,9 +134,14 @@ function validateRunRpc(
       : {}),
     ...(additionalDirectories ? { additionalDirectories } : {}),
     ...(typeof p.target === 'string' && p.target.length > 0 ? { target: p.target } : {}),
+    ...(typeof p.resumeNativeSessionId === 'string' && p.resumeNativeSessionId.trim().length > 0
+      ? { resumeNativeSessionId: p.resumeNativeSessionId.trim() }
+      : {}),
     ...(runtime ? { runtime } : {}),
     ...(permissionTier ? { permissionTier } : {}),
     ...(intent ? { intent } : {}),
+    ...(onApprovalRequest ? { onApprovalRequest } : {}),
+    ...(typeof p.keepOpen === 'boolean' ? { keepOpen: p.keepOpen } : {}),
     ...(typeof p.model === 'string' && p.model.length > 0 ? { model: p.model } : {}),
     ...(effort ? { effort } : {}),
     ...(name ? { name } : {}),
@@ -161,6 +173,10 @@ function validateResumeRpc(
       ? assertPermissionTier(p.permissionTier, 'permissionTier')
       : undefined;
   const intent = p.intent !== undefined ? assertTurnIntent(p.intent, 'intent') : undefined;
+  const onApprovalRequest =
+    p.onApprovalRequest !== undefined
+      ? assertOnApprovalRequest(p.onApprovalRequest, 'onApprovalRequest')
+      : undefined;
   const effort =
     p.effort !== undefined && p.effort !== ''
       ? assertEffortIdentifier(p.effort, 'effort')
@@ -169,8 +185,9 @@ function validateResumeRpc(
     p.origin === 'parent' || p.origin === 'worker' || p.origin === 'user_resume'
       ? p.origin
       : undefined;
+  const callerEnv = parseCallerEnvParam(p.callerEnv);
   const configEnv = captureCallerConfigEnv(
-    parseCallerEnvParam(p.configEnv) ?? parseCallerEnvParam(p.callerEnv),
+    parseCallerEnvParam(p.configEnv) ?? callerEnv,
   );
 
   return {
@@ -181,9 +198,15 @@ function validateResumeRpc(
     ...(typeof p.workerConversationId === 'string' && p.workerConversationId.length > 0
       ? { workerConversationId: p.workerConversationId }
       : {}),
+    ...(callerEnv ? { callerEnv } : {}),
     ...(Object.keys(configEnv).length > 0 ? { configEnv } : {}),
+    ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+      ? { pluginDataDir: p.pluginDataDir }
+      : {}),
     ...(permissionTier ? { permissionTier } : {}),
     ...(intent ? { intent } : {}),
+    ...(onApprovalRequest ? { onApprovalRequest } : {}),
+    ...(typeof p.keepOpen === 'boolean' ? { keepOpen: p.keepOpen } : {}),
     ...(typeof p.model === 'string' && p.model.length > 0 ? { model: p.model } : {}),
     ...(effort ? { effort } : {}),
     ...(origin ? { origin } : {}),
@@ -242,6 +265,7 @@ export async function startDaemonServer(
       rmSync(paths.socketPath, { force: true });
     } catch {}
   }
+  sweepObsoleteDaemonVersionState(paths);
 
   let daemonConfig = DEFAULT_SUBAGENT_CONFIG;
   try {
@@ -291,7 +315,7 @@ export async function startDaemonServer(
 
   const pool = new SessionPool({
     drivers: driverMap,
-    stateDir: paths.stateDir,
+    daemonPaths: paths,
     reaperIntervalMs: options.reaperIntervalMs,
     daemonIdleTtlMs: daemonConfig.daemonIdleTtlMs,
     maxActiveSessions: daemonConfig.maxActiveSessions,
@@ -361,6 +385,50 @@ export async function startDaemonServer(
           callerOwnerId,
           typeof p.driver === 'string' && p.driver.length > 0 ? p.driver : expectedDriver,
         );
+      case 'sessions.listNative':
+        return pool.listNativeSessions({
+          driver: String(p.driver ?? expectedDriver ?? ''),
+          ...(typeof p.target === 'string' && p.target.trim().length > 0
+            ? { target: p.target.trim() }
+            : {}),
+          ...(typeof p.cwd === 'string' && p.cwd.trim().length > 0 ? { cwd: p.cwd.trim() } : {}),
+          ...(typeof p.cursor === 'string' && p.cursor.trim().length > 0
+            ? { cursor: p.cursor.trim() }
+            : {}),
+          callerOwnerId,
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+          signal: waitSignal,
+        });
+      case 'sessions.importNative':
+        return pool.importNativeSession({
+          driver: String(p.driver ?? expectedDriver ?? ''),
+          nativeSessionId: String(p.nativeSessionId ?? ''),
+          cwd: String(p.cwd ?? ''),
+          ...(typeof p.target === 'string' && p.target.trim().length > 0
+            ? { target: p.target.trim() }
+            : {}),
+          ...(typeof p.name === 'string' && p.name.trim().length > 0
+            ? { name: p.name.trim() }
+            : {}),
+          ...(typeof p.label === 'string' && p.label.trim().length > 0
+            ? { label: p.label.trim() }
+            : {}),
+          ...(p.runtime !== undefined
+            ? { runtime: assertRuntimePreference(p.runtime, 'runtime') }
+            : {}),
+          ...(p.permissionTier !== undefined
+            ? { permissionTier: assertPermissionTier(p.permissionTier, 'permissionTier') }
+            : {}),
+          callerOwnerId,
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+          signal: waitSignal,
+        });
       case 'sessions.run':
         return pool.run(validateRunRpc(p, callerOwnerId, waitSignal));
       case 'sessions.resume':
@@ -374,23 +442,44 @@ export async function startDaemonServer(
           typeof p.expectedTurnId === 'string' && p.expectedTurnId ? p.expectedTurnId : undefined,
           p.origin === 'ui' ? 'ui' : 'parent',
         );
-      case 'sessions.wait':
+      case 'sessions.wait': {
+        const originParam: 'mcp' | 'ui' | 'observer' =
+          p.origin === 'ui' ? 'ui' : p.origin === 'observer' ? 'observer' : 'mcp';
+        const waitToken =
+          typeof p.waitToken === 'string' && p.waitToken.trim().length > 0
+            ? p.waitToken.trim()
+            : undefined;
+        const useTokenOrObserver =
+          originParam === 'observer' || (!explicitOwnerId && waitToken !== undefined);
         return pool.wait(
           String(p.sessionId ?? ''),
           typeof p.waitMs === 'number' ? p.waitMs : undefined,
           typeof p.afterSeq === 'number' ? p.afterSeq : undefined,
-          callerOwnerId,
+          useTokenOrObserver ? undefined : callerOwnerId,
           expectedDriver,
           waitSignal,
           typeof p.turnId === 'string' && p.turnId ? p.turnId : undefined,
-          p.origin === 'ui' ? 'ui' : 'mcp',
+          originParam,
+          waitToken,
         );
-      case 'sessions.peek':
+      }
+      case 'sessions.peek': {
+        const originParam: 'mcp' | 'ui' = p.origin === 'ui' ? 'ui' : 'mcp';
+        const waitToken =
+          typeof p.waitToken === 'string' && p.waitToken.trim().length > 0
+            ? p.waitToken.trim()
+            : undefined;
+        const viewToken =
+          typeof p.viewToken === 'string' && p.viewToken.trim().length > 0
+            ? p.viewToken.trim()
+            : undefined;
+        const useTokenAuth =
+          !explicitOwnerId && (waitToken !== undefined || viewToken !== undefined);
         return pool.peek(
           String(p.sessionId ?? ''),
           typeof p.afterSeq === 'number' ? p.afterSeq : undefined,
           typeof p.limit === 'number' ? p.limit : undefined,
-          callerOwnerId,
+          useTokenAuth ? undefined : callerOwnerId,
           expectedDriver,
           typeof p.outputOffset === 'number' ? p.outputOffset : undefined,
           typeof p.outputLimit === 'number' ? p.outputLimit : undefined,
@@ -398,8 +487,19 @@ export async function startDaemonServer(
           typeof p.detailsOffset === 'number' ? p.detailsOffset : undefined,
           typeof p.detailsLimit === 'number' ? p.detailsLimit : undefined,
           typeof p.turnId === 'string' && p.turnId.length > 0 ? p.turnId : undefined,
+          {
+            origin: originParam,
+            ...(waitToken ? { waitToken } : {}),
+            ...(viewToken ? { viewToken } : {}),
+          },
         );
-      case 'sessions.readTranscript':
+      }
+      case 'sessions.readTranscript': {
+        const viewToken =
+          typeof p.viewToken === 'string' && p.viewToken.trim().length > 0
+            ? p.viewToken.trim()
+            : undefined;
+        const useTokenAuth = !explicitOwnerId && viewToken !== undefined;
         return pool.readTranscript({
           sessionId: String(p.sessionId ?? ''),
           ...(typeof p.afterSeq === 'number' ? { afterSeq: p.afterSeq } : {}),
@@ -416,19 +516,58 @@ export async function startDaemonServer(
           ...(typeof p.knownTurnsVersion === 'string' && p.knownTurnsVersion.length > 0
             ? { knownTurnsVersion: p.knownTurnsVersion }
             : {}),
+          callerOwnerId: useTokenAuth ? undefined : callerOwnerId,
+          expectedDriver,
+          ...(viewToken ? { viewToken } : {}),
+        });
+      }
+      case 'sessions.promptRoots':
+        return pool.resolveAuthorizedPromptRoots(
+          String(p.sessionId ?? ''),
           callerOwnerId,
           expectedDriver,
+        );
+      case 'sessions.focusTranscript':
+        return pool.focusTranscriptSession(
+          String(p.driver ?? expectedDriver ?? ''),
+          String(p.sessionId ?? ''),
+          explicitOwnerId,
+        );
+      case 'sessions.viewerBootstrap':
+        return pool.resolveTranscriptViewerBootstrap({
+          driver: String(p.driver ?? expectedDriver ?? ''),
+          ...(explicitOwnerId ? { callerOwnerId: explicitOwnerId } : {}),
+          ...(typeof p.requestedSessionId === 'string' && p.requestedSessionId.trim().length > 0
+            ? { requestedSessionId: p.requestedSessionId.trim() }
+            : {}),
+          ...(typeof p.viewToken === 'string' && p.viewToken.trim().length > 0
+            ? { viewToken: p.viewToken.trim() }
+            : {}),
         });
       case 'sessions.ackWake':
         return pool.acknowledgeConversationWake(
           String(p.sessionId ?? ''),
           callerOwnerId,
           expectedDriver,
+          {
+            ...(typeof p.turnId === 'string' && p.turnId.trim().length > 0
+              ? { turnId: p.turnId.trim() }
+              : {}),
+            ...(p.lease === true ? { lease: true } : {}),
+            ...(p.release === true ? { release: true } : {}),
+          },
         );
       case 'sessions.respond':
         return pool.respond(validateRespondRpc(p, callerOwnerId, waitSignal));
       case 'sessions.interrupt':
         return pool.interrupt(String(p.sessionId ?? ''), callerOwnerId, expectedDriver);
+      case 'sessions.cancel':
+        return pool.cancel(
+          String(p.sessionId ?? ''),
+          p.scope as import('../types.js').CancelScope | undefined,
+          callerOwnerId,
+          expectedDriver,
+        );
       case 'sessions.interruptByOwner':
         return {
           interrupted: await pool.interruptByOwnerConversation(

@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -321,7 +321,8 @@ rl.on('line', (line) => {
         callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
-      expect(s1.status).toBe('completed');
+      expect(s1.status).toBe('settled');
+      expect(s1.stopReason).toBe('completed');
       expect(s1.output).toBe('attempts=3');
 
       const sCrash = await pool.resume({
@@ -330,7 +331,9 @@ rl.on('line', (line) => {
         callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
-      expect(sCrash.status).toBe('failed');
+      expect(sCrash.status).toBe('settled');
+      expect(sCrash.stopReason).toBe('error');
+      expect(sCrash.session.state).toBe('failed');
       await new Promise((r) => setTimeout(r, 100));
       expect(unhandled).toHaveLength(0);
 
@@ -567,7 +570,7 @@ rl.on('line', async (line) => {
       return;
     }
 
-    if (promptText === 'ASK_SECRET_QUESTION') {
+    if (promptText === 'ASK_SECRET_QUESTION' || promptText === 'ASK_PUBLIC_QUESTION') {
       send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: tid, status: 'inProgress' } } });
       send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: 'thr-mock-1', turn: { id: tid } } });
       send({
@@ -579,7 +582,14 @@ rl.on('line', async (line) => {
           turnId: tid,
           itemId: 'q-item-1',
           questions: [
-            { id: 'api_token', header: 'API Token', question: 'Paste secret token', isSecret: true, isOther: false, options: null },
+            {
+              id: 'api_token',
+              header: 'API Token',
+              question: 'Paste token',
+              isSecret: promptText === 'ASK_SECRET_QUESTION',
+              isOther: false,
+              options: null,
+            },
           ],
         },
       });
@@ -646,7 +656,8 @@ rl.on('line', async (line) => {
         callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
-      expect(t1.status).toBe('completed');
+      expect(t1.status).toBe('settled');
+      expect(t1.stopReason).toBe('completed');
       const parsed1 = JSON.parse(t1.output!);
       expect(parsed1.sandboxPolicy).toEqual({ type: 'dangerFullAccess' });
       expect(parsed1.approvalPolicy).toEqual({
@@ -669,7 +680,8 @@ rl.on('line', async (line) => {
         callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
-      expect(tFullPerms.status).toBe('completed');
+      expect(tFullPerms.status).toBe('settled');
+      expect(tFullPerms.stopReason).toBe('completed');
       expect(tFullPerms.output).toBe('permsRes={"permissions":{"network":{"enabled":true}},"scope":"turn"}');
 
       const t2 = await pool.resume({
@@ -710,7 +722,8 @@ rl.on('line', async (line) => {
         callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
-      expect(cmdResolved.status).toBe('completed');
+      expect(cmdResolved.status).toBe('settled');
+      expect(cmdResolved.stopReason).toBe('completed');
       expect(cmdResolved.output).toBe('cmdDecision="decline"');
 
       // P1 #4 regression: `approved` + `rememberForSession: true` sends one-shot `"accept"` (NEVER `"acceptForSession"`),
@@ -730,7 +743,8 @@ rl.on('line', async (line) => {
         callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
-      expect(tRemember1Done.status).toBe('completed');
+      expect(tRemember1Done.status).toBe('settled');
+      expect(tRemember1Done.stopReason).toBe('completed');
       expect(tRemember1Done.output).toBe('cmdDecision="accept"');
 
       // Same command at `workspace-write` auto-approves via bridge `sessionGrants` without prompting!
@@ -741,7 +755,8 @@ rl.on('line', async (line) => {
         callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
-      expect(tRemember2.status).toBe('completed');
+      expect(tRemember2.status).toBe('settled');
+      expect(tRemember2.stopReason).toBe('completed');
       expect(tRemember2.output).toBe('cmdDecision="accept"');
 
       // Different command (`rm -rf build`) at `workspace-write` STILL escalates!
@@ -814,7 +829,8 @@ rl.on('line', async (line) => {
         callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
-      expect(tTightenedCeiling.status).toBe('completed');
+      expect(tTightenedCeiling.status).toBe('settled');
+      expect(tTightenedCeiling.stopReason).toBe('completed');
       expect(tTightenedCeiling.session.permissionTier).toBe('read-only');
       expect(tTightenedCeiling.output).toBe('permsRes={"permissions":{},"scope":"turn"}');
 
@@ -855,8 +871,46 @@ rl.on('line', async (line) => {
         callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
-      expect(tSecret.status).toBe('completed');
+      expect(tSecret.status).toBe('settled');
+      expect(tSecret.stopReason).toBe('completed');
       expect(tSecret.output).toBe('secretAnswers={}');
+
+      // `onApprovalRequest: 'deny'` auto-declines command, permission-grant, and public `user_input` prompts per-turn!
+      const tAutoDenyCmd = await pool.resume({
+        sessionId: t1.session.sessionId,
+        prompt: 'TRIGGER_COMMAND_APPROVAL_RM',
+        permissionTier: 'workspace-write',
+        onApprovalRequest: 'deny',
+        callerOwnerId: 'owner-codex',
+        waitMs: 10_000,
+      });
+      expect(tAutoDenyCmd.status).toBe('settled');
+      expect(tAutoDenyCmd.autoDeniedCount).toBe(1);
+      expect(tAutoDenyCmd.output).toBe('cmdDecision="decline"');
+
+      const tAutoDenyPerms = await pool.resume({
+        sessionId: t1.session.sessionId,
+        prompt: 'TRIGGER_PERMS_APPROVAL',
+        permissionTier: 'workspace-write',
+        onApprovalRequest: 'deny',
+        callerOwnerId: 'owner-codex',
+        waitMs: 10_000,
+      });
+      expect(tAutoDenyPerms.status).toBe('settled');
+      expect(tAutoDenyPerms.autoDeniedCount).toBe(1);
+      expect(tAutoDenyPerms.output).toBe('permsRes={"permissions":{},"scope":"turn"}');
+
+      const tAutoDenyQuestion = await pool.resume({
+        sessionId: t1.session.sessionId,
+        prompt: 'ASK_PUBLIC_QUESTION',
+        permissionTier: 'workspace-write',
+        onApprovalRequest: 'deny',
+        callerOwnerId: 'owner-codex',
+        waitMs: 10_000,
+      });
+      expect(tAutoDenyQuestion.status).toBe('settled');
+      expect(tAutoDenyQuestion.autoDeniedCount).toBe(1);
+      expect(tAutoDenyQuestion.output).toBe('secretAnswers={}');
 
       // Cancel BEFORE turn/start ack arrives
       const runningDelayed = await pool.resume({
@@ -1325,7 +1379,8 @@ rl.on('line', (line) => {
         callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
-      expect(s1.status).toBe('completed');
+      expect(s1.status).toBe('settled');
+      expect(s1.stopReason).toBe('completed');
       expect(s1.output).toBe('CLEAN_FINAL_ANSWER');
       const tr1 = pool.readTranscript({
         sessionId: s1.session.sessionId,
@@ -1364,10 +1419,12 @@ rl.on('line', (line) => {
           'owner-v7',
           'codex',
         );
-        expect(sRevokedSettled.status).toBe('completed');
+        expect(sRevokedSettled.status).toBe('settled');
+        expect(sRevokedSettled.stopReason).toBe('completed');
         expect(sRevokedSettled.output).toBe('revoked-cleanly');
       } else {
-        expect(sRevoked.status).toBe('completed');
+        expect(sRevoked.status).toBe('settled');
+        expect(sRevoked.stopReason).toBe('completed');
         expect(sRevoked.output).toBe('revoked-cleanly');
       }
 
@@ -1411,7 +1468,20 @@ rl.on('line', (line) => {
       });
       expect(sFullNetDone.output).toBe('fullEsc="decline"');
 
-      // 7. Amendment polarity (`allow` -> `allow_always`, `deny` -> `reject_always`) + `hasAgentSidePersistentGrant` blocks `read-only` downgrade!
+      // 7. `onApprovalRequest: 'deny'` on `AMENDMENT_POLARITY` chooses one-shot `'decline'` (NEVER persistent `reject_always` amendment!),
+      //    then default `'ask'` escalates and verifies amendment polarity (`allow` -> `allow_always`, `deny` -> `reject_always`)!
+      const sAmendAutoDeny = await pool.resume({
+        sessionId: s1.session.sessionId,
+        prompt: 'AMENDMENT_POLARITY',
+        permissionTier: 'workspace-write',
+        onApprovalRequest: 'deny',
+        callerOwnerId: 'owner-v7',
+        waitMs: 10_000,
+      });
+      expect(sAmendAutoDeny.status).toBe('settled');
+      expect(sAmendAutoDeny.autoDeniedCount).toBe(1);
+      expect(sAmendAutoDeny.output).toBe('netAmend="decline"');
+
       const sAmend = await pool.resume({
         sessionId: s1.session.sessionId,
         prompt: 'AMENDMENT_POLARITY',
@@ -1457,7 +1527,8 @@ rl.on('line', (line) => {
         callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
-      expect(sDrain.status).toBe('completed');
+      expect(sDrain.status).toBe('settled');
+      expect(sDrain.stopReason).toBe('completed');
       expect(sDrain.output).toBe('drained-before-exit');
     } finally {
       await pool.disposeAll();
@@ -1645,8 +1716,163 @@ rl.on('line', (line) => {
         callerOwnerId: 'owner-managed',
         waitMs: 10_000,
       });
-      expect(s2.status).toBe('completed');
+      expect(s2.status).toBe('settled');
+      expect(s2.stopReason).toBe('completed');
       expect(s2.output).toBe('resumed:model=gpt-6.2-sol,effort=xhigh');
+    } finally {
+      await pool.disposeAll();
+    }
+  });
+
+  it('bounds pre-ack notification bursts without un-correlated turn bleed and terminates background terminals with singular processId RPCs', async () => {
+    const dir = makeTempDir('codex-v10-');
+    const stateDir = join(dir, 'state');
+    const pluginDataDir = join(dir, 'plugin-data');
+    const workspaceDir = join(dir, 'workspace');
+    const termLogFile = join(dir, 'term-calls.ndjson');
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(pluginDataDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true });
+
+    const mockCodexBin = createPortableMockExecutable(
+      dir,
+      'codex-v10',
+      `
+const fs = require('node:fs');
+const readline = require('node:readline');
+if (process.argv.includes('--version')) {
+  process.stdout.write('codex-cli 0.173.0\\n');
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  } else if (msg.method === 'config/read') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { config: {} } });
+  } else if (msg.method === 'configRequirements/read') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { requirements: null } });
+  } else if (msg.method === 'thread/start') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr-v10' } } });
+  } else if (msg.method === 'thread/backgroundTerminals/terminate') {
+    fs.appendFileSync(${JSON.stringify(termLogFile)}, JSON.stringify(msg.params) + '\\n');
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  } else if (msg.method === 'turn/interrupt') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    send({
+      jsonrpc: '2.0',
+      method: 'turn/completed',
+      params: { threadId: 'thr-v10', turn: { id: msg.params.turnId, status: 'interrupted' } },
+    });
+  } else if (msg.method === 'turn/start') {
+    const promptText = msg.params?.input?.[0]?.text ?? '';
+    if (promptText === 'INTERRUPT_BG_TERMS') {
+      const tid = 'turn-v10-2';
+      send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: tid, status: 'inProgress' } } });
+      send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: 'thr-v10', turn: { id: tid } } });
+      send({
+        jsonrpc: '2.0',
+        method: 'item/started',
+        params: {
+          threadId: 'thr-v10',
+          turnId: tid,
+          item: { id: 'cmd-1', type: 'commandExecution', command: 'sleep 30', processId: 'bg-proc-1' },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'item/started',
+        params: {
+          threadId: 'thr-v10',
+          turnId: tid,
+          item: { id: 'cmd-2', type: 'commandExecution', command: 'sleep 60', processId: 'bg-proc-2' },
+        },
+      });
+      return;
+    }
+    const tid = 'turn-v10-1';
+    // Emit > 70 pre-ack notifications BEFORE sending turn/started OR the turn/start RPC response!
+    for (let i = 0; i < 75; i++) {
+      send({
+        jsonrpc: '2.0',
+        method: 'item/agentMessage/delta',
+        params: { threadId: 'thr-v10', turnId: tid, itemId: 'm1', delta: 'd' },
+      });
+    }
+    send({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: {
+        threadId: 'thr-v10',
+        turnId: tid,
+        item: { id: 'm1', type: 'agentMessage', phase: 'final_answer', text: 'clean-after-burst' },
+      },
+    });
+    send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-v10', turn: { id: tid, status: 'completed' } } });
+    // Only NOW acknowledge turn/start RPC (exercising preAckBuffer overflow reclaim)!
+    send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: tid, status: 'inProgress' } } });
+  }
+});
+`,
+    );
+
+    writeFileSync(
+      join(pluginDataDir, 'config.json'),
+      JSON.stringify({
+        defaultPermissionTier: 'workspace-write',
+        maxPermissionTier: 'workspace-write',
+        codex: {
+          runtime: 'native',
+          commands: { posix: mockCodexBin, wsl: mockCodexBin, windows: mockCodexBin },
+        },
+      }),
+    );
+
+    const driver = new CodexSubagentDriver({ customStateDir: stateDir });
+    const pool = new SessionPool({
+      drivers: new Map([['codex', driver]]),
+      stateDir,
+      globalConfigPath: join(pluginDataDir, 'config.json'),
+    });
+    try {
+      const res = await pool.run({
+        driver: 'codex',
+        prompt: 'PRE_ACK_BURST',
+        cwd: workspaceDir,
+        pluginDataDir,
+        callerOwnerId: 'owner-v10',
+        waitMs: 10_000,
+      });
+      expect(res.status).toBe('settled');
+      expect(res.stopReason).toBe('completed');
+      expect(res.output).toBe('clean-after-burst');
+
+      // Turn 2: start active background terminals and interrupt -> verifies singular `{ threadId, processId }` RPCs!
+      const runningBg = await pool.resume({
+        sessionId: res.session.sessionId,
+        prompt: 'INTERRUPT_BG_TERMS',
+        callerOwnerId: 'owner-v10',
+        waitMs: 80,
+      });
+      expect(runningBg.status).toBe('running');
+      await pool.interrupt(res.session.sessionId, 'owner-v10', 'codex');
+
+      await new Promise((r) => setTimeout(r, 80));
+      const termCalls = readFileSync(termLogFile, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(termCalls).toEqual([
+        { threadId: 'thr-v10', processId: 'bg-proc-1' },
+        { threadId: 'thr-v10', processId: 'bg-proc-2' },
+      ]);
+      for (const call of termCalls) {
+        expect(call).not.toHaveProperty('processIds');
+      }
     } finally {
       await pool.disposeAll();
     }

@@ -11,6 +11,14 @@ type JsonObject = Record<string, unknown>;
 const MAX_CODEX_LINE_BYTES = 32 * 1024 * 1024;
 
 export const SERVER_REQUEST_ALREADY_RESOLVED = Symbol('SERVER_REQUEST_ALREADY_RESOLVED');
+export const CODEX_RPC_TIMEOUT_CODE = 'CODEX_RPC_TIMEOUT';
+
+export function isCodexRpcTimeoutError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err as Error & { code?: string }).code === CODEX_RPC_TIMEOUT_CODE
+  );
+}
 
 export function sanitizeUnicodeText(input: string): string {
   return input.toWellFormed();
@@ -196,7 +204,11 @@ export class CodexJsonRpcPeer {
         timeoutMs !== undefined
           ? setTimeout(() => {
               if (this.pending.delete(id)) {
-                reject(new Error(`Codex RPC "${method}" timed out after ${timeoutMs}ms`));
+                const err = new Error(
+                  `Codex RPC "${method}" timed out after ${timeoutMs}ms`,
+                ) as Error & { code?: string };
+                err.code = CODEX_RPC_TIMEOUT_CODE;
+                reject(err);
               }
             }, timeoutMs)
           : undefined;

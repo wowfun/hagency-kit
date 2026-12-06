@@ -8,6 +8,12 @@ export type ResolvedRuntime = 'wsl' | 'linux' | 'windows' | 'darwin';
 
 export type TurnIntent = 'review' | 'task';
 
+export type OnApprovalRequest = 'ask' | 'deny';
+
+export type CancelScope = 'session' | 'turn';
+
+export type InspectAction = 'targets' | 'sessions' | 'native_sessions' | 'output' | 'request';
+
 export type CodexWindowsSandboxMode = 'auto' | 'mxc' | 'unelevated' | 'elevated' | 'inherit';
 
 export type SessionState =
@@ -113,6 +119,11 @@ export type SessionEventPayload =
   | { readonly type: 'text_delta'; readonly text: string }
   | { readonly type: 'thought_delta'; readonly text: string }
   | {
+      readonly type: 'status_note';
+      readonly text: string;
+      readonly tone?: 'info' | 'warn';
+    }
+  | {
       readonly type: 'tool_call';
       readonly toolCallId: string;
       readonly title: string;
@@ -120,6 +131,7 @@ export type SessionEventPayload =
       readonly status: 'pending' | 'in_progress' | 'completed' | 'failed';
       readonly locations?: readonly string[];
       readonly outputDelta?: string;
+      readonly outputSnapshot?: string;
     }
   | {
       readonly type: 'plan_updated';
@@ -157,6 +169,7 @@ export type SessionEventPayload =
 export interface SessionEvent {
   readonly seq: number;
   readonly timestamp: number;
+  readonly turnId?: string;
   readonly payload: SessionEventPayload;
 }
 
@@ -220,6 +233,35 @@ export interface EffectiveSessionChoices {
   readonly effortProvenance?: ChoiceProvenance;
 }
 
+export interface HydratedNativeTurn {
+  readonly promptText: string;
+  readonly outputText: string;
+  readonly stopReason?: StopReason;
+  readonly diagnostic?: string;
+  readonly events: readonly SessionEventPayload[];
+}
+
+export interface NativeSessionSummary {
+  readonly nativeSessionId: string;
+  readonly targetId: string;
+  readonly cwd: string;
+  readonly title?: string;
+  readonly updatedAt?: string;
+  readonly parentSessionId?: string;
+  readonly boundSessionId?: string;
+  readonly boundSessionName?: string;
+  readonly boundElsewhere?: boolean;
+  readonly historyHydrated?: boolean;
+}
+
+export interface NativeSessionListPage {
+  readonly driver: string;
+  readonly targetId: string;
+  readonly cwd?: string;
+  readonly sessions: readonly NativeSessionSummary[];
+  readonly nextCursor?: string;
+}
+
 export interface DriverOpenSpec {
   readonly sessionId: string;
   readonly cwd: string;
@@ -228,6 +270,8 @@ export interface DriverOpenSpec {
   readonly maxPermissionTier: PermissionTier;
   readonly runtimePreference: RuntimePreference;
   readonly target?: string;
+  readonly resumeNativeSessionId?: string;
+  readonly hydrateHistory?: boolean;
   readonly model?: string;
   readonly effort?: string;
   readonly pluginDataDir?: string;
@@ -235,6 +279,7 @@ export interface DriverOpenSpec {
   readonly startupTimeoutMs?: number;
   readonly config?: SubagentGlobalConfig;
   onCatalogObserved?(catalog: TargetModelCatalog): void;
+  onHistoryHydrated?(turns: readonly HydratedNativeTurn[], totalTurnCount?: number): void;
 }
 
 export interface DriverActionRequestInput
@@ -320,6 +365,7 @@ export interface TargetDescriptor {
 
 export interface SubagentDriver {
   readonly driverId: string;
+  readonly supportsColdResume?: boolean;
   resolveOpenDefaults?(config: SubagentGlobalConfig, targetId?: string): {
     readonly runtime?: RuntimePreference;
     readonly model?: string;
@@ -337,6 +383,20 @@ export interface SubagentDriver {
     readonly callerEnv?: Readonly<Record<string, string>>;
     readonly force?: boolean;
   }): Promise<TargetModelCatalog>;
+  listNativeSessions?(options: {
+    readonly targetId?: string;
+    readonly cwd?: string;
+    readonly cursor?: string;
+    readonly pluginDataDir?: string;
+    readonly callerEnv?: Readonly<Record<string, string>>;
+    readonly config?: SubagentGlobalConfig;
+    readonly signal?: AbortSignal;
+  }): Promise<{
+    readonly targetId: string;
+    readonly cwd?: string;
+    readonly sessions: readonly NativeSessionSummary[];
+    readonly nextCursor?: string;
+  }>;
   openSession(
     spec: DriverOpenSpec,
     sink: DriverSessionSink,
@@ -352,6 +412,7 @@ export interface SessionSummary {
   readonly nativeSessionId: string;
   readonly resolvedRuntime?: ResolvedRuntime;
   readonly cwd: string;
+  readonly additionalDirectories?: readonly string[];
   readonly permissionTier: PermissionTier;
   readonly model?: string;
   readonly effort?: string;
@@ -361,6 +422,7 @@ export interface SessionSummary {
   readonly lastTurnId?: string;
   readonly transcriptFileUri?: string;
   readonly state: SessionState;
+  readonly canSend: boolean;
   readonly capabilities: {
     readonly steer: boolean;
     readonly resume: boolean;
@@ -376,7 +438,7 @@ export interface SessionSummary {
 }
 
 export interface WaitSnapshot {
-  readonly status: 'completed' | 'running' | 'requires_action' | 'idle' | 'failed' | 'closed';
+  readonly status: 'running' | 'requires_action' | 'settled';
   readonly session: SessionSummary;
   readonly turnId?: string;
   readonly cursor: number;
@@ -387,10 +449,12 @@ export interface WaitSnapshot {
   readonly outputByteLength?: number;
   readonly stopReason?: StopReason;
   readonly diagnostic?: string;
+  readonly autoDeniedCount?: number;
   readonly pendingRequests?: readonly PendingActionRequest[];
   readonly omittedPendingRequests?: readonly OmittedPendingRequestSummary[];
   readonly omittedPendingTotalCount?: number;
   readonly alreadyResolved?: boolean;
+  readonly waitToken?: string;
 }
 
 export interface GlobalPanelSnapshot {
@@ -458,6 +522,7 @@ export interface TranscriptTurnRecord {
   readonly completedAt?: number;
   readonly stopReason?: StopReason;
   readonly diagnostic?: string;
+  readonly autoDeniedCount?: number;
   readonly outputPreview?: string;
   readonly outputText?: string;
   readonly outputTotalChars?: number;

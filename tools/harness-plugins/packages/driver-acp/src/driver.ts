@@ -30,11 +30,14 @@ import {
   type EffortOptionDescriptor,
   type ElicitationAnswerValue,
   type HostEnvironment,
+  type HydratedNativeTurn,
   type ModelOptionDescriptor,
+  type NativeSessionSummary,
   type PendingActionOption,
   type PermissionTier,
   type ResolvedRuntime,
   type RuntimePreference,
+  type SessionEventPayload,
   type StopReason,
   type SubagentDriver,
   type SubagentGlobalConfig,
@@ -56,6 +59,8 @@ const AGY_DEFERRED_TOOL_QUIET_CAP_MS = 15_000;
 const MAX_TOOL_CALL_CACHE_ENTRIES = 32;
 const MAX_CACHED_PATH_CHARS = 1_024;
 const MAX_CAPTURED_TURN_TEXT_CHARS = 16 * 1024 * 1024;
+const MAX_REPLAYED_TURNS = 64;
+const MAX_REPLAYED_TURN_EVENTS = 256;
 const SESSION_STEERING_METHOD = '_session/steering';
 const SESSION_CLOSE_METHOD = 'session/close';
 const SESSION_SET_MODEL_METHOD = 'session/set_model';
@@ -138,6 +143,113 @@ function extractTextFromContent(content: AcpContentBlock | undefined): string {
   return '';
 }
 
+function extractReplayContentBlockText(block: unknown): string {
+  if (!block || typeof block !== 'object') return '';
+  const b = block as Record<string, unknown>;
+  if (b.type === 'text' && typeof b.text === 'string') return b.text;
+  if (b.type === 'resource_link' && typeof b.uri === 'string') {
+    const label = typeof b.name === 'string' && b.name ? b.name : b.uri;
+    return `[${label}](${b.uri})`;
+  }
+  if (b.type === 'resource' && b.resource && typeof b.resource === 'object') {
+    const r = b.resource as Record<string, unknown>;
+    if (typeof r.text === 'string' && r.text) return r.text;
+    if (typeof r.uri === 'string' && r.uri) return `[Resource](${r.uri})`;
+  }
+  return '';
+}
+
+function extractReplayUpdateText(content: unknown): {
+  readonly text: string;
+  readonly isNonTextAttachment: boolean;
+} {
+  if (Array.isArray(content)) {
+    const parts = content.map(extractReplayContentBlockText).filter(Boolean);
+    return { text: parts.join('\n'), isNonTextAttachment: false };
+  }
+  const text = extractReplayContentBlockText(content);
+  const isNonTextAttachment =
+    Boolean(text) &&
+    Boolean(content && typeof content === 'object' && (content as { type?: unknown }).type !== 'text');
+  return { text, isNonTextAttachment };
+}
+
+const MAX_ACP_TOOL_OUTPUT_CHARS = 4_096;
+
+function extractToolCallOutputText(
+  update: Record<string, unknown>,
+  status: string,
+  runtime: ResolvedRuntime,
+  hostEnv: HostEnvironment,
+): string | undefined {
+  const parts: string[] = [];
+  if (Array.isArray(update.content)) {
+    for (const rawItem of update.content) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const item = rawItem as Record<string, unknown>;
+      if (item.type === 'text' && typeof item.text === 'string' && item.text.trim()) {
+        parts.push(item.text);
+      } else if (
+        (item.type === 'content' || item.type === 'text') &&
+        item.content &&
+        typeof item.content === 'object' &&
+        (item.content as { type?: unknown }).type === 'text' &&
+        typeof (item.content as { text?: unknown }).text === 'string'
+      ) {
+        const txt = (item.content as { text: string }).text;
+        if (txt.trim()) parts.push(txt);
+      } else if (item.type === 'diff' && typeof item.path === 'string') {
+        const displayPath = translatePathFromTarget(item.path, runtime, hostEnv);
+        const lineCount =
+          typeof item.newText === 'string' ? item.newText.split('\n').length : undefined;
+        parts.push(
+          lineCount !== undefined
+            ? `Updated ${displayPath} (${lineCount} lines)`
+            : `Updated ${displayPath}`,
+        );
+      }
+    }
+  }
+  if (
+    parts.length === 0 &&
+    status === 'failed' &&
+    update.rawOutput &&
+    typeof update.rawOutput === 'object' &&
+    typeof (update.rawOutput as { error?: unknown }).error === 'string'
+  ) {
+    const errText = (update.rawOutput as { error: string }).error.trim();
+    if (errText) parts.push(errText);
+  }
+  if (parts.length === 0) return undefined;
+  const joined = parts.join('\n').trim();
+  if (!joined) return undefined;
+  return appendCappedSurrogateSafe('', joined, MAX_ACP_TOOL_OUTPUT_CHARS).next;
+}
+
+function formatOpenCodeRetryNote(meta: Record<string, unknown> | undefined): string | undefined {
+  const rawRetry = meta?.['opencode/retry'];
+  if (!rawRetry || typeof rawRetry !== 'object' || Array.isArray(rawRetry)) return undefined;
+  const retry = rawRetry as Record<string, unknown>;
+  const attempt = typeof retry.attempt === 'number' ? retry.attempt : undefined;
+  let errDetail = '';
+  if (typeof retry.error === 'string') {
+    errDetail = retry.error;
+  } else if (retry.error && typeof retry.error === 'object') {
+    const errObj = retry.error as Record<string, unknown>;
+    const dataObj =
+      errObj.data && typeof errObj.data === 'object'
+        ? (errObj.data as Record<string, unknown>)
+        : undefined;
+    errDetail =
+      (typeof dataObj?.message === 'string' && dataObj.message) ||
+      (typeof errObj.message === 'string' && errObj.message) ||
+      (typeof errObj.name === 'string' && errObj.name) ||
+      '';
+  }
+  const prefix = attempt !== undefined ? `Retrying upstream request (attempt #${attempt})` : 'Retrying upstream request';
+  return errDetail ? `${prefix}: ${errDetail}` : prefix;
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   return Promise.race([
@@ -180,6 +292,46 @@ function detectSessionCloseSupport(initRes: Record<string, unknown> | undefined)
       ? (agentCaps.sessionCapabilities as Record<string, unknown>)
       : undefined;
   return Boolean(sessionCaps?.close);
+}
+
+function detectSessionResumeSupport(initRes: Record<string, unknown> | undefined): boolean {
+  const agentCaps =
+    initRes?.agentCapabilities && typeof initRes.agentCapabilities === 'object'
+      ? (initRes.agentCapabilities as Record<string, unknown>)
+      : undefined;
+  const sessionCaps =
+    agentCaps?.sessionCapabilities && typeof agentCaps.sessionCapabilities === 'object'
+      ? (agentCaps.sessionCapabilities as Record<string, unknown>)
+      : undefined;
+  return (
+    sessionCaps?.resume !== undefined &&
+    sessionCaps.resume !== null &&
+    sessionCaps.resume !== false
+  );
+}
+
+function detectLoadSessionSupport(initRes: Record<string, unknown> | undefined): boolean {
+  const agentCaps =
+    initRes?.agentCapabilities && typeof initRes.agentCapabilities === 'object'
+      ? (initRes.agentCapabilities as Record<string, unknown>)
+      : undefined;
+  return agentCaps?.loadSession === true;
+}
+
+function detectSessionListSupport(initRes: Record<string, unknown> | undefined): boolean {
+  const agentCaps =
+    initRes?.agentCapabilities && typeof initRes.agentCapabilities === 'object'
+      ? (initRes.agentCapabilities as Record<string, unknown>)
+      : undefined;
+  const sessionCaps =
+    agentCaps?.sessionCapabilities && typeof agentCaps.sessionCapabilities === 'object'
+      ? (agentCaps.sessionCapabilities as Record<string, unknown>)
+      : undefined;
+  return (
+    sessionCaps?.list !== undefined &&
+    sessionCaps.list !== null &&
+    sessionCaps.list !== false
+  );
 }
 
 function detectAdditionalDirectoriesSupport(initRes: Record<string, unknown> | undefined): boolean {
@@ -815,6 +967,7 @@ export interface AcpDriverOptions {
 
 export class AcpSubagentDriver implements SubagentDriver {
   readonly driverId = 'acp';
+  readonly supportsColdResume = true;
   private readonly hostEnv: HostEnvironment;
 
   constructor(private readonly options: AcpDriverOptions = {}) {
@@ -964,6 +1117,198 @@ export class AcpSubagentDriver implements SubagentDriver {
     }
   }
 
+  async listNativeSessions(options: {
+    readonly targetId?: string;
+    readonly cwd?: string;
+    readonly cursor?: string;
+    readonly pluginDataDir?: string;
+    readonly callerEnv?: Readonly<Record<string, string>>;
+    readonly config?: SubagentGlobalConfig;
+    readonly signal?: AbortSignal;
+  }): Promise<{
+    readonly targetId: string;
+    readonly cwd?: string;
+    readonly sessions: readonly NativeSessionSummary[];
+    readonly nextCursor?: string;
+  }> {
+    if (options.signal?.aborted) {
+      throw new Error('Native session listing aborted before launching ACP target');
+    }
+
+    const callerPath = getEnvCaseInsensitive(options.callerEnv, 'PATH');
+    const launch = await resolveAcpTargetSpecAsync({
+      targetId: options.targetId,
+      runtimePreference: 'auto',
+      permissionTier: 'read-only',
+      cwd: options.cwd,
+      pluginDataDir: options.pluginDataDir,
+      ...(options.callerEnv ? { callerEnv: options.callerEnv } : {}),
+      ...(options.config ? { config: options.config } : {}),
+      ...(callerPath !== undefined ? { envPath: callerPath } : {}),
+      hostEnv: this.hostEnv,
+    });
+
+    const childEnv = buildChildEnvironment({
+      baseEnv: options.callerEnv,
+      explicitEnv: launch.env,
+      targetRuntime: launch.runtime,
+      hostEnv: this.hostEnv,
+    });
+
+    const explicitCwd = options.cwd?.trim() ? options.cwd.trim() : undefined;
+    const effectiveSpawnBase = explicitCwd ?? process.cwd();
+    const targetCwd = explicitCwd
+      ? await translatePathForTargetAsync(explicitCwd, launch.runtime, this.hostEnv)
+      : undefined;
+
+    let spawnCwd = effectiveSpawnBase;
+    if (
+      this.hostEnv.isWsl &&
+      launch.runtime === 'windows' &&
+      !isWindowsPathMountInWsl(effectiveSpawnBase, this.hostEnv.windowsMountRoot)
+    ) {
+      const winUserDirs = await resolveWindowsUserDirsAsync(this.hostEnv);
+      spawnCwd = winUserDirs[0] ?? homedir();
+    }
+
+    if (options.signal?.aborted) {
+      throw new Error('Native session listing aborted before launching ACP target');
+    }
+
+    const daemonPaths = ensureDaemonStateDir(resolveDaemonPaths(this.options.customStateDir));
+    const proc = spawnSupervisedProcess({
+      command: launch.command,
+      args: launch.args,
+      cwd: spawnCwd,
+      env: childEnv,
+      targetRuntime: launch.runtime,
+      ledgerDir: daemonPaths.ledgerDir,
+      hostEnv: this.hostEnv,
+    });
+
+    const clientApp = createAcpClientApp({ name: 'hagency-subagent-acp-list' });
+    const stream = createTolerantAcpStream(proc.stdin, proc.stdout);
+    const connection = clientApp.connect(stream);
+    const agent = connection.agent;
+
+    const onAbort = () => {
+      connection.close();
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    if (options.signal?.aborted) {
+      onAbort();
+    }
+
+    try {
+      const procExitedReject = proc.exited.then((outcome) => {
+        throw new Error(
+          `ACP target "${launch.id}" exited during session/list (code=${outcome.exitCode}, signal=${outcome.signal})${
+            outcome.stderrTail ? `: ${outcome.stderrTail}` : ''
+          }`,
+        );
+      });
+      procExitedReject.catch(() => {});
+
+      const initRes = (await withTimeout(
+        Promise.race([
+          agent.request(methods.agent.initialize, {
+            protocolVersion: PROTOCOL_VERSION,
+            clientCapabilities: {} as never,
+            clientInfo: { name: 'hagency-subagent-acp-list', version: '0.1.0' },
+          }),
+          procExitedReject,
+        ]),
+        15_000,
+        `ACP "${launch.id}" initialize`,
+      )) as unknown as Record<string, unknown>;
+
+      if (!detectSessionListSupport(initRes)) {
+        throw new Error(`ACP target "${launch.id}" does not advertise sessionCapabilities.list.`);
+      }
+
+      const listReq: Record<string, unknown> = {
+        ...(targetCwd ? { cwd: targetCwd } : {}),
+        ...(options.cursor !== undefined && options.cursor.length > 0
+          ? { cursor: options.cursor }
+          : {}),
+      };
+      const listed = (await withTimeout(
+        Promise.race([
+          agent.request(methods.agent.session.list, listReq as never),
+          procExitedReject,
+        ]),
+        15_000,
+        `ACP "${launch.id}" session/list`,
+      )) as unknown as Record<string, unknown>;
+
+      const rawSessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
+      const sessions: NativeSessionSummary[] = [];
+      for (const raw of rawSessions) {
+        if (!raw || typeof raw !== 'object') continue;
+        const item = raw as Record<string, unknown>;
+        const sid = typeof item.sessionId === 'string' ? item.sessionId.trim() : '';
+        if (!sid) continue;
+        const rawItemCwd = typeof item.cwd === 'string' ? item.cwd.trim() : '';
+        const hostItemCwd = rawItemCwd
+          ? translatePathFromTargetChecked(rawItemCwd, launch.runtime, this.hostEnv)
+          : explicitCwd;
+        if (!hostItemCwd) continue;
+        if (
+          this.hostEnv.platform === 'win32'
+            ? !/^[a-zA-Z]:[\\/]/.test(hostItemCwd) && !hostItemCwd.startsWith('\\\\')
+            : !hostItemCwd.startsWith('/')
+        ) {
+          continue;
+        }
+        const title =
+          typeof item.title === 'string' && item.title.trim() ? item.title.trim() : undefined;
+        const updatedAt =
+          typeof item.updatedAt === 'string' && item.updatedAt.trim()
+            ? item.updatedAt.trim()
+            : undefined;
+        const meta =
+          item._meta && typeof item._meta === 'object'
+            ? (item._meta as Record<string, unknown>)
+            : undefined;
+        const opencodeChild =
+          meta?.['opencode.ai/child'] && typeof meta['opencode.ai/child'] === 'object'
+            ? (meta['opencode.ai/child'] as Record<string, unknown>)
+            : undefined;
+        const parentSessionId =
+          typeof opencodeChild?.parentID === 'string' && opencodeChild.parentID.trim()
+            ? opencodeChild.parentID.trim()
+            : typeof meta?.parentSessionId === 'string' && meta.parentSessionId.trim()
+              ? meta.parentSessionId.trim()
+              : undefined;
+
+        sessions.push({
+          nativeSessionId: sid,
+          targetId: launch.id,
+          cwd: hostItemCwd,
+          ...(title ? { title } : {}),
+          ...(updatedAt ? { updatedAt } : {}),
+          ...(parentSessionId ? { parentSessionId } : {}),
+        });
+      }
+
+      const nextCursor =
+        typeof listed?.nextCursor === 'string' && listed.nextCursor.length > 0
+          ? listed.nextCursor
+          : undefined;
+
+      return {
+        targetId: launch.id,
+        ...(explicitCwd ? { cwd: explicitCwd } : {}),
+        sessions,
+        ...(nextCursor ? { nextCursor } : {}),
+      };
+    } finally {
+      options.signal?.removeEventListener('abort', onAbort);
+      connection.close();
+      await proc.dispose({ fast: true });
+    }
+  }
+
   async openSession(
     spec: DriverOpenSpec,
     sink: DriverSessionSink,
@@ -1036,12 +1381,15 @@ export class AcpSubagentDriver implements SubagentDriver {
     let activeTurnText = '';
     let totalTurnTextChars = 0;
     let turnCaptureTruncated = false;
+    let turnNoRejectOptionCancelled = false;
     let currentTier: PermissionTier = spec.permissionTier;
     let currentModel: string | undefined = spec.model;
     let currentEffort: string | undefined = spec.effort;
     let hasAgentSidePersistentGrant = false;
     let isClosingHandle = false;
     let startupCompleted = false;
+    let isReplayingHistory = false;
+    let collectReplayHistory = false;
     let activeTurnExitRejecter: ((err: Error) => void) | undefined;
     let controls: DiscoveredSessionControls = {
       availableModeIds: new Set(),
@@ -1049,7 +1397,72 @@ export class AcpSubagentDriver implements SubagentDriver {
       effortChoices: [],
     };
     const toolCallCache = new Map<string, CachedToolCallContext>();
+    const replayToolCache = new Map<string, CachedToolCallContext>();
+    interface MutableReplayTurn {
+      promptText: string;
+      outputText: string;
+      events: SessionEventPayload[];
+      toolIndexByCallId: Map<string, number>;
+      userMessageId?: string;
+    }
+    const replayedTurns: MutableReplayTurn[] = [];
+    let totalReplayedTurns = 0;
+    let currentReplayTurn: MutableReplayTurn | undefined;
+    let lastReplayPhase: 'user' | 'assistant' | 'tool' | 'plan' | undefined;
+    let lastReplayUserWasAttachment = false;
+
+    const finalizeReplayTurnTools = (turn: MutableReplayTurn): void => {
+      for (let i = 0; i < turn.events.length; i++) {
+        const ev = turn.events[i]!;
+        if (
+          ev.type === 'tool_call' &&
+          (ev.status === 'pending' || ev.status === 'in_progress')
+        ) {
+          turn.events[i] = { ...ev, status: 'completed' };
+        }
+      }
+    };
+
+    const pushReplayTurn = (turn: MutableReplayTurn): MutableReplayTurn => {
+      if (currentReplayTurn) {
+        finalizeReplayTurnTools(currentReplayTurn);
+      }
+      totalReplayedTurns += 1;
+      currentReplayTurn = turn;
+      replayedTurns.push(turn);
+      if (replayedTurns.length > MAX_REPLAYED_TURNS) {
+        replayedTurns.shift();
+      }
+      replayToolCache.clear();
+      lastReplayUserWasAttachment = false;
+      return turn;
+    };
+
+    const pushReplayEvent = (
+      turn: MutableReplayTurn,
+      ev: SessionEventPayload,
+    ): number | undefined => {
+      if (turn.events.length >= MAX_REPLAYED_TURN_EVENTS) {
+        return undefined;
+      }
+      const idx = turn.events.length;
+      turn.events.push(ev);
+      return idx;
+    };
+
+    const ensureReplayTurn = (defaultPrompt = '(Imported native session)'): MutableReplayTurn => {
+      if (!currentReplayTurn) {
+        return pushReplayTurn({
+          promptText: defaultPrompt,
+          outputText: '',
+          events: [],
+          toolIndexByCallId: new Map(),
+        });
+      }
+      return currentReplayTurn;
+    };
     const openNonDaemonToolIds = new Set<string>();
+    const daemonToolIds = new Set<string>();
     const deferredTurnWaiters = new Set<() => void>();
     let lastStreamActivityAt = Date.now();
 
@@ -1116,6 +1529,231 @@ export class AcpSubagentDriver implements SubagentDriver {
             syncControlsFromPayload(update);
             return;
           }
+          if (kind === 'current_mode_update') {
+            if (typeof update.currentModeId === 'string' && update.currentModeId) {
+              controls = { ...controls, currentModeId: update.currentModeId };
+            }
+            return;
+          }
+          if (isReplayingHistory) {
+            if (!collectReplayHistory) {
+              return;
+            }
+            if (kind === 'user_message_chunk' || kind === 'user_message') {
+              const { text, isNonTextAttachment } = extractReplayUpdateText(update.content);
+              const msgId =
+                typeof update.messageId === 'string' && update.messageId
+                  ? update.messageId
+                  : undefined;
+              const startsNewTurn =
+                !currentReplayTurn ||
+                lastReplayPhase !== 'user' ||
+                (kind === 'user_message' && !msgId) ||
+                (Boolean(msgId) &&
+                  Boolean(currentReplayTurn.userMessageId) &&
+                  msgId !== currentReplayTurn.userMessageId);
+              if (startsNewTurn) {
+                pushReplayTurn({
+                  promptText: '',
+                  outputText: '',
+                  events: [],
+                  toolIndexByCallId: new Map(),
+                  ...(msgId ? { userMessageId: msgId } : {}),
+                });
+              } else if (msgId && !currentReplayTurn!.userMessageId) {
+                currentReplayTurn!.userMessageId = msgId;
+              }
+              if (text) {
+                const sep =
+                  currentReplayTurn!.promptText.length > 0 &&
+                  (kind === 'user_message' ||
+                    isNonTextAttachment ||
+                    lastReplayUserWasAttachment)
+                    ? '\n'
+                    : '';
+                currentReplayTurn!.promptText = appendCappedSurrogateSafe(
+                  currentReplayTurn!.promptText,
+                  `${sep}${text}`,
+                  65_536,
+                ).next;
+                lastReplayUserWasAttachment = isNonTextAttachment;
+              }
+              lastReplayPhase = 'user';
+              return;
+            }
+            if (kind === 'agent_thought_chunk' || kind === 'agent_thought') {
+              const { text } = extractReplayUpdateText(update.content);
+              if (text) {
+                const turn = ensureReplayTurn();
+                lastReplayPhase = 'assistant';
+                const prev = turn.events[turn.events.length - 1];
+                if (prev?.type === 'thought_delta') {
+                  turn.events[turn.events.length - 1] = {
+                    type: 'thought_delta',
+                    text: appendCappedSurrogateSafe(prev.text, text, 32_768).next,
+                  };
+                } else {
+                  pushReplayEvent(turn, {
+                    type: 'thought_delta',
+                    text: appendCappedSurrogateSafe('', text, 32_768).next,
+                  });
+                }
+              }
+              return;
+            }
+            if (kind === 'agent_message_chunk' || kind === 'agent_message') {
+              const { text } = extractReplayUpdateText(update.content);
+              if (text) {
+                const turn = ensureReplayTurn();
+                lastReplayPhase = 'assistant';
+                const sep =
+                  turn.outputText.length > 0 && kind === 'agent_message' ? '\n' : '';
+                turn.outputText = appendCappedSurrogateSafe(
+                  turn.outputText,
+                  `${sep}${text}`,
+                  MAX_CAPTURED_TURN_TEXT_CHARS,
+                ).next;
+              }
+              return;
+            }
+            if (kind === 'tool_call' || kind === 'tool_call_update') {
+              const turn = ensureReplayTurn();
+              lastReplayPhase = 'tool';
+              const toolCallId = String(update.toolCallId ?? 'unknown');
+              const rawLocations = Array.isArray(update.locations) ? update.locations : undefined;
+              const rawPaths = rawLocations
+                ?.map((loc: unknown) =>
+                  loc &&
+                  typeof loc === 'object' &&
+                  typeof (loc as { path?: unknown }).path === 'string'
+                    ? (loc as { path: string }).path
+                    : undefined,
+                )
+                .filter((x): x is string => Boolean(x));
+              const rawTitle =
+                typeof update.title === 'string'
+                  ? update.title
+                  : typeof update.name === 'string'
+                    ? update.name
+                    : undefined;
+              const rawKind = typeof update.kind === 'string' ? update.kind : undefined;
+              const statusRaw = typeof update.status === 'string' ? update.status : 'in_progress';
+              const status =
+                statusRaw === 'pending' ||
+                statusRaw === 'in_progress' ||
+                statusRaw === 'completed' ||
+                statusRaw === 'failed'
+                  ? statusRaw
+                  : 'in_progress';
+              const prevCached = replayToolCache.get(toolCallId);
+              if (status === 'completed' || status === 'failed') {
+                replayToolCache.delete(toolCallId);
+              } else if (toolCallId !== 'unknown') {
+                replayToolCache.set(toolCallId, {
+                  title: rawTitle ?? prevCached?.title,
+                  kind: rawKind ?? prevCached?.kind,
+                  rawPaths: rawPaths && rawPaths.length > 0 ? rawPaths : prevCached?.rawPaths,
+                });
+              }
+              const mergedPaths =
+                rawPaths && rawPaths.length > 0 ? rawPaths : (prevCached?.rawPaths ?? []);
+              const displayLocations = mergedPaths.map((p) =>
+                translatePathFromTarget(p, launch.runtime, this.hostEnv),
+              );
+              const outputSnapshot = extractToolCallOutputText(
+                update,
+                status,
+                launch.runtime,
+                this.hostEnv,
+              );
+              const nextPayload: SessionEventPayload = {
+                type: 'tool_call',
+                toolCallId,
+                title: rawTitle ?? prevCached?.title ?? 'tool',
+                ...(rawKind ?? prevCached?.kind ? { kind: rawKind ?? prevCached?.kind } : {}),
+                status,
+                ...(displayLocations.length > 0 ? { locations: displayLocations } : {}),
+                ...(outputSnapshot ? { outputSnapshot } : {}),
+              };
+              const existingIdx =
+                toolCallId !== 'unknown' ? turn.toolIndexByCallId.get(toolCallId) : undefined;
+              const existingEv =
+                existingIdx !== undefined ? turn.events[existingIdx] : undefined;
+              if (existingIdx !== undefined && existingEv?.type === 'tool_call') {
+                turn.events[existingIdx] = {
+                  ...existingEv,
+                  ...nextPayload,
+                  title:
+                    nextPayload.title !== 'tool' ? nextPayload.title : existingEv.title,
+                  ...(nextPayload.locations?.length
+                    ? { locations: nextPayload.locations }
+                    : existingEv.locations
+                      ? { locations: existingEv.locations }
+                      : {}),
+                  ...(outputSnapshot !== undefined
+                    ? { outputSnapshot }
+                    : existingEv.outputSnapshot !== undefined
+                      ? { outputSnapshot: existingEv.outputSnapshot }
+                      : {}),
+                };
+              } else {
+                const insertedIdx = pushReplayEvent(turn, nextPayload);
+                if (insertedIdx !== undefined && toolCallId !== 'unknown') {
+                  turn.toolIndexByCallId.set(toolCallId, insertedIdx);
+                }
+              }
+              return;
+            }
+            if (kind === 'plan' && Array.isArray(update.entries)) {
+              const turn = ensureReplayTurn();
+              lastReplayPhase = 'plan';
+              const entries = update.entries
+                .map((e: unknown) => {
+                  if (!e || typeof e !== 'object') return undefined;
+                  const rec = e as Record<string, unknown>;
+                  return {
+                    content: String(rec.content ?? ''),
+                    status: String(rec.status ?? 'pending'),
+                  };
+                })
+                .filter((x): x is { content: string; status: string } => Boolean(x));
+              pushReplayEvent(turn, { type: 'plan_updated', entries });
+            }
+            return;
+          }
+
+          if (kind === 'session_info_update') {
+            const meta =
+              update._meta && typeof update._meta === 'object'
+                ? (update._meta as Record<string, unknown>)
+                : undefined;
+            const retryNote = formatOpenCodeRetryNote(meta);
+            if (retryNote) {
+              sink.emit({ type: 'status_note', tone: 'warn', text: retryNote });
+            }
+            return;
+          }
+
+          if (kind === 'compaction_update') {
+            if (update.status === 'in_progress') {
+              sink.emit({
+                type: 'status_note',
+                tone: 'info',
+                text: 'Compacting session context...',
+              });
+            } else if (update.status === 'failed' && typeof update.error === 'string' && update.error.trim()) {
+              sink.emit({
+                type: 'status_note',
+                tone: 'warn',
+                text: `Context compaction failed: ${update.error.trim()}`,
+              });
+            }
+            return;
+          }
+
+          if (kind === 'compaction_summary_chunk') {
+            return;
+          }
 
           if (kind === 'agent_message_chunk') {
             const text = extractTextFromContent(update.content as AcpContentBlock | undefined);
@@ -1168,15 +1806,28 @@ export class AcpSubagentDriver implements SubagentDriver {
             if (launch.id === 'agy' && toolCallId !== 'unknown') {
               const cachedTitle = toolCallCache.get(toolCallId)?.title;
               if (status === 'completed' || status === 'failed') {
+                daemonToolIds.delete(toolCallId);
                 if (openNonDaemonToolIds.delete(toolCallId)) {
                   notifyDeferredToolWaiters();
                 }
               } else if (
-                !isDaemonBackgroundToolCall(rawTitle ?? cachedTitle, update.rawInput)
+                isDaemonBackgroundToolCall(rawTitle ?? cachedTitle, update.rawInput)
               ) {
+                daemonToolIds.add(toolCallId);
+                if (openNonDaemonToolIds.delete(toolCallId)) {
+                  notifyDeferredToolWaiters();
+                }
+              } else if (!daemonToolIds.has(toolCallId)) {
                 openNonDaemonToolIds.add(toolCallId);
               }
             }
+
+            const outputSnapshot = extractToolCallOutputText(
+              update,
+              status,
+              launch.runtime,
+              this.hostEnv,
+            );
 
             if (status === 'completed' || status === 'failed') {
               const cachedBeforeDelete = toolCallCache.get(toolCallId);
@@ -1193,6 +1844,7 @@ export class AcpSubagentDriver implements SubagentDriver {
                   : {}),
                 status,
                 ...(displayLocations.length > 0 ? { locations: displayLocations } : {}),
+                ...(outputSnapshot ? { outputSnapshot } : {}),
               });
               return;
             }
@@ -1217,6 +1869,7 @@ export class AcpSubagentDriver implements SubagentDriver {
               ...(rawKind ?? cached?.kind ? { kind: rawKind ?? cached?.kind } : {}),
               status,
               ...(displayLocations.length > 0 ? { locations: displayLocations } : {}),
+              ...(outputSnapshot ? { outputSnapshot } : {}),
             });
           } else if (kind === 'plan' && Array.isArray(update.entries)) {
             const entries = update.entries
@@ -1347,12 +2000,11 @@ export class AcpSubagentDriver implements SubagentDriver {
           }
         }
         if (resolution.outcome === 'denied') {
-          const rejectOpt = mappedOptions.find(
-            (o) => o.kind === 'reject_once' || o.kind === 'reject_always',
-          );
+          const rejectOpt = mappedOptions.find((o) => o.kind === 'reject_once');
           if (rejectOpt) {
             return { outcome: { outcome: 'selected', optionId: rejectOpt.optionId } };
           }
+          turnNoRejectOptionCancelled = true;
         }
         return { outcome: { outcome: 'cancelled' } };
       })
@@ -1550,10 +2202,15 @@ export class AcpSubagentDriver implements SubagentDriver {
       }
     };
 
+    const effectiveStartupTimeoutMs =
+      spec.resumeNativeSessionId && spec.hydrateHistory
+        ? Math.max(spec.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS, 60_000)
+        : (spec.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS);
+
     await raceStartupHandshake({
       label: `ACP target "${launch.id}"`,
       proc,
-      timeoutMs: spec.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS,
+      timeoutMs: effectiveStartupTimeoutMs,
       startupSignal,
       onCleanupClose: () => connection.close(),
       handshakeFn: async () => {
@@ -1563,6 +2220,9 @@ export class AcpSubagentDriver implements SubagentDriver {
             elicitation: {
               form: {},
               url: {},
+            },
+            session: {
+              compaction: {},
             },
           } as never,
           clientInfo: {
@@ -1580,28 +2240,120 @@ export class AcpSubagentDriver implements SubagentDriver {
           );
         }
 
-        const newSessionReq: Record<string, unknown> = {
-          cwd: targetCwd,
-          mcpServers: [],
-        };
-        if (targetExtraDirs.length > 0) {
-          newSessionReq.additionalDirectories = targetExtraDirs;
+        let sessionLoadFallbackNotice: string | undefined;
+        if (spec.resumeNativeSessionId) {
+          const resumeReq: Record<string, unknown> = {
+            sessionId: spec.resumeNativeSessionId,
+            cwd: targetCwd,
+            mcpServers: [],
+          };
+          if (targetExtraDirs.length > 0) {
+            resumeReq.additionalDirectories = targetExtraDirs;
+          }
+          const canResume = detectSessionResumeSupport(initRes);
+          const canLoad = detectLoadSessionSupport(initRes);
+          const preferLoadForHistory = Boolean(
+            spec.hydrateHistory && spec.onHistoryHydrated && canLoad,
+          );
+          let resumedViaLoad = false;
+          if (preferLoadForHistory || (!canResume && canLoad)) {
+            isReplayingHistory = true;
+            collectReplayHistory = Boolean(spec.onHistoryHydrated);
+            let loaded: Record<string, unknown> | undefined;
+            try {
+              loaded = (await agent.request(
+                methods.agent.session.load,
+                resumeReq as never,
+              )) as unknown as Record<string, unknown>;
+              await sleepMs(0);
+              resumedViaLoad = true;
+            } catch (loadErr: unknown) {
+              replayedTurns.length = 0;
+              totalReplayedTurns = 0;
+              currentReplayTurn = undefined;
+              lastReplayPhase = undefined;
+              lastReplayUserWasAttachment = false;
+              replayToolCache.clear();
+              if (!canResume || startupSignal?.aborted) {
+                throw loadErr;
+              }
+              const detail = loadErr instanceof Error ? loadErr.message : String(loadErr);
+              sessionLoadFallbackNotice = `Native history hydration via session/load failed (${detail}); fell back to session/resume without prior transcript replay.`;
+            } finally {
+              isReplayingHistory = false;
+              collectReplayHistory = false;
+            }
+            if (resumedViaLoad) {
+              for (const t of replayedTurns) {
+                finalizeReplayTurnTools(t);
+              }
+              nativeSessionId =
+                typeof loaded?.sessionId === 'string' && loaded.sessionId
+                  ? loaded.sessionId
+                  : spec.resumeNativeSessionId;
+              syncControlsFromPayload(loaded);
+            }
+          }
+          if (!resumedViaLoad) {
+            if (canResume) {
+              const resumed = (await agent.request(
+                methods.agent.session.resume,
+                resumeReq as never,
+              )) as unknown as Record<string, unknown>;
+              nativeSessionId =
+                typeof resumed?.sessionId === 'string' && resumed.sessionId
+                  ? resumed.sessionId
+                  : spec.resumeNativeSessionId;
+              syncControlsFromPayload(resumed);
+            } else {
+              throw new Error(
+                `ACP target "${launch.id}" does not advertise sessionCapabilities.resume or loadSession and cannot resume native session "${spec.resumeNativeSessionId}".`,
+              );
+            }
+          }
+        } else {
+          const newSessionReq: Record<string, unknown> = {
+            cwd: targetCwd,
+            mcpServers: [],
+          };
+          if (targetExtraDirs.length > 0) {
+            newSessionReq.additionalDirectories = targetExtraDirs;
+          }
+          const created = (await agent.request(
+            methods.agent.session.new,
+            newSessionReq as never,
+          )) as unknown as Record<string, unknown>;
+          if (!created || typeof created.sessionId !== 'string') {
+            throw new Error(`ACP target "${launch.id}" did not return a valid sessionId`);
+          }
+          nativeSessionId = created.sessionId;
+          syncControlsFromPayload(created);
         }
-        const created = (await agent.request(
-          methods.agent.session.new,
-          newSessionReq as never,
-        )) as unknown as Record<string, unknown>;
-        if (!created || typeof created.sessionId !== 'string') {
-          throw new Error(`ACP target "${launch.id}" did not return a valid sessionId`);
-        }
-        nativeSessionId = created.sessionId;
-        syncControlsFromPayload(created);
 
         await applyModeForTier(spec.permissionTier, true);
         await applyModelAndEffortTransactionally({
           ...(spec.model ? { model: spec.model } : {}),
           ...(spec.effort ? { effort: spec.effort } : {}),
         });
+
+        if (spec.onHistoryHydrated && replayedTurns.length > 0) {
+          spec.onHistoryHydrated(
+            replayedTurns.map((t) => ({
+              promptText: t.promptText || '(Prompt)',
+              outputText: t.outputText,
+              stopReason: 'completed',
+              events: t.events,
+            })),
+            totalReplayedTurns,
+          );
+        }
+        if (sessionLoadFallbackNotice) {
+          sink.emit({
+            type: 'status_note',
+            tone: 'warn',
+            text: sessionLoadFallbackNotice,
+          });
+        }
       },
     });
     startupCompleted = true;
@@ -1668,6 +2420,8 @@ export class AcpSubagentDriver implements SubagentDriver {
         diagParts.push(`ACP prompt ended with stopReason="${String(rawPeerStopReason)}"`);
       } else if (effectiveStopReason === 'max_turn_requests') {
         diagParts.push('ACP subagent reached its max_turn_requests budget.');
+      } else if (effectiveStopReason === 'cancelled' && turnNoRejectOptionCancelled) {
+        diagParts.push('ACP permission prompt offered no one-shot reject option; turn cancelled.');
       }
       if (turnCaptureTruncated) {
         diagParts.push(
@@ -1704,6 +2458,36 @@ export class AcpSubagentDriver implements SubagentDriver {
         }
       },
       applySessionDefaults: async (patch) => {
+        // Pre-validate known invariants before issuing mutating RPCs so deterministic failures reject cleanly
+        if (patch.permissionTier !== undefined && patch.permissionTier !== currentTier) {
+          assertTierCompatible(patch.permissionTier, false);
+        }
+        const modelChanging =
+          patch.model !== undefined && patch.model !== null && patch.model !== currentModel;
+        if (modelChanging) {
+          if (!controls.modelConfigId && !controls.supportsLegacySetModel) {
+            throw new Error(
+              `ACP target "${launch.id}" does not advertise runtime model selection via configOptions or session/set_model.`,
+            );
+          }
+          resolveAdvertisedModelValue(patch.model!, controls, launch.id);
+        }
+        if (
+          !modelChanging &&
+          patch.effort !== undefined &&
+          patch.effort !== null &&
+          patch.effort !== currentEffort &&
+          controls.effortConfigId &&
+          controls.effortChoices.length > 0 &&
+          !controls.effortChoices.some((e) => e.id === patch.effort!.trim())
+        ) {
+          throw new Error(
+            `Effort "${patch.effort.trim()}" is not advertised by ACP target "${launch.id}" for model "${currentModel ?? 'default'}" (available: ${controls.effortChoices
+              .map((e) => e.id)
+              .join(', ')}).`,
+          );
+        }
+
         if (patch.permissionTier !== undefined && patch.permissionTier !== currentTier) {
           await withTimeout(
             applyModeForTier(patch.permissionTier, false),
@@ -1731,8 +2515,10 @@ export class AcpSubagentDriver implements SubagentDriver {
         activeTurnText = '';
         totalTurnTextChars = 0;
         turnCaptureTruncated = false;
+        turnNoRejectOptionCancelled = false;
         toolCallCache.clear();
         openNonDaemonToolIds.clear();
+        daemonToolIds.clear();
         lastStreamActivityAt = Date.now();
         let aborted = false;
         let cancelSent = false;
@@ -1899,7 +2685,7 @@ export class AcpSubagentDriver implements SubagentDriver {
                   return {
                     accepted: false,
                     reason:
-                      'ACP target reported no active turn running (outcome="promptRequired"); use resume instead.',
+                      'ACP target reported no active turn running (outcome="promptRequired"); use send instead.',
                   };
                 }
                 return {

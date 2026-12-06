@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -14,7 +15,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { writeAtomicPrivateJsonFile } from '../config.js';
 import { tightenWindowsPrivateDirAcl } from '../daemon/protocol.js';
 import { truncateUtf8Safe } from '../permissions/policy.js';
-import { parseSessionIdFromStubOrUri } from '../pure/contracts.js';
+import {
+  isExactUuid,
+  parseRoutingStubInfo,
+  parseSessionIdFromStubOrUri,
+} from '../pure/contracts.js';
 import type {
   PendingActionRequest,
   PermissionTier,
@@ -28,7 +33,7 @@ import type {
   TranscriptTurnRecord,
 } from '../types.js';
 
-export { parseSessionIdFromStubOrUri };
+export { parseRoutingStubInfo, parseSessionIdFromStubOrUri };
 
 export const MAX_RETAINED_TURN_OUTPUT_BYTES = 2 * 1024 * 1024;
 export const MAX_RETAINED_EVENTS_BYTES = 512 * 1024;
@@ -38,7 +43,7 @@ export const MAX_RETAINED_CLOSED_SESSIONS = 64;
 export const MAX_RETAINED_TOTAL_BYTES = 64 * 1024 * 1024;
 export const MAX_INLINE_TRANSCRIPT_TURN_OUTPUT_BYTES = 64 * 1024;
 export const DEFAULT_TRANSCRIPT_TURNS_LIMIT = 24;
-export const RETAINED_TTL_MS = 24 * 60 * 60_000;
+export const RETAINED_TTL_MS = 7 * 24 * 60 * 60_000;
 
 const SAFE_TOKEN_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
 const GAP_MARKER_ESTIMATED_BYTES = 112;
@@ -56,11 +61,13 @@ export interface RetainedSessionRecord {
   readonly sessionId: string;
   readonly name?: string;
   readonly ownerConversationId?: string;
+  readonly authorizedWorkerIds?: readonly string[];
   readonly driver: string;
   readonly targetId: string;
   readonly nativeSessionId: string;
   readonly resolvedRuntime?: ResolvedRuntime;
   readonly cwd: string;
+  readonly additionalDirectories?: readonly string[];
   readonly permissionTier: PermissionTier;
   readonly model?: string;
   readonly effort?: string;
@@ -74,6 +81,10 @@ export interface RetainedSessionRecord {
   readonly lastOutputPreview?: string;
   readonly lastStopReason?: StopReason;
   readonly lastDiagnostic?: string;
+  readonly historyEpoch?: number;
+  readonly needsConversationWake?: boolean;
+  readonly viewToken?: string;
+  readonly waitToken?: string;
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly closedAt?: number;
@@ -83,8 +94,46 @@ type PersistedTurnMeta = Omit<TranscriptTurnRecord, 'outputText'>;
 
 interface EvictedMeta {
   readonly ownerConversationId?: string;
+  readonly authorizedWorkerIds?: readonly string[];
+  readonly viewToken?: string;
+  readonly waitToken?: string;
   readonly driver: string;
   readonly evictedAt: number;
+}
+
+export function matchesCapabilityToken(
+  provided: string | undefined,
+  expected: string | undefined,
+): boolean {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+export function isAuthorizedSessionPrincipal(params: {
+  readonly ownerConversationId?: string;
+  readonly authorizedWorkerIds?: Iterable<string>;
+  readonly callerOwnerId?: string;
+  readonly capabilityToken?: string;
+  readonly expectedToken?: string;
+}): boolean {
+  if (params.callerOwnerId !== undefined) {
+    if (params.ownerConversationId === params.callerOwnerId) {
+      return true;
+    }
+    if (params.authorizedWorkerIds) {
+      for (const workerId of params.authorizedWorkerIds) {
+        if (workerId === params.callerOwnerId) return true;
+      }
+    }
+    return false;
+  }
+  if (params.capabilityToken !== undefined) {
+    return matchesCapabilityToken(params.capabilityToken, params.expectedToken);
+  }
+  return params.ownerConversationId === undefined;
 }
 
 interface IndexedRetainedSession {
@@ -101,21 +150,30 @@ export interface RoutingStubPayload {
   readonly version: 1;
   readonly sessionId: string;
   readonly driver: string;
+  readonly viewToken?: string;
 }
 
 const tightenedStubDirs = new Set<string>();
+const lastStubDirPruneAt = new Map<string, number>();
+const STUB_PRUNE_INTERVAL_MS = 5 * 60_000;
 
 /**
  * Writes a tiny (`<= 256 B`) UUID-keyed routing stub (`session-<uuid>.<driver>-subagent`)
- * for Antigravity `fileView` MCP App activation. Treated strictly as untrusted input on read.
+ * for Antigravity `fileView` MCP App activation, embedding a session-scoped `viewToken`
+ * inside the private `0600` file. Opportunistically prunes stale `.subagent` stubs older
+ * than `RETAINED_TTL_MS` (`7d`). Treated strictly as untrusted input on read.
  */
 export function writeSessionRoutingStub(params: {
   readonly baseDir: string;
   readonly sessionId: string;
   readonly driver: string;
+  readonly viewToken?: string;
 }): { readonly filePath: string; readonly fileUri: string } {
   const safeSessionId = assertSafePathToken(params.sessionId, 'sessionId');
   const safeDriver = assertSafePathToken(params.driver, 'driver');
+  const safeViewToken = params.viewToken
+    ? assertSafePathToken(params.viewToken, 'viewToken')
+    : undefined;
   const sessionsDir = join(resolve(params.baseDir), 'sessions');
   mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
   if (!tightenedStubDirs.has(sessionsDir)) {
@@ -129,11 +187,28 @@ export function writeSessionRoutingStub(params: {
     }
   }
 
+  const now = Date.now();
+  if (now - (lastStubDirPruneAt.get(sessionsDir) ?? 0) > STUB_PRUNE_INTERVAL_MS) {
+    lastStubDirPruneAt.set(sessionsDir, now);
+    try {
+      for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !/-subagent$/i.test(entry.name)) continue;
+        const p = join(sessionsDir, entry.name);
+        try {
+          if (now - statSync(p).mtimeMs > RETAINED_TTL_MS) {
+            rmSync(p, { force: true });
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
   const filePath = join(sessionsDir, `session-${safeSessionId}.${safeDriver}-subagent`);
   const payload: RoutingStubPayload = {
     version: 1,
     sessionId: safeSessionId,
     driver: safeDriver,
+    ...(safeViewToken ? { viewToken: safeViewToken } : {}),
   };
   const text = `${JSON.stringify(payload)}\n`;
   writeFileSync(filePath, text, { encoding: 'utf8', mode: 0o600 });
@@ -295,6 +370,9 @@ function buildSummaryFromRecord(rec: RetainedSessionRecord): SessionSummary {
     nativeSessionId: rec.nativeSessionId,
     ...(rec.resolvedRuntime ? { resolvedRuntime: rec.resolvedRuntime } : {}),
     cwd: rec.cwd,
+    ...(rec.additionalDirectories && rec.additionalDirectories.length > 0
+      ? { additionalDirectories: rec.additionalDirectories }
+      : {}),
     permissionTier: rec.permissionTier,
     ...(rec.model ? { model: rec.model } : {}),
     ...(rec.effort ? { effort: rec.effort } : {}),
@@ -302,7 +380,8 @@ function buildSummaryFromRecord(rec: RetainedSessionRecord): SessionSummary {
     ...(rec.ownerConversationId ? { ownerConversationId: rec.ownerConversationId } : {}),
     ...(rec.lastTurnId ? { lastTurnId: rec.lastTurnId } : {}),
     ...(rec.transcriptFileUri ? { transcriptFileUri: rec.transcriptFileUri } : {}),
-    state: rec.state === 'failed' ? 'failed' : 'closed',
+    state: rec.state === 'failed' || rec.lastStopReason === 'error' ? 'failed' : 'closed',
+    canSend: false,
     capabilities: { steer: false, resume: false },
     turnCount: rec.turnCount,
     latestSeq: rec.latestSeq,
@@ -429,6 +508,11 @@ export class RetainedTranscriptStore {
     this.recordEvicted(sessionId, {
       driver: record.driver,
       ...(record.ownerConversationId ? { ownerConversationId: record.ownerConversationId } : {}),
+      ...(record.authorizedWorkerIds && record.authorizedWorkerIds.length > 0
+        ? { authorizedWorkerIds: record.authorizedWorkerIds }
+        : {}),
+      ...(record.viewToken ? { viewToken: record.viewToken } : {}),
+      ...(record.waitToken ? { waitToken: record.waitToken } : {}),
       evictedAt: now,
     });
   }
@@ -444,6 +528,22 @@ export class RetainedTranscriptStore {
     this.refreshEntryApproxBytes(entry);
     this.dirty = true;
     await writeAtomicPrivateJsonFile(join(dir, 'session.json'), serialized);
+  }
+
+  async clearConversationWake(sessionId: string): Promise<void> {
+    const rec = this.readSessionRecord(sessionId, { enforceTtl: false });
+    if (!rec || !rec.needsConversationWake) return;
+    const { needsConversationWake: _drop, ...cleared } = rec;
+    await this.saveSessionRecord(cleared);
+  }
+
+  resolveTurnOutputPath(sessionId: string, turnId: string): string | undefined {
+    try {
+      const p = join(this.turnDir(sessionId, turnId), 'output.txt');
+      return existsSync(p) ? p : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   async saveTurnStarted(sessionId: string, turn: PersistedTurnMeta): Promise<void> {
@@ -468,10 +568,10 @@ export class RetainedTranscriptStore {
     await mkdir(dir, { recursive: true, mode: 0o700 });
 
     const bounded = truncateUtf8Safe(fullOutputText, MAX_RETAINED_TURN_OUTPUT_BYTES);
+    const hasStorableOutput = bounded.slice.length > 0 || turn.stopReason === 'completed';
     const outputPath = join(dir, 'output.txt');
-    await writeFile(outputPath, bounded.slice, { encoding: 'utf8', mode: 0o600 });
-    if (process.platform !== 'win32') {
-      await chmod(outputPath, 0o600).catch(() => {});
+    if (hasStorableOutput) {
+      await writeAtomicPrivateJsonFile(outputPath, bounded.slice);
     }
 
     const preview =
@@ -529,6 +629,29 @@ export class RetainedTranscriptStore {
     this.refreshEntryApproxBytes(entry);
     this.dirty = true;
     await writeAtomicPrivateJsonFile(join(dir, 'events.ndjson'), ndjson);
+  }
+
+  hasSessionEvents(sessionId: string): boolean {
+    try {
+      const file = join(this.sessionDir(sessionId), 'events.ndjson');
+      if (!existsSync(file)) return false;
+      return statSync(file).size > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  async clearSessionTurns(sessionId: string): Promise<void> {
+    const entry = this.index.get(sessionId);
+    if (entry) {
+      entry.turnBytes.clear();
+      entry.turnsBytesTotal = 0;
+      this.refreshEntryApproxBytes(entry);
+      this.dirty = true;
+    }
+    try {
+      await rm(join(this.sessionDir(sessionId), 'turns'), { recursive: true, force: true });
+    } catch {}
   }
 
   async deleteSession(sessionId: string, routingStubUriOrPath?: string): Promise<void> {
@@ -590,6 +713,8 @@ export class RetainedTranscriptStore {
     readonly sessionId: string;
     readonly callerOwnerId?: string;
     readonly expectedDriver?: string;
+    readonly capabilityToken?: string;
+    readonly capabilityKind?: 'view' | 'wait';
   }):
     | {
         readonly status: 'retained';
@@ -606,7 +731,17 @@ export class RetainedTranscriptStore {
             `Session "${params.sessionId}" belongs to driver "${evictedMeta.driver}", not "${params.expectedDriver}".`,
           );
         }
-        if (evictedMeta.ownerConversationId !== params.callerOwnerId) {
+        const expectedEvictedToken =
+          params.capabilityKind === 'wait' ? evictedMeta.waitToken : evictedMeta.viewToken;
+        if (
+          !isAuthorizedSessionPrincipal({
+            ownerConversationId: evictedMeta.ownerConversationId,
+            authorizedWorkerIds: evictedMeta.authorizedWorkerIds,
+            callerOwnerId: params.callerOwnerId,
+            capabilityToken: params.capabilityToken,
+            expectedToken: expectedEvictedToken,
+          })
+        ) {
           throw new Error(
             `Session "${params.sessionId}" belongs to a different host conversation and cannot be accessed here.`,
           );
@@ -623,7 +758,17 @@ export class RetainedTranscriptStore {
         `Session "${params.sessionId}" belongs to driver "${record.driver}", not "${params.expectedDriver}".`,
       );
     }
-    if (record.ownerConversationId !== params.callerOwnerId) {
+    const expectedToken =
+      params.capabilityKind === 'wait' ? record.waitToken : record.viewToken;
+    if (
+      !isAuthorizedSessionPrincipal({
+        ownerConversationId: record.ownerConversationId,
+        authorizedWorkerIds: record.authorizedWorkerIds,
+        callerOwnerId: params.callerOwnerId,
+        capabilityToken: params.capabilityToken,
+        expectedToken,
+      })
+    ) {
       throw new Error(
         `Session "${params.sessionId}" belongs to a different host conversation and cannot be accessed here.`,
       );
@@ -812,12 +957,14 @@ export class RetainedTranscriptStore {
       readonly afterSeq?: number;
       readonly callerOwnerId?: string;
       readonly expectedDriver?: string;
+      readonly viewToken?: string;
     } & ReadTranscriptRequestOptions,
   ): ReadTranscriptResult {
     const auth = this.readAuthorizedSessionRecord({
       sessionId: params.sessionId,
       callerOwnerId: params.callerOwnerId,
       expectedDriver: params.expectedDriver,
+      ...(params.viewToken ? { capabilityToken: params.viewToken, capabilityKind: 'view' } : {}),
     });
     if (auth.status === 'expired') {
       return {
@@ -834,7 +981,7 @@ export class RetainedTranscriptStore {
     const targetTurnId = params.focusTurnId ?? params.includeOutputForTurnId ?? record.lastTurnId;
 
     if (isCardScope) {
-      const turnsVersion = `retained-card:${record.turnCount}:${record.latestSeq}:${record.updatedAt}:${targetTurnId ?? ''}`;
+      const turnsVersion = `retained-card:${record.turnCount}:${record.latestSeq}:${record.updatedAt}:${record.historyEpoch ?? 0}:${targetTurnId ?? ''}`;
       const turnsOmitted = params.knownTurnsVersion === turnsVersion;
       const singleTurn =
         !turnsOmitted && targetTurnId
@@ -850,6 +997,7 @@ export class RetainedTranscriptStore {
         turnsVersion,
         ...(turnsOmitted ? { turnsOmitted: true } : {}),
         pendingRequests: [],
+        ...(record.needsConversationWake ? { needsConversationWake: true } : {}),
       };
     }
 
@@ -858,7 +1006,7 @@ export class RetainedTranscriptStore {
       params.afterSeq ?? 0,
     );
     const extraOutputIds = params.includeOutputForTurnId ? [params.includeOutputForTurnId] : [];
-    const turnsVersion = `retained:${record.turnCount}:${record.latestSeq}:${record.updatedAt}:${params.turnsLimit ?? DEFAULT_TRANSCRIPT_TURNS_LIMIT}:${extraOutputIds.join(',')}`;
+    const turnsVersion = `retained:${record.turnCount}:${record.latestSeq}:${record.updatedAt}:${record.historyEpoch ?? 0}:${params.turnsLimit ?? DEFAULT_TRANSCRIPT_TURNS_LIMIT}:${extraOutputIds.join(',')}`;
     const turnsOmitted = params.knownTurnsVersion === turnsVersion && !params.includeOutputForTurnId;
     const inlineSet = new Set<string>([
       ...(record.lastTurnId ? [record.lastTurnId] : []),
@@ -886,7 +1034,37 @@ export class RetainedTranscriptStore {
       turnsVersion,
       ...(turnsOmitted ? { turnsOmitted: true } : {}),
       pendingRequests,
+      ...(record.needsConversationWake ? { needsConversationWake: true } : {}),
     };
+  }
+
+  resolveAuthorizedSessionIdByName(
+    name: string,
+    callerOwnerId: string | undefined,
+    driverFilter?: string,
+  ): string | undefined {
+    this.ensureIndexHydrated();
+    let bestId: string | undefined;
+    let bestUpdatedAt = -1;
+    for (const [sessionId] of [...this.index.entries()]) {
+      const rec = this.readSessionRecord(sessionId, { enforceTtl: true });
+      if (!rec || rec.name !== name) continue;
+      if (driverFilter && rec.driver !== driverFilter) continue;
+      if (
+        !isAuthorizedSessionPrincipal({
+          ownerConversationId: rec.ownerConversationId,
+          authorizedWorkerIds: rec.authorizedWorkerIds,
+          callerOwnerId,
+        })
+      ) {
+        continue;
+      }
+      if (rec.updatedAt > bestUpdatedAt) {
+        bestUpdatedAt = rec.updatedAt;
+        bestId = rec.sessionId;
+      }
+    }
+    return bestId;
   }
 
   listAuthorizedRetainedSummaries(
@@ -901,10 +1079,64 @@ export class RetainedTranscriptStore {
       const rec = this.readSessionRecord(sessionId, { enforceTtl: true });
       if (!rec) continue;
       if (driverFilter && rec.driver !== driverFilter) continue;
-      if (rec.ownerConversationId !== callerOwnerId) continue;
+      if (
+        !isAuthorizedSessionPrincipal({
+          ownerConversationId: rec.ownerConversationId,
+          authorizedWorkerIds: rec.authorizedWorkerIds,
+          callerOwnerId,
+        })
+      ) {
+        continue;
+      }
       out.push(buildSummaryFromRecord(rec));
     }
     return out;
+  }
+
+  findAnyBoundNativeSession(params: {
+    readonly driver: string;
+    readonly targetId?: string;
+    readonly nativeSessionId: string;
+    readonly excludeSessionIds?: ReadonlySet<string>;
+  }):
+    | {
+        readonly sessionId: string;
+        readonly name?: string;
+        readonly ownerConversationId?: string;
+      }
+    | undefined {
+    const targetNative = params.nativeSessionId.trim();
+    if (!targetNative) return undefined;
+    this.ensureIndexHydrated();
+    let best: RetainedSessionRecord | undefined;
+    for (const [sessionId] of [...this.index.entries()]) {
+      if (params.excludeSessionIds?.has(sessionId)) continue;
+      const rec = this.readSessionRecord(sessionId, { enforceTtl: true });
+      if (!rec) continue;
+      if (rec.driver !== params.driver || rec.nativeSessionId !== targetNative) continue;
+      if (params.targetId && rec.targetId !== params.targetId) continue;
+      if (!best || rec.updatedAt > best.updatedAt) {
+        best = rec;
+      }
+    }
+    if (!best) return undefined;
+    return {
+      sessionId: best.sessionId,
+      ...(best.name ? { name: best.name } : {}),
+      ...(best.ownerConversationId ? { ownerConversationId: best.ownerConversationId } : {}),
+    };
+  }
+
+  listRetainedNames(ownerConversationId: string | undefined, driver: string): string[] {
+    this.ensureIndexHydrated();
+    const names: string[] = [];
+    for (const [sessionId] of [...this.index.entries()]) {
+      const rec = this.readSessionRecord(sessionId, { enforceTtl: true });
+      if (!rec || rec.driver !== driver || !rec.name) continue;
+      if (rec.ownerConversationId !== ownerConversationId) continue;
+      names.push(rec.name);
+    }
+    return names;
   }
 
   pruneClosedSessions(
@@ -1007,6 +1239,11 @@ export class RetainedTranscriptStore {
             ...(c.record.ownerConversationId
               ? { ownerConversationId: c.record.ownerConversationId }
               : {}),
+            ...(c.record.authorizedWorkerIds && c.record.authorizedWorkerIds.length > 0
+              ? { authorizedWorkerIds: c.record.authorizedWorkerIds }
+              : {}),
+            ...(c.record.viewToken ? { viewToken: c.record.viewToken } : {}),
+            ...(c.record.waitToken ? { waitToken: c.record.waitToken } : {}),
             evictedAt: now,
           });
         }

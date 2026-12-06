@@ -49,6 +49,7 @@ import { retryCodexStartupOnSqliteContention } from './startup-lock.js';
 import {
   classifyCodexTurnTerminal,
   CodexJsonRpcPeer,
+  isCodexRpcTimeoutError,
   mapPermissionTierToThreadStartParams,
   mapPermissionTierToTurnStartParams,
   sanitizeUnicodeText,
@@ -856,6 +857,7 @@ export class CodexSubagentDriver implements SubagentDriver {
       sandboxOverride: 'mxc' | 'unelevated' | 'elevated' | undefined,
       allowUnelevatedFallback: boolean,
     ): Promise<DriverSessionHandle> => {
+      let anyInitializeSucceeded = false;
       try {
         return await retryCodexStartupOnSqliteContention(
           async (remainingStartupMs) => {
@@ -945,10 +947,21 @@ export class CodexSubagentDriver implements SubagentDriver {
               })
               .catch(() => {});
 
+            let preAckOverflowed = false;
+            let preAckTurnFailed = false;
             const adoptActiveTurnId = (tid: string): void => {
-              if (retiredTurnIds.has(tid)) return;
+              if (retiredTurnIds.has(tid) || preAckTurnFailed) return;
               activeTurnId = tid;
               awaitingTurnStartAck = false;
+              const hadOverflow = preAckOverflowed;
+              preAckOverflowed = false;
+              if (hadOverflow) {
+                sink.emit({
+                  type: 'status_note',
+                  tone: 'warn',
+                  text: 'Pre-ack notification buffer reached capacity; intermediate streaming deltas were dropped.',
+                });
+              }
               if (preAckBuffer.length > 0) {
                 const buffered = preAckBuffer;
                 preAckBuffer = [];
@@ -1176,7 +1189,11 @@ export class CodexSubagentDriver implements SubagentDriver {
                 return;
               }
 
-              // Pre-ack buffering if `item/*` or `turn/completed` arrives before `turn/started` or `turn/start` response
+              // Pre-ack buffering if `item/*` or `turn/completed` arrives before `turn/started` or `turn/start` response:
+              // NEVER fall through into `processVerifiedNotification` un-correlated on overflow!
+              if (preAckTurnFailed && !activeTurnId) {
+                return;
+              }
               if (awaitingTurnStartAck && !activeTurnId) {
                 const approxBytes = JSON.stringify(params).length * 2 + 64;
                 if (
@@ -1187,6 +1204,53 @@ export class CodexSubagentDriver implements SubagentDriver {
                   preAckBytes += approxBytes;
                   return;
                 }
+                preAckOverflowed = true;
+                const isCriticalFrame =
+                  method === 'turn/completed' ||
+                  method === 'item/completed' ||
+                  method === 'item/started';
+                if (!isCriticalFrame) {
+                  return;
+                }
+                // Reclaim non-critical buffered delta frames so structural `item/started`, `item/completed`, and `turn/completed` can queue in order
+                for (let idx = preAckBuffer.length - 1; idx >= 0; idx--) {
+                  const candidate = preAckBuffer[idx]!;
+                  if (
+                    candidate.method !== 'turn/completed' &&
+                    candidate.method !== 'item/completed' &&
+                    candidate.method !== 'item/started'
+                  ) {
+                    preAckBytes = Math.max(0, preAckBytes - candidate.bytes);
+                    preAckBuffer.splice(idx, 1);
+                    if (
+                      preAckBuffer.length < MAX_PRE_ACK_EVENTS &&
+                      preAckBytes + approxBytes <= MAX_PRE_ACK_BYTES
+                    ) {
+                      break;
+                    }
+                  }
+                }
+                if (
+                  preAckBuffer.length < MAX_PRE_ACK_EVENTS &&
+                  preAckBytes + approxBytes <= MAX_PRE_ACK_BYTES
+                ) {
+                  preAckBuffer.push({ method, params, bytes: approxBytes });
+                  preAckBytes += approxBytes;
+                  return;
+                }
+                const rejectFn = turnDoneRejecter;
+                turnDoneResolver = undefined;
+                turnDoneRejecter = undefined;
+                awaitingTurnStartAck = false;
+                preAckTurnFailed = true;
+                preAckBuffer = [];
+                preAckBytes = 0;
+                rejectFn?.(
+                  new Error(
+                    `Codex pre-ack notification buffer exceeded ${MAX_PRE_ACK_BYTES} bytes before turn/start ACK.`,
+                  ),
+                );
+                return;
               }
 
               processVerifiedNotification(method, params);
@@ -1295,8 +1359,19 @@ export class CodexSubagentDriver implements SubagentDriver {
                   if (res.outcome === 'approved' && decisionCatalog.supportsSimpleAccept) {
                     return { decision: 'accept' };
                   }
-                  if (res.outcome === 'denied' && decisionCatalog.supportsSimpleDecline) {
-                    return { decision: 'decline' };
+                  if (res.outcome === 'denied') {
+                    if (decisionCatalog.supportsSimpleDecline) {
+                      return { decision: 'decline' };
+                    }
+                    const rejectOnceOpt = decisionCatalog.options.find(
+                      (o) => o.kind === 'reject_once',
+                    );
+                    const mappedReject = rejectOnceOpt
+                      ? decisionCatalog.decisionMap.get(rejectOnceOpt.optionId)
+                      : undefined;
+                    if (mappedReject && !mappedReject.persistentGrant) {
+                      return { decision: mappedReject.wireDecision };
+                    }
                   }
                   return {
                     decision: decisionCatalog.supportsSimpleCancel
@@ -1544,6 +1619,7 @@ export class CodexSubagentDriver implements SubagentDriver {
                     optOutNotificationMethods: ['turn/diff/updated'],
                   },
                 });
+                anyInitializeSucceeded = true;
                 peer.notify('initialized');
 
                 // Query `config/read`, `configRequirements/read`, and `windowsSandbox/readiness`
@@ -1656,6 +1732,22 @@ export class CodexSubagentDriver implements SubagentDriver {
             });
             startupCompleted = true;
 
+            const terminateActiveTurnTerminals = async (): Promise<void> => {
+              if (!threadId || activeTurnProcessIds.size === 0) return;
+              const targetThreadId = threadId;
+              const pids = [...activeTurnProcessIds];
+              await Promise.allSettled(
+                pids.map(async (processId) => {
+                  await peer.request(
+                    'thread/backgroundTerminals/terminate',
+                    { threadId: targetThreadId, processId },
+                    2_000,
+                  );
+                  activeTurnProcessIds.delete(processId);
+                }),
+              );
+            };
+
             const handle: DriverSessionHandle = {
               nativeSessionId: threadId!,
               resolvedRuntime: chosen.runtime,
@@ -1717,6 +1809,8 @@ export class CodexSubagentDriver implements SubagentDriver {
                 activeTurnProcessIds.clear();
                 preAckBuffer = [];
                 preAckBytes = 0;
+                preAckOverflowed = false;
+                preAckTurnFailed = false;
                 awaitingTurnStartAck = true;
                 activeTurnId = undefined;
 
@@ -1733,23 +1827,10 @@ export class CodexSubagentDriver implements SubagentDriver {
                 });
                 turnCompletion.catch(() => {});
 
-                const terminateActiveTurnTerminalsBestEffort = (): void => {
-                  if (!threadId || activeTurnProcessIds.size === 0) return;
-                  const pids = [...activeTurnProcessIds];
-                  activeTurnProcessIds.clear();
-                  void peer
-                    .request(
-                      'thread/backgroundTerminals/terminate',
-                      { threadId, processIds: pids },
-                      2_000,
-                    )
-                    .catch(() => {});
-                };
-
                 const sendInterruptOrDisposeOnce = (tid: string): void => {
                   if (!threadId || interruptSent) return;
                   interruptSent = true;
-                  terminateActiveTurnTerminalsBestEffort();
+                  void terminateActiveTurnTerminals();
                   void peer
                     .request('turn/interrupt', { threadId, turnId: tid }, 5_000)
                     .catch(() => {
@@ -1786,18 +1867,23 @@ export class CodexSubagentDriver implements SubagentDriver {
                   const cleanPrompt = sanitizeUnicodeText(prompt);
                   const turnModel = turnOptions?.model ?? currentModel;
                   const turnEffort = turnOptions?.effort ?? currentEffort;
-                  const rawTurnStart = peer.requestWithReceipt('turn/start', {
-                    threadId: threadId!,
-                    input: [{ type: 'text', text: cleanPrompt, text_elements: [] }],
-                    ...(turnModel ? { model: turnModel } : {}),
-                    ...(turnEffort ? { effort: turnEffort } : {}),
-                    ...mapPermissionTierToTurnStartParams(
-                      permissionTier,
-                      targetCwd,
-                      targetExtraRoots,
-                    ),
-                  });
+                  const rawTurnStart = peer.requestWithReceipt(
+                    'turn/start',
+                    {
+                      threadId: threadId!,
+                      input: [{ type: 'text', text: cleanPrompt, text_elements: [] }],
+                      ...(turnModel ? { model: turnModel } : {}),
+                      ...(turnEffort ? { effort: turnEffort } : {}),
+                      ...mapPermissionTierToTurnStartParams(
+                        permissionTier,
+                        targetCwd,
+                        targetExtraRoots,
+                      ),
+                    },
+                    30_000,
+                  );
 
+                  let turnStartTimedOut = false;
                   rawTurnStart
                     .then((res) => {
                       const obj = res && typeof res === 'object' ? (res as JsonObject) : undefined;
@@ -1817,11 +1903,33 @@ export class CodexSubagentDriver implements SubagentDriver {
                         awaitingTurnStartAck = false;
                       }
                     })
-                    .catch(() => {
+                    .catch((ackErr: unknown) => {
                       awaitingTurnStartAck = false;
+                      if (isCodexRpcTimeoutError(ackErr)) {
+                        turnStartTimedOut = true;
+                      }
                     });
 
-                  await Promise.race([rawTurnStart, abortSignalPromise, midTurnExit]);
+                  try {
+                    await Promise.race([rawTurnStart, abortSignalPromise, midTurnExit]);
+                  } catch (startErr: unknown) {
+                    const timedOut = turnStartTimedOut || isCodexRpcTimeoutError(startErr);
+                    if (timedOut && !signal.aborted) {
+                      const knownTurnId =
+                        thisTurnId ?? (turnEpoch === myEpoch ? activeTurnId : undefined);
+                      if (knownTurnId && threadId && !interruptSent) {
+                        interruptSent = true;
+                        await terminateActiveTurnTerminals().catch(() => {});
+                        await peer
+                          .request('turn/interrupt', { threadId, turnId: knownTurnId }, 1_000)
+                          .catch(() => {});
+                      }
+                      isClosingHandle = true;
+                      peer.close();
+                      await proc.dispose({ fast: true }).catch(() => {});
+                    }
+                    throw startErr;
+                  }
 
                   const completedTurn = await Promise.race([
                     turnCompletion,
@@ -1881,6 +1989,7 @@ export class CodexSubagentDriver implements SubagentDriver {
                   awaitingTurnStartAck = false;
                   preAckBuffer = [];
                   preAckBytes = 0;
+                  preAckOverflowed = false;
                   turnStreamedText = '';
                   totalStreamedChars = 0;
                   turnStreamTruncated = false;
@@ -1924,17 +2033,7 @@ export class CodexSubagentDriver implements SubagentDriver {
                 }
               },
               interruptTurn: async () => {
-                if (threadId && activeTurnProcessIds.size > 0) {
-                  const pids = [...activeTurnProcessIds];
-                  activeTurnProcessIds.clear();
-                  await peer
-                    .request(
-                      'thread/backgroundTerminals/terminate',
-                      { threadId, processIds: pids },
-                      2_000,
-                    )
-                    .catch(() => {});
-                }
+                await terminateActiveTurnTerminals();
                 if (threadId && activeTurnId) {
                   await peer
                     .request('turn/interrupt', { threadId, turnId: activeTurnId }, 5_000)
@@ -1957,11 +2056,13 @@ export class CodexSubagentDriver implements SubagentDriver {
         );
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
+        const isPreHandshakeMxcFailure =
+          sandboxOverride === 'mxc' && !anyInitializeSucceeded;
         if (
           allowUnelevatedFallback &&
           configuredSandboxMode === 'auto' &&
           sandboxOverride !== 'unelevated' &&
-          (sandboxOverride === 'mxc' || msg.includes('WINDOWS_ELEVATED_SANDBOX_NOT_READY')) &&
+          (isPreHandshakeMxcFailure || msg.includes('WINDOWS_ELEVATED_SANDBOX_NOT_READY')) &&
           !startupSignal?.aborted
         ) {
           return openWithSandboxChoice('unelevated', false);

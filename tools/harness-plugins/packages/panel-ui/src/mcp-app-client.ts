@@ -58,203 +58,77 @@ interface PendingHostRpc {
   reject(err: Error): void;
 }
 
+export interface McpAppClient {
+  ontoolinput?: (params: McpUiToolInputNotification['params']) => void;
+  ontoolresult?: (params: McpUiToolResultNotification['params']) => void;
+  ontoolcancelled?: (params: McpUiToolCancelledNotification['params']) => void;
+  onhostcontextchanged?: (ctx: McpUiHostContext) => void;
+  getHostCapabilities(): McpUiHostCapabilities | undefined;
+  getHostContext(): McpUiHostContext | undefined;
+  connect(): Promise<void>;
+  dispose(): void;
+  callPollTool(
+    name: string,
+    args?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<StructuredToolResult | undefined>;
+  callActionTool(
+    name: string,
+    args?: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<StructuredToolResult>;
+  readResourceText(uri: string): Promise<string | undefined>;
+  openExternalUrl(url: string): Promise<void>;
+  sendConversationMessage(text: string): Promise<boolean>;
+  openAuxFilePane(fileUri: string): Promise<boolean>;
+}
+
 /**
  * SEP-1865 (`@modelcontextprotocol/ext-apps` v2.0.4) compliant iframe bridge with:
  * - Zero `eval` / `new Function` under `default-src 'none'` CSP.
  * - Built-in `1 poll + 2 action <= 3` concurrent `tools/call` governor
  *   so background polling never exhausts Antigravity's 4-call iframe budget.
  */
-export class McpAppClient {
-  private nextId = 1;
-  private connected = false;
-  private hostCapabilities: McpUiHostCapabilities | undefined;
-  private hostContext: McpUiHostContext | undefined;
-  private readonly pending = new Map<number | string, PendingHostRpc>();
-  private resizeCleanup: (() => void) | undefined;
+export function createMcpAppClient(
+  appInfo: { readonly name: string; readonly version: string },
+  options: { readonly autoResize?: boolean } = {},
+): McpAppClient {
+  let nextId = 1;
+  let connected = false;
+  let hostCapabilities: McpUiHostCapabilities | undefined;
+  let hostContext: McpUiHostContext | undefined;
+  const pending = new Map<number | string, PendingHostRpc>();
+  let resizeCleanup: (() => void) | undefined;
+  let activePolls = 0;
+  let activeActions = 0;
+  const actionWaitQueue: Array<() => void> = [];
 
-  private activePolls = 0;
-  private activeActions = 0;
-  private readonly actionWaitQueue: Array<() => void> = [];
-
-  ontoolinput?: (params: McpUiToolInputNotification['params']) => void;
-  ontoolresult?: (params: McpUiToolResultNotification['params']) => void;
-  ontoolcancelled?: (params: McpUiToolCancelledNotification['params']) => void;
-  onhostcontextchanged?: (ctx: McpUiHostContext) => void;
-
-  constructor(
-    private readonly appInfo: { readonly name: string; readonly version: string },
-    private readonly options: { readonly autoResize?: boolean } = {},
-  ) {}
-
-  getHostCapabilities(): McpUiHostCapabilities | undefined {
-    return this.hostCapabilities;
-  }
-
-  getHostContext(): McpUiHostContext | undefined {
-    return this.hostContext;
-  }
-
-  async connect(): Promise<void> {
-    if (this.connected) return;
-    window.addEventListener('message', this.handleWindowMessage);
-
-    const initRes = (await this.rawRequest(
-      'ui/initialize',
-      {
-        appInfo: this.appInfo,
-        appCapabilities: {},
-        protocolVersion: MCP_UI_PROTOCOL_VERSION,
-      },
-      10_000,
-    )) as {
-      hostCapabilities?: McpUiHostCapabilities;
-      hostContext?: McpUiHostContext;
-    };
-
-    this.hostCapabilities = initRes?.hostCapabilities;
-    this.hostContext = initRes?.hostContext;
-    syncThemeFromContext(this.hostContext);
-
-    this.rawNotify('ui/notifications/initialized', {});
-    this.connected = true;
-
-    if (this.options.autoResize) {
-      this.resizeCleanup = this.setupAutoResize();
-    }
-  }
-
-  dispose(): void {
-    window.removeEventListener('message', this.handleWindowMessage);
-    this.resizeCleanup?.();
-    this.resizeCleanup = undefined;
-    for (const entry of this.pending.values()) {
-      clearTimeout(entry.timer);
-      entry.reject(new Error('MCP App view closed'));
-    }
-    this.pending.clear();
-  }
-
-  /**
-   * Executes a background polling `tools/call` using the single dedicated poll slot (`max 1`).
-   * Returns `undefined` if a poll is already in flight.
-   */
-  async callPollTool(
-    name: string,
-    args: Record<string, unknown> = {},
-    timeoutMs = 15_000,
-  ): Promise<StructuredToolResult | undefined> {
-    if (this.activePolls >= 1) return undefined;
-    this.activePolls += 1;
-    try {
-      return (await this.rawRequest(
-        'tools/call',
-        { name, arguments: args },
-        timeoutMs,
-      )) as StructuredToolResult;
-    } finally {
-      this.activePolls = Math.max(0, this.activePolls - 1);
-    }
-  }
-
-  /**
-   * Executes a user-initiated action `tools/call` within the 2-slot action pool (`1 poll + 2 actions <= 3`).
-   */
-  async callActionTool(
-    name: string,
-    args: Record<string, unknown> = {},
-    timeoutMs = 30_000,
-  ): Promise<StructuredToolResult> {
-    if (this.activeActions >= 2) {
-      await new Promise<void>((resolve) => {
-        this.actionWaitQueue.push(resolve);
-      });
-    }
-    this.activeActions += 1;
-    try {
-      return (await this.rawRequest(
-        'tools/call',
-        { name, arguments: args },
-        timeoutMs,
-      )) as StructuredToolResult;
-    } finally {
-      this.activeActions = Math.max(0, this.activeActions - 1);
-      const next = this.actionWaitQueue.shift();
-      next?.();
-    }
-  }
-
-  async readResourceText(uri: string): Promise<string | undefined> {
-    const res = (await this.rawRequest('resources/read', { uri }, 10_000)) as {
-      contents?: ReadonlyArray<{ text?: string }>;
-    };
-    return res?.contents?.[0]?.text;
-  }
-
-  async openExternalUrl(url: string): Promise<void> {
-    if (!this.hostCapabilities?.openLinks) return;
-    await this.rawRequest('ui/open-link', { url }, 5_000).catch(() => {});
-  }
-
-  async sendConversationMessage(text: string): Promise<boolean> {
-    if (!this.hostCapabilities?.message) return false;
-    try {
-      const res = (await this.rawRequest(
-        'ui/message',
-        {
-          role: 'user',
-          content: [{ type: 'text', text }],
-        },
-        10_000,
-      )) as { isError?: boolean };
-      return !res?.isError;
-    } catch {
-      return false;
-    }
-  }
-
-  async openAuxFilePane(fileUri: string): Promise<boolean> {
-    try {
-      const res = (await this.rawRequest(
-        'com.google.antigravity/toggle-aux-pane',
-        {
-          tabType: 'fileView',
-          uri: fileUri,
-        },
-        5_000,
-      )) as { isError?: boolean };
-      return !res?.isError;
-    } catch {
-      return false;
-    }
-  }
-
-  private rawNotify(method: string, params?: Record<string, unknown>): void {
+  const rawNotify = (method: string, params?: Record<string, unknown>): void => {
     if (typeof window === 'undefined' || !window.parent) return;
     window.parent.postMessage(
       params !== undefined ? { jsonrpc: '2.0', method, params } : { jsonrpc: '2.0', method },
       '*',
     );
-  }
+  };
 
-  private rawRequest(
+  const rawRequest = (
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number,
-  ): Promise<unknown> {
-    const id = this.nextId++;
+  ): Promise<unknown> => {
+    const id = nextId++;
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
-        if (this.pending.delete(id)) {
+        if (pending.delete(id)) {
           reject(new Error(`Host RPC "${method}" timed out after ${timeoutMs}ms`));
         }
       }, timeoutMs);
-
-      this.pending.set(id, { timer, resolve, reject });
+      pending.set(id, { timer, resolve, reject });
       window.parent.postMessage({ jsonrpc: '2.0', id, method, params }, '*');
     });
-  }
+  };
 
-  private readonly handleWindowMessage = (event: MessageEvent): void => {
+  const handleWindowMessage = (event: MessageEvent): void => {
     if (event.source !== window.parent) return;
     const msg = event.data as Record<string, unknown> | undefined;
     if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
@@ -263,10 +137,10 @@ export class McpAppClient {
     const hasMethod = typeof msg.method === 'string';
 
     if (hasId && !hasMethod) {
-      const entry = this.pending.get(msg.id as number | string);
+      const entry = pending.get(msg.id as number | string);
       if (!entry) return;
       clearTimeout(entry.timer);
-      this.pending.delete(msg.id as number | string);
+      pending.delete(msg.id as number | string);
       if (msg.error && typeof msg.error === 'object') {
         const errObj = msg.error as { message?: unknown; code?: unknown };
         entry.reject(
@@ -285,18 +159,16 @@ export class McpAppClient {
     if (hasId && hasMethod) {
       const reqId = msg.id;
       const method = msg.method as string;
-      if (method === 'ping' || method === 'ui/resource-teardown') {
-        window.parent.postMessage({ jsonrpc: '2.0', id: reqId, result: {} }, '*');
-      } else {
-        window.parent.postMessage(
-          {
-            jsonrpc: '2.0',
-            id: reqId,
-            error: { code: -32601, message: `Unsupported app method: ${method}` },
-          },
-          '*',
-        );
-      }
+      window.parent.postMessage(
+        method === 'ping' || method === 'ui/resource-teardown'
+          ? { jsonrpc: '2.0', id: reqId, result: {} }
+          : {
+              jsonrpc: '2.0',
+              id: reqId,
+              error: { code: -32601, message: `Unsupported app method: ${method}` },
+            },
+        '*',
+      );
       return;
     }
 
@@ -306,34 +178,24 @@ export class McpAppClient {
         msg.params && typeof msg.params === 'object'
           ? (msg.params as Record<string, unknown>)
           : {};
-      switch (method) {
-        case 'ui/notifications/tool-input':
-          this.ontoolinput?.(params as McpUiToolInputNotification['params']);
-          break;
-        case 'ui/notifications/tool-result':
-          this.ontoolresult?.(params as McpUiToolResultNotification['params']);
-          break;
-        case 'ui/notifications/tool-cancelled':
-          this.ontoolcancelled?.(params as McpUiToolCancelledNotification['params']);
-          break;
-        case 'ui/notifications/host-context-changed': {
-          this.hostContext = {
-            ...(this.hostContext ?? {}),
-            ...(params as Partial<McpUiHostContext>),
-          };
-          syncThemeFromContext(this.hostContext);
-          this.onhostcontextchanged?.(this.hostContext);
-          break;
-        }
+      if (method === 'ui/notifications/tool-input') {
+        client.ontoolinput?.(params as McpUiToolInputNotification['params']);
+      } else if (method === 'ui/notifications/tool-result') {
+        client.ontoolresult?.(params as McpUiToolResultNotification['params']);
+      } else if (method === 'ui/notifications/tool-cancelled') {
+        client.ontoolcancelled?.(params as McpUiToolCancelledNotification['params']);
+      } else if (method === 'ui/notifications/host-context-changed') {
+        hostContext = { ...(hostContext ?? {}), ...(params as Partial<McpUiHostContext>) };
+        syncThemeFromContext(hostContext);
+        client.onhostcontextchanged?.(hostContext);
       }
     }
   };
 
-  private setupAutoResize(): () => void {
+  const setupAutoResize = (): (() => void) => {
     let scheduled = false;
     let lastW = 0;
     let lastH = 0;
-
     const measure = (): void => {
       if (scheduled) return;
       scheduled = true;
@@ -348,18 +210,104 @@ export class McpAppClient {
         if (w !== lastW || h !== lastH) {
           lastW = w;
           lastH = h;
-          this.rawNotify('ui/notifications/size-changed', { width: w, height: h });
+          rawNotify('ui/notifications/size-changed', { width: w, height: h });
         }
       });
     };
-
     measure();
-    if (typeof ResizeObserver === 'undefined') {
-      return () => {};
-    }
+    if (typeof ResizeObserver === 'undefined') return () => {};
     const observer = new ResizeObserver(measure);
     observer.observe(document.documentElement);
     if (document.body) observer.observe(document.body);
     return () => observer.disconnect();
-  }
+  };
+
+  const client: McpAppClient = {
+    getHostCapabilities: () => hostCapabilities,
+    getHostContext: () => hostContext,
+    async connect() {
+      if (connected) return;
+      window.addEventListener('message', handleWindowMessage);
+      const initRes = (await rawRequest(
+        'ui/initialize',
+        { appInfo, appCapabilities: {}, protocolVersion: MCP_UI_PROTOCOL_VERSION },
+        10_000,
+      )) as { hostCapabilities?: McpUiHostCapabilities; hostContext?: McpUiHostContext };
+      hostCapabilities = initRes?.hostCapabilities;
+      hostContext = initRes?.hostContext;
+      syncThemeFromContext(hostContext);
+      rawNotify('ui/notifications/initialized', {});
+      connected = true;
+      if (options.autoResize) resizeCleanup = setupAutoResize();
+    },
+    dispose() {
+      if (typeof window !== 'undefined') window.removeEventListener('message', handleWindowMessage);
+      resizeCleanup?.();
+      resizeCleanup = undefined;
+      for (const entry of pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error('MCP App view closed'));
+      }
+      pending.clear();
+    },
+    async callPollTool(name, args = {}, timeoutMs = 15_000) {
+      if (activePolls >= 1) return undefined;
+      activePolls += 1;
+      try {
+        return (await rawRequest('tools/call', { name, arguments: args }, timeoutMs)) as StructuredToolResult;
+      } finally {
+        activePolls = Math.max(0, activePolls - 1);
+      }
+    },
+    async callActionTool(name, args = {}, timeoutMs = 30_000) {
+      if (activeActions >= 2) {
+        await new Promise<void>((resolve) => {
+          actionWaitQueue.push(resolve);
+        });
+      }
+      activeActions += 1;
+      try {
+        return (await rawRequest('tools/call', { name, arguments: args }, timeoutMs)) as StructuredToolResult;
+      } finally {
+        activeActions = Math.max(0, activeActions - 1);
+        actionWaitQueue.shift()?.();
+      }
+    },
+    async readResourceText(uri) {
+      const res = (await rawRequest('resources/read', { uri }, 10_000)) as {
+        contents?: ReadonlyArray<{ text?: string }>;
+      };
+      return res?.contents?.[0]?.text;
+    },
+    async openExternalUrl(url) {
+      if (!hostCapabilities?.openLinks) return;
+      await rawRequest('ui/open-link', { url }, 5_000).catch(() => {});
+    },
+    async sendConversationMessage(text) {
+      if (!hostCapabilities?.message) return false;
+      try {
+        const res = (await rawRequest(
+          'ui/message',
+          { role: 'user', content: [{ type: 'text', text }] },
+          10_000,
+        )) as { isError?: boolean };
+        return !res?.isError;
+      } catch {
+        return false;
+      }
+    },
+    async openAuxFilePane(fileUri) {
+      try {
+        const res = (await rawRequest(
+          'com.google.antigravity/toggle-aux-pane',
+          { tabType: 'fileView', uri: fileUri },
+          5_000,
+        )) as { isError?: boolean };
+        return !res?.isError;
+      } catch {
+        return false;
+      }
+    },
+  };
+  return client;
 }

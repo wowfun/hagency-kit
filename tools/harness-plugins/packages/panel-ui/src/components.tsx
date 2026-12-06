@@ -1,5 +1,5 @@
 import type { RefObject } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   isChooserGuardRequest,
   PERMISSION_TIERS,
@@ -17,8 +17,52 @@ import type {
   TranscriptTurnRecord,
 } from '../../core/src/types.js';
 import { SafeMarkdown, type MarkdownLinkHandlers } from './markdown.js';
+import type { McpAppClient } from './mcp-app-client.js';
 
 export { PERMISSION_TIERS as TIER_ORDER, tierRank };
+
+export async function claimAndSendWakeNotice(params: {
+  readonly app: McpAppClient;
+  readonly sessionId: string;
+  readonly wakeTurnId?: string;
+  readonly nameTag: string;
+}): Promise<{ readonly cleared: boolean; readonly error?: string }> {
+  const { app, sessionId, wakeTurnId, nameTag } = params;
+  const leaseRes = await app.callActionTool('app_session_action', {
+    sessionId,
+    action: 'ack_wake',
+    lease: true,
+    ...(wakeTurnId ? { turnId: wakeTurnId } : {}),
+  });
+  if (leaseRes.isError) {
+    return {
+      cleared: false,
+      error: leaseRes.content?.[0]?.text ?? 'Failed to claim wake notice',
+    };
+  }
+  const leaseSc = leaseRes.structuredContent as { claimed?: boolean; turnId?: string } | undefined;
+  if (!leaseSc?.claimed) {
+    return { cleared: true };
+  }
+  const effTurn = leaseSc.turnId ?? wakeTurnId;
+  const turnArg = effTurn ? `, turnId="${effTurn}"` : '';
+  let sent = false;
+  try {
+    sent = await app.sendConversationMessage(
+      `Subagent session ${nameTag} (${sessionId}) settled in the background; call inspect(action="output", sessionId="${sessionId}"${turnArg}) to collect its final answer.`,
+    );
+  } finally {
+    await app
+      .callActionTool('app_session_action', {
+        sessionId,
+        action: 'ack_wake',
+        ...(effTurn ? { turnId: effTurn } : {}),
+        ...(sent ? {} : { release: true }),
+      })
+      .catch(() => {});
+  }
+  return { cleared: sent };
+}
 
 export function formatSessionStateLabel(state: string | undefined): string {
   switch (state) {
@@ -32,6 +76,8 @@ export function formatSessionStateLabel(state: string | undefined): string {
       return 'Idle';
     case 'completed':
       return 'Completed';
+    case 'cancelled':
+      return 'Cancelled';
     case 'closing':
       return 'Closing';
     case 'closed':
@@ -41,6 +87,85 @@ export function formatSessionStateLabel(state: string | undefined): string {
     default:
       return state ?? 'Unknown';
   }
+}
+
+export interface CardVisualState {
+  readonly dotClass: string;
+  readonly label: string;
+  readonly isActive: boolean;
+  readonly isFailed: boolean;
+}
+
+export function deriveCardVisualState(params: {
+  readonly rawState: string | undefined;
+  readonly stopReason?: string;
+  readonly isPinnedHistoricalTurn?: boolean;
+  readonly isTurnSettled?: boolean;
+  readonly pollStopped?: boolean;
+}): CardVisualState {
+  const raw = params.rawState ?? 'starting';
+  const stop = params.stopReason;
+
+  if (
+    params.pollStopped &&
+    !params.isPinnedHistoricalTurn &&
+    !params.isTurnSettled &&
+    (raw === 'starting' || raw === 'running' || raw === 'requires_action')
+  ) {
+    return { dotClass: 'closing', label: 'Disconnected', isActive: false, isFailed: false };
+  }
+  if (!params.isPinnedHistoricalTurn) {
+    if (raw === 'requires_action') {
+      return {
+        dotClass: 'requires_action',
+        label: 'Action Required',
+        isActive: true,
+        isFailed: false,
+      };
+    }
+    if ((raw === 'starting' || raw === 'running') && !params.isTurnSettled) {
+      return {
+        dotClass: raw,
+        label: raw === 'starting' ? 'Starting' : 'Running',
+        isActive: true,
+        isFailed: false,
+      };
+    }
+  }
+
+  if (stop === 'error') {
+    return { dotClass: 'failed', label: 'Failed', isActive: false, isFailed: true };
+  }
+  if (stop === 'cancelled') {
+    return { dotClass: 'cancelled', label: 'Cancelled', isActive: false, isFailed: false };
+  }
+  if (stop === 'refusal') {
+    return { dotClass: 'cancelled', label: 'Refused', isActive: false, isFailed: false };
+  }
+  if (stop === 'max_tokens') {
+    return { dotClass: 'cancelled', label: 'Max Tokens', isActive: false, isFailed: false };
+  }
+  if (stop === 'max_turn_requests') {
+    return { dotClass: 'cancelled', label: 'Turn Limit', isActive: false, isFailed: false };
+  }
+  if (stop === 'completed') {
+    return { dotClass: 'completed', label: 'Completed', isActive: false, isFailed: false };
+  }
+  if (!params.isPinnedHistoricalTurn && raw === 'failed') {
+    return { dotClass: 'failed', label: 'Failed', isActive: false, isFailed: true };
+  }
+  if (raw === 'idle') {
+    return { dotClass: 'idle', label: 'Idle', isActive: false, isFailed: false };
+  }
+  if (raw === 'closing' || raw === 'closed') {
+    return { dotClass: raw, label: formatSessionStateLabel(raw), isActive: false, isFailed: false };
+  }
+  return {
+    dotClass: raw,
+    label: formatSessionStateLabel(raw),
+    isActive: false,
+    isFailed: false,
+  };
 }
 
 export function formatProvenanceLabel(prov: ChoiceProvenance | undefined): string {
@@ -123,20 +248,138 @@ export function formatTierDescription(
   }
 }
 
+function isGenericToolTitle(title: string | undefined): boolean {
+  return !title || title === 'tool' || title === 'commandExecution';
+}
+
+function capEventsPreservingContext(
+  sorted: readonly SessionEvent[],
+  maxEvents: number,
+): readonly SessionEvent[] {
+  if (maxEvents <= 0 || sorted.length <= maxEvents) return sorted;
+  const cut = sorted.length - maxEvents;
+  const dropped = sorted.slice(0, cut);
+  const kept = sorted.slice(cut);
+
+  const toolSummaries = new Map<
+    string,
+    { title?: string; kind?: string; locations?: readonly string[] }
+  >();
+  let carryTurnId: string | undefined;
+  let omittedCount = 0;
+
+  for (const ev of dropped) {
+    const p = ev.payload;
+    if (p.type === 'turn_started') carryTurnId = p.turnId;
+    else if (ev.turnId) carryTurnId = ev.turnId;
+
+    if (p.type === 'gap') {
+      omittedCount += p.omittedEvents;
+      continue;
+    }
+    omittedCount += 1;
+    if (p.type === 'tool_call' && p.toolCallId && p.toolCallId !== 'unknown') {
+      const tKey = `${ev.turnId ?? carryTurnId ?? ''}::${p.toolCallId}`;
+      const prev = toolSummaries.get(tKey);
+      toolSummaries.set(tKey, {
+        title: !isGenericToolTitle(p.title) ? p.title : prev?.title,
+        kind: p.kind ?? prev?.kind,
+        locations: p.locations?.length ? p.locations : prev?.locations,
+      });
+    }
+  }
+
+  let runningTurn = carryTurnId;
+  const enriched = kept.map((ev) => {
+    const p = ev.payload;
+    if (p.type === 'turn_started') runningTurn = p.turnId;
+    const effTurn = ev.turnId ?? runningTurn;
+    const withTurn = effTurn && !ev.turnId ? { ...ev, turnId: effTurn } : ev;
+    if (p.type !== 'tool_call' || !p.toolCallId || p.toolCallId === 'unknown') {
+      return withTurn;
+    }
+    const tKey = `${effTurn ?? ''}::${p.toolCallId}`;
+    const saved = toolSummaries.get(tKey);
+    if (!saved) return withTurn;
+    toolSummaries.delete(tKey);
+    return {
+      ...withTurn,
+      payload: {
+        ...p,
+        title: !isGenericToolTitle(p.title) ? p.title : (saved.title ?? p.title),
+        ...(p.kind ?? saved.kind ? { kind: p.kind ?? saved.kind } : {}),
+        ...(p.locations?.length ? { locations: p.locations } : saved.locations ? { locations: saved.locations } : {}),
+      },
+    };
+  });
+
+  if (omittedCount > 0 && enriched.length > 0) {
+    const head = enriched[0]!;
+    if (head.payload.type === 'gap') {
+      enriched[0] = {
+        ...head,
+        payload: {
+          type: 'gap',
+          omittedEvents: head.payload.omittedEvents + omittedCount,
+          beforeSeq: head.payload.beforeSeq,
+        },
+      };
+      return enriched;
+    }
+    if (enriched.length >= maxEvents && maxEvents > 1) {
+      enriched.shift();
+      omittedCount += 1;
+    }
+    const nextHead = enriched[0] ?? head;
+    enriched.unshift({
+      seq: -Math.max(1, nextHead.seq),
+      timestamp: nextHead.timestamp,
+      ...(nextHead.turnId ? { turnId: nextHead.turnId } : {}),
+      payload: {
+        type: 'gap',
+        omittedEvents: omittedCount,
+        beforeSeq: nextHead.seq,
+      },
+    });
+  }
+  return enriched;
+}
+
+function extractHistoryEpoch(turnsVersion: string | undefined): string | undefined {
+  if (!turnsVersion) return undefined;
+  const parts = turnsVersion.split(':');
+  return parts.length >= 2 ? parts[1] : undefined;
+}
+
 export function mergeTranscriptSnapshot(
   prev: ReadTranscriptResult | undefined,
   next: ReadTranscriptResult,
   maxEvents = 1_200,
 ): ReadTranscriptResult {
   if (!prev || next.status === 'expired') {
-    return next;
+    if (next.events.length <= maxEvents) return next;
+    const sortedInit = [...next.events].sort((a, b) => a.seq - b.seq);
+    return {
+      ...next,
+      events: capEventsPreservingContext(sortedInit, maxEvents),
+    };
   }
   const sameSession =
     !prev.session?.sessionId ||
     !next.session?.sessionId ||
     prev.session.sessionId === next.session.sessionId;
-  if (!sameSession) {
-    return next;
+  const prevEpoch = extractHistoryEpoch(prev.turnsVersion);
+  const nextEpoch = extractHistoryEpoch(next.turnsVersion);
+  const historyReset =
+    next.cursor < prev.cursor ||
+    (prevEpoch !== undefined && nextEpoch !== undefined && prevEpoch !== nextEpoch);
+  if (!sameSession || historyReset) {
+    if (next.events.length <= maxEvents) return next;
+    const sortedNext = [...next.events].sort((a, b) => a.seq - b.seq);
+    return {
+      ...next,
+      events: capEventsPreservingContext(sortedNext, maxEvents),
+    };
   }
 
   let mergedTurns: readonly TranscriptTurnRecord[];
@@ -162,10 +405,11 @@ export function mergeTranscriptSnapshot(
   const bySeq = new Map<number, SessionEvent>();
   for (const e of prev.events) bySeq.set(e.seq, e);
   for (const e of next.events) bySeq.set(e.seq, e);
+  const sorted = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
   return {
     ...next,
     turns: mergedTurns,
-    events: [...bySeq.values()].sort((a, b) => a.seq - b.seq).slice(-maxEvents),
+    events: capEventsPreservingContext(sorted, maxEvents),
   };
 }
 
@@ -443,7 +687,7 @@ export function PendingActionForm({
           ) : null}
         </div>
       ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+        <div class="field-group">
           {questions.map((q) => {
             const qInputId = `q-${req.requestId}-${q.id}`;
             return (
@@ -485,7 +729,7 @@ export function PendingActionForm({
           })}
 
           {questions.length === 0 && schemaFields.length > 0 ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+            <div class="field-group">
               {schemaFields.map((field) => {
                 const { id: fieldId, type: fieldType, enumValues, itemEnumValues } = field;
                 const baseLabel = field.title
@@ -686,10 +930,103 @@ export function PendingActionForm({
   );
 }
 
+export function WakeNoticeBanner({ onNotify }: { readonly onNotify: () => void }) {
+  return (
+    <div class="banner banner-info">
+      <div class="row-between">
+        <span>Background subagent turn settled. Notify conversation to collect output.</span>
+        <button type="button" class="btn btn-primary" onClick={onNotify}>
+          Notify conversation
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function applyLoadedTurnSlice(
+  prev: ReadTranscriptResult | undefined,
+  turnId: string,
+  currentOffset: number,
+  sc: { outputSlice?: string; outputTotalChars?: number; outputHasMore?: boolean },
+  expectedSessionId?: string,
+): ReadTranscriptResult | undefined {
+  if (!prev || typeof sc.outputSlice !== 'string') return prev;
+  if (
+    expectedSessionId &&
+    prev.session?.sessionId &&
+    prev.session.sessionId !== expectedSessionId
+  ) {
+    return prev;
+  }
+  return {
+    ...prev,
+    turns: prev.turns.map((t) => {
+      if (t.turnId !== turnId) return t;
+      const existingLen = (t.outputText ?? '').length;
+      if (currentOffset > 0 && existingLen !== currentOffset) {
+        return t;
+      }
+      const combined =
+        currentOffset === 0 ? sc.outputSlice! : `${t.outputText ?? ''}${sc.outputSlice!}`;
+      return {
+        ...t,
+        outputText: combined,
+        outputTotalChars: sc.outputTotalChars ?? combined.length,
+        outputTruncated: Boolean(sc.outputHasMore),
+      };
+    }),
+  };
+}
+
 function originLabel(origin?: 'parent' | 'worker' | 'user_resume'): string {
-  if (origin === 'worker') return 'Worker Prompt';
+  if (origin === 'worker') return 'Subagent Prompt';
   if (origin === 'user_resume') return 'User Follow-up';
-  return 'Parent Prompt';
+  return 'Prompt';
+}
+
+export function coalesceTurnEventsForDisplay(events: readonly SessionEvent[]): SessionEvent[] {
+  const out: SessionEvent[] = [];
+  const byTool = new Map<string, number>();
+
+  for (const ev of events) {
+    const p = ev.payload;
+    const prev = out[out.length - 1];
+    if (p.type === 'thought_delta' && prev?.payload.type === 'thought_delta') {
+      out[out.length - 1] = {
+        ...prev,
+        payload: { type: 'thought_delta', text: prev.payload.text + p.text },
+      };
+      continue;
+    }
+    if (p.type === 'tool_call' && p.toolCallId && p.toolCallId !== 'unknown') {
+      const toolKey = `${ev.turnId ?? ''}::${p.toolCallId}`;
+      const idx = byTool.get(toolKey);
+      const cur = idx !== undefined ? out[idx] : undefined;
+      if (idx !== undefined && cur?.payload.type === 'tool_call') {
+        const cp = cur.payload;
+        const outputSnapshot =
+          p.outputSnapshot !== undefined ? p.outputSnapshot : cp.outputSnapshot;
+        const outputDelta =
+          p.outputDelta !== undefined ? `${cp.outputDelta ?? ''}${p.outputDelta}` : cp.outputDelta;
+        out[idx] = {
+          ...cur,
+          timestamp: ev.timestamp,
+          payload: {
+            ...cp,
+            ...p,
+            title: !isGenericToolTitle(p.title) ? p.title : cp.title,
+            locations: p.locations?.length ? p.locations : cp.locations,
+            ...(outputSnapshot !== undefined ? { outputSnapshot } : {}),
+            ...(outputDelta !== undefined ? { outputDelta } : {}),
+          },
+        };
+        continue;
+      }
+      byTool.set(toolKey, out.length);
+    }
+    out.push(ev);
+  }
+  return out;
 }
 
 export function TranscriptStreamView({
@@ -722,33 +1059,50 @@ export function TranscriptStreamView({
     setPrevPendingCount(transcript.pendingRequests.length);
   }, [transcript.pendingRequests.length, prevPendingCount, focusReturnRef]);
 
+  const grouped = useMemo(() => {
+    const byTurn = new Map<
+      string,
+      { readonly raw: SessionEvent[]; readonly display: readonly SessionEvent[] }
+    >();
+    const rawOrphan: SessionEvent[] = [];
+    const validTurnIds = new Set(transcript.turns.map((t) => t.turnId));
+    const hasLeadingGap =
+      Boolean(transcript.gapBeforeSeq) || transcript.events[0]?.payload.type === 'gap';
+    let currentTurnBucket = hasLeadingGap ? undefined : transcript.turns[0]?.turnId;
+
+    const rawBuckets = new Map<string, SessionEvent[]>();
+    for (const ev of transcript.events) {
+      if (ev.payload.type === 'turn_started') {
+        currentTurnBucket = ev.payload.turnId;
+      }
+      const targetBucket = ev.turnId ?? currentTurnBucket;
+      if (targetBucket && (validTurnIds.size === 0 || validTurnIds.has(targetBucket))) {
+        const list = rawBuckets.get(targetBucket) ?? [];
+        list.push(ev);
+        rawBuckets.set(targetBucket, list);
+      } else {
+        rawOrphan.push(ev);
+      }
+    }
+    for (const [tid, raw] of rawBuckets.entries()) {
+      byTurn.set(tid, { raw, display: coalesceTurnEventsForDisplay(raw) });
+    }
+    return {
+      orphanDisplay: coalesceTurnEventsForDisplay(rawOrphan),
+      byTurn,
+    };
+  }, [transcript.events, transcript.turns, transcript.gapBeforeSeq]);
+
   if (transcript.status === 'expired') {
     return (
       <div class="banner banner-err" role="status" aria-live="polite">
         <strong>Transcript Expired</strong>
         <span>
-          This subagent session was closed and pruned after the retention window (24h / 64 closed
+          This subagent session was closed and pruned after the retention window (7d / 64 closed
           sessions).
         </span>
       </div>
     );
-  }
-
-  const turnEvents = new Map<string, SessionEvent[]>();
-  const orphanEvents: SessionEvent[] = [];
-  let currentTurnBucket = transcript.turns[0]?.turnId;
-
-  for (const ev of transcript.events) {
-    if (ev.payload.type === 'turn_started') {
-      currentTurnBucket = ev.payload.turnId;
-    }
-    if (currentTurnBucket) {
-      const list = turnEvents.get(currentTurnBucket) ?? [];
-      list.push(ev);
-      turnEvents.set(currentTurnBucket, list);
-    } else {
-      orphanEvents.push(ev);
-    }
   }
 
   const renderEventRow = (ev: SessionEvent) => {
@@ -756,8 +1110,8 @@ export function TranscriptStreamView({
     switch (p.type) {
       case 'gap':
         return (
-          <div key={`ev-${ev.seq}`} class="gap-marker">
-            [{p.omittedEvents} intermediate event(s) omitted due to ring budget before #{p.beforeSeq}]
+          <div key={`gap-${ev.seq}-${p.beforeSeq}`} class="gap-marker">
+            [{p.omittedEvents} event(s) omitted before #{p.beforeSeq}]
           </div>
         );
       case 'thought_delta':
@@ -768,6 +1122,15 @@ export function TranscriptStreamView({
               {p.text}
             </div>
           </details>
+        );
+      case 'status_note':
+        return (
+          <div
+            key={`ev-${ev.seq}`}
+            class={p.tone === 'warn' ? 'banner banner-err' : 'gap-marker'}
+          >
+            {p.text}
+          </div>
         );
       case 'tool_call': {
         const badgeClass =
@@ -784,14 +1147,22 @@ export function TranscriptStreamView({
               : p.status === 'failed'
                 ? 'Failed'
                 : 'Pending';
-        const summaryLabel = `${p.kind === 'edit' ? 'Edited' : 'Ran'} ${p.title}`;
+        const flatTitle = p.title.replace(/\s+/g, ' ').trim();
+        const isClipped = flatTitle.length > 88 || p.title.includes('\n');
+        const summaryLabel = `${p.kind === 'edit' ? 'Edited' : 'Ran'} ${
+          flatTitle.length > 88 ? `${flatTitle.slice(0, 88)}...` : flatTitle
+        }`;
+        const toolOut = p.outputSnapshot ?? p.outputDelta;
         const hasDetails =
+          isClipped ||
           (p.locations && p.locations.length > 0) ||
-          (p.outputDelta && p.outputDelta.trim().length > 0);
+          (toolOut && toolOut.trim().length > 0);
         if (!hasDetails) {
           return (
             <div key={`ev-${ev.seq}`} class="row-between" style={{ padding: '3px 6px' }}>
-              <span style={{ fontFamily: 'var(--mono)', fontSize: '12px' }}>{summaryLabel}</span>
+              <span style={{ fontFamily: 'var(--mono)', fontSize: '12px', overflowWrap: 'anywhere' }}>
+                {summaryLabel}
+              </span>
               <span class={badgeClass}>{statusText}</span>
             </div>
           );
@@ -802,10 +1173,11 @@ export function TranscriptStreamView({
               {summaryLabel} <span class={badgeClass}>{statusText}</span>
             </summary>
             <div class="trace-body" aria-live="off">
+              {isClipped ? `$ ${p.title}\n` : ''}
               {p.locations && p.locations.length > 0
                 ? `Paths: ${p.locations.join(', ')}\n`
                 : ''}
-              {p.outputDelta ?? ''}
+              {toolOut ?? ''}
             </div>
           </details>
         );
@@ -844,23 +1216,13 @@ export function TranscriptStreamView({
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+    <div class="field-group" style={{ gap: '10px' }}>
       <div role="status" aria-live="polite" style={{ display: 'contents' }}>
         {transcript.status === 'retained' ? (
           <div class="pill">Retained Transcript (Subprocess Closed)</div>
         ) : null}
         {transcript.needsConversationWake && canSendHostMessage && onNotifyWake ? (
-          <div class="banner banner-info">
-            <div class="row-between">
-              <span>
-                Background subagent turn finished after your approval. Notify the conversation so
-                the waiting worker can collect the final answer.
-              </span>
-              <button type="button" class="btn btn-primary" onClick={onNotifyWake}>
-                Turn finished — Notify conversation
-              </button>
-            </div>
-          </div>
+          <WakeNoticeBanner onNotify={onNotifyWake} />
         ) : null}
       </div>
 
@@ -870,10 +1232,12 @@ export function TranscriptStreamView({
         </div>
       ) : null}
 
-      {orphanEvents.map(renderEventRow)}
+      {grouped.orphanDisplay.map(renderEventRow)}
 
       {transcript.turns.map((turn) => {
-        const evs = turnEvents.get(turn.turnId) ?? [];
+        const bucket = grouped.byTurn.get(turn.turnId);
+        const evs = bucket?.raw ?? [];
+        const displayEvs = bucket?.display ?? [];
         const streamedDraft = evs
           .filter(
             (e): e is SessionEvent & { payload: { type: 'text_delta'; text: string } } =>
@@ -908,12 +1272,12 @@ export function TranscriptStreamView({
               <div class="trace-body">{turn.promptText}</div>
             </details>
 
-            {evs.map(renderEventRow)}
+            {displayEvs.map(renderEventRow)}
 
             {turn.diagnostic ? <div class="banner banner-err">{turn.diagnostic}</div> : null}
 
             {answerText ? (
-              <div aria-live="off">
+              <div aria-live="off" class="field-group">
                 <SafeMarkdown text={answerText} handlers={linkHandlers} />
                 {turn.outputTruncated &&
                 onLoadTurnOutput &&
@@ -933,7 +1297,7 @@ export function TranscriptStreamView({
                 ) : null}
               </div>
             ) : turn.completedAt && (turn.outputTotalChars ?? 0) > 0 && onLoadTurnOutput ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              <div class="field-group">
                 {turn.outputPreview ? (
                   <div style={{ fontSize: '12px', color: 'var(--fg-2)' }}>{turn.outputPreview}</div>
                 ) : null}

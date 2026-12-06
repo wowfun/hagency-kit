@@ -1,9 +1,16 @@
 import { render } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { parseSessionIdFromStubOrUri, tierRank } from '../../core/src/pure/contracts.js';
+import {
+  extractSessionIdFromRoutingMetadata,
+  parseRoutingStubInfo,
+  parseSessionIdFromStubOrUri,
+  tierRank,
+} from '../../core/src/pure/contracts.js';
 import type {
   ConversationPanelSnapshot,
   GlobalPanelSnapshot,
+  NativeSessionListPage,
+  NativeSessionSummary,
   PanelSnapshot,
   PendingActionResolution,
   PermissionTier,
@@ -13,7 +20,9 @@ import type {
   TargetModelCatalog,
 } from '../../core/src/types.js';
 import {
+  applyLoadedTurnSlice,
   AutoDismissNoticeBanner,
+  claimAndSendWakeNotice,
   formatCatalogOriginLabel,
   formatProvenanceLabel,
   formatSessionStateLabel,
@@ -23,9 +32,9 @@ import {
   TranscriptStreamView,
   type AutoDismissNotice,
 } from './components.js';
-import { McpAppClient } from './mcp-app-client.js';
+import { createMcpAppClient } from './mcp-app-client.js';
 
-const app = new McpAppClient(
+const app = createMcpAppClient(
   { name: 'Hagency Subagent Panel', version: '0.1.0' },
   { autoResize: false },
 );
@@ -40,6 +49,11 @@ const FALLBACK_EFFORTS = [
 function PanelApp() {
   const [tab, setTab] = useState<'controls' | 'transcript' | 'global'>('controls');
   const [lockedTranscriptOnly, setLockedTranscriptOnly] = useState(false);
+  const [bootDriver, setBootDriver] = useState<string | undefined>(undefined);
+  const [transcriptBootSessions, setTranscriptBootSessions] = useState<readonly SessionSummary[]>(
+    [],
+  );
+  const [transcriptBootReady, setTranscriptBootReady] = useState(false);
   const [panelState, setPanelState] = useState<PanelSnapshot | undefined>(undefined);
   const [selectedSessionId, setSelectedSessionId] = useState<string | undefined>(undefined);
   const [transcript, setTranscript] = useState<ReadTranscriptResult | undefined>(undefined);
@@ -50,18 +64,53 @@ function PanelApp() {
   );
   const [savingPrefs, setSavingPrefs] = useState(false);
   const [probing, setProbing] = useState(false);
+  const [showNativeBrowser, setShowNativeBrowser] = useState(false);
+  const [nativeCwdInput, setNativeCwdInput] = useState('');
+  const [nativePage, setNativePage] = useState<NativeSessionListPage | undefined>(undefined);
+  const [loadingNative, setLoadingNative] = useState(false);
+  const [importingNativeId, setImportingNativeId] = useState<string | undefined>(undefined);
   const [busySessionIds, setBusySessionIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [loadingTurnIds, setLoadingTurnIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [loadingTurnKeys, setLoadingTurnKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [transcriptPollStopped, setTranscriptPollStopped] = useState(false);
   const [bannerError, setBannerError] = useState<string | undefined>(undefined);
   const [bannerNotice, setBannerNotice] = useState<AutoDismissNotice | undefined>(undefined);
   const [visible, setVisible] = useState(
     typeof document !== 'undefined' ? document.visibilityState === 'visible' : true,
   );
 
+  const selectedSessionIdRef = useRef<string | undefined>(undefined);
+  selectedSessionIdRef.current = selectedSessionId;
   const cursorRef = useRef(0);
   const turnsVersionRef = useRef<string | undefined>(undefined);
+  const transcriptConsecutiveErrRef = useRef(0);
+  const viewTokensRef = useRef<Map<string, string>>(new Map());
+  const notifyingWakeSessionsRef = useRef<Set<string>>(new Set());
+  const nativeCwdSeededRef = useRef(false);
+  const nativeQueryCtxRef = useRef<{ cwd?: string; targetId?: string }>({});
+  const nativeLoadSeqRef = useRef(0);
   const noticeSeqRef = useRef(0);
   const composerRef = useRef<HTMLInputElement>(null);
+  const scrollRef = useRef<HTMLElement>(null);
+  const needsBottomScrollRef = useRef(true);
+  const stickToBottomRef = useRef(true);
+
+  const scrollToBottomNow = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        const cur = scrollRef.current;
+        if (cur) cur.scrollTop = cur.scrollHeight;
+      });
+    }
+  };
+
+  const requestScrollToBottom = () => {
+    needsBottomScrollRef.current = true;
+    stickToBottomRef.current = true;
+    scrollToBottomNow();
+  };
 
   const showNotice = (message: string) => {
     noticeSeqRef.current += 1;
@@ -85,7 +134,7 @@ function PanelApp() {
 
   const resolveFileEntrypointUri = async (uri: string) => {
     const direct = parseSessionIdFromStubOrUri(uri);
-    if (direct && !uri.startsWith('antigravity-file:')) {
+    if (direct && !uri.startsWith('antigravity-file:') && viewTokensRef.current.has(direct)) {
       setSelectedSessionId(direct);
       setTab('transcript');
       setLockedTranscriptOnly(true);
@@ -93,8 +142,12 @@ function PanelApp() {
     }
     try {
       const text = await app.readResourceText(uri);
-      const parsedId = text ? parseSessionIdFromStubOrUri(text) : direct;
+      const stubInfo = text ? parseRoutingStubInfo(text) : undefined;
+      const parsedId = stubInfo?.sessionId ?? direct;
       if (parsedId) {
+        if (stubInfo?.viewToken) {
+          viewTokensRef.current.set(parsedId, stubInfo.viewToken);
+        }
         setSelectedSessionId(parsedId);
         setTab('transcript');
         setLockedTranscriptOnly(true);
@@ -114,14 +167,22 @@ function PanelApp() {
 
   useEffect(() => {
     let pendingUriFromInput: string | undefined;
+    let bootedScopeMode: string | undefined;
 
     app.ontoolinput = (params) => {
+      requestScrollToBottom();
       const args = (params.arguments ?? {}) as Record<string, unknown>;
       if (typeof args.sessionId === 'string' && args.sessionId.trim()) {
         setSelectedSessionId(args.sessionId.trim());
         setTab('transcript');
       } else if (typeof args.uri === 'string' && args.uri.trim()) {
         pendingUriFromInput = args.uri.trim();
+      } else {
+        const metaSessionId = extractSessionIdFromRoutingMetadata(args);
+        if (metaSessionId) {
+          setSelectedSessionId(metaSessionId);
+          setTab('transcript');
+        }
       }
     };
 
@@ -129,17 +190,35 @@ function PanelApp() {
       const sc = result.structuredContent as Record<string, unknown> | undefined;
       if (!sc) return;
       if (sc.mode === 'transcript') {
+        requestScrollToBottom();
+        if (typeof sc.driver === 'string' && sc.driver) {
+          setBootDriver(sc.driver);
+        }
+        if (Array.isArray(sc.recentSessions)) {
+          setTranscriptBootSessions(sc.recentSessions as SessionSummary[]);
+        }
+        setTab('transcript');
+        setLockedTranscriptOnly(true);
+        setTranscriptBootReady(true);
         if (typeof sc.sessionId === 'string' && sc.sessionId) {
+          if (typeof sc.viewToken === 'string' && sc.viewToken) {
+            viewTokensRef.current.set(sc.sessionId, sc.viewToken);
+          }
           setSelectedSessionId(sc.sessionId);
-          setTab('transcript');
-          setLockedTranscriptOnly(true);
         } else if (typeof sc.uri === 'string' && sc.uri) {
           void resolveFileEntrypointUri(sc.uri);
+        } else {
+          const ctxSessionId = extractSessionIdFromRoutingMetadata(app.getHostContext());
+          if (ctxSessionId) {
+            setSelectedSessionId(ctxSessionId);
+          }
         }
         return;
       }
       if (sc.scopeMode === 'global' || sc.scopeMode === 'conversation') {
+        bootedScopeMode = String(sc.scopeMode);
         const snap = sc as unknown as PanelSnapshot;
+        setBootDriver(snap.driver);
         setPanelState(snap);
         if (snap.scopeMode === 'global') {
           setTab('global');
@@ -152,16 +231,35 @@ function PanelApp() {
       .then(() => {
         if (pendingUriFromInput) {
           void resolveFileEntrypointUri(pendingUriFromInput);
+        } else if (!bootedScopeMode) {
+          const ctxSessionId = extractSessionIdFromRoutingMetadata(app.getHostContext());
+          if (ctxSessionId) {
+            setSelectedSessionId((prev) => prev ?? ctxSessionId);
+            setTab('transcript');
+          }
         }
       })
       .catch((err: unknown) => {
         setBannerError(err instanceof Error ? err.message : String(err));
       });
 
-    const onVis = () => setVisible(document.visibilityState === 'visible');
+    const onVis = () => {
+      const isVis = document.visibilityState === 'visible';
+      if (isVis && stickToBottomRef.current) {
+        scrollToBottomNow();
+      }
+      setVisible(isVis);
+    };
+    const onFocus = () => {
+      if (stickToBottomRef.current) {
+        scrollToBottomNow();
+      }
+    };
     document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', onFocus);
     return () => {
       document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('focus', onFocus);
       app.dispose();
     };
   }, []);
@@ -170,63 +268,130 @@ function PanelApp() {
   useEffect(() => {
     cursorRef.current = 0;
     turnsVersionRef.current = undefined;
+    transcriptConsecutiveErrRef.current = 0;
+    setTranscriptPollStopped(false);
+    requestScrollToBottom();
     setTranscript(undefined);
   }, [selectedSessionId]);
+
+  useEffect(() => {
+    if (tab === 'transcript') {
+      transcriptConsecutiveErrRef.current = 0;
+      setTranscriptPollStopped(false);
+      requestScrollToBottom();
+    }
+  }, [tab]);
+
+  // Scroll `.panel-scroll` to bottom whenever opening/switching a transcript (and follow live output while pinned)
+  useEffect(() => {
+    if (tab !== 'transcript' || !visible || !transcript) return;
+    if (
+      selectedSessionId &&
+      transcript.session?.sessionId &&
+      transcript.session.sessionId !== selectedSessionId
+    ) {
+      return;
+    }
+    const el = scrollRef.current;
+    if (!el) return;
+    if (needsBottomScrollRef.current || stickToBottomRef.current) {
+      needsBottomScrollRef.current = false;
+      scrollToBottomNow();
+    }
+  }, [tab, visible, selectedSessionId, transcript]);
 
   const transcriptActive =
     transcript?.session?.state === 'starting' ||
     transcript?.session?.state === 'running' ||
     transcript?.session?.state === 'requires_action';
 
+  const transcriptExpired = transcript?.status === 'expired';
   const transcriptSettledTerminal =
-    transcript?.status === 'retained' ||
-    transcript?.status === 'expired' ||
-    transcript?.session?.state === 'closed' ||
-    transcript?.session?.state === 'failed';
+    !transcriptExpired &&
+    transcript?.session?.sessionId === selectedSessionId &&
+    (transcript?.status === 'retained' ||
+      transcript?.session?.state === 'closed' ||
+      transcript?.session?.state === 'failed');
 
-  // Poll transcript when on transcript tab & visible; stop interval once retained/expired/closed
+  // Poll transcript when on transcript tab & visible; stop on `expired` or repeated errors, and slow-poll settled sessions for external cold resumes
   useEffect(() => {
     if (tab !== 'transcript' || !selectedSessionId || !visible) return;
-    if (transcriptSettledTerminal && transcript?.session?.sessionId === selectedSessionId) return;
+    if (transcriptExpired || transcriptPollStopped) return;
     let cancelled = false;
+    const reqSessionId = selectedSessionId;
 
-    const pollOnce = async () => {
+    const pollOnce = async (forceFullReset = false) => {
       try {
+        const activeViewToken = viewTokensRef.current.get(reqSessionId);
+        const reqAfterSeq = forceFullReset ? 0 : cursorRef.current;
+        const reqTurnsVer = forceFullReset ? undefined : turnsVersionRef.current;
         const res = await app.callPollTool('app_read_transcript', {
-          sessionId: selectedSessionId,
-          afterSeq: cursorRef.current,
+          sessionId: reqSessionId,
+          afterSeq: reqAfterSeq,
           scope: 'full',
-          ...(turnsVersionRef.current ? { knownTurnsVersion: turnsVersionRef.current } : {}),
+          ...(reqTurnsVer ? { knownTurnsVersion: reqTurnsVer } : {}),
+          ...(activeViewToken ? { viewToken: activeViewToken } : {}),
         });
+        if (cancelled || selectedSessionIdRef.current !== reqSessionId) return;
         if (res?.isError) {
+          transcriptConsecutiveErrRef.current += 1;
           const errText = res.content?.[0]?.text ?? 'Failed to read transcript';
-          if (!cancelled) setBannerError(errText);
+          setBannerError(errText);
+          if (transcriptConsecutiveErrRef.current >= 3) {
+            setTranscriptPollStopped(true);
+          }
           return;
         }
         const data = res?.structuredContent as unknown as ReadTranscriptResult | undefined;
-        if (!cancelled && data && typeof data === 'object' && 'status' in data) {
+        if (data && typeof data === 'object' && 'status' in data) {
+          transcriptConsecutiveErrRef.current = 0;
+          if (!forceFullReset && reqAfterSeq > 0 && data.cursor < reqAfterSeq) {
+            cursorRef.current = 0;
+            turnsVersionRef.current = undefined;
+            void pollOnce(true);
+            return;
+          }
           cursorRef.current = data.cursor;
           if (data.turnsVersion) turnsVersionRef.current = data.turnsVersion;
           setTranscript((prev) => mergeTranscriptSnapshot(prev, data, 1_200));
           setBannerError(undefined);
         }
       } catch (err: unknown) {
-        if (!cancelled) {
+        if (!cancelled && selectedSessionIdRef.current === reqSessionId) {
+          transcriptConsecutiveErrRef.current += 1;
           setBannerError(err instanceof Error ? err.message : String(err));
+          if (transcriptConsecutiveErrRef.current >= 3) {
+            setTranscriptPollStopped(true);
+          }
         }
       }
     };
 
-    void pollOnce();
+    if (!transcriptSettledTerminal) {
+      void pollOnce();
+    }
+    const pollMs = transcriptSettledTerminal ? 10_000 : 1_500;
     const interval = setInterval(() => {
       void pollOnce();
-    }, 1_500);
+    }, pollMs);
+    const onWinFocus = () => {
+      void pollOnce();
+    };
+    window.addEventListener('focus', onWinFocus);
 
     return () => {
       cancelled = true;
       clearInterval(interval);
+      window.removeEventListener('focus', onWinFocus);
     };
-  }, [tab, selectedSessionId, visible, transcriptSettledTerminal]);
+  }, [
+    tab,
+    selectedSessionId,
+    visible,
+    transcriptExpired,
+    transcriptSettledTerminal,
+    transcriptPollStopped,
+  ]);
 
   const hasLiveConversationSessions =
     panelState?.scopeMode === 'conversation' &&
@@ -252,16 +417,136 @@ function PanelApp() {
     };
 
     void refreshSessionsOnly();
-    if (!hasLiveConversationSessions) return;
-
+    const pollMs = hasLiveConversationSessions ? 3_500 : 10_000;
     const id = setInterval(() => {
       void refreshSessionsOnly();
-    }, 3_500);
+    }, pollMs);
+    const onWindowFocus = () => {
+      void refreshSessionsOnly();
+    };
+    window.addEventListener('focus', onWindowFocus);
     return () => {
       cancelled = true;
       clearInterval(id);
+      window.removeEventListener('focus', onWindowFocus);
     };
   }, [tab, panelState?.scopeMode, hasLiveConversationSessions, visible]);
+
+  useEffect(() => {
+    if (
+      !nativeCwdSeededRef.current &&
+      panelState?.scopeMode === 'conversation' &&
+      panelState.cwd
+    ) {
+      nativeCwdSeededRef.current = true;
+      setNativeCwdInput(panelState.cwd);
+    }
+  }, [panelState?.scopeMode, panelState?.scopeMode === 'conversation' ? panelState.cwd : undefined]);
+
+  useEffect(() => {
+    setNativePage(undefined);
+  }, [panelState?.activeTargetId]);
+
+  const handleLoadNativeSessions = async (cursor?: string, cwdOverride?: string) => {
+    if (!panelState || panelState.scopeMode !== 'conversation') return;
+    const effectiveCwd = cursor
+      ? nativeQueryCtxRef.current.cwd
+      : (cwdOverride ?? nativeCwdInput).trim() || undefined;
+    const effectiveTargetId = cursor
+      ? (nativeQueryCtxRef.current.targetId ?? panelState.activeTargetId)
+      : panelState.activeTargetId;
+    if (!cursor) {
+      nativeQueryCtxRef.current = { cwd: effectiveCwd, targetId: effectiveTargetId };
+    }
+    const mySeq = ++nativeLoadSeqRef.current;
+    setLoadingNative(true);
+    setBannerError(undefined);
+    try {
+      const res = await app.callActionTool('app_list_native_sessions', {
+        ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+        targetId: effectiveTargetId,
+        ...(cursor ? { cursor } : {}),
+      });
+      if (nativeLoadSeqRef.current !== mySeq) return;
+      if (res.isError) {
+        setBannerError(res.content?.[0]?.text ?? 'Failed to list native sessions');
+        return;
+      }
+      const page = res.structuredContent as unknown as NativeSessionListPage | undefined;
+      if (page && Array.isArray(page.sessions)) {
+        setNativePage((prev) =>
+          cursor && prev
+            ? { ...page, sessions: [...prev.sessions, ...page.sessions] }
+            : page,
+        );
+      }
+    } catch (err: unknown) {
+      if (nativeLoadSeqRef.current === mySeq) {
+        setBannerError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (nativeLoadSeqRef.current === mySeq) {
+        setLoadingNative(false);
+      }
+    }
+  };
+
+  const handleImportNativeSession = async (item: {
+    readonly nativeSessionId: string;
+    readonly cwd: string;
+    readonly targetId?: string;
+    readonly title?: string;
+  }) => {
+    setImportingNativeId(item.nativeSessionId);
+    setBannerError(undefined);
+    try {
+      const res = await app.callActionTool('app_import_native_session', {
+        nativeSessionId: item.nativeSessionId,
+        cwd: item.cwd,
+        ...(item.targetId ? { targetId: item.targetId } : {}),
+        ...(item.title ? { title: item.title } : {}),
+      });
+      if (res.isError) {
+        setBannerError(res.content?.[0]?.text ?? 'Failed to import native session');
+        return;
+      }
+      const sc = res.structuredContent as { session?: SessionSummary } | undefined;
+      const imported = sc?.session;
+      if (!imported) return;
+      setPanelState((prev) => {
+        if (!prev || prev.scopeMode !== 'conversation') return prev;
+        const others = prev.sessions.filter((s) => s.sessionId !== imported.sessionId);
+        return { ...prev, sessions: [imported, ...others] };
+      });
+      setNativePage((prev) =>
+        prev
+          ? {
+              ...prev,
+              sessions: prev.sessions.map((s) =>
+                s.nativeSessionId === item.nativeSessionId
+                  ? {
+                      ...s,
+                      boundSessionId: imported.sessionId,
+                      ...(imported.name ? { boundSessionName: imported.name } : {}),
+                      historyHydrated: true,
+                    }
+                  : s,
+              ),
+            }
+          : prev,
+      );
+      cursorRef.current = 0;
+      turnsVersionRef.current = undefined;
+      setTranscript(undefined);
+      setSelectedSessionId(imported.sessionId);
+      setTab('transcript');
+      showNotice(`Loaded native session ${imported.name ?? imported.sessionId.slice(0, 8)}.`);
+    } catch (err: unknown) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportingNativeId(undefined);
+    }
+  };
 
   const reloadPanelState = async (targetId?: string) => {
     setBannerError(undefined);
@@ -336,14 +621,19 @@ function PanelApp() {
 
   const handleLoadTurnOutput = async (turnId: string, currentOffset: number) => {
     if (!selectedSessionId) return;
-    setLoadingTurnIds((prev) => new Set(prev).add(turnId));
+    const reqSessionId = selectedSessionId;
+    const turnKey = `${reqSessionId}::${turnId}`;
+    setLoadingTurnKeys((prev) => new Set(prev).add(turnKey));
     try {
+      const activeViewToken = viewTokensRef.current.get(reqSessionId);
       const res = await app.callActionTool('app_read_turn_output', {
-        sessionId: selectedSessionId,
+        sessionId: reqSessionId,
         turnId,
         outputOffset: currentOffset,
         outputLimit: 65_536,
+        ...(activeViewToken ? { viewToken: activeViewToken } : {}),
       });
+      if (selectedSessionIdRef.current !== reqSessionId) return;
       if (res.isError) {
         setBannerError(res.content?.[0]?.text ?? 'Failed to load turn output');
         return;
@@ -352,29 +642,17 @@ function PanelApp() {
         | { outputSlice?: string; outputTotalChars?: number; outputHasMore?: boolean }
         | undefined;
       if (!sc || typeof sc.outputSlice !== 'string') return;
-      setTranscript((prev) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          turns: prev.turns.map((t) => {
-            if (t.turnId !== turnId) return t;
-            const combined =
-              currentOffset === 0 ? sc.outputSlice! : `${t.outputText ?? ''}${sc.outputSlice!}`;
-            return {
-              ...t,
-              outputText: combined,
-              outputTotalChars: sc.outputTotalChars ?? combined.length,
-              outputTruncated: Boolean(sc.outputHasMore),
-            };
-          }),
-        };
-      });
+      setTranscript((prev) =>
+        applyLoadedTurnSlice(prev, turnId, currentOffset, sc, reqSessionId),
+      );
     } catch (err: unknown) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      if (selectedSessionIdRef.current === reqSessionId) {
+        setBannerError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoadingTurnIds((prev) => {
+      setLoadingTurnKeys((prev) => {
         const next = new Set(prev);
-        next.delete(turnId);
+        next.delete(turnKey);
         return next;
       });
     }
@@ -473,34 +751,38 @@ function PanelApp() {
     resolution: PendingActionResolution,
   ) => {
     if (!selectedSessionId) return;
-    markSessionBusy(selectedSessionId, true);
+    const reqSessionId = selectedSessionId;
+    markSessionBusy(reqSessionId, true);
     setBannerError(undefined);
     try {
       const res = await app.callActionTool('app_respond_session', {
-        sessionId: selectedSessionId,
+        sessionId: reqSessionId,
         requestId,
         resolution,
       });
-      if (res.isError) {
+      if (res.isError && selectedSessionIdRef.current === reqSessionId) {
         setBannerError(res.content?.[0]?.text ?? 'Failed to respond to pending action');
       }
     } catch (err: unknown) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      if (selectedSessionIdRef.current === reqSessionId) {
+        setBannerError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      markSessionBusy(selectedSessionId, false);
+      markSessionBusy(reqSessionId, false);
     }
   };
 
   const handleSendComposer = async () => {
     if (!selectedSessionId || !composerText.trim()) return;
+    const reqSessionId = selectedSessionId;
     const text = composerText.trim();
     const curState = transcript?.session?.state;
     const mode = curState === 'running' ? 'steer' : 'resume';
-    markSessionBusy(selectedSessionId, true);
+    markSessionBusy(reqSessionId, true);
     setBannerError(undefined);
     try {
       const res = await app.callActionTool('app_send_session_message', {
-        sessionId: selectedSessionId,
+        sessionId: reqSessionId,
         message: text,
         mode,
         ...(transcript?.session?.activeTurnId
@@ -508,22 +790,29 @@ function PanelApp() {
           : {}),
       });
       if (res.isError) {
-        setBannerError(res.content?.[0]?.text ?? `Failed to ${mode} session`);
+        if (selectedSessionIdRef.current === reqSessionId) {
+          setBannerError(res.content?.[0]?.text ?? `Failed to ${mode} session`);
+        }
         return;
       }
-      setComposerText('');
-      if (mode === 'resume') {
-        turnsVersionRef.current = undefined;
-        setTranscript((prev) =>
-          prev && prev.session
-            ? { ...prev, session: { ...prev.session, state: 'running' } }
-            : prev,
-        );
+      if (selectedSessionIdRef.current === reqSessionId) {
+        setComposerText('');
+        if (mode === 'resume') {
+          turnsVersionRef.current = undefined;
+          setTranscriptPollStopped(false);
+          setTranscript((prev) =>
+            prev && prev.session && prev.session.sessionId === reqSessionId
+              ? { ...prev, status: 'live', session: { ...prev.session, state: 'running' } }
+              : prev,
+          );
+        }
       }
     } catch (err: unknown) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      if (selectedSessionIdRef.current === reqSessionId) {
+        setBannerError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      markSessionBusy(selectedSessionId, false);
+      markSessionBusy(reqSessionId, false);
     }
   };
 
@@ -555,21 +844,31 @@ function PanelApp() {
   };
 
   const handleNotifyWake = async () => {
-    if (!selectedSessionId) return;
+    if (!selectedSessionId || notifyingWakeSessionsRef.current.has(selectedSessionId)) return;
+    const reqSessionId = selectedSessionId;
+    notifyingWakeSessionsRef.current.add(reqSessionId);
     try {
-      const name = transcript?.session?.name ?? selectedSessionId.slice(0, 8);
-      const sent = await app.sendConversationMessage(
-        `Subagent session ${name} (${selectedSessionId}) finished after approval in the Side Panel; collect its settled answer.`,
-      );
-      if (sent) {
-        await app.callActionTool('app_session_action', {
-          sessionId: selectedSessionId,
-          action: 'ack_wake',
-        });
-        setTranscript((prev) => (prev ? { ...prev, needsConversationWake: false } : prev));
+      const res = await claimAndSendWakeNotice({
+        app,
+        sessionId: reqSessionId,
+        wakeTurnId: transcript?.session?.lastTurnId,
+        nameTag: transcript?.session?.name ?? reqSessionId.slice(0, 8),
+      });
+      if (selectedSessionIdRef.current !== reqSessionId) return;
+      if (res.error) setBannerError(res.error);
+      else if (res.cleared) {
+        setTranscript((prev) =>
+          prev && prev.session?.sessionId === reqSessionId
+            ? { ...prev, needsConversationWake: false }
+            : prev,
+        );
       }
     } catch (err: unknown) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      if (selectedSessionIdRef.current === reqSessionId) {
+        setBannerError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      notifyingWakeSessionsRef.current.delete(reqSessionId);
     }
   };
 
@@ -612,19 +911,37 @@ function PanelApp() {
         : [];
 
   const selectedTranscriptBusy = selectedSessionId ? busySessionIds.has(selectedSessionId) : false;
+  const selectedLoadingTurnIds = useMemo(() => {
+    const out = new Set<string>();
+    if (!selectedSessionId) return out;
+    const prefix = `${selectedSessionId}::`;
+    for (const k of loadingTurnKeys) {
+      if (k.startsWith(prefix)) out.add(k.slice(prefix.length));
+    }
+    return out;
+  }, [loadingTurnKeys, selectedSessionId]);
   const canSteerSelected =
     transcript?.status === 'live' &&
     transcript.session?.state === 'running' &&
     Boolean(transcript.session.capabilities.steer);
+  const canColdResumeSelected =
+    transcript?.session?.driver === 'acp' &&
+    (transcript.session.state === 'closed' ||
+      (transcript.session.state === 'failed' && transcript.session.turnCount >= 1)) &&
+    Boolean(transcript.session.nativeSessionId);
   const canResumeSelected =
-    transcript?.status === 'live' &&
-    transcript.session?.state === 'idle' &&
-    Boolean(transcript.session.capabilities.resume);
+    (transcript?.status === 'live' &&
+      transcript.session?.state === 'idle' &&
+      Boolean(transcript.session.capabilities.resume)) ||
+    canColdResumeSelected;
   const showTranscriptFooter =
     tab === 'transcript' &&
     Boolean(selectedSessionId) &&
-    transcript?.status === 'live' &&
+    (transcript?.status === 'live' || canColdResumeSelected) &&
     (canSteerSelected || canResumeSelected || transcriptActive);
+
+  const effectiveDriver = panelState?.driver ?? bootDriver ?? transcript?.session?.driver;
+  const switcherSessions = convSnap?.sessions ?? transcriptBootSessions;
 
   return (
     <div class="panel-layout">
@@ -632,7 +949,11 @@ function PanelApp() {
         <div class="row-between">
           <div class="row-inline">
             <strong style={{ fontSize: '14px' }}>
-              {panelState?.driver === 'acp' ? 'ACP Subagents' : 'Codex Subagents'}
+              {effectiveDriver === 'acp'
+                ? 'ACP Subagents'
+                : effectiveDriver === 'codex'
+                  ? 'Codex Subagents'
+                  : 'Subagents'}
             </strong>
             {panelState?.scopeMode === 'global' ? (
               <span class="pill pill-info">Global Settings</span>
@@ -677,7 +998,7 @@ function PanelApp() {
           ) : null}
         </div>
 
-        {tab === 'transcript' && convSnap && convSnap.sessions.length > 1 ? (
+        {tab === 'transcript' && switcherSessions.length > 1 ? (
           <div class="row-inline">
             <label htmlFor="session-switcher-select" style={{ fontSize: '11.5px', color: 'var(--fg-2)' }}>
               Session:
@@ -691,7 +1012,7 @@ function PanelApp() {
                 setSelectedSessionId((e.currentTarget as HTMLSelectElement).value || undefined)
               }
             >
-              {convSnap.sessions.map((s) => (
+              {switcherSessions.map((s) => (
                 <option key={s.sessionId} value={s.sessionId}>
                   {s.name ?? s.sessionId.slice(0, 8)} — {formatSessionStateLabel(s.state)} ({s.turnCount}t)
                 </option>
@@ -701,14 +1022,37 @@ function PanelApp() {
         ) : null}
       </header>
 
-      <main class="panel-scroll">
+      <main
+        ref={scrollRef}
+        class="panel-scroll"
+        onScroll={(e) => {
+          if (tab !== 'transcript' || needsBottomScrollRef.current) return;
+          const el = e.currentTarget as HTMLElement;
+          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
+        }}
+      >
         {bannerError ? (
           <div class="banner banner-err" role="alert">
             <div class="row-between">
               <span>{bannerError}</span>
-              <button type="button" class="btn btn-ghost" onClick={() => setBannerError(undefined)}>
-                Dismiss
-              </button>
+              <div class="row-inline">
+                {transcriptPollStopped ? (
+                  <button
+                    type="button"
+                    class="btn"
+                    onClick={() => {
+                      transcriptConsecutiveErrRef.current = 0;
+                      setBannerError(undefined);
+                      setTranscriptPollStopped(false);
+                    }}
+                  >
+                    Retry
+                  </button>
+                ) : null}
+                <button type="button" class="btn btn-ghost" onClick={() => setBannerError(undefined)}>
+                  Dismiss
+                </button>
+              </div>
             </div>
           </div>
         ) : null}
@@ -724,20 +1068,64 @@ function PanelApp() {
 
         {tab === 'transcript' ? (
           transcript ? (
-            <TranscriptStreamView
-              transcript={transcript}
-              busyAction={selectedTranscriptBusy}
-              canSendHostMessage={Boolean(app.getHostCapabilities()?.message)}
-              onRespond={(reqId, res) => void handleRespondTranscript(reqId, res)}
-              onNotifyWake={() => void handleNotifyWake()}
-              onLoadTurnOutput={(tid, offset) => void handleLoadTurnOutput(tid, offset)}
-              loadingTurnIds={loadingTurnIds}
-              linkHandlers={linkHandlers}
-              focusReturnRef={composerRef}
-            />
-          ) : (
+            <>
+              {transcript.session?.driver === 'acp' &&
+              transcript.session.nativeSessionId &&
+              transcript.events.length === 0 &&
+              (transcript.session.state === 'closed' || transcript.session.state === 'failed') ? (
+                <div class="banner banner-info">
+                  <div class="row-between">
+                    <span>
+                      Local event history is empty for native session{' '}
+                      <code>{transcript.session.nativeSessionId}</code>.
+                    </span>
+                    <button
+                      type="button"
+                      class="btn btn-primary"
+                      disabled={Boolean(importingNativeId)}
+                      onClick={() =>
+                        void handleImportNativeSession({
+                          nativeSessionId: transcript.session!.nativeSessionId,
+                          cwd: transcript.session!.cwd,
+                          targetId: transcript.session!.targetId,
+                          title: transcript.session!.label,
+                        })
+                      }
+                    >
+                      {importingNativeId === transcript.session.nativeSessionId
+                        ? 'Loading...'
+                        : 'Load Native History'}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+              <TranscriptStreamView
+                transcript={transcript}
+                busyAction={selectedTranscriptBusy}
+                canSendHostMessage={Boolean(app.getHostCapabilities()?.message)}
+                onRespond={(reqId, res) => void handleRespondTranscript(reqId, res)}
+                onNotifyWake={() => void handleNotifyWake()}
+                onLoadTurnOutput={(tid, offset) => void handleLoadTurnOutput(tid, offset)}
+                loadingTurnIds={selectedLoadingTurnIds}
+                linkHandlers={linkHandlers}
+                focusReturnRef={composerRef}
+              />
+            </>
+          ) : selectedSessionId || !transcriptBootReady ? (
             <div style={{ color: 'var(--fg-3)' }}>Loading subagent transcript...</div>
+          ) : (
+            <div class="banner">
+              <strong>No active or retained subagent transcripts found</strong>
+              <span>
+                Start a delegated {effectiveDriver === 'acp' ? 'ACP' : 'Codex'} subagent turn to
+                view its live transcript here.
+              </span>
+            </div>
           )
+        ) : null}
+
+        {tab === 'controls' && !convSnap && !panelState ? (
+          <div style={{ color: 'var(--fg-3)' }}>Loading subagent panel...</div>
         ) : null}
 
         {tab === 'controls' && convSnap ? (
@@ -990,7 +1378,125 @@ function PanelApp() {
             </div>
 
             <div class="field-group">
-              <span class="field-label">Subagents in This Conversation</span>
+              <div class="row-between">
+                <span class="field-label">Subagents in This Conversation</span>
+                {convSnap.driver === 'acp' ? (
+                  <button
+                    type="button"
+                    class="btn"
+                    disabled={loadingNative}
+                    onClick={() => {
+                      const nextOpen = !showNativeBrowser;
+                      setShowNativeBrowser(nextOpen);
+                      if (nextOpen && !nativePage) {
+                        void handleLoadNativeSessions(undefined, nativeCwdInput || convSnap.cwd);
+                      }
+                    }}
+                  >
+                    {showNativeBrowser ? 'Hide Native Sessions' : 'Browse Native Sessions'}
+                  </button>
+                ) : null}
+              </div>
+
+              {convSnap.driver === 'acp' && showNativeBrowser ? (
+                <div class="banner">
+                  <div class="row-inline">
+                    <input
+                      id="native-sessions-cwd-input"
+                      type="text"
+                      aria-label="Workspace path filter for native ACP sessions"
+                      class="input-ctrl"
+                      style={{ flex: 1 }}
+                      placeholder="Optional workspace path filter (e.g. /mnt/d/Projects/...)..."
+                      value={nativeCwdInput}
+                      onInput={(e) =>
+                        setNativeCwdInput((e.currentTarget as HTMLInputElement).value)
+                      }
+                    />
+                    <button
+                      type="button"
+                      class="btn btn-primary"
+                      disabled={loadingNative}
+                      onClick={() => void handleLoadNativeSessions()}
+                    >
+                      {loadingNative ? 'Loading...' : 'Query session/list'}
+                    </button>
+                  </div>
+                  {nativePage ? (
+                    nativePage.sessions.length === 0 ? (
+                      <span style={{ fontSize: '12px', color: 'var(--fg-3)' }}>
+                        No native sessions reported by {nativePage.targetId}.
+                      </span>
+                    ) : (
+                      <div class="field-group" style={{ maxHeight: '220px', overflowY: 'auto' }}>
+                        {nativePage.sessions.map((ns: NativeSessionSummary) => {
+                          const importingThis = importingNativeId === ns.nativeSessionId;
+                          const alreadyHydrated = Boolean(ns.boundSessionId && ns.historyHydrated);
+                          return (
+                            <div key={ns.nativeSessionId} class="session-item">
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                                <div class="row-inline">
+                                  <strong>{ns.title ?? ns.nativeSessionId}</strong>
+                                  <span class="pill">{ns.nativeSessionId.slice(0, 14)}</span>
+                                  {ns.boundSessionName ? (
+                                    <span class="pill pill-ok">{ns.boundSessionName}</span>
+                                  ) : null}
+                                </div>
+                                <span style={{ fontSize: '11px', color: 'var(--fg-3)' }}>
+                                  {ns.cwd}
+                                  {ns.updatedAt ? ` · ${ns.updatedAt.slice(0, 19)}` : ''}
+                                </span>
+                              </div>
+                              <div class="row-inline">
+                                {ns.boundElsewhere ? (
+                                  <span class="pill">Bound elsewhere</span>
+                                ) : alreadyHydrated && ns.boundSessionId ? (
+                                  <button
+                                    type="button"
+                                    class="btn"
+                                    onClick={() => {
+                                      setSelectedSessionId(ns.boundSessionId);
+                                      setTab('transcript');
+                                    }}
+                                  >
+                                    Open
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    class="btn btn-primary"
+                                    disabled={Boolean(importingNativeId)}
+                                    onClick={() => void handleImportNativeSession(ns)}
+                                  >
+                                    {importingThis
+                                      ? 'Loading...'
+                                      : ns.boundSessionId
+                                        ? 'Load History'
+                                        : 'Import'}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                        {nativePage.nextCursor ? (
+                          <div>
+                            <button
+                              type="button"
+                              class="btn"
+                              disabled={loadingNative}
+                              onClick={() => void handleLoadNativeSessions(nativePage.nextCursor)}
+                            >
+                              {loadingNative ? 'Loading...' : 'Load More'}
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
+                    )
+                  ) : null}
+                </div>
+              ) : null}
+
               {convSnap.sessions.length === 0 ? (
                 <div style={{ fontSize: '12px', color: 'var(--fg-3)' }}>
                   No subagents started in this conversation yet.
@@ -1111,7 +1617,7 @@ function PanelApp() {
               </div>
               <span style={{ fontSize: '11.5px', color: 'var(--fg-2)' }}>
                 Hard cap on model-requested and default permissions across every <code>run</code> and{' '}
-                <code>resume</code>. Raise this ceiling explicitly to unlock Auto-Review or Full Access below.
+                <code>send</code>. Raise this ceiling explicitly to unlock Auto-Review or Full Access below.
               </span>
               <PermissionTierGrid
                 selectedTier={pendingCeilingWiden ?? globalFileCeiling}
@@ -1364,8 +1870,8 @@ function PanelApp() {
                   }
                 />
                 <span style={{ fontSize: '12px', color: 'var(--fg-2)' }}>
-                  Retain closed turn transcripts on disk (24h TTL / 64 closed sessions; unchecking
-                  purges live sessions' disk transcripts and links upon <code>close()</code>)
+                  Retain closed turn transcripts on disk (7d TTL / 64 closed sessions; unchecking
+                  purges live sessions' disk transcripts and links when cancelled or closed)
                 </span>
               </label>
               {convSnap ? (
@@ -1391,7 +1897,7 @@ function PanelApp() {
               <>
                 <input
                   id="transcript-composer-input"
-                  aria-label={canSteerSelected ? 'Steer running subagent' : 'Resume idle subagent'}
+                  aria-label={canSteerSelected ? 'Steer running subagent' : 'Send follow-up prompt'}
                   ref={composerRef}
                   type="text"
                   class="input-ctrl"
@@ -1399,7 +1905,7 @@ function PanelApp() {
                   placeholder={
                     canSteerSelected
                       ? 'Steer running subagent mid-turn...'
-                      : 'Send follow-up prompt (resume)...'
+                      : 'Send follow-up prompt...'
                   }
                   value={composerText}
                   disabled={selectedTranscriptBusy}
@@ -1417,7 +1923,7 @@ function PanelApp() {
                   disabled={selectedTranscriptBusy || !composerText.trim()}
                   onClick={() => void handleSendComposer()}
                 >
-                  {canSteerSelected ? 'Steer' : 'Resume'}
+                  {canSteerSelected ? 'Steer' : 'Send'}
                 </button>
               </>
             ) : null}
@@ -1438,7 +1944,12 @@ function PanelApp() {
   );
 }
 
-const rootEl = document.getElementById('app');
+export { PanelApp };
+
+const rootEl =
+  typeof document !== 'undefined' && typeof document.getElementById === 'function'
+    ? document.getElementById('app')
+    : null;
 if (rootEl) {
   render(<PanelApp />, rootEl);
 }

@@ -166,6 +166,7 @@ function createLazyDriver(
 
   return {
     driverId,
+    supportsColdResume: driverId === 'acp',
     resolveOpenDefaults,
     async listTargets(
       cwd?: string,
@@ -183,6 +184,19 @@ function createLazyDriver(
     }): Promise<TargetModelCatalog> {
       return (await getDriver()).probeCatalog(options);
     },
+    ...(driverId === 'acp'
+      ? {
+          async listNativeSessions(
+            options: Parameters<NonNullable<SubagentDriver['listNativeSessions']>>[0],
+          ) {
+            const drv = await getDriver();
+            if (!drv.listNativeSessions) {
+              throw new Error(`Driver "${driverId}" does not support listNativeSessions.`);
+            }
+            return drv.listNativeSessions(options);
+          },
+        }
+      : {}),
     async openSession(
       spec: DriverOpenSpec,
       sink: DriverSessionSink,

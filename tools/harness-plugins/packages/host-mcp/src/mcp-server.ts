@@ -1,52 +1,92 @@
 import { randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
+  assertCancelScope,
   assertEffortIdentifier,
+  assertInspectAction,
+  assertOnApprovalRequest,
   assertPermissionTier,
   assertRuntimePreference,
   assertSessionAliasName,
   assertTurnIntent,
+  CANCEL_SCOPES,
+  canonicalizeAllowedRoots,
   DaemonClient,
   DEFAULT_HOST_WAIT_MS,
   DEFAULT_UI_FIRST_WAIT_MS,
-  extractElicitationSchemaLines,
-  isChooserGuardRequest,
+  extractSessionIdFromRoutingMetadata,
+  INSPECT_ACTIONS,
+  isExactUuid,
+  isPathWithinAllowedRoots,
   MAX_HOST_WAIT_MS,
   MAX_IPC_LINE_BYTES,
   NdjsonLineFramer,
+  ON_APPROVAL_REQUEST_MODES,
   parseActionResolutionInput,
+  parseRoutingStubInfo,
   parseSessionIdFromStubOrUri,
   PERMISSION_TIERS,
+  resolveCallerHomeDir,
+  resolveDaemonPaths,
   RUNTIME_PREFERENCES,
+  truncateUtf8Safe,
   TURN_INTENTS,
   type ConversationDefaultsPatch,
   type GlobalPreferencesPatch,
-  type PeekSessionResult,
-  type PendingActionRequest,
+  type NativeSessionListPage,
   type SessionSummary,
-  type TargetDescriptor,
   type WaitSnapshot,
 } from '@hagency/subagent-core';
+import {
+  formatPeekText,
+  formatSnapshotText,
+  formatTargetsText,
+  renderPendingRequestBlock,
+  type McpDriverMode,
+} from './format.js';
 import { CARD_HTML, PANEL_HTML } from './generated/ui-assets.js';
+import { DEFAULT_WAIT_CLI_MAX_INLINE_BYTES, runWaitCli } from './wait-cli.js';
+
+export {
+  DEFAULT_WAIT_CLI_MAX_INLINE_BYTES,
+  formatPeekText,
+  formatSnapshotText,
+  formatTargetsText,
+  renderPendingRequestBlock,
+  runWaitCli,
+  type McpDriverMode,
+};
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const MAX_DETAILS_RENDER_CHARS = 4_096;
+const MAX_PROMPT_FILE_BYTES = 512 * 1024;
 const SUPPORTED_MCP_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
 const DEFAULT_MCP_VERSION = '2025-03-26';
 const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 const MCP_UI_EXTENSION_ID = 'io.modelcontextprotocol/ui';
 
-export type McpDriverMode = 'acp' | 'codex';
-
 export interface McpHostOptions {
   readonly driver: McpDriverMode;
   readonly pluginDataDir?: string;
   readonly customStateDir?: string;
+  readonly trustedPromptDirs?: readonly string[];
   readonly callerOwnerId?: string;
   readonly sharedTransport?: boolean;
+  readonly progressHeartbeatIntervalMs?: number;
+  readonly daemonClient?: DaemonClient;
   readonly stdin?: Readable;
   readonly stdout?: Writable;
 }
@@ -73,15 +113,21 @@ interface McpCallToolResult {
   readonly isError?: boolean;
 }
 
-const UI_GATED_TOOL_NAMES = new Set([
+const PROGRESS_HEARTBEAT_TOOL_NAMES = new Set(['run', 'send', 'wait', 'respond']);
+const DEFAULT_PROGRESS_HEARTBEAT_MS = 5_000;
+
+export const UI_GATED_TOOL_NAMES = new Set([
   'panel',
   'view_transcript',
   'app_get_global_state',
   'app_set_global_preferences',
   'app_get_conversation_state',
   'app_list_conversation_sessions',
+  'app_list_native_sessions',
+  'app_import_native_session',
   'app_set_conversation_defaults',
   'app_probe_catalog',
+  'app_focus_transcript',
   'app_read_transcript',
   'app_read_turn_output',
   'app_send_session_message',
@@ -95,6 +141,8 @@ const UNSCOPED_ALLOWED_TOOL_NAMES = new Set([
   'app_get_global_state',
   'app_set_global_preferences',
   'app_probe_catalog',
+  'app_read_transcript',
+  'app_read_turn_output',
 ]);
 
 function redirectConsoleToStderr(): void {
@@ -109,171 +157,69 @@ function redirectConsoleToStderr(): void {
   console.debug = writeStderr;
 }
 
-function respondHintForKind(req: PendingActionRequest): string {
-  if (req.kind === 'permission') {
-    if (isChooserGuardRequest(req)) {
-      return 'respond hint: pass decision="selected" with an explicit optionId, or decision="denied".';
-    }
-    if (req.options && req.options.length > 0) {
-      const hasAllowOnce = req.options.some((o) => o.kind === 'allow_once');
-      return hasAllowOnce
-        ? 'respond hint: pass decision="selected" with optionId, or decision="approved" / "denied".'
-        : 'respond hint: pass decision="selected" with an explicit optionId (no allow_once option is offered), or decision="denied".';
-    }
-    return 'respond hint: pass decision="approved" (optional rememberForSession=true) or decision="denied".';
+function tryReadLocalStubInfo(
+  uriOrPath: string | undefined,
+  pluginDataDir?: string,
+  customStateDir?: string,
+): { readonly sessionId: string; readonly viewToken?: string } | undefined {
+  if (!uriOrPath) return undefined;
+  let localPath: string;
+  try {
+    localPath = uriOrPath.startsWith('file://') ? fileURLToPath(uriOrPath) : uriOrPath;
+  } catch {
+    return undefined;
   }
-  return 'respond hint: pass decision="answers" with answers={ "<id>": value }, decision="denied", or decision="cancelled".';
+  if (!isAbsolute(localPath) || !/-subagent$/i.test(localPath)) return undefined;
+  const resolvedParent = resolve(dirname(localPath));
+  const allowedParents = new Set<string>();
+  if (pluginDataDir) {
+    allowedParents.add(resolve(pluginDataDir, 'sessions'));
+  }
+  allowedParents.add(resolve(resolveDaemonPaths(customStateDir).stateDir, 'sessions'));
+  const matchesAllowedParent =
+    process.platform === 'win32'
+      ? [...allowedParents].some((p) => p.toLowerCase() === resolvedParent.toLowerCase())
+      : allowedParents.has(resolvedParent);
+  if (!matchesAllowedParent) return undefined;
+
+  try {
+    const st = statSync(localPath);
+    if (!st.isFile() || st.size > 2_048) return undefined;
+    const raw = readFileSync(localPath, 'utf8');
+    return parseRoutingStubInfo(raw);
+  } catch {
+    return undefined;
+  }
 }
 
-export function renderPendingRequestBlock(req: PendingActionRequest): string[] {
-  const lines: string[] = [
-    `requestId: ${req.requestId}`,
-    `kind: ${req.kind}`,
-    `title: ${req.title}`,
-  ];
-  if (req.toolKind) {
-    lines.push(`toolKind: ${req.toolKind}`);
-  }
-  if (req.requiresExplicitSelection) {
-    lines.push('requiresExplicitSelection: true');
-  }
-  if (req.locations && req.locations.length > 0) {
-    lines.push(`locations: ${req.locations.join(', ')}`);
-  }
-  if (req.options && req.options.length > 0) {
-    lines.push(
-      `options: ${req.options
-        .map((o) => `${o.optionId} (${o.label} [${o.kind}])`)
-        .join(' | ')}`,
-    );
-  }
-  if (req.questions && req.questions.length > 0) {
-    for (const q of req.questions) {
-      const secretBadge = q.isSecret ? ' [SECRET - DO NOT SEND SECRET VALUES IN CHAT]' : '';
-      lines.push(`question [${q.id}]${secretBadge}: ${q.question}`);
-      if (q.options && q.options.length > 0) {
-        lines.push(`  choices: ${q.options.map((c) => c.label).join(', ')}`);
-      }
-    }
-  }
-
-  const schemaFieldLines =
-    req.schemaSummary && req.schemaSummary.length > 0
-      ? req.schemaSummary
-      : extractElicitationSchemaLines(req.details);
-  if (schemaFieldLines.length > 0) {
-    lines.push(...schemaFieldLines);
-  }
-
-  if (req.detailsPreview !== undefined && req.detailsPreview.length > 0) {
-    const truncSuffix = req.detailsTruncated
-      ? `\n... (truncated at ${req.detailsPreview.length}/${req.detailsTotalChars ?? req.detailsPreview.length} chars — call peek(sessionId="${req.sessionId}", requestId="${req.requestId}", detailsOffset=${req.detailsPreview.length}, detailsLimit=16384) to inspect more)`
-      : '';
-    lines.push(`details: ${req.detailsPreview}${truncSuffix}`);
-  } else if (req.details && Object.keys(req.details).length > 0) {
-    try {
-      const json = JSON.stringify(req.details, null, 2);
-      const bounded =
-        json.length <= MAX_DETAILS_RENDER_CHARS
-          ? json
-          : `${json.slice(0, MAX_DETAILS_RENDER_CHARS)}\n... (truncated)`;
-      lines.push(`details: ${bounded}`);
-    } catch {}
-  }
-  lines.push(respondHintForKind(req));
-  return lines;
-}
-
-export function formatSnapshotText(snapshot: WaitSnapshot): string {
-  const runtimeLabel = snapshot.session.resolvedRuntime ?? 'pending';
-  const lines: string[] = [
-    `status: ${snapshot.status}`,
-    `sessionId: ${snapshot.session.sessionId}`,
-    ...(snapshot.session.name ? [`name: ${snapshot.session.name}`] : []),
-    ...(snapshot.turnId ? [`turnId: ${snapshot.turnId}`] : []),
-    ...(snapshot.session.nativeSessionId
-      ? [`nativeSessionId: ${snapshot.session.nativeSessionId}`]
-      : []),
-    ...(snapshot.session.label ? [`label: ${snapshot.session.label}`] : []),
-    ...(snapshot.session.transcriptFileUri
-      ? [`transcriptFileUri: ${snapshot.session.transcriptFileUri}`]
-      : []),
-    `target: ${snapshot.session.targetId} (runtime: ${runtimeLabel}, permissionTier: ${snapshot.session.permissionTier}${
-      snapshot.session.model ? `, model: ${snapshot.session.model}` : ''
-    }${snapshot.session.effort ? `, effort: ${snapshot.session.effort}` : ''})`,
-    `cursor: ${snapshot.cursor}`,
-  ];
-
-  if (snapshot.alreadyResolved) {
-    lines.push('alreadyResolved: true');
-  }
-  if (snapshot.stopReason) {
-    lines.push(`stopReason: ${snapshot.stopReason}`);
-  }
-  if (snapshot.diagnostic) {
-    lines.push(`diagnostic: ${snapshot.diagnostic}`);
-  }
-
-  const pendingList = snapshot.pendingRequests ?? [];
-  const omittedPending = snapshot.omittedPendingRequests ?? [];
-  const totalOmitted = snapshot.omittedPendingTotalCount ?? omittedPending.length;
-  const totalPendingCount = pendingList.length + totalOmitted;
-
-  if (snapshot.status === 'requires_action' && totalPendingCount > 0) {
-    lines.push('');
-    lines.push(
-      `=== ACTION REQUIRED FROM PARENT (${totalPendingCount} pending request${
-        totalPendingCount > 1 ? 's' : ''
-      }) ===`,
-    );
-    for (let i = 0; i < pendingList.length; i++) {
-      if (i > 0) lines.push('---');
-      lines.push(...renderPendingRequestBlock(pendingList[i]!));
-    }
-    if (omittedPending.length > 0 || totalOmitted > 0) {
-      lines.push('---');
-      lines.push(`Additional pending requests (${totalOmitted}):`);
-      for (const om of omittedPending) {
-        lines.push(`- ${om.requestId} [${om.kind}]: ${om.title}`);
-      }
-      if (totalOmitted > omittedPending.length) {
-        lines.push(`... and ${totalOmitted - omittedPending.length} more pending request(s).`);
-      }
-    }
-    if (totalPendingCount > 1) {
-      lines.push(
-        'batch hint: pass requestIds=["<id1>", "<id2>", ...] with decision="approved" | "denied" | "cancelled" for compatible one-shot permission prompts.',
-      );
-    }
-  }
-
-  if (snapshot.status === 'running') {
-    lines.push('');
-    lines.push(
-      'Turn is actively running in the session pool. Call `wait` to continue waiting for completion or `requires_action`, or `steer` to inject mid-turn guidance.',
-    );
-  } else if (snapshot.output !== undefined && snapshot.output.length > 0) {
-    lines.push('');
-    lines.push('=== SUBAGENT OUTPUT ===');
-    lines.push(snapshot.output);
-    if (snapshot.outputTruncated) {
-      const turnParam = snapshot.turnId ? `, turnId="${snapshot.turnId}"` : '';
-      lines.push('');
-      lines.push(
-        `[Output paged at ${snapshot.outputReturnedChars}/${snapshot.outputTotalChars} chars — call peek(sessionId="${snapshot.session.sessionId}"${turnParam}, outputOffset=${snapshot.outputReturnedChars}, outputLimit=200000) to read the next page.]`,
-      );
-    }
-  }
-
-  return lines.join('\n');
-}
-
-function buildCardStructuredBootstrap(snapshot: WaitSnapshot): Record<string, unknown> {
+function buildCardStructuredBootstrap(
+  snapshot: WaitSnapshot,
+  pluginDataDir?: string,
+  customStateDir?: string,
+): Record<string, unknown> {
   const s = snapshot.session;
+  const stubInfo = tryReadLocalStubInfo(s.transcriptFileUri, pluginDataDir, customStateDir);
+  const effectiveStopReason = snapshot.stopReason ?? s.lastStopReason;
+  const rawDiag = snapshot.diagnostic ?? s.lastDiagnostic;
+  const isSettled = snapshot.status === 'settled';
+  const cardStatus =
+    snapshot.status === 'running'
+      ? s.state === 'starting'
+        ? 'starting'
+        : 'running'
+      : snapshot.status === 'requires_action'
+        ? 'requires_action'
+        : effectiveStopReason === 'error' || s.state === 'failed'
+          ? 'failed'
+          : effectiveStopReason === 'cancelled'
+            ? 'cancelled'
+            : effectiveStopReason === 'completed'
+              ? 'completed'
+              : s.state;
   return {
     sessionId: s.sessionId,
     ...(snapshot.turnId ? { turnId: snapshot.turnId } : {}),
-    status: s.state,
+    status: cardStatus,
     driver: s.driver,
     targetId: s.targetId,
     ...(s.name ? { name: s.name } : {}),
@@ -283,30 +229,16 @@ function buildCardStructuredBootstrap(snapshot: WaitSnapshot): Record<string, un
     ...(s.effort ? { effort: s.effort } : {}),
     ...(s.resolvedRuntime ? { runtime: s.resolvedRuntime } : {}),
     createdAt: s.createdAt,
+    ...(isSettled ? { completedAt: s.updatedAt } : {}),
+    ...(effectiveStopReason ? { stopReason: effectiveStopReason } : {}),
+    ...(rawDiag ? { diagnostic: truncateUtf8Safe(rawDiag, 384).slice } : {}),
     ...(s.transcriptFileUri ? { transcriptFileUri: s.transcriptFileUri } : {}),
+    ...(stubInfo?.viewToken ? { viewToken: stubInfo.viewToken } : {}),
   };
 }
 
-export function formatTargetsText(targets: readonly TargetDescriptor[]): string {
-  if (targets.length === 0) return 'No targets discovered.';
-  return targets
-    .map((t) => {
-      const flags = [
-        t.available ? 'available' : 'unavailable',
-        `runtime=${t.runtime}`,
-        ...(t.isDefault ? ['default'] : []),
-      ].join(', ');
-      const ver = t.version ? ` (${t.version})` : '';
-      const bin = t.binaryPath ? ` -> ${t.binaryPath}` : '';
-      const home = t.homeDir ? ` [home=${t.homeDir}]` : '';
-      const notes = t.notes ? ` — ${t.notes}` : '';
-      return `- ${t.id} [${flags}]${ver}${bin}${home}${notes}`;
-    })
-    .join('\n');
-}
-
 function formatSessionsText(sessions: readonly SessionSummary[]): string {
-  if (sessions.length === 0) return 'No active sessions for this conversation.';
+  if (sessions.length === 0) return 'No sessions found for this conversation.';
   return sessions
     .map((s) => {
       const aliasPart = s.name ? ` [${s.name}]` : '';
@@ -318,51 +250,228 @@ function formatSessionsText(sessions: readonly SessionSummary[]): string {
         : s.lastTurnId
           ? `, lastTurn=${s.lastTurnId}`
           : '';
+      const stopPart = s.lastStopReason ? `, stop=${s.lastStopReason}` : '';
       const pendingPart = s.pendingRequestCount > 0 ? `, pending=${s.pendingRequestCount}` : '';
-      return `- ${s.sessionId}${aliasPart}${labelPart}: state=${s.state}, target=${s.targetId}, runtime=${runtimePart}, tier=${s.permissionTier}, turns=${s.turnCount}${turnPart}, seq=${s.latestSeq}${nativePart}${pendingPart}`;
+      return `- ${s.sessionId}${aliasPart}${labelPart}: state=${s.state}, canSend=${s.canSend}, target=${s.targetId}, runtime=${runtimePart}, tier=${s.permissionTier}, turns=${s.turnCount}${turnPart}${stopPart}, seq=${s.latestSeq}${nativePart}${pendingPart}`;
     })
     .join('\n');
 }
 
-export function formatPeekText(peeked: PeekSessionResult): string {
-  const lines = [
-    `sessionId: ${peeked.session.sessionId}${peeked.session.name ? ` [${peeked.session.name}]` : ''}${
-      peeked.session.label ? ` ("${peeked.session.label}")` : ''
-    } (state: ${peeked.session.state}, runtime: ${peeked.session.resolvedRuntime ?? 'pending'}${
-      peeked.turnId ? `, turnId: ${peeked.turnId}` : ''
-    }, cursor: ${peeked.cursor})`,
-  ];
-
-  if (peeked.outputSlice !== undefined) {
-    const start = peeked.outputOffset ?? 0;
-    const end = start + peeked.outputSlice.length;
-    const turnArg = peeked.turnId ? `, turnId="${peeked.turnId}"` : '';
-    lines.push('');
+function formatNativeSessionsText(page: NativeSessionListPage): string {
+  if (page.sessions.length === 0) {
+    return `No native sessions reported by target "${page.targetId}"${
+      page.cwd ? ` for cwd=${page.cwd}` : ''
+    }.`;
+  }
+  const lines = page.sessions.map((s) => {
+    const titlePart = s.title ? ` "${s.title}"` : '';
+    const updatedPart = s.updatedAt ? `, updatedAt=${s.updatedAt}` : '';
+    const boundPart = s.boundSessionId
+      ? `, boundSession=${s.boundSessionId}${
+          s.boundSessionName ? ` [${s.boundSessionName}]` : ''
+        } (historyHydrated=${Boolean(s.historyHydrated)})`
+      : s.boundElsewhere
+        ? ', boundElsewhere=true'
+        : '';
+    return `- ${s.nativeSessionId}${titlePart}: target=${s.targetId}, cwd=${s.cwd}${updatedPart}${boundPart}`;
+  });
+  if (page.nextCursor) {
     lines.push(
-      `=== OUTPUT PAGE [${start}..${end} of ${peeked.outputTotalChars ?? end}, hasMore=${Boolean(peeked.outputHasMore)}] ===`,
+      `\nnextCursor: ${page.nextCursor} (pass cursor=${JSON.stringify(page.nextCursor)} to inspect(action="native_sessions") for the next page)`,
     );
-    lines.push(peeked.outputSlice);
-    if (peeked.outputHasMore) {
-      lines.push('');
-      lines.push(
-        `[Next page: peek(sessionId="${peeked.session.sessionId}"${turnArg}, outputOffset=${end}, outputLimit=200000)]`,
+  }
+  lines.push(
+    `\nHint: For unbound sessions, pass resumeNativeSessionId="<nativeSessionId>" to run (or import from the ACP Subagents panel). For sessions already showing boundSession=<id>, call send(sessionId="<id>") instead; boundElsewhere=true sessions belong to another conversation and cannot be attached.`,
+  );
+  return lines.join('\n');
+}
+
+function isSafeBrainSubdirId(id: string | undefined): id is string {
+  return Boolean(
+    id &&
+      id.length <= 128 &&
+      !id.includes('\0') &&
+      id !== '.' &&
+      id !== '..' &&
+      !/[/\\]/.test(id),
+  );
+}
+
+function discoverBrainRootDirs(pluginDataDir?: string): string[] {
+  const roots = new Set<string>();
+  if (pluginDataDir && isAbsolute(pluginDataDir)) {
+    // Antigravity sets `PLUGIN_DATA = <appDataDir>/plugin_data/<pluginId>`
+    roots.add(resolve(pluginDataDir, '..', '..', 'brain'));
+  }
+  const callerHome = resolveCallerHomeDir(process.env);
+  if (callerHome && isAbsolute(callerHome)) {
+    roots.add(resolve(callerHome, '.gemini', 'antigravity', 'brain'));
+  }
+  const osHome = homedir();
+  if (osHome && isAbsolute(osHome)) {
+    roots.add(resolve(osHome, '.gemini', 'antigravity', 'brain'));
+  }
+  return [...roots];
+}
+
+function buildConversationPromptDirs(params: {
+  readonly explicitTrustedDirs?: readonly string[];
+  readonly brainRoots: readonly string[];
+  readonly identity: ResolvedCallIdentity;
+  readonly explicitFixedOwner?: string;
+}): string[] {
+  const candidates = new Set<string>();
+  if (params.explicitTrustedDirs) {
+    for (const d of params.explicitTrustedDirs) {
+      if (d && isAbsolute(d)) candidates.add(resolve(d));
+    }
+  }
+  const scopedIds: string[] = [];
+  if (params.identity.fromMeta) {
+    if (isSafeBrainSubdirId(params.identity.ownerId)) scopedIds.push(params.identity.ownerId);
+    if (
+      isSafeBrainSubdirId(params.identity.workerId) &&
+      params.identity.workerId !== params.identity.ownerId
+    ) {
+      scopedIds.push(params.identity.workerId);
+    }
+  } else if (isSafeBrainSubdirId(params.explicitFixedOwner)) {
+    scopedIds.push(params.explicitFixedOwner);
+  }
+  for (const brainRoot of params.brainRoots) {
+    if (params.identity.fromMeta || isSafeBrainSubdirId(params.explicitFixedOwner)) {
+      for (const sid of scopedIds) {
+        candidates.add(resolve(brainRoot, sid));
+      }
+    } else {
+      candidates.add(brainRoot);
+    }
+  }
+  return [...candidates];
+}
+
+function isWithinAllowedRoots(realFile: string, rawRoots: readonly string[]): boolean {
+  const existing = rawRoots.filter((dir) => {
+    try {
+      return existsSync(dir);
+    } catch {
+      return false;
+    }
+  });
+  if (existing.length === 0) return false;
+  const canonicalRoots = canonicalizeAllowedRoots(existing[0]!, existing.slice(1));
+  return isPathWithinAllowedRoots(realFile, existing[0]!, existing.slice(1), canonicalRoots);
+}
+
+function resolveTurnPromptWithOptionalFile(params: {
+  readonly rawPrompt: unknown;
+  readonly rawPromptFile: unknown;
+  readonly baseCwd?: string;
+  readonly allowedWorkspaceDirs: readonly string[];
+  readonly trustedPromptDirs: readonly string[];
+}): string {
+  if (params.rawPromptFile !== undefined && typeof params.rawPromptFile !== 'string') {
+    throw new Error('promptFile must be a file path string when provided.');
+  }
+  const rawFile = typeof params.rawPromptFile === 'string' ? params.rawPromptFile.trim() : '';
+
+  if (!rawFile) {
+    if (typeof params.rawPrompt !== 'string' || params.rawPrompt.trim().length === 0) {
+      throw new Error('prompt is required and must be a non-empty string (or pass promptFile).');
+    }
+    return params.rawPrompt;
+  }
+
+  if (params.rawPrompt !== undefined && typeof params.rawPrompt !== 'string') {
+    throw new Error('prompt must be a string when provided.');
+  }
+  const inlinePrompt = typeof params.rawPrompt === 'string' ? params.rawPrompt.trim() : '';
+  if (rawFile.includes('\0') || /^[/\\]{2}/.test(rawFile)) {
+    throw new Error(
+      `promptFile "${rawFile}" must reside within cwd, additionalDirectories, or a configured prompt artifact directory.`,
+    );
+  }
+
+  const candidatePath = isAbsolute(rawFile)
+    ? rawFile
+    : params.baseCwd
+      ? resolve(params.baseCwd, rawFile)
+      : resolve(rawFile);
+
+  let realFile: string;
+  let st: ReturnType<typeof statSync>;
+  try {
+    realFile = realpathSync(candidatePath);
+    st = statSync(realFile);
+  } catch {
+    throw new Error(`promptFile does not exist or cannot be resolved: "${rawFile}".`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`promptFile "${rawFile}" must point to a regular file.`);
+  }
+  if (st.size > MAX_PROMPT_FILE_BYTES) {
+    throw new Error(
+      `promptFile "${rawFile}" exceeds maximum size (${st.size} > ${MAX_PROMPT_FILE_BYTES} bytes).`,
+    );
+  }
+
+  const allowed =
+    isWithinAllowedRoots(realFile, params.allowedWorkspaceDirs) ||
+    isWithinAllowedRoots(realFile, params.trustedPromptDirs);
+  if (!allowed) {
+    throw new Error(
+      `promptFile "${rawFile}" must reside within cwd, additionalDirectories, or a configured prompt artifact directory.`,
+    );
+  }
+
+  const fd = openSync(realFile, 'r');
+  let buf: Buffer;
+  try {
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) {
+      throw new Error(`promptFile "${rawFile}" must point to a regular file.`);
+    }
+    if (fst.size > MAX_PROMPT_FILE_BYTES) {
+      throw new Error(
+        `promptFile "${rawFile}" exceeds maximum size (${fst.size} > ${MAX_PROMPT_FILE_BYTES} bytes).`,
       );
     }
-  }
-  if (peeked.detailsSlice !== undefined) {
-    const start = peeked.detailsOffset ?? 0;
-    const end = start + peeked.detailsSlice.length;
-    lines.push('');
-    lines.push(
-      `=== REQUEST DETAILS PAGE [${start}..${end} of ${peeked.detailsTotalChars ?? end}, hasMore=${Boolean(peeked.detailsHasMore)}] ===`,
+    let chunkBuf = Buffer.allocUnsafe(
+      Math.min(MAX_PROMPT_FILE_BYTES + 1, Math.max(fst.size + 1, 4_096)),
     );
-    lines.push(peeked.detailsSlice);
-    if (peeked.detailsHasMore) {
-      lines.push('');
-      lines.push(`[Next details page: pass detailsOffset=${end} with the same requestId]`);
+    let totalRead = 0;
+    while (totalRead <= MAX_PROMPT_FILE_BYTES) {
+      if (totalRead === chunkBuf.length) {
+        const grow = Math.min(65_536, MAX_PROMPT_FILE_BYTES + 1 - totalRead);
+        if (grow <= 0) break;
+        chunkBuf = Buffer.concat([chunkBuf, Buffer.allocUnsafe(grow)]);
+      }
+      const n = readSync(fd, chunkBuf, totalRead, chunkBuf.length - totalRead, null);
+      if (n <= 0) break;
+      totalRead += n;
     }
+    if (totalRead > MAX_PROMPT_FILE_BYTES) {
+      throw new Error(
+        `promptFile "${rawFile}" exceeds maximum size (>${MAX_PROMPT_FILE_BYTES} bytes).`,
+      );
+    }
+    buf = chunkBuf.subarray(0, totalRead);
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {}
   }
-  return lines.join('\n');
+  if (buf.includes(0)) {
+    throw new Error(`promptFile "${rawFile}" appears to be binary; expected a UTF-8 text file.`);
+  }
+  const fileText = buf.toString('utf8').trim();
+  if (!inlinePrompt && !fileText) {
+    throw new Error(`promptFile "${rawFile}" is empty and no inline prompt was provided.`);
+  }
+  if (inlinePrompt && fileText) {
+    return `${inlinePrompt}\n\n---\n\n${fileText}`;
+  }
+  return fileText || (params.rawPrompt as string);
 }
 
 function requireNonEmptyString(val: unknown, fieldName: string): string {
@@ -434,9 +543,11 @@ function resolveCallConversationIdentity(
     ]);
     const ownerId = rootId ?? activeId;
     if (ownerId) {
+      const workerId =
+        activeId && rootId && activeId !== rootId ? activeId : undefined;
       return {
         ownerId,
-        workerId: activeId ?? rootId,
+        ...(workerId ? { workerId } : {}),
         fromMeta: true,
       };
     }
@@ -474,23 +585,29 @@ export function buildToolDefinitions(
   const runProperties: Record<string, object> = {
     prompt: {
       type: 'string',
-      description: `Task instructions to send to the ${label} subagent.`,
+      description: `Task instructions for the ${label} subagent (optional when promptFile is set).`,
+    },
+    promptFile: {
+      type: 'string',
+      description:
+        'Optional UTF-8 file path (<= 512 KiB inside cwd, additionalDirectories, or Antigravity brain/) sent as or appended to prompt.',
     },
     cwd: {
       type: 'string',
-      description:
-        'Absolute working directory of the target workspace for the subagent session.',
+      description: 'Absolute workspace directory for the subagent session.',
     },
     name: {
       type: 'string',
-      description:
-        'Optional lowercase session alias (e.g. "plan-reviewer", "codex-1") unique within this conversation.',
+      description: 'Optional lowercase session alias unique in this conversation.',
+    },
+    label: {
+      type: 'string',
+      description: 'Short 2-5 word session label.',
     },
     intent: {
       type: 'string',
       enum: [...TURN_INTENTS],
-      description:
-        'Pass "review" for code/plan reviews and read-only research (enforces permissionTier="read-only" regardless of defaults), or "task" for general work.',
+      description: '"review" (pins permissionTier="read-only") or "task".',
     },
     additionalDirectories: {
       type: 'array',
@@ -500,30 +617,36 @@ export function buildToolDefinitions(
     runtime: {
       type: 'string',
       enum: [...RUNTIME_PREFERENCES],
-      description:
-        'Target OS environment preference: "auto" (default: prefer same environment; on WSL falls back to Windows installations), "native" (same environment only), "wsl", or "windows".',
+      description: 'OS runtime preference: "auto" (default), "native", "wsl", or "windows".',
     },
     permissionTier: {
       type: 'string',
       enum: [...PERMISSION_TIERS],
       description:
-        'Mirror your current host agent permission mode: "read-only" (required during /plan or research), "workspace-write" (standard coding), "auto-review", or "full-access" (clamped by user maxPermissionTier).',
+        'Host permission mirror: "read-only", "workspace-write", "auto-review", or "full-access" (clamped by maxPermissionTier).',
+    },
+    onApprovalRequest: {
+      type: 'string',
+      enum: [...ON_APPROVAL_REQUEST_MODES],
+      description:
+        'Per-turn escalation policy: "ask" (default, yields requires_action) or "deny" (auto-declines escalations without blocking).',
+    },
+    keepOpen: {
+      type: 'boolean',
+      description:
+        'Default false (3-min ephemeral linger before auto-cleanup). Pass true to retain full idle TTL for multi-turn send.',
     },
     model: {
       type: 'string',
-      description: 'Optional native model identifier override.',
+      description: 'Optional model ID override.',
     },
     effort: {
       type: 'string',
-      description: 'Optional reasoning/thought effort level (e.g. "low", "medium", "high", "xhigh").',
-    },
-    label: {
-      type: 'string',
-      description: 'Short 2-5 word human-readable session label.',
+      description: 'Optional reasoning effort (e.g. "low", "medium", "high", "xhigh").',
     },
     waitMs: {
       type: 'number',
-      description: `Bounded wait in milliseconds before yielding status="running" (default ${DEFAULT_UI_FIRST_WAIT_MS}ms on UI hosts / ${DEFAULT_HOST_WAIT_MS}ms on CLI, max ${MAX_HOST_WAIT_MS}; pass 0 for immediate pollable return). Early-returns immediately on completion or requires_action.`,
+      description: `Wait budget in ms (default ${DEFAULT_UI_FIRST_WAIT_MS}ms on UI hosts / ${DEFAULT_HOST_WAIT_MS}ms on CLI, max ${MAX_HOST_WAIT_MS}; pass 0 for parallel fan-out).`,
     },
   };
 
@@ -531,61 +654,44 @@ export function buildToolDefinitions(
     runProperties.target = {
       type: 'string',
       description:
-        'Named ACP target preset or profile ID (e.g. "agy", "dsh", "opencode", "codex-acp", "gemini", or custom ID from ~/.config/hagency/harness-plugins.json). Omit for default.',
+        'ACP target ID (e.g. "agy", "dsh", "opencode", "codex-acp", "gemini", or custom ID). Omit for default.',
+    };
+    runProperties.resumeNativeSessionId = {
+      type: 'string',
+      description:
+        'Optional native ACP session ID (e.g. "ses_...") to reattach an existing target session in cwd instead of creating a new one.',
     };
   }
 
   const coreTools: McpToolDefinition[] = [
     {
-      name: 'list_targets',
-      description: isAcp
-        ? 'List available ACP harness presets and custom configured targets (native OS + WSL->Windows discovery).'
-        : 'List detected OpenAI Codex installations (native OS + WSL->Windows fallback), versions, CODEX_HOME paths, and active priority.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          cwd: {
-            type: 'string',
-            description:
-              'Optional absolute workspace directory to include workspace-level target preferences.',
-          },
-        },
-      },
-    },
-    {
-      name: 'list_sessions',
-      description: `List active (and optionally retained closed) ${label} subagent sessions owned by this conversation.`,
-      inputSchema: {
-        type: 'object',
-        properties: {
-          includeClosed: {
-            type: 'boolean',
-            description: 'Include closed sessions retained in RetainedTranscriptStore.',
-          },
-        },
-      },
-    },
-    {
       name: 'run',
-      description: `Open a persistent ${label} subagent session in the shared pool and start turn-1.`,
+      description: `Open a ${label} subagent session in the shared pool and start turn-1 (auto-resolves defaults when omitted).`,
       inputSchema: {
         type: 'object',
         properties: runProperties,
-        required: ['prompt', 'cwd'],
+        required: ['cwd'],
       },
       ...(inlineCardMeta ? { _meta: inlineCardMeta } : {}),
     },
     {
-      name: 'resume',
-      description: `Send a follow-up prompt turn to an existing idle ${label} session, preserving full conversation context.`,
+      name: 'send',
+      description: `Start the next turn on an idle ${label} session, preserving full context.`,
       inputSchema: {
         type: 'object',
         properties: {
           sessionId: {
             type: 'string',
-            description: 'Target sessionId UUID or conversation alias name.',
+            description: 'Target sessionId UUID or alias.',
           },
-          prompt: { type: 'string', description: 'Follow-up prompt for the next turn.' },
+          prompt: {
+            type: 'string',
+            description: 'Follow-up prompt (optional when promptFile is set).',
+          },
+          promptFile: {
+            type: 'string',
+            description: 'Optional UTF-8 file path (<= 512 KiB) sent as or appended to prompt.',
+          },
           intent: {
             type: 'string',
             enum: [...TURN_INTENTS],
@@ -594,23 +700,31 @@ export function buildToolDefinitions(
           permissionTier: {
             type: 'string',
             enum: [...PERMISSION_TIERS],
-            description:
-              'Optional updated permission tier for this turn (clamped by maxPermissionTier).',
+            description: 'Optional updated permission tier (clamped by maxPermissionTier).',
           },
-          model: { type: 'string', description: 'Optional model override for this turn.' },
+          onApprovalRequest: {
+            type: 'string',
+            enum: [...ON_APPROVAL_REQUEST_MODES],
+            description: 'Per-turn escalation policy: "ask" (default) or "deny".',
+          },
+          keepOpen: {
+            type: 'boolean',
+            description: 'Default true on send; pass false to switch back to ephemeral linger.',
+          },
+          model: { type: 'string', description: 'Optional model override.' },
           effort: { type: 'string', description: 'Optional reasoning effort override.' },
           waitMs: {
             type: 'number',
-            description: `Bounded wait in milliseconds (default ${DEFAULT_HOST_WAIT_MS}, max ${MAX_HOST_WAIT_MS}).`,
+            description: `Wait budget in ms (default ${DEFAULT_UI_FIRST_WAIT_MS}ms on UI hosts / ${DEFAULT_HOST_WAIT_MS}ms on CLI, max ${MAX_HOST_WAIT_MS}).`,
           },
         },
-        required: ['sessionId', 'prompt'],
+        required: ['sessionId'],
       },
       ...(inlineCardMeta ? { _meta: inlineCardMeta } : {}),
     },
     {
       name: 'steer',
-      description: `Inject live mid-turn guidance into an actively running ${label} session when supported by the target.`,
+      description: `Inject live mid-turn guidance into a running ${label} turn without mounting a card.`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -626,7 +740,7 @@ export function buildToolDefinitions(
     },
     {
       name: 'wait',
-      description: `Wait up to waitMs for a running ${label} session to settle or surface a requires_action request.`,
+      description: `Wait up to waitMs for a running ${label} turn to reach settled or requires_action.`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -634,46 +748,7 @@ export function buildToolDefinitions(
           turnId: { type: 'string', description: 'Optional turnId to observe.' },
           waitMs: {
             type: 'number',
-            description: `Wait duration in milliseconds (default ${DEFAULT_HOST_WAIT_MS}, max ${MAX_HOST_WAIT_MS}).`,
-          },
-        },
-        required: ['sessionId'],
-      },
-      ...(inlineCardMeta ? { _meta: inlineCardMeta } : {}),
-    },
-    {
-      name: 'peek',
-      description: `Model-safe non-blocking paging of settled per-turn ${label} outputs (retained across close()) or truncated pending request details.`,
-      inputSchema: {
-        type: 'object',
-        properties: {
-          sessionId: { type: 'string', description: 'Target sessionId or alias.' },
-          turnId: {
-            type: 'string',
-            description: 'Optional immutable turnId (e.g. "turn-1") when paging settled output.',
-          },
-          outputOffset: {
-            type: 'number',
-            description: 'Optional character offset to read paged settled output.',
-          },
-          outputLimit: {
-            type: 'number',
-            description: 'Optional maximum characters to read from settled output.',
-          },
-          requestId: {
-            type: 'string',
-            description:
-              'Optional pending requestId to page through truncated approval or elicitation details.',
-          },
-          detailsOffset: {
-            type: 'number',
-            description:
-              'Optional character offset when paging pending request details via requestId.',
-          },
-          detailsLimit: {
-            type: 'number',
-            description:
-              'Optional maximum characters to read from pending request details (default 16384).',
+            description: `Wait duration in ms (default ${DEFAULT_HOST_WAIT_MS}, max ${MAX_HOST_WAIT_MS}).`,
           },
         },
         required: ['sessionId'],
@@ -681,7 +756,7 @@ export function buildToolDefinitions(
     },
     {
       name: 'respond',
-      description: `Idempotently respond to one (requestId) or multiple compatible one-shot (requestIds) pending actions on a ${label} session in state="requires_action".`,
+      description: `Idempotently resolve one (requestId) or batch one-shot (requestIds) pending actions on a ${label} session in requires_action.`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -694,7 +769,7 @@ export function buildToolDefinitions(
             type: 'array',
             items: { type: 'string' },
             description:
-              'Batch of compatible one-shot permission requestIds (decision="approved" | "denied" | "cancelled" only).',
+              'Batch of one-shot permission requestIds ("approved" | "denied" | "cancelled" only).',
           },
           decision: {
             type: 'string',
@@ -708,7 +783,7 @@ export function buildToolDefinitions(
           rememberForSession: {
             type: 'boolean',
             description:
-              'When decision="approved" on a single requestId, remember approval in the bridge strictly for the same directional resource/command and permissionTier.',
+              'When decision="approved" on a single requestId, remember for matching scope and permissionTier.',
           },
           answers: {
             type: 'object',
@@ -720,36 +795,80 @@ export function buildToolDefinitions(
                 { type: 'array', items: { type: 'string' } },
               ],
             },
-            description:
-              'Map of field/question ID -> value (string, number, boolean, or string[]) when decision="answers".',
+            description: 'Map of field/question ID -> value when decision="answers".',
           },
           waitMs: {
             type: 'number',
-            description: `Bounded wait in milliseconds after unblocking the turn (default ${DEFAULT_HOST_WAIT_MS}, max ${MAX_HOST_WAIT_MS}).`,
+            description: `Wait budget in ms after unblocking (default ${DEFAULT_HOST_WAIT_MS}, max ${MAX_HOST_WAIT_MS}).`,
           },
         },
         required: ['sessionId', 'decision'],
       },
-      ...(inlineCardMeta ? { _meta: inlineCardMeta } : {}),
     },
     {
-      name: 'interrupt',
-      description: `Interrupt the active turn of a ${label} session (retiring unresponsive handles so split-brain turns never survive).`,
+      name: 'inspect',
+      description: `Read-only discovery and paging for ${label} targets, sessions, settled turn outputs, or truncated request details.`,
       inputSchema: {
         type: 'object',
         properties: {
-          sessionId: { type: 'string', description: 'Target sessionId or alias.' },
+          action: {
+            type: 'string',
+            enum: [...INSPECT_ACTIONS],
+            description: '"targets", "sessions", "native_sessions", "output", or "request".',
+          },
+          cwd: {
+            type: 'string',
+            description:
+              'Optional absolute workspace path when action="targets" or "native_sessions".',
+          },
+          target: {
+            type: 'string',
+            description: 'Optional ACP target ID when action="native_sessions".',
+          },
+          cursor: {
+            type: 'string',
+            description: 'Optional pagination cursor when action="native_sessions".',
+          },
+          includeClosed: {
+            type: 'boolean',
+            description: 'Include retained closed sessions when action="sessions" (default true).',
+          },
+          sessionId: {
+            type: 'string',
+            description: 'Target sessionId or alias when action="output" or "request".',
+          },
+          turnId: {
+            type: 'string',
+            description: 'Optional turnId when action="output".',
+          },
+          requestId: {
+            type: 'string',
+            description: 'Pending requestId when action="request".',
+          },
+          offset: {
+            type: 'number',
+            description: 'Character offset for paging output or request details (default 0).',
+          },
+          limit: {
+            type: 'number',
+            description: 'Max characters to return.',
+          },
         },
-        required: ['sessionId'],
+        required: ['action'],
       },
     },
     {
-      name: 'close',
-      description: `Close a ${label} session and terminate its subprocess group immediately while retaining turn outputs in RetainedTranscriptStore.`,
+      name: 'cancel',
+      description: `Stop an active turn (scope="turn") or close a ${label} session and reap its subprocess group (scope="session", default).`,
       inputSchema: {
         type: 'object',
         properties: {
           sessionId: { type: 'string', description: 'Target sessionId or alias.' },
+          scope: {
+            type: 'string',
+            enum: [...CANCEL_SCOPES],
+            description: '"session" (default: close subprocess, retain transcript) or "turn" (interrupt turn, keep idle).',
+          },
         },
         required: ['sessionId'],
       },
@@ -864,6 +983,35 @@ export function buildToolDefinitions(
       _meta: appOnlyMeta,
     },
     {
+      name: 'app_list_native_sessions',
+      description: 'On-demand ACP session/list query for workspace native sessions.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string' },
+          targetId: { type: 'string' },
+          cursor: { type: 'string' },
+        },
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_import_native_session',
+      description:
+        'Attach or repair a native ACP session into this conversation and hydrate its history via session/load.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          nativeSessionId: { type: 'string' },
+          cwd: { type: 'string' },
+          targetId: { type: 'string' },
+          title: { type: 'string' },
+        },
+        required: ['nativeSessionId', 'cwd'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
       name: 'app_set_conversation_defaults',
       description: 'Update owner-authorized conversation overrides.',
       inputSchema: {
@@ -892,6 +1040,19 @@ export function buildToolDefinitions(
       _meta: appOnlyMeta,
     },
     {
+      name: 'app_focus_transcript',
+      description:
+        'Record the sessionId requested by an Inline Card right before opening the Side-Panel fileView.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sessionId: { type: 'string' },
+        },
+        required: ['sessionId'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
       name: 'app_read_transcript',
       description: 'Read live or retained transcript events and turns for an authorized session.',
       inputSchema: {
@@ -904,6 +1065,7 @@ export function buildToolDefinitions(
           turnsLimit: { type: 'number' },
           includeOutputForTurnId: { type: 'string' },
           knownTurnsVersion: { type: 'string' },
+          viewToken: { type: 'string' },
         },
         required: ['sessionId'],
       },
@@ -919,6 +1081,7 @@ export function buildToolDefinitions(
           turnId: { type: 'string' },
           outputOffset: { type: 'number' },
           outputLimit: { type: 'number' },
+          viewToken: { type: 'string' },
         },
         required: ['sessionId', 'turnId'],
       },
@@ -962,6 +1125,9 @@ export function buildToolDefinitions(
         properties: {
           sessionId: { type: 'string' },
           action: { type: 'string', enum: ['interrupt', 'close', 'ack_wake'] },
+          turnId: { type: 'string' },
+          lease: { type: 'boolean' },
+          release: { type: 'boolean' },
         },
         required: ['sessionId', 'action'],
       },
@@ -988,16 +1154,39 @@ export async function createAndStartMcpServer(
     Boolean(options.sharedTransport) && options.callerOwnerId === undefined;
   const dedicatedConnectionOwnerId = explicitFixedOwner ?? `mcp-conn-${randomUUID()}`;
 
-  const daemonClient = new DaemonClient({
-    daemonEntryScript: join(__dirname, 'daemon-main.js'),
-    customStateDir: options.customStateDir,
-    expectedDriver: options.driver,
-    autoStart: true,
-  });
+  const daemonClient =
+    options.daemonClient ??
+    new DaemonClient({
+      daemonEntryScript: join(__dirname, 'daemon-main.js'),
+      customStateDir: options.customStateDir,
+      expectedDriver: options.driver,
+      autoStart: true,
+    });
 
   const serverName = options.driver === 'acp' ? 'agy-subagent-acp' : 'agy-subagent-codex';
   const cardResourceUri = `ui://${options.driver}/card.html`;
   const panelResourceUri = `ui://${options.driver}/panel.html`;
+  const discoveredBrainRoots = discoverBrainRootDirs(options.pluginDataDir);
+  const getPromptDirsForCall = (identity: ResolvedCallIdentity): string[] =>
+    buildConversationPromptDirs({
+      explicitTrustedDirs: options.trustedPromptDirs,
+      brainRoots: discoveredBrainRoots,
+      identity,
+      explicitFixedOwner,
+    });
+  const cardBootstrap = (snap: WaitSnapshot): Record<string, unknown> =>
+    buildCardStructuredBootstrap(snap, options.pluginDataDir, options.customStateDir);
+  const isSnapshotError = (snap: WaitSnapshot): boolean =>
+    snap.status === 'settled' &&
+    (snap.stopReason === 'error' || snap.session.state === 'failed');
+  const formatSnapshotReply = (
+    snap: WaitSnapshot,
+    opts?: { readonly includeCard?: boolean; readonly compactRunning?: boolean },
+  ): McpCallToolResult => ({
+    content: [{ type: 'text', text: formatSnapshotText(snap, { compactRunning: opts?.compactRunning }) }],
+    ...(opts?.includeCard ? { structuredContent: cardBootstrap(snap) } : {}),
+    ...(isSnapshotError(snap) ? { isError: true } : {}),
+  });
 
   let uiNegotiated = false;
   const inFlightToolCalls = new Map<string, AbortController>();
@@ -1037,38 +1226,12 @@ export async function createAndStartMcpServer(
     args: Record<string, unknown>,
     identity: ResolvedCallIdentity,
     callSignal: AbortSignal,
+    callMeta?: Record<string, unknown>,
   ): Promise<McpCallToolResult> => {
     try {
       switch (toolName) {
-        case 'list_targets': {
-          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
-          const cwd = parseOptionalTargetsCwd(args.cwd);
-          const targets = await daemonClient.listTargets(
-            options.driver,
-            cwd,
-            options.pluginDataDir,
-            { callerOwnerId, signal: callSignal },
-          );
-          return {
-            content: [{ type: 'text', text: formatTargetsText(targets) }],
-          };
-        }
-
-        case 'list_sessions': {
-          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
-          const sessions = await daemonClient.listSessions(
-            Boolean(args.includeClosed),
-            options.driver,
-            { callerOwnerId, signal: callSignal },
-          );
-          return {
-            content: [{ type: 'text', text: formatSessionsText(sessions) }],
-          };
-        }
-
         case 'run': {
           const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
-          const prompt = requireNonEmptyString(args.prompt, 'prompt');
           const cwd = requireValidatedWorkspaceCwd(args.cwd);
           let additionalDirectories: string[] | undefined;
           if (args.additionalDirectories !== undefined) {
@@ -1083,7 +1246,6 @@ export async function createAndStartMcpServer(
               return isAbsolute(trimmed) ? trimmed : resolve(cwd, trimmed);
             });
           }
-
           const runtime =
             args.runtime !== undefined
               ? assertRuntimePreference(args.runtime, 'runtime')
@@ -1094,6 +1256,13 @@ export async function createAndStartMcpServer(
               : undefined;
           const intent =
             args.intent !== undefined ? assertTurnIntent(args.intent, 'intent') : undefined;
+          const onApprovalRequest =
+            args.onApprovalRequest !== undefined
+              ? assertOnApprovalRequest(args.onApprovalRequest, 'onApprovalRequest')
+              : undefined;
+          if (args.keepOpen !== undefined && typeof args.keepOpen !== 'boolean') {
+            throw new Error('keepOpen must be a boolean when provided.');
+          }
           const effort =
             args.effort !== undefined && args.effort !== ''
               ? assertEffortIdentifier(args.effort, 'effort')
@@ -1105,12 +1274,25 @@ export async function createAndStartMcpServer(
           if (args.target !== undefined && typeof args.target !== 'string') {
             throw new Error('target must be a string when provided.');
           }
+          if (
+            args.resumeNativeSessionId !== undefined &&
+            typeof args.resumeNativeSessionId !== 'string'
+          ) {
+            throw new Error('resumeNativeSessionId must be a string when provided.');
+          }
           if (args.model !== undefined && typeof args.model !== 'string') {
             throw new Error('model must be a string when provided.');
           }
           if (args.label !== undefined && typeof args.label !== 'string') {
             throw new Error('label must be a string when provided.');
           }
+          const prompt = resolveTurnPromptWithOptionalFile({
+            rawPrompt: args.prompt,
+            rawPromptFile: args.promptFile,
+            baseCwd: cwd,
+            allowedWorkspaceDirs: [cwd, ...(additionalDirectories ?? [])],
+            trustedPromptDirs: getPromptDirsForCall(identity),
+          });
 
           const effectiveWaitMs =
             typeof args.waitMs === 'number' && Number.isFinite(args.waitMs)
@@ -1130,9 +1312,15 @@ export async function createAndStartMcpServer(
             ...(typeof args.target === 'string' && args.target.length > 0
               ? { target: args.target }
               : {}),
+            ...(typeof args.resumeNativeSessionId === 'string' &&
+            args.resumeNativeSessionId.trim().length > 0
+              ? { resumeNativeSessionId: args.resumeNativeSessionId.trim() }
+              : {}),
             ...(runtime ? { runtime } : {}),
             ...(permissionTier ? { permissionTier } : {}),
             ...(intent ? { intent } : {}),
+            ...(onApprovalRequest ? { onApprovalRequest } : {}),
+            ...(typeof args.keepOpen === 'boolean' ? { keepOpen: args.keepOpen } : {}),
             ...(typeof args.model === 'string' && args.model.length > 0
               ? { model: args.model }
               : {}),
@@ -1145,53 +1333,98 @@ export async function createAndStartMcpServer(
             waitMs: effectiveWaitMs,
           });
 
-          return {
-            content: [{ type: 'text', text: formatSnapshotText(snapshot) }],
-            ...(uiNegotiated
-              ? { structuredContent: buildCardStructuredBootstrap(snapshot) }
-              : {}),
-            ...(snapshot.status === 'failed' ? { isError: true } : {}),
-          };
+          return formatSnapshotReply(snapshot, {
+            includeCard: uiNegotiated,
+            compactRunning: uiNegotiated,
+          });
         }
 
-        case 'resume': {
+        case 'send': {
           const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
-          const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
-          const prompt = requireNonEmptyString(args.prompt, 'prompt');
+          const requestedSessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const permissionTier =
             args.permissionTier !== undefined
               ? assertPermissionTier(args.permissionTier, 'permissionTier')
               : undefined;
           const intent =
             args.intent !== undefined ? assertTurnIntent(args.intent, 'intent') : undefined;
+          const onApprovalRequest =
+            args.onApprovalRequest !== undefined
+              ? assertOnApprovalRequest(args.onApprovalRequest, 'onApprovalRequest')
+              : undefined;
+          if (args.keepOpen !== undefined && typeof args.keepOpen !== 'boolean') {
+            throw new Error('keepOpen must be a boolean when provided.');
+          }
           const effort =
             args.effort !== undefined && args.effort !== ''
               ? assertEffortIdentifier(args.effort, 'effort')
               : undefined;
+          if (args.model !== undefined && typeof args.model !== 'string') {
+            throw new Error('model must be a string when provided.');
+          }
+
+          const callTrustedPromptDirs = getPromptDirsForCall(identity);
+          let targetSessionId = requestedSessionId;
+          let sendAllowedDirs: string[] = [];
+          const rawPromptFileStr =
+            typeof args.promptFile === 'string' ? args.promptFile.trim() : '';
+          if (rawPromptFileStr.length > 0) {
+            let alreadyInConfigured = false;
+            if (isAbsolute(rawPromptFileStr) && !/^[/\\]{2}/.test(rawPromptFileStr)) {
+              try {
+                alreadyInConfigured = isWithinAllowedRoots(
+                  realpathSync(rawPromptFileStr),
+                  callTrustedPromptDirs,
+                );
+              } catch {
+                alreadyInConfigured = false;
+              }
+            }
+            if (!alreadyInConfigured) {
+              const roots = await daemonClient.resolvePromptRoots(requestedSessionId, {
+                callerOwnerId,
+                signal: callSignal,
+              });
+              targetSessionId = roots.sessionId;
+              sendAllowedDirs = [roots.cwd, ...roots.additionalDirectories];
+            }
+          }
+          const prompt = resolveTurnPromptWithOptionalFile({
+            rawPrompt: args.prompt,
+            rawPromptFile: args.promptFile,
+            baseCwd: sendAllowedDirs[0],
+            allowedWorkspaceDirs: sendAllowedDirs,
+            trustedPromptDirs: callTrustedPromptDirs,
+          });
+          const effectiveSendWaitMs =
+            typeof args.waitMs === 'number' && Number.isFinite(args.waitMs)
+              ? args.waitMs
+              : uiNegotiated
+                ? DEFAULT_UI_FIRST_WAIT_MS
+                : DEFAULT_HOST_WAIT_MS;
+
           const snapshot = await daemonClient.resume({
-            sessionId,
+            sessionId: targetSessionId,
             prompt,
             callerOwnerId,
             ...(identity.workerId ? { workerConversationId: identity.workerId } : {}),
             waitSignal: callSignal,
             ...(permissionTier ? { permissionTier } : {}),
             ...(intent ? { intent } : {}),
+            ...(onApprovalRequest ? { onApprovalRequest } : {}),
+            ...(typeof args.keepOpen === 'boolean' ? { keepOpen: args.keepOpen } : {}),
             ...(typeof args.model === 'string' && args.model.length > 0
               ? { model: args.model }
               : {}),
             ...(effort ? { effort } : {}),
+            ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
             expectedDriver: options.driver,
-            ...(typeof args.waitMs === 'number' && Number.isFinite(args.waitMs)
-              ? { waitMs: args.waitMs }
-              : {}),
+            waitMs: effectiveSendWaitMs,
           });
-          return {
-            content: [{ type: 'text', text: formatSnapshotText(snapshot) }],
-            ...(uiNegotiated
-              ? { structuredContent: buildCardStructuredBootstrap(snapshot) }
-              : {}),
-            ...(snapshot.status === 'failed' ? { isError: true } : {}),
-          };
+          return formatSnapshotReply(snapshot, {
+            includeCard: uiNegotiated,
+            compactRunning: uiNegotiated,
+          });
         }
 
         case 'steer': {
@@ -1239,43 +1472,7 @@ export async function createAndStartMcpServer(
               origin: 'mcp',
             },
           );
-          return {
-            content: [{ type: 'text', text: formatSnapshotText(snapshot) }],
-            ...(uiNegotiated
-              ? { structuredContent: buildCardStructuredBootstrap(snapshot) }
-              : {}),
-            ...(snapshot.status === 'failed' ? { isError: true } : {}),
-          };
-        }
-
-        case 'peek': {
-          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
-          const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
-          const peeked = await daemonClient.peek(sessionId, 0, 0, {
-            callerOwnerId,
-            signal: callSignal,
-            ...(typeof args.turnId === 'string' && args.turnId.trim()
-              ? { turnId: args.turnId.trim() }
-              : {}),
-            ...(typeof args.outputOffset === 'number' && Number.isFinite(args.outputOffset)
-              ? { outputOffset: args.outputOffset }
-              : {}),
-            ...(typeof args.outputLimit === 'number' && Number.isFinite(args.outputLimit)
-              ? { outputLimit: args.outputLimit }
-              : {}),
-            ...(typeof args.requestId === 'string' && args.requestId.trim().length > 0
-              ? { requestId: args.requestId.trim() }
-              : {}),
-            ...(typeof args.detailsOffset === 'number' && Number.isFinite(args.detailsOffset)
-              ? { detailsOffset: args.detailsOffset }
-              : {}),
-            ...(typeof args.detailsLimit === 'number' && Number.isFinite(args.detailsLimit)
-              ? { detailsLimit: args.detailsLimit }
-              : {}),
-          });
-          return {
-            content: [{ type: 'text', text: formatPeekText(peeked) }],
-          };
+          return formatSnapshotReply(snapshot, { compactRunning: true });
         }
 
         case 'respond': {
@@ -1298,48 +1495,119 @@ export async function createAndStartMcpServer(
               ? { waitMs: args.waitMs }
               : {}),
           });
-          return {
-            content: [{ type: 'text', text: formatSnapshotText(snapshot) }],
-            ...(uiNegotiated
-              ? { structuredContent: buildCardStructuredBootstrap(snapshot) }
+          return formatSnapshotReply(snapshot);
+        }
+
+        case 'inspect': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
+          const action = assertInspectAction(args.action, 'action');
+          if (action === 'targets') {
+            const cwd = parseOptionalTargetsCwd(args.cwd);
+            const targets = await daemonClient.listTargets(
+              options.driver,
+              cwd,
+              options.pluginDataDir,
+              { callerOwnerId, signal: callSignal },
+            );
+            return {
+              content: [{ type: 'text', text: formatTargetsText(targets) }],
+            };
+          }
+          if (action === 'sessions') {
+            const includeClosed = args.includeClosed !== false;
+            const sessions = await daemonClient.listSessions(includeClosed, options.driver, {
+              callerOwnerId,
+              signal: callSignal,
+            });
+            return {
+              content: [{ type: 'text', text: formatSessionsText(sessions) }],
+            };
+          }
+          if (action === 'native_sessions') {
+            const cwd = parseOptionalTargetsCwd(args.cwd);
+            const target = parseOptionalTargetId(args.target);
+            const cursor =
+              typeof args.cursor === 'string' && args.cursor.trim().length > 0
+                ? args.cursor.trim()
+                : undefined;
+            const page = await daemonClient.listNativeSessions(options.driver, {
+              callerOwnerId,
+              ...(target ? { target } : {}),
+              ...(cwd ? { cwd } : {}),
+              ...(cursor ? { cursor } : {}),
+              ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+              signal: callSignal,
+            });
+            return {
+              content: [{ type: 'text', text: formatNativeSessionsText(page) }],
+            };
+          }
+          const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
+          const offset =
+            typeof args.offset === 'number' && Number.isFinite(args.offset) ? args.offset : 0;
+          const limit =
+            typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : undefined;
+
+          if (action === 'request') {
+            const requestId = requireNonEmptyString(args.requestId, 'requestId').trim();
+            const peeked = await daemonClient.peek(sessionId, 0, 0, {
+              callerOwnerId,
+              signal: callSignal,
+              requestId,
+              detailsOffset: offset,
+              ...(limit !== undefined ? { detailsLimit: limit } : {}),
+            });
+            return {
+              content: [{ type: 'text', text: formatPeekText(peeked, requestId) }],
+            };
+          }
+
+          const peeked = await daemonClient.peek(sessionId, 0, 0, {
+            callerOwnerId,
+            signal: callSignal,
+            ...(typeof args.turnId === 'string' && args.turnId.trim()
+              ? { turnId: args.turnId.trim() }
               : {}),
-            ...(snapshot.status === 'failed' ? { isError: true } : {}),
+            outputOffset: offset,
+            ...(limit !== undefined ? { outputLimit: limit } : {}),
+          });
+          return {
+            content: [{ type: 'text', text: formatPeekText(peeked) }],
           };
         }
 
-        case 'interrupt': {
+        case 'cancel': {
           const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
-          const summary = await daemonClient.interrupt(sessionId, {
+          const scope =
+            args.scope !== undefined ? assertCancelScope(args.scope, 'scope') : 'session';
+          const summary = await daemonClient.cancelSession(sessionId, scope, {
             callerOwnerId,
             signal: callSignal,
           });
-          const interrupted = summary.state !== 'running' && summary.state !== 'starting';
+          if (scope === 'turn') {
+            const settled = summary.state !== 'running' && summary.state !== 'starting';
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: settled
+                    ? `Cancelled active turn on session ${summary.sessionId} (state=${summary.state}, canSend=${summary.canSend}).`
+                    : `Session ${summary.sessionId} did not settle within turn-cancel grace (state=${summary.state}); call cancel(sessionId="${summary.sessionId}", scope="session") to terminate it.`,
+                },
+              ],
+              ...(!settled ? { isError: true } : {}),
+            };
+          }
           return {
             content: [
               {
                 type: 'text',
-                text: interrupted
-                  ? `Interrupted session ${summary.sessionId} (state=${summary.state}).`
-                  : `Session ${summary.sessionId} did not settle within interrupt timeout (state=${summary.state}); call close to terminate it forcefully.`,
-              },
-            ],
-            ...(!interrupted ? { isError: true } : {}),
-          };
-        }
-
-        case 'close': {
-          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
-          const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
-          const summary = await daemonClient.closeSession(sessionId, {
-            callerOwnerId,
-            signal: callSignal,
-          });
-          return {
-            content: [
-              {
-                type: 'text',
-                text: `Closed session ${summary.sessionId} (state=${summary.state}).`,
+                text: `Cancelled session ${summary.sessionId} (state=${summary.state}${
+                  summary.transcriptFileUri
+                    ? `, transcriptFileUri=${summary.transcriptFileUri}`
+                    : ''
+                }).`,
               },
             ],
           };
@@ -1387,20 +1655,54 @@ export async function createAndStartMcpServer(
         }
 
         case 'view_transcript': {
-          // Bootstrap only: zero session data is returned here; `app_read_transcript` enforces `_meta` owner!
           const rawUri = typeof args.uri === 'string' ? args.uri.trim() : undefined;
-          const rawSessionId =
+          const isOpaqueHostFileUri = Boolean(rawUri?.startsWith('antigravity-file:'));
+          const localStub =
+            rawUri && !isOpaqueHostFileUri
+              ? tryReadLocalStubInfo(rawUri, options.pluginDataDir, options.customStateDir)
+              : undefined;
+          const explicitSessionId =
             typeof args.sessionId === 'string' && args.sessionId.trim()
               ? args.sessionId.trim()
-              : rawUri && !rawUri.startsWith('antigravity-file:')
-                ? parseSessionIdFromStubOrUri(rawUri)
-                : undefined;
+              : localStub?.sessionId ??
+                (rawUri && !isOpaqueHostFileUri
+                  ? parseSessionIdFromStubOrUri(rawUri)
+                  : extractSessionIdFromRoutingMetadata(callMeta));
+          const explicitViewToken =
+            typeof args.viewToken === 'string' && args.viewToken.trim()
+              ? args.viewToken.trim()
+              : localStub?.viewToken;
+          const hasOpaqueFileUri = Boolean(rawUri && !explicitSessionId);
+          const viewerBoot = await daemonClient
+            .getTranscriptViewerBootstrap(options.driver, {
+              ...(identity.ownerId ? { callerOwnerId: identity.ownerId } : {}),
+              ...(explicitSessionId ? { requestedSessionId: explicitSessionId } : {}),
+              ...(explicitViewToken ? { viewToken: explicitViewToken } : {}),
+              signal: callSignal,
+            })
+            .catch(() => ({
+              sessionId: explicitSessionId,
+              viewToken: explicitViewToken,
+              recentSessions: [] as readonly SessionSummary[],
+            }));
+          const effectiveBootSessionId = hasOpaqueFileUri ? undefined : viewerBoot.sessionId;
+          const effectiveBootViewToken = hasOpaqueFileUri
+            ? undefined
+            : (viewerBoot.viewToken ?? explicitViewToken);
           return {
-            content: [{ type: 'text', text: 'Opened subagent transcript viewer.' }],
+            content: [
+              {
+                type: 'text',
+                text: `Opened ${options.driver} subagent transcript viewer.`,
+              },
+            ],
             structuredContent: {
               mode: 'transcript',
-              ...(rawSessionId ? { sessionId: rawSessionId } : {}),
+              driver: options.driver,
+              ...(effectiveBootSessionId ? { sessionId: effectiveBootSessionId } : {}),
+              ...(effectiveBootViewToken ? { viewToken: effectiveBootViewToken } : {}),
               ...(rawUri ? { uri: rawUri } : {}),
+              recentSessions: viewerBoot.recentSessions,
             },
           };
         }
@@ -1473,6 +1775,65 @@ export async function createAndStartMcpServer(
           };
         }
 
+        case 'app_list_native_sessions': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
+          const cwd = parseOptionalTargetsCwd(args.cwd);
+          const targetId = parseOptionalTargetId(args.targetId);
+          const cursor =
+            typeof args.cursor === 'string' && args.cursor.length > 0
+              ? args.cursor
+              : undefined;
+          const page = await daemonClient.listNativeSessions(options.driver, {
+            callerOwnerId,
+            ...(targetId ? { target: targetId } : {}),
+            ...(cwd ? { cwd } : {}),
+            ...(cursor ? { cursor } : {}),
+            ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+            signal: callSignal,
+          });
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Listed ${page.sessions.length} native session(s) from ${page.targetId}.`,
+              },
+            ],
+            structuredContent: page as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_import_native_session': {
+          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
+          const nativeSessionId = requireNonEmptyString(
+            args.nativeSessionId,
+            'nativeSessionId',
+          ).trim();
+          const cwd = requireValidatedWorkspaceCwd(args.cwd);
+          const targetId = parseOptionalTargetId(args.targetId);
+          const title =
+            typeof args.title === 'string' && args.title.trim().length > 0
+              ? args.title.trim()
+              : undefined;
+          const imported = await daemonClient.importNativeSession(
+            {
+              driver: options.driver,
+              nativeSessionId,
+              cwd,
+              ...(targetId ? { target: targetId } : {}),
+              ...(title ? { label: title } : {}),
+              ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+            },
+            {
+              callerOwnerId,
+              signal: callSignal,
+            },
+          );
+          return {
+            content: [{ type: 'text', text: `Imported native session ${nativeSessionId}.` }],
+            structuredContent: { session: imported } as unknown as Record<string, unknown>,
+          };
+        }
+
         case 'app_set_conversation_defaults': {
           const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
           if (!args.patch || typeof args.patch !== 'object' || Array.isArray(args.patch)) {
@@ -1521,9 +1882,32 @@ export async function createAndStartMcpServer(
           };
         }
 
-        case 'app_read_transcript': {
+        case 'app_focus_transcript': {
           const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
+          const focused = await daemonClient.focusTranscriptSession(options.driver, sessionId, {
+            callerOwnerId,
+            signal: callSignal,
+          });
+          return {
+            content: [{ type: 'text', text: `Focused transcript ${focused.sessionId}.` }],
+            structuredContent: focused as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_read_transcript': {
+          const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
+          const viewToken =
+            typeof args.viewToken === 'string' && args.viewToken.trim().length > 0
+              ? args.viewToken.trim()
+              : undefined;
+          if (!identity.ownerId) {
+            if (!isExactUuid(sessionId) || !viewToken) {
+              throw new Error(
+                'app_read_transcript requires an exact session UUID and valid viewToken when MCP _meta conversation identity is absent.',
+              );
+            }
+          }
           const afterSeq =
             typeof args.afterSeq === 'number' && Number.isFinite(args.afterSeq)
               ? args.afterSeq
@@ -1546,9 +1930,17 @@ export async function createAndStartMcpServer(
             typeof args.knownTurnsVersion === 'string' && args.knownTurnsVersion.length > 0
               ? args.knownTurnsVersion
               : undefined;
+          const readAuth =
+            identity.fromMeta && identity.ownerId
+              ? { callerOwnerId: identity.ownerId }
+              : viewToken
+                ? { viewToken }
+                : identity.ownerId
+                  ? { callerOwnerId: identity.ownerId }
+                  : {};
           // Detach background view polls from iframe close cancellation: closing a view never cancels a daemon turn.
           const transcript = await daemonClient.readTranscript(sessionId, afterSeq, {
-            callerOwnerId,
+            ...readAuth,
             ...(scope ? { scope } : {}),
             ...(focusTurnId ? { focusTurnId } : {}),
             ...(turnsLimit !== undefined ? { turnsLimit } : {}),
@@ -1562,8 +1954,18 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_read_turn_output': {
-          const callerOwnerId = requireVerifiedConversationOwner(identity, toolName);
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
+          const viewToken =
+            typeof args.viewToken === 'string' && args.viewToken.trim().length > 0
+              ? args.viewToken.trim()
+              : undefined;
+          if (!identity.ownerId) {
+            if (!isExactUuid(sessionId) || !viewToken) {
+              throw new Error(
+                'app_read_turn_output requires an exact session UUID and valid viewToken when MCP _meta conversation identity is absent.',
+              );
+            }
+          }
           const turnId = requireNonEmptyString(args.turnId, 'turnId').trim();
           const outputOffset =
             typeof args.outputOffset === 'number' && Number.isFinite(args.outputOffset)
@@ -1573,8 +1975,17 @@ export async function createAndStartMcpServer(
             typeof args.outputLimit === 'number' && Number.isFinite(args.outputLimit)
               ? Math.min(Math.max(1, Math.floor(args.outputLimit)), 65_536)
               : 65_536;
+          const sliceAuth =
+            identity.fromMeta && identity.ownerId
+              ? { callerOwnerId: identity.ownerId }
+              : viewToken
+                ? { viewToken }
+                : identity.ownerId
+                  ? { callerOwnerId: identity.ownerId }
+                  : {};
           const peeked = await daemonClient.peek(sessionId, 0, 0, {
-            callerOwnerId,
+            ...sliceAuth,
+            origin: 'ui',
             turnId,
             outputOffset,
             outputLimit,
@@ -1625,12 +2036,13 @@ export async function createAndStartMcpServer(
             prompt: message,
             origin: 'user_resume',
             callerOwnerId,
+            ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
             expectedDriver: options.driver,
             waitMs: 0,
           });
           return {
             content: [{ type: 'text', text: 'Started follow-up turn.' }],
-            structuredContent: buildCardStructuredBootstrap(resumeSnap),
+            structuredContent: cardBootstrap(resumeSnap),
           };
         }
 
@@ -1650,7 +2062,7 @@ export async function createAndStartMcpServer(
           });
           return {
             content: [{ type: 'text', text: 'Action resolved.' }],
-            structuredContent: buildCardStructuredBootstrap(snap),
+            structuredContent: cardBootstrap(snap),
           };
         }
 
@@ -1673,7 +2085,16 @@ export async function createAndStartMcpServer(
             };
           }
           if (action === 'ack_wake') {
-            const ack = await daemonClient.acknowledgeWake(sessionId, { callerOwnerId });
+            const ackTurnId =
+              typeof args.turnId === 'string' && args.turnId.trim()
+                ? args.turnId.trim()
+                : undefined;
+            const ack = await daemonClient.acknowledgeWake(sessionId, {
+              callerOwnerId,
+              ...(ackTurnId ? { turnId: ackTurnId } : {}),
+              ...(args.lease === true ? { lease: true } : {}),
+              ...(args.release === true ? { release: true } : {}),
+            });
             return {
               content: [{ type: 'text', text: 'Acknowledged wake.' }],
               structuredContent: ack,
@@ -1701,14 +2122,19 @@ export async function createAndStartMcpServer(
   const output = options.stdout ?? process.stdout;
   let closed = false;
   let stdinPaused = false;
+  let stdoutBackpressured = false;
 
   const writeRpc = (payload: Record<string, unknown>): void => {
     if (closed || output.destroyed || !output.writable) return;
     const flushed = output.write(`${JSON.stringify(payload)}\n`);
-    if (!flushed && !stdinPaused) {
-      stdinPaused = true;
-      input.pause?.();
+    if (!flushed && !stdoutBackpressured) {
+      stdoutBackpressured = true;
+      if (!stdinPaused) {
+        stdinPaused = true;
+        input.pause?.();
+      }
       output.once('drain', () => {
+        stdoutBackpressured = false;
         if (!closed && stdinPaused) {
           stdinPaused = false;
           input.resume?.();
@@ -1940,8 +2366,59 @@ export async function createAndStartMcpServer(
             inFlightToolCalls.set(reqKey, callAbort);
           }
 
+          // Keep Antigravity's stdio MCP client timeout alive across up-to-150s blocking calls
+          const rawMeta =
+            params._meta && typeof params._meta === 'object' && !Array.isArray(params._meta)
+              ? (params._meta as Record<string, unknown>)
+              : undefined;
+          const progressToken =
+            typeof rawMeta?.progressToken === 'string' || typeof rawMeta?.progressToken === 'number'
+              ? rawMeta.progressToken
+              : undefined;
+          const heartbeatIntervalMs =
+            options.progressHeartbeatIntervalMs ?? DEFAULT_PROGRESS_HEARTBEAT_MS;
+          let progressStep = 0;
+          let progressTimer: NodeJS.Timeout | undefined;
+          const stopProgressHeartbeat = (): void => {
+            if (progressTimer !== undefined) {
+              clearInterval(progressTimer);
+              progressTimer = undefined;
+            }
+          };
+          if (
+            progressToken !== undefined &&
+            PROGRESS_HEARTBEAT_TOOL_NAMES.has(name) &&
+            heartbeatIntervalMs > 0
+          ) {
+            callAbort.signal.addEventListener('abort', stopProgressHeartbeat, { once: true });
+            progressTimer = setInterval(() => {
+              if (stdoutBackpressured || callAbort.signal.aborted) {
+                return;
+              }
+              progressStep += 1;
+              const elapsedSec = Math.round((progressStep * heartbeatIntervalMs) / 1_000);
+              writeRpc({
+                jsonrpc: '2.0',
+                method: 'notifications/progress',
+                params: {
+                  progressToken,
+                  progress: progressStep,
+                  message: `Waiting on ${name} (${elapsedSec}s)...`,
+                },
+              });
+            }, heartbeatIntervalMs);
+            progressTimer.unref?.();
+          }
+
           try {
-            const toolRes = await handleCallTool(name, toolArgs, identity, callAbort.signal);
+            const toolRes = await handleCallTool(
+              name,
+              toolArgs,
+              identity,
+              callAbort.signal,
+              rawMeta,
+            );
+            stopProgressHeartbeat();
             if (callAbort.signal.aborted) {
               return;
             }
@@ -1951,6 +2428,8 @@ export async function createAndStartMcpServer(
               result: toolRes,
             });
           } finally {
+            stopProgressHeartbeat();
+            callAbort.signal.removeEventListener('abort', stopProgressHeartbeat);
             if (reqKey) {
               inFlightToolCalls.delete(reqKey);
             }

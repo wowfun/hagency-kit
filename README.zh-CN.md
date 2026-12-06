@@ -79,8 +79,8 @@ agy plugin install ./plugins/agy-subagent-codex
 
 | 插件 | 目标 Harness | 核心能力 |
 | --- | --- | --- |
-| [`agy-subagent-acp`](tools/harness-plugins/plugins/agy-subagent-acp/README.md) | 原生支持 ACP 的 Harness（`dsh`、`agy`、`opencode`、`codex-acp`、`gemini` 及自定义配置） | 共享持久化多轮 `SessionPool`、运行中 `_session/steering` 引导、双向权限与表单（`requestPermission` / `elicitation`）桥接、`subagent-acp` 技能与 `acp-worker` 后台代理。 |
-| [`agy-subagent-codex`](tools/harness-plugins/plugins/agy-subagent-codex/README.md) | OpenAI Codex（`codex app-server --stdio`） | 原生与 WSL<->Windows 自动探测及 `WSLENV` 桥接、逐轮沙箱策略同步、实时 `turn/steer`、反向审批/提问 RPC 桥接、`subagent-codex` 技能与 `codex-worker` 后台代理。 |
+| [`agy-subagent-acp`](tools/harness-plugins/plugins/agy-subagent-acp/README.md) | 原生支持 ACP 的 Harness（`dsh`、`agy`、`opencode`、`codex-acp`、`gemini` 及自定义配置） | 直调 MCP 子智能体工具（`7+1`）、共享多轮 `SessionPool`、运行中 `_session/steering` 引导、双向权限与表单（`requestPermission` / `elicitation`）桥接、内联卡片与实时 Transcript 面板及 `subagent-acp` 技能。 |
+| [`agy-subagent-codex`](tools/harness-plugins/plugins/agy-subagent-codex/README.md) | OpenAI Codex（`codex app-server --stdio`） | 直调 MCP 子智能体工具（`7+1`）、原生与 WSL<->Windows 自动探测及 `WSLENV` 桥接、逐轮沙箱策略同步、实时 `turn/steer`、反向审批/提问 RPC 桥接、内联卡片与实时 Transcript 面板及 `subagent-codex` 技能。 |
 
-- **WSL 与 Windows 跨环境优先级**：默认 `runtime="auto"` 下优先调用同环境二进制（WSL 内优先使用 WSL 版），缺失时自动回退至当前 Windows 用户的安装版本（`codex.exe`、`.cmd` 包装脚本与 `%USERPROFILE%\.codex`），并可通过 `~/.config/hagency/subagents.json` 显式指定。
+- **WSL 与 Windows 跨环境优先级**：默认 `runtime="auto"` 下优先调用同环境二进制（WSL 内优先使用 WSL 版），缺失时自动回退至当前 Windows 用户的安装版本（`codex.exe`、`.cmd` 包装脚本与 `%USERPROFILE%\.codex`），并可通过 `~/.config/hagency/harness-plugins.json` 显式指定。
 - **完整参考手册**：见 [Harness Plugins 中文指南](tools/harness-plugins/README.zh-CN.md#文档导航) 与 [架构设计（英文）](tools/harness-plugins/docs/architecture.md)。

@@ -3,12 +3,12 @@
   "name": "agy-subagent-acp",
   "displayName": "Subagent ACP Bridge",
   "version": "0.1.0",
-  "description": "Delegate background coding, research, and review tasks to ACP-compatible harnesses with an interactive MCP App control panel, live side-pane transcript viewer, persistent multi-turn sessions, live steering, and bidirectional checkpoints.",
+  "description": "Invoke ACP-compatible harnesses directly over MCP for coding, research, and review tasks with inline status cards, live side-pane transcripts, multi-turn sessions, live steering, and bidirectional checkpoints.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "List available ACP subagent targets detected on this machine",
-    "Delegate a read-only architectural review of this repository to an ACP subagent",
-    "Start a persistent ACP subagent session and ask follow-up questions across turns"
+    "Inspect available ACP subagent targets detected on this machine",
+    "Run a read-only architectural review of this repository with an ACP subagent",
+    "Start a persistent ACP subagent session to implement and verify a plan file"
   ],
   "author": {
     "name": "Hagency Kit",

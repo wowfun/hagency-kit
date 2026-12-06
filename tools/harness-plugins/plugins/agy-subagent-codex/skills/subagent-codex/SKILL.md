@@ -1,33 +1,35 @@
 ---
 name: subagent-codex
 description: >-
-  Delegate coding, code review, root-cause debugging, and second-opinion design
-  checks to OpenAI Codex (`codex app-server --stdio`) across WSL and Windows with
-  background subagent execution, Side-Panel live transcripts, model/effort/permission
-  controls, live steering (`turn/steer`), and bidirectional approval/question handling.
+  Delegate coding, code review, root-cause debugging, and design checks directly
+  to OpenAI Codex across WSL and Windows over the agy-subagent-codex_codex MCP tools.
 ---
 
 # Codex Subagent Delegation (`agy-subagent-codex`)
 
-Use this skill whenever the user asks to run, consult, or delegate work to OpenAI Codex, or when a task benefits from an independent Codex review or implementation thread.
+Call `agy-subagent-codex_codex` MCP tools directly (`run`, `send`, `steer`, `wait`, `respond`, `inspect`, `cancel`) — there is no wrapper subagent.
 
-## Default Workflow: Background `codex-worker` Subagent
+## Common Call (`run`)
 
-1. **Background Subagent (`invoke_subagent` with `TypeName: "codex-worker"`) — Default for Reviews, Research, & Implementation**:
-   - Always prefer `invoke_subagent(TypeName: "codex-worker", Role: "<2-5 word role>", Prompt: "...")` for code/plan reviews, research sweeps, debugging, and coding tasks.
-   - This surfaces Antigravity's clickable `[ ∷ Role ]` pill in the main transcript, runs asynchronously in the background without polluting your context window with Codex's intermediate thoughts or command outputs, lets the user watch/steer Codex live in the right-hand Side Panel, and wakes you reactively with `Message from <Role> ⌄` containing only the settled answer.
-   - After launching `codex-worker` (or multiple workers in parallel), continue independent local work or end your turn and wait reactively for completion or a `requires_action` relay.
-2. **Direct MCP calls (`agy-subagent-codex_codex`: `list_targets`, `list_sessions`, `run`, `resume`, `steer`, `wait`, `peek`, `respond`, `interrupt`, `close`)**:
-   - Use direct MCP calls for instant `list_targets` / `list_sessions` checks, in CLI-only environments without `invoke_subagent`, or when explicitly requested by the user. Note that direct `run(waitMs: 0)` returns a pollable session handle and does not push automatic wakeups.
+Read `<appDataDir>/mcp/agy-subagent-codex_codex/run.json` once if lazy-loaded, then call `run`:
 
-## Mandatory Permission-Tier Mirroring
+```json
+{
+  "cwd": "/abs/path/to/workspace",
+  "label": "Audit edge cases",
+  "intent": "review",
+  "prompt": "Audit concurrency and error-handling edge cases in...",
+  "promptFile": "/abs/path/to/spec.md"
+}
+```
 
-Explicitly state the intended permission mode in every `codex-worker` brief (or `run` call):
-- **Planning (`/plan`), code/plan reviews, or read-only research**: Pass `intent: "review"` and `permissionTier: "read-only"` (enforced as `read-only` regardless of higher defaults).
-- **Standard workspace implementation**: Pass `permissionTier: "workspace-write"` (or omit to inherit the user's conversation/global default in `~/.config/hagency/harness-plugins.json`, clamped by `maxPermissionTier`).
-- **Autonomous / unattended modes**: `"auto-review"` (Codex Guardian) and `"full-access"` apply only when permitted by the user's trusted `maxPermissionTier`.
-
-## Handling `requires_action` & Transcript Links
-
-- When `codex-worker` relays a `requires_action` checkpoint, ask the user if the action is out-of-scope, destructive, or a clarifying question, then reply to the existing `codex-worker` via `send_message` (for multiple compatible one-shot permission requests, `respond` supports `requestIds: [...]`).
-- Preserve any clickable `[Open Codex Transcript](file:///...)` link returned by `codex-worker` in your summary to the user so they can inspect the retained subagent transcript in the Side Panel. Do not call `read_file` on `.codex-subagent` routing stubs.
+- **Defaults resolve automatically**: Omit `model`, `effort`, and `runtime` unless the user requested a specific one. Pass `intent: "review"` (or `permissionTier: "read-only"`) for `/plan` and read-only reviews, or `permissionTier: "workspace-write"` when file edits are authorized.
+- **Large specs (`promptFile`)**: Pass `promptFile` pointing inside `cwd`, `additionalDirectories`, or `<appDataDir>/brain/<conversationId>/` instead of pasting large plans inline.
+- **Unattended vs. interactive approvals**: Omit `onApprovalRequest` (`"ask"` default) to receive `status: "requires_action"` and resolve via `respond`; pass `onApprovalRequest: "deny"` to auto-decline out-of-tier escalations without blocking.
+- **Turn convergence, long-task background waiter, & fan-out**:
+  - For short tasks (`<= 2.5 min`), call `wait({ "sessionId": "<id>" })` in-turn until `status` is `"settled"` or `"requires_action"`.
+  - For **long multi-minute tasks** (or once a first `wait` is still `"running"`), avoid repeated `150s` MCP `wait` polls that bloat context: launch the zero-token background task waiter via `run_command` (`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 1800`) using the `sessionId` and `waitToken` from the `"running"` snapshot (locating `<pluginsDir>` at `<appDataDir>/../config/plugins`, e.g. `$HOME/.gemini/config/plugins` on Linux/macOS/WSL or `%USERPROFILE%\.gemini\config\plugins` on Windows):
+    `node "$HOME/.gemini/config/plugins/agy-subagent-codex/scripts/wait-entry.mjs" --driver codex --session "<sessionUUID>" --wait-token "<waitToken>"` and **end your turn** — Antigravity's reactive background-task wakeup resumes you automatically when the session reaches `"settled"` or `"requires_action"`. Short answers arrive inline; long answers write a clean file reported as `outputFile: <path>` so you can call `read_file` on `<path>` directly with zero context duplication.
+  - To run multiple Codex subagents concurrently, launch each with `"waitMs": 0` first, then await via `wait` or background `wait-entry.mjs`.
+  - Pass `"keepOpen": true` only when you plan multi-turn follow-ups via `send`; otherwise finished sessions linger briefly (`3 min`) and clean up automatically.
+- **Transcript links**: Format the returned `transcriptFileUri` as a clickable `[Open Codex Transcript](file:///...)` link in your reply, and never call `read_file` on `.codex-subagent` stub files. If an MCP response is paged (`outputTruncated: true`), read further pages via `inspect({ "action": "output", "sessionId": "<id>", "turnId": "<turnId>", "offset": <n> })`.

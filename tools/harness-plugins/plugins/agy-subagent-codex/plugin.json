@@ -3,12 +3,12 @@
   "name": "agy-subagent-codex",
   "displayName": "Subagent Codex Bridge",
   "version": "0.1.0",
-  "description": "Delegate background coding, review, and debugging tasks to OpenAI Codex app-server across WSL and Windows with an interactive MCP App control panel, live side-pane transcript viewer, unattended Windows AppContainer sandboxing, and bidirectional checkpoints.",
+  "description": "Invoke OpenAI Codex app-server directly over MCP across WSL and Windows for coding, review, and debugging with inline status cards, live side-pane transcripts, Windows AppContainer sandboxing, and bidirectional checkpoints.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "List detected OpenAI Codex installations across WSL and Windows",
-    "Ask Codex to perform a read-only code review of recent changes in this workspace",
-    "Start a persistent Codex subagent thread to debug and fix a failing test"
+    "Inspect detected OpenAI Codex installations across WSL and Windows",
+    "Run a read-only Codex review of recent changes in this workspace",
+    "Start a persistent Codex subagent session to debug and fix a failing test"
   ],
   "author": {
     "name": "Hagency Kit",

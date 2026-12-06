@@ -8,6 +8,15 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const workspaceRoot = resolve(__dirname, '..');
 const plugins = ['agy-subagent-acp', 'agy-subagent-codex'];
 
+export function assertNoWrapperAgents(pluginDir, pluginName) {
+  const agentsDir = join(pluginDir, 'agents');
+  if (existsSync(agentsDir)) {
+    throw new Error(
+      `[validate-agy] ${pluginName} must not contain wrapper subagents (${agentsDir} exists).`,
+    );
+  }
+}
+
 export function resolveAgyBin(env = process.env, platform = process.platform) {
   if (env.AGY_BIN) return env.AGY_BIN;
   const rawPath = env.PATH ?? env.Path ?? '';
@@ -45,6 +54,7 @@ if (isDirectMain) {
   const agyBin = resolveAgyBin();
   for (const pluginName of plugins) {
     const pluginDir = join(workspaceRoot, 'plugins', pluginName);
+    assertNoWrapperAgents(pluginDir, pluginName);
     console.log(`[validate-agy] Validating ${pluginName} with ${agyBin} plugin validate --strict ...`);
     if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(agyBin)) {
       const cmdLine = `"${agyBin.replace(/"/g, '""')}" plugin validate --strict "${pluginDir.replace(/"/g, '""')}"`;

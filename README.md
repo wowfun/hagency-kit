@@ -79,8 +79,8 @@ agy plugin install ./plugins/agy-subagent-codex
 
 | Plugin | Target harnesses | Capabilities |
 | --- | --- | --- |
-| [`agy-subagent-acp`](tools/harness-plugins/plugins/agy-subagent-acp/README.md) | ACP-compatible harnesses (`dsh`, `agy`, `opencode`, `codex-acp`, `gemini`, custom profiles) | Persistent multi-turn `SessionPool`, `_session/steering`, `requestPermission` & `elicitation` bridging, `subagent-acp` skill, and `acp-worker` agent. |
-| [`agy-subagent-codex`](tools/harness-plugins/plugins/agy-subagent-codex/README.md) | OpenAI Codex (`codex app-server --stdio`) | Native + WSL<->Windows discovery and `WSLENV` bridging, per-turn sandbox mirroring, live `turn/steer`, reverse approval/question RPCs, `subagent-codex` skill, and `codex-worker` agent. |
+| [`agy-subagent-acp`](tools/harness-plugins/plugins/agy-subagent-acp/README.md) | ACP-compatible harnesses (`dsh`, `agy`, `opencode`, `codex-acp`, `gemini`, custom profiles) | Direct MCP subagent tools (`7+1`), persistent `SessionPool`, `_session/steering`, `requestPermission` & `elicitation` bridging, inline status cards, live transcripts, and `subagent-acp` skill. |
+| [`agy-subagent-codex`](tools/harness-plugins/plugins/agy-subagent-codex/README.md) | OpenAI Codex (`codex app-server --stdio`) | Direct MCP subagent tools (`7+1`), native + WSL<->Windows discovery and `WSLENV` bridging, per-turn sandbox mirroring, live `turn/steer`, reverse approval/question RPCs, inline cards, live transcripts, and `subagent-codex` skill. |
 
-- **WSL & Windows cross-environment priority**: Under `runtime="auto"`, WSL prefers same-environment WSL binaries and falls back automatically to current-user Windows installations (`codex.exe`, `.cmd` shims, `%USERPROFILE%\.codex`) with explicit overrides via `~/.config/hagency/subagents.json`.
+- **WSL & Windows cross-environment priority**: Under `runtime="auto"`, WSL prefers same-environment WSL binaries and falls back automatically to current-user Windows installations (`codex.exe`, `.cmd` shims, `%USERPROFILE%\.codex`) with explicit overrides via `~/.config/hagency/harness-plugins.json`.
 - **Full plugin reference**: See the [Harness Plugins guide](tools/harness-plugins/README.md#documentation) and [Architecture](tools/harness-plugins/docs/architecture.md).

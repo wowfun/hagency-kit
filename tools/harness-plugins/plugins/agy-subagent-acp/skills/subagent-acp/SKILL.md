@@ -1,32 +1,36 @@
 ---
 name: subagent-acp
 description: >-
-  Delegate coding, research, and review tasks to external ACP-compatible
+  Delegate coding, research, and review tasks directly to external ACP-compatible
   harnesses (DeepSeek Harness, Antigravity CLI, OpenCode, Codex-ACP, Gemini CLI)
-  using background subagent execution, Side-Panel live transcripts, model/effort/permission
-  controls, live steering, and bidirectional permission/elicitation handling.
+  over the agy-subagent-acp_acp MCP tools.
 ---
 
 # ACP Subagent Delegation (`agy-subagent-acp`)
 
-Use this skill whenever the user asks to delegate work to an external ACP-compatible harness (`dsh`, `agy`, `opencode`, `codex-acp`, `gemini`, or custom profiles in `~/.config/hagency/harness-plugins.json`), or when cross-checking plans and code with an independent harness.
+Call `agy-subagent-acp_acp` MCP tools directly (`run`, `send`, `steer`, `wait`, `respond`, `inspect`, `cancel`) — there is no wrapper subagent.
 
-## Default Workflow: Background `acp-worker` Subagent
+## Common Call (`run`)
 
-1. **Background Subagent (`invoke_subagent` with `TypeName: "acp-worker"`) — Default for Reviews, Research, & Implementation**:
-   - Always prefer `invoke_subagent(TypeName: "acp-worker", Role: "<2-5 word role>", Prompt: "...")` for reviews, research, debugging, and coding tasks.
-   - This surfaces Antigravity's clickable `[ ∷ Role ]` pill in the main transcript, runs asynchronously without polluting your context window with intermediate child tool calls or thoughts, lets the user watch/steer the child live in the Side Panel, and wakes you reactively with `Message from <Role> ⌄` containing only the settled answer.
-2. **Direct MCP calls (`agy-subagent-acp_acp`: `list_targets`, `list_sessions`, `run`, `resume`, `steer`, `wait`, `peek`, `respond`, `interrupt`, `close`)**:
-   - Use direct MCP calls for `list_targets` / `list_sessions` inspection, CLI-only environments without `invoke_subagent`, or explicit caller-polled flows (`run(waitMs: 0)` is pollable and does not push automatic wakeups).
+Read `<appDataDir>/mcp/agy-subagent-acp_acp/run.json` once if lazy-loaded, then call `run`:
 
-## Mandatory Permission-Tier Mirroring
+```json
+{
+  "cwd": "/abs/path/to/workspace",
+  "label": "Review config design",
+  "intent": "review",
+  "prompt": "Review the changes against these criteria...",
+  "promptFile": "/abs/path/to/plan.md"
+}
+```
 
-Explicitly specify the intended permission mode in every `acp-worker` brief (or `run` call):
-- **Planning (`/plan`), reviews, or read-only research**: Pass `intent: "review"` and `permissionTier: "read-only"`.
-- **Standard workspace implementation**: Pass `permissionTier: "workspace-write"` (or omit to inherit the user's conversation/global default in `~/.config/hagency/harness-plugins.json`, clamped by `maxPermissionTier`).
-- Never attempt to bypass `maxPermissionTier`.
-
-## Handling `requires_action` & Transcript Links
-
-- When `acp-worker` relays a `requires_action` checkpoint, ask the user when destructive, out-of-scope, or multi-choice (`requiresExplicitSelection`), and forward their decision to the existing `acp-worker` via `send_message`.
-- Preserve any clickable `[Open ACP Transcript](file:///...)` link returned by `acp-worker` in your reply to the user, and never call `read_file` on `.acp-subagent` routing stubs.
+- **Defaults resolve automatically**: Omit `target`, `model`, `effort`, and `runtime` unless the user requested a specific one. Pass `intent: "review"` (or `permissionTier: "read-only"`) for `/plan` and read-only reviews, or `permissionTier: "workspace-write"` when file edits are authorized.
+- **Large specs (`promptFile`)**: Pass `promptFile` pointing inside `cwd`, `additionalDirectories`, or `<appDataDir>/brain/<conversationId>/` instead of pasting large plans inline.
+- **Unattended vs. interactive approvals**: Omit `onApprovalRequest` (`"ask"` default) to receive `status: "requires_action"` and resolve via `respond`; pass `onApprovalRequest: "deny"` to auto-decline out-of-tier escalations without blocking.
+- **Turn convergence, long-task background waiter, & fan-out**:
+  - For short tasks (`<= 2.5 min`), call `wait({ "sessionId": "<id>" })` in-turn until `status` is `"settled"` or `"requires_action"`.
+  - For **long multi-minute tasks** (or once a first `wait` is still `"running"`), avoid repeated `150s` MCP `wait` polls that bloat context: launch the zero-token background task waiter via `run_command` (`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 1800`) using the `sessionId` and `waitToken` from the `"running"` snapshot (locating `<pluginsDir>` at `<appDataDir>/../config/plugins`, e.g. `$HOME/.gemini/config/plugins` on Linux/macOS/WSL or `%USERPROFILE%\.gemini\config\plugins` on Windows):
+    `node "$HOME/.gemini/config/plugins/agy-subagent-acp/scripts/wait-entry.mjs" --driver acp --session "<sessionUUID>" --wait-token "<waitToken>"` and **end your turn** — Antigravity's reactive background-task wakeup resumes you automatically when the session reaches `"settled"` or `"requires_action"`. Short answers arrive inline; long answers write a clean file reported as `outputFile: <path>` so you can call `read_file` on `<path>` directly with zero context duplication.
+  - To run multiple ACP subagents concurrently, launch each with `"waitMs": 0` first, then await via `wait` or background `wait-entry.mjs`.
+  - Pass `"keepOpen": true` only when you plan multi-turn follow-ups via `send`; otherwise finished sessions linger briefly (`3 min`) and clean up automatically.
+- **Transcript links**: Format the returned `transcriptFileUri` as a clickable `[Open ACP Transcript](file:///...)` link in your reply, and never call `read_file` on `.acp-subagent` stub files. If an MCP response is paged (`outputTruncated: true`), read further pages via `inspect({ "action": "output", "sessionId": "<id>", "turnId": "<turnId>", "offset": <n> })`.

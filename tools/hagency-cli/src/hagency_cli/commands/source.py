@@ -296,7 +296,9 @@ def source_sync_cli(
     depth: Annotated[
         int | None,
         typer.Option(
-            "--depth", min=1, help="Create or update shallow checkouts with this depth"
+            "--depth",
+            min=1,
+            help="Limit history depth (default: full history; new checkouts are blobless)",
         ),
     ] = None,
     source_slice: Annotated[

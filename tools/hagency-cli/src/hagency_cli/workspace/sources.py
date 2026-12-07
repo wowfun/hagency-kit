@@ -366,10 +366,15 @@ def select_sources(sources: dict[str, Source], names: list[str]) -> list[Source]
     return selected
 
 
-def depth_args(depth: int | None) -> list[str]:
-    if depth is None:
-        return []
-    return ["--depth", str(depth)]
+def transfer_args(depth: int | None, checkout: Path | None = None) -> list[str]:
+    if depth is not None:
+        return ["--depth", str(depth)]
+    if checkout is None:
+        return ["--filter=blob:none"]
+    if is_shallow_repository(checkout):
+        return ["--filter=blob:none", "--unshallow"]
+    # Let Git preserve the remote's existing filter (including no filter).
+    return []
 
 
 def deepen_args(depth: int) -> list[str]:
@@ -449,14 +454,14 @@ def fetch_remote_branch(
     remote: Remote,
     *,
     dry_run: bool,
-    depth: int | None,
+    history_args: list[str],
     progress: Progress | None = None,
 ) -> None:
     run_git_network(
         [
             "git",
             "fetch",
-            *depth_args(depth),
+            *history_args,
             remote.name,
             remote_tracking_refspec(remote),
         ],
@@ -592,12 +597,19 @@ def _fetch_tag(
     remote: Remote,
     *,
     dry_run: bool,
-    depth: int | None,
+    history_args: list[str],
     progress: Progress | None,
 ) -> None:
     tag = f"refs/tags/{remote.ref}"
     run_git_network(
-        ["git", "fetch", "--no-tags", *depth_args(depth), remote.name, f"{tag}:{tag}"],
+        [
+            "git",
+            "fetch",
+            "--no-tags",
+            *history_args,
+            remote.name,
+            f"{tag}:{tag}",
+        ],
         cwd=source.path,
         dry_run=dry_run,
         progress=progress,
@@ -632,11 +644,21 @@ def _first_qualified_checkout(
             progress=progress,
         )
         if kind == "tags":
-            _fetch_tag(staged, remote, dry_run=dry_run, depth=depth, progress=progress)
+            _fetch_tag(
+                staged,
+                remote,
+                dry_run=dry_run,
+                history_args=transfer_args(depth),
+                progress=progress,
+            )
             checkout = ["git", "checkout", "--detach", f"refs/tags/{remote.ref}"]
         else:
             fetch_remote_branch(
-                staged, remote, dry_run=dry_run, depth=depth, progress=progress
+                staged,
+                remote,
+                dry_run=dry_run,
+                history_args=transfer_args(depth),
+                progress=progress,
             )
             checkout = [
                 "git",
@@ -728,8 +750,22 @@ def sync_source(
                 dry_run=dry_run,
                 progress=progress,
             )
+        history_args = transfer_args(depth, source.path)
+        if "--unshallow" in history_args:
+            action = "Would download" if dry_run else "Downloading"
+            emit_event(
+                progress,
+                f"{action} full history for shallow checkout {source.name}; "
+                "use --depth N or defaults.depth to keep history shallow.",
+            )
         if kind == "tags":
-            _fetch_tag(source, remote, dry_run=dry_run, depth=depth, progress=progress)
+            _fetch_tag(
+                source,
+                remote,
+                dry_run=dry_run,
+                history_args=history_args,
+                progress=progress,
+            )
             run(
                 ["git", "checkout", "--detach", f"refs/tags/{remote.ref}"],
                 cwd=source.path,
@@ -738,7 +774,11 @@ def sync_source(
             )
             return
         fetch_remote_branch(
-            source, remote, dry_run=dry_run, depth=depth, progress=progress
+            source,
+            remote,
+            dry_run=dry_run,
+            history_args=history_args,
+            progress=progress,
         )
         if not dry_run:
             remote_branch = remote_tracking_ref(remote)
@@ -814,7 +854,7 @@ def sync_source(
             remote.name,
             "--branch",
             remote.ref,
-            *depth_args(depth),
+            *transfer_args(depth),
             remote.url,
             str(source.path),
         ],

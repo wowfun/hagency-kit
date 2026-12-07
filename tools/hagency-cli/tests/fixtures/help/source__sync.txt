@@ -10,8 +10,8 @@ Arguments:
 
 Options:
   --profile, -P <str>   Include sources selected by this profile
-  --depth <int range>   Create or update shallow checkouts with this depth
-                        [x>=1]
+  --depth <int range>   Limit history depth (default: full history; new
+                        checkouts are blobless)  [x>=1]
   --slice, -s <str>     1-based indexes or inclusive ranges, e.g. 1,3:5
   --reanchor            Reset clean diverged branches to upstream, discarding
                         local-only commits

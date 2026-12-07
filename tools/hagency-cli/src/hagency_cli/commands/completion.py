@@ -15,11 +15,14 @@ from hagency_cli.workspace.catalog import (
     catalog_entry,
     discover_catalog,
 )
-from hagency_cli.workspace.context import effective_config
+from hagency_cli.workspace.context import EffectiveConfig, effective_config
 from hagency_cli.workspace.discovery import resolve_config_stack
+from hagency_cli.workspace.selections import inspect_skill_selections
 from hagency_cli.workspace.skills import (
     SkillScan,
     is_archived_location,
+    resolve_skill_install_dir,
+    skill_scans,
     skill_skip_roots,
 )
 from hagency_cli.workspace.source_inputs import (
@@ -27,7 +30,7 @@ from hagency_cli.workspace.source_inputs import (
     is_explicit_path,
     matching_remote_sources,
 )
-from hagency_cli.workspace.sources import Source
+from hagency_cli.workspace.sources import Source, resolve_source_id
 
 
 @dataclass(frozen=True)
@@ -74,17 +77,21 @@ def _context_value(ctx: typer.Context, key: str) -> str | None:
     return None
 
 
+def _completion_config(ctx: typer.Context) -> EffectiveConfig:
+    return effective_config(
+        root_value=_context_value(ctx, "root"),
+        config_value=_context_value(ctx, "config"),
+        global_scope=bool(ctx.params.get("global_scope")),
+        profile_name=_context_value(ctx, "profile"),
+    )
+
+
 def _quiet_catalog(ctx: typer.Context) -> CompletionCatalog | None:
-    root_value = _context_value(ctx, "root")
-    checkout_dir = _context_value(ctx, "checkout_dir")
     try:
-        config = effective_config(
-            root_value=root_value,
-            config_value=_context_value(ctx, "config"),
-            global_scope=bool(ctx.params.get("global_scope")),
-            profile_name=_context_value(ctx, "profile"),
+        config = _completion_config(ctx)
+        return CompletionCatalog(
+            config.sources(_context_value(ctx, "checkout_dir"), invalid={}), ()
         )
-        return CompletionCatalog(config.sources(checkout_dir, invalid={}), ())
     except Exception:
         # Completion is best-effort and must stay silent.
         return None
@@ -126,7 +133,14 @@ def _reference_completion(ctx: typer.Context, incomplete: str) -> list[tuple[str
     catalog = _quiet_catalog(ctx)
     if catalog is None:
         return []
-    name, separator, selector = incomplete.partition(":")
+    typed_name, separator, selector = incomplete.partition(":")
+    name = typed_name
+    if separator:
+        try:
+            name = resolve_source_id(name, catalog.sources)
+        except RuntimeError:
+            return []
+        incomplete = f"{name}:{selector}"
     names = {name} if separator and name in set(catalog.sources) else None
     if separator and names is None:
         return []
@@ -135,7 +149,15 @@ def _reference_completion(ctx: typer.Context, incomplete: str) -> list[tuple[str
         catalog,
         skills=_skill_candidates(catalog.sources, names, scope=scope),
     )
-    return _items(_reference_values(catalog, include_sources=True), incomplete)
+    values = _reference_values(catalog, include_sources=True)
+    if incomplete and not separator:
+        values.extend(_short_source_names(catalog.sources, incomplete))
+    matches = _items(values, incomplete)
+    if separator and typed_name != name:
+        return [
+            (typed_name + value[len(name) :], help_text) for value, help_text in matches
+        ]
+    return matches
 
 
 def _used_values(ctx: typer.Context) -> set[str]:
@@ -192,11 +214,64 @@ def complete_source(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]
     catalog = _quiet_catalog(ctx)
     if catalog is None:
         return []
-    return _items(
-        ((name, "source") for name in catalog.sources),
-        incomplete,
-        excluded=_used_values(ctx),
-    )
+    values = [(name, "source") for name in catalog.sources]
+    excluded = _used_values(ctx)
+    for name, source_id in _short_source_names(catalog.sources, ""):
+        if name in excluded or source_id in excluded:
+            excluded.update((name, source_id))
+        elif incomplete and name.startswith(incomplete):
+            values.append((name, source_id))
+    return _items(values, incomplete, excluded=excluded)
+
+
+def _short_source_names(sources, prefix):
+    counts = Counter(name.rsplit("/", 1)[-1] for name in sources)
+    return [
+        (short, name)
+        for name in sources
+        if "/" in name
+        and (short := name.rsplit("/", 1)[-1]).startswith(prefix)
+        and counts[short] == 1
+    ]
+
+
+def complete_config_object(
+    ctx: typer.Context, incomplete: str
+) -> list[tuple[str, str]]:
+    kind = _raw_option_value("--type", "-t") or ctx.params.get("object_type") or "skill"
+    if kind == "tool":
+        return complete_tool(ctx, incomplete)
+    if kind == "profile":
+        return complete_profile(ctx, incomplete)
+    if kind == "source":
+        return complete_source(ctx, incomplete)
+    try:
+        config = _completion_config(ctx)
+        sources = config.sources(_context_value(ctx, "checkout_dir"), invalid={})
+        saved = config.data["skill"]
+        prefix, colon, _ = incomplete.partition(":")
+        ids = set(sources) | set(saved)
+        selected = {resolve_source_id(prefix, ids)} & ids if colon else ids
+        values = []
+        for name in selected:
+            label = prefix if colon else name
+            values.append((f"{label}:*", "all skills in source"))
+            values.extend(
+                (f"{label}:{s}", "configured selector")
+                for key in ("include", "exclude")
+                for s in saved.get(name, {}).get(key, ())
+                if isinstance(s, str)
+            )
+        for entry in _skill_candidates(sources, selected):
+            values.append(
+                (
+                    f"{prefix if colon else entry.source_name}:{entry.selector}",
+                    "skill selector",
+                )
+            )
+        return _items(values, incomplete, excluded=set(ctx.params.get("objects") or ()))
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return []
 
 
 def complete_tool(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
@@ -211,7 +286,46 @@ def complete_tool(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
         )
     except Exception:
         return []
-    return _items(((name, "tool") for name in tools), incomplete)
+    return _items(
+        ((name, "tool") for name in tools),
+        incomplete,
+        excluded=set(ctx.params.get("names") or ()),
+    )
+
+
+def complete_skill_check(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
+    try:
+        profile = _context_value(ctx, "profile")
+        if profile:
+            config = _completion_config(ctx)
+            selected = inspect_skill_selections(
+                profile,
+                config.data,
+                skill_scans(
+                    config.sources(_context_value(ctx, "checkout_dir"), invalid={})
+                ),
+            )
+            names = [link.name for link in selected.links]
+            names.extend(
+                Path(issue.selector).name
+                for issue in selected.issues
+                if issue.selector not in (None, "*")
+            )
+        else:
+            directory = resolve_skill_install_dir(
+                _context_value(ctx, "skills_path"),
+                _context_value(ctx, "skills_root"),
+                bool(ctx.params.get("global_destination")),
+                Path.cwd(),
+            )
+            names = [path.name for path in directory.iterdir()]
+        return _items(
+            ((n, "skill") for n in names),
+            incomplete,
+            excluded=set(ctx.params.get("names") or ()),
+        )
+    except (OSError, RuntimeError, ValueError):
+        return []
 
 
 def complete_profile(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:

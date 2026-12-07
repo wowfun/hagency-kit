@@ -47,8 +47,8 @@ from hagency_cli.workspace.sources import (
     add_source_entry,
     default_sync_depth,
     require_source_path,
+    resolve_source_id,
 )
-
 
 class SkillSelectionUI(SkillConflictUI, Protocol):
     def choose_skills(
@@ -346,7 +346,10 @@ def add_skills(
         else:
             name = parsed.value
         source = skill_source(name, sources)
-        if source_name is not None and source_name != source.name:
+        if (
+            source_name is not None
+            and resolve_source_id(source_name, sources) != source.name
+        ):
             fail(
                 f"--source-name {source_name!r} does not match the selected source {source.name!r}"
             )

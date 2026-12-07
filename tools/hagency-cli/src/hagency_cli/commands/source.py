@@ -33,7 +33,7 @@ from hagency_cli.workspace.operations.sources import (
     remove_source,
     sync_selected_sources,
 )
-from hagency_cli.workspace.sources import raw_source_by_name
+from hagency_cli.workspace.sources import raw_source_by_name, resolve_source_id
 
 source_app = make_app(
     help_text="Manage registered skill sources and their checkouts.",
@@ -76,6 +76,7 @@ def source_show_command(
 ) -> None:
     config = effective_config(root_value=root_value, progress=render_event, **scope)
     registry = config.data
+    name = resolve_source_id(name, registry["source"])
     sources = config.sources(checkout_dir, only=name)
     source = sources.get(name)
     if source is None:

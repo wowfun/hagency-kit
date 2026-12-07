@@ -35,6 +35,7 @@ from hagency_cli.workspace.sources import (
     remove_source_entry,
     require_source_path,
     resolve_source_add_args,
+    resolve_source_id,
     select_sources,
     sync_source,
 )
@@ -164,7 +165,7 @@ def sync_selected_sources(
     sources = config.sources(checkout_dir)
     sync_depth = depth if depth is not None else default_sync_depth(registry)
 
-    selected_names = list(names)
+    selected_names = [resolve_source_id(name, sources) for name in names]
     if profile_name:
         selected_names.extend(registry["skill"])
 

@@ -19,6 +19,7 @@ from hagency_cli.workspace.sources import (
     build_source_entry,
     remote_identity,
     repository_source_id,
+    resolve_source_id,
     resolve_sources,
     validate_git_url,
     validate_source_name,
@@ -170,6 +171,10 @@ def is_explicit_path(value: str) -> bool:
 
 def classify_skill_input(value: str, sources: dict[str, Source]) -> SkillInput:
     source, separator, selector = value.partition(":")
+    # Preserve absolute drive paths and URLs; bare names and the prefix of
+    # repo:selector both follow the same registered-ID resolution rule.
+    if not selector.startswith(("/", "\\")):
+        source = resolve_source_id(source, sources)
     named_selector = (
         separator and source in sources and not selector.startswith(("/", "\\"))
     )
@@ -187,8 +192,8 @@ def classify_skill_input(value: str, sources: dict[str, Source]) -> SkillInput:
         if not selector:
             fail(f"skill reference {value!r} is missing selector after ':'")
         return SkillInput("selector", source, selector)
-    if value in sources:
-        return SkillInput("source", value)
+    if not separator and source in sources:
+        return SkillInput("source", source)
     if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value):
         if any(part in {".", ".."} for part in value.split("/")):
             fail(f"invalid GitHub repository: {value}")
@@ -248,6 +253,8 @@ def resolve_remote_input(
 ) -> SourceSelection:
     url = parsed.value
     matches = matching_remote_sources(url, sources)
+    if source_name is not None and matches:
+        source_name = resolve_source_id(source_name, sources)
     if source_name is None and len(matches) > 1:
         fail("multiple sources match this URL; specify --source-name")
     if source_name is None and len(matches) == 1:
@@ -316,6 +323,8 @@ def resolve_local_input(
     ]
     if source_name is not None:
         validate_source_name(source_name)
+        if matches:
+            source_name = resolve_source_id(source_name, sources)
         if source_name in sources:
             if sources[source_name] not in matches:
                 fail(f"local path is outside source {source_name}: {path}")

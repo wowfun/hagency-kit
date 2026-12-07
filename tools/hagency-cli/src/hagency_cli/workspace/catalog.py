@@ -17,6 +17,7 @@ from hagency_cli.workspace.skills import (
 from hagency_cli.workspace.sources import (
     Source,
     require_source_path,
+    resolve_source_id,
     source_path_warning,
 )
 
@@ -31,10 +32,6 @@ class SkillCatalogEntry:
     @property
     def reference(self) -> str:
         return f"{self.source_name}:{self.selector}"
-
-
-def dedupe_preserve_order(values: list[str]) -> list[str]:
-    return list(dict.fromkeys(values))
 
 
 def catalog_entry(
@@ -86,7 +83,9 @@ def list_all_skill_rows(
 def validate_skill_source_filters(
     source_filters: list[str], sources: dict[str, Source]
 ) -> list[str]:
-    selected = dedupe_preserve_order(source_filters)
+    selected = list(
+        dict.fromkeys(resolve_source_id(name, sources) for name in source_filters)
+    )
     for source_name in selected:
         source = sources.get(source_name)
         if source is None:

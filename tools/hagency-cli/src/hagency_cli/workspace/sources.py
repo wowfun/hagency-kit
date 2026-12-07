@@ -6,7 +6,7 @@ import shlex
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
@@ -351,6 +351,16 @@ def remove_source_entry(registry: dict, name: str) -> dict:
     if name in sources:
         return sources.pop(name)
     fail(f"unknown source: {name}")
+
+
+def resolve_source_id(name: str, ids: Collection[str]) -> str:
+    """Expand a bare repository name; leave unknown inputs to their owning command."""
+    if name in ids or "/" in name:
+        return name
+    matches = sorted(key for key in ids if key.endswith("/" + name))
+    if len(matches) > 1:
+        fail(f"ambiguous source {name!r}; use a full ID: {', '.join(matches)}")
+    return matches[0] if matches else name
 
 
 def select_sources(sources: dict[str, Source], names: list[str]) -> list[Source]:

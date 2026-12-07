@@ -6,7 +6,9 @@ Options:
   --help, -h  Show this message and exit.
 
 Commands:
-  list, ls            List tools and their status on PATH.
+  list, ls            List tool declarations and recorded installations.
+  check               Check tool availability, receipts, age, and upstream
+                      updates.
   add, a              Register or edit a tool.
   remove, rm          Remove a tool declaration.
   install, i          Ensure a compatible tool is installed.

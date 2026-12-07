@@ -9,6 +9,7 @@ import hashlib
 import os
 import sqlite3
 import tempfile
+from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -26,6 +27,46 @@ class Receipt:
     package: str
     path: str
     checksum: str | None
+
+    def validation_error(self) -> str | None:
+        fields = (self.name, self.root, self.method, self.package, self.path)
+        if not all(isinstance(v, str) and "\0" not in v for v in fields):
+            return "expected text name, root, installer, package and path"
+        if not Path(self.path).is_absolute() or (
+            self.root and not Path(self.root).is_absolute()
+        ):
+            return "expected absolute installation paths"
+        if self.checksum is not None and not isinstance(self.checksum, str):
+            return "expected a text checksum"
+        return None
+
+
+@dataclass(frozen=True)
+class InvalidReceipt:
+    name: str | None
+    root: str | None
+    reason: str
+
+
+def _decode_receipt(row) -> Receipt | InvalidReceipt:
+    receipt = Receipt(*row)
+    reason = receipt.validation_error()
+    if reason is None:
+        return receipt
+    return InvalidReceipt(
+        receipt.name if isinstance(receipt.name, str) else None,
+        receipt.root if isinstance(receipt.root, str) else None,
+        reason,
+    )
+
+
+def _receipt_text(raw: bytes) -> str | bytes:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # Keep a malformed TEXT cell distinguishable from a valid path. The
+        # row decoder can then report it without losing the rest of the cursor.
+        return raw
 
 
 @contextmanager
@@ -126,6 +167,8 @@ def receipts(write: bool):
     db = sqlite3.connect(
         file.as_uri() + ("?mode=rwc" if write else "?mode=ro"), uri=True, timeout=60
     )
+    if not write:
+        db.text_factory = _receipt_text
     changes: list[tuple[str | None, int, str]] = []
     token = _path_changes.set(changes if write else None)
     try:
@@ -146,20 +189,33 @@ def receipts(write: bool):
         _notify_path_changed()
 
 
-def lookup(db, name: str) -> list[Receipt]:
+def list_receipts(
+    db, names: str | Sequence[str] | None = None
+) -> list[Receipt | InvalidReceipt]:
     # A concurrent first writer may have created the file but not committed its schema yet.
     if db is None or not db.execute("PRAGMA table_info(installs)").fetchone():
         return []
-    return [
-        Receipt(*row)
-        for row in db.execute(
-            "SELECT name, root, method, package, path, checksum FROM installs WHERE name=?",
-            (name,),
+    query = "SELECT name, root, method, package, path, checksum FROM installs"
+    if names is None:
+        return [
+            _decode_receipt(row) for row in db.execute(query + " ORDER BY name, root")
+        ]
+    selected = [names] if isinstance(names, str) else sorted(set(names))
+    records = []
+    limit = db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+    for start in range(0, len(selected), limit):
+        batch = selected[start : start + limit]
+        parameters = ", ".join("?" for _ in batch)
+        rows = db.execute(
+            f"{query} WHERE name IN ({parameters}) ORDER BY name, root", batch
         )
-    ]
+        records.extend(_decode_receipt(row) for row in rows)
+    return records
 
 
 def remember(db, receipt: Receipt) -> None:
+    if reason := receipt.validation_error():
+        fail(f"invalid installation receipt for {receipt.name}: {reason}")
     db.execute(
         "INSERT OR REPLACE INTO installs (name, root, method, package, path, checksum, directory_key) "
         "VALUES (:name, :root, :method, :package, :path, :checksum, :directory_key)",

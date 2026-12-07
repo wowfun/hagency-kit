@@ -1,7 +1,6 @@
 Usage: hgc tool list [OPTIONS] [name]
 
-  List tools and run each selected tool's version command on PATH (up to 60
-  seconds each).
+  Read effective declarations and installation receipts without running tools.
 
 Arguments:
   name
@@ -11,7 +10,4 @@ Options:
   --root, -r <str>     Workspace root (default: nearest local workspace)
   --config, -c <str>   Standalone config directory
   --global, -g         Use the global configuration node
-  --strict             Exit 1 if any tool is unavailable or fails its version
-                       requirement
-  --no-probe           Show configuration only (incompatible with --strict)
   --help, -h           Show this message and exit.

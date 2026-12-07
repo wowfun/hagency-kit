@@ -571,6 +571,7 @@ class CliTests(IsolatedConfig, unittest.TestCase):
             set(values),
             {
                 "list",
+                "check",
                 "ls",
                 "add",
                 "a",
@@ -584,7 +585,7 @@ class CliTests(IsolatedConfig, unittest.TestCase):
                 "uninstall",
             },
         )
-        values, _stderr = self.complete_bash("hgc tool ls --", 3)
+        values, _stderr = self.complete_bash("hgc tool check --", 3)
         self.assertIn("--strict", values)
 
         values, _stderr = self.complete_bash("hgc source sync --", 3)

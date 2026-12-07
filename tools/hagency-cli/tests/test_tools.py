@@ -3,6 +3,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ from unittest.mock import patch
 from packaging.version import Version
 
 from hagency_cli.cli import main
-from hagency_cli.workspace import tool_native, tool_packages
+from hagency_cli.workspace import ffmpeg_portable, tool_native, tool_packages, tool_state
 from hagency_cli.workspace.config import read_toml, write_toml
 from hagency_cli.workspace.errors import WorkspaceError
 from hagency_cli.workspace.operations.tools import manage_tool
@@ -204,7 +205,7 @@ class ToolTests(IsolatedConfig, unittest.TestCase):
                     ("--index", "two words", "--foo=bar"),
                 )
 
-    def test_list_reports_configured_and_detected_versions_and_strict_exits(self):
+    def test_check_reports_detected_versions_and_missing_executables(self):
         command = Path(sys.executable).stem
         write_toml(
             self.registry,
@@ -221,20 +222,16 @@ class ToolTests(IsolatedConfig, unittest.TestCase):
                 }
             },
         )
-        missing = "Undetected: hgc-missing-tool-test\n    install: uv\n"
-        available = (
-            "Detected: demo v1.4.0\n"
-            f"    command: {command}\n"
-            f"    path: {Path(shutil.which(command)).absolute()}\n"
-            "    install: pnpm, npm\n"
-            "    package: demo-cli\n"
-        )
-        expected = missing + "\n" + available
-        self.assertEqual(self.cli("tool", "ls"), expected)
-        self.assertEqual(self.cli("tool", "list"), expected)
-        self.assertEqual(self.cli("tool", "ls", "--strict", code=1), expected)
-        with patch("hagency_cli.commands.tool.probe", wraps=probe) as detect:
-            self.assertEqual(self.cli("tool", "ls", "demo", "--strict"), available)
+        output = self.cli("tool", "check", code=1)
+        self.assertRegex(output, r"hgc-missing-tool-test\s+missing")
+        self.assertRegex(output, r"demo\s+ok\s+1\.4\.0")
+        self.assertIn(str(Path(shutil.which(command)).absolute()), output)
+        with patch(
+            "hagency_cli.workspace.operations.tools.probe", wraps=probe
+        ) as detect:
+            self.assertNotIn(
+                "hgc-missing", self.cli("tool", "check", "demo", "--strict")
+            )
             detect.assert_called_once()
 
     def test_list_profile_uses_effective_constraints_and_enabled_tools(self):
@@ -251,10 +248,10 @@ class ToolTests(IsolatedConfig, unittest.TestCase):
             },
         )
         for version_args, required, heading, code in (
-            (["-c", "print('2.0')"], "<2", "Version mismatch: demo v2.0", 1),
-            (["-c", "print('unknown')"], "<2", "Version unknown: demo", 1),
-            (["-c", "print('unknown')"], "*", "Detected: demo", 0),
-            (["-c", "raise SystemExit(1)"], "<2", "Unavailable: demo", 1),
+            (["-c", "print('2.0')"], "<2", "version-mismatch", 1),
+            (["-c", "print('unknown')"], "<2", "version-unknown", 1),
+            (["-c", "print('unknown')"], "*", "ok", 0),
+            (["-c", "raise SystemExit(1)"], "<2", "unavailable", 1),
         ):
             with self.subTest(args=version_args, required=required):
                 write_toml(
@@ -268,68 +265,308 @@ class ToolTests(IsolatedConfig, unittest.TestCase):
                     },
                 )
                 output = self.cli(
-                    "tool", "ls", "--profile", "dev", "--strict", code=code
+                    "tool", "check", "--profile", "dev", "--strict", code=code
                 )
                 self.assertNotIn("disabled", output)
-                self.assertEqual(output.splitlines()[0], heading)
+                self.assertEqual(output.splitlines()[1].split()[1], heading)
                 if code:
-                    self.assertIn(f"    configured_version: {required}\n", output)
+                    self.assertIn(f"configured_version: {required}", output)
                 else:
                     self.assertNotIn("configured_version:", output)
 
-    def test_list_omits_all_redundant_fields_even_installer(self):
+    def test_list_displays_effective_defaults(self):
         write_toml(self.registry, {"tool": {"uv": {"install": "uv", "version": "*"}}})
         with patch.dict(os.environ, {"PATH": str(self.root)}):
-            self.assertEqual(self.cli("tool", "ls", "uv"), "Undetected: uv\n")
+            self.assertEqual(
+                self.cli("tool", "ls", "uv"),
+                "uv\n    command: uv\n    configured_version: *\n    install: uv\n    package: uv\n",
+            )
 
-    def test_list_no_probe_shows_effective_configuration_without_running_tools(self):
+    def test_list_shows_effective_configuration_without_running_tools(self):
         write_toml(
             self.profile,
             {"tool": {"demo": {"version": "<2"}, "extra": {"install": "uv"}}},
         )
+        record = tool_state.Receipt(
+            "demo", "", "npm", "demo", str(self.root / "missing"), None
+        )
+        with tool_state.receipts(True) as db:
+            tool_state.remember(db, record)
         with patch(
-            "hagency_cli.commands.tool.probe",
-            side_effect=AssertionError("unexpected probe"),
+            "subprocess.Popen", side_effect=AssertionError("unexpected subprocess")
         ):
-            self.assertEqual(
-                self.cli("tool", "list", "--no-probe"), "demo\n    install: npm\n"
-            )
-            self.assertEqual(
-                self.cli("tool", "ls", "--no-probe", "--profile", "dev"),
-                "demo\n    configured_version: <2\n    install: npm\n\nextra\n    install: uv\n",
-            )
-            self.assertEqual(
-                self.cli("tool", "ls", "extra", "--no-probe", "--profile", "dev"),
-                "extra\n    install: uv\n",
-            )
+            output = self.cli("tool", "list")
+            self.assertIn(f"recorded: {record.path} (npm)", output)
+            self.assertNotIn("extra", output)
+            self.assertIn("configured_version: <2", self.cli("tool", "ls", "-P", "dev"))
+            self.assertNotIn("demo", self.cli("tool", "ls", "extra", "-P", "dev"))
             self.assertIn(
                 "not in the effective catalog",
-                self.cli("tool", "ls", "extra", "--no-probe", code=1),
+                self.cli("tool", "ls", "extra", code=1),
             )
-            self.assertIn(
-                "mutually exclusive",
-                self.cli("tool", "ls", "--no-probe", "--strict", code=2),
-            )
+            for flag in ("--no-probe", "--strict"):
+                self.assertIn(flag, self.cli("tool", "ls", flag, code=2))
 
     def test_list_unknown_probe_status_does_not_claim_detection(self):
-        with patch(
-            "hagency_cli.commands.tool.probe",
-            return_value=Status(None, None, "new-failure"),
+        with (
+            patch(
+                "hagency_cli.workspace.operations.tools.probe",
+                return_value=Status(None, None, "new-failure"),
+            ),
+            patch(
+                "hagency_cli.workspace.operations.tools.active_path",
+                return_value=Path(sys.executable),
+            ),
         ):
-            self.assertEqual(
-                self.cli("tool", "ls", "--strict", code=1),
-                "Undetected: demo\n    install: npm\n",
-            )
+            self.assertIn("new-failure", self.cli("tool", "check", code=1))
 
-    def test_list_empty_catalog_errors_and_removed_check_command(self):
+    def test_empty_catalog_and_invalid_config(self):
         write_toml(self.registry, {})
-        self.assertEqual(self.cli("tool", "list", "--strict"), "")
+        self.assertEqual(self.cli("tool", "list"), "")
         self.assertIn(
             "not in the effective catalog", self.cli("tool", "ls", "other", code=1)
         )
         write_toml(self.registry, {"tool": {"demo": {"version": "invalid"}}})
         self.assertIn("invalid tool version range", self.cli("tool", "ls", code=1))
-        self.assertIn("No such command", self.cli("tool", "check", code=2))
+        self.assertIn("invalid tool version range", self.cli("tool", "check", code=1))
+
+    def test_missing_receipts_are_scoped_to_selected_declarations(self):
+        entry = str(self.root / "gone")
+        with tool_state.receipts(True) as db:
+            for name in ("demo", "removed"):
+                tool_state.remember(
+                    db,
+                    tool_state.Receipt(name, str(self.root), "npm", name, entry, None),
+                )
+        output = self.cli("tool", "check", code=1)
+        self.assertIn("receipt-missing", output)
+        self.assertNotIn("removed", output)
+        self.assertNotIn("--forget", output)
+        for options in (("demo",), ("-P", "dev"), ("--install-dir", str(self.root))):
+            self.assertNotIn("removed", self.cli("tool", "check", *options, code=1))
+
+    def test_profile_only_receipt_does_not_fail_strict_workspace_check(self):
+        write_toml(
+            self.registry, {"tool": {"alpha": {"command": Path(sys.executable).stem}}}
+        )
+        write_toml(self.profile, {"tool": {"beta": {"install": "uv"}}})
+        with tool_state.receipts(True) as db:
+            tool_state.remember(
+                db,
+                tool_state.Receipt(
+                    "beta", "", "uv", "beta", str(self.root / "gone"), None
+                ),
+            )
+        self.assertNotIn("beta", self.cli("tool", "check", "--strict"))
+        self.assertIn("receipt-missing", self.cli("tool", "check", "-P", "dev", code=1))
+
+    def test_receipt_writes_validate_and_scoped_reads_respect_sqlite_limit(self):
+        with tool_state.receipts(True) as db:
+            with self.assertRaisesRegex(WorkspaceError, "absolute installation paths"):
+                tool_state.remember(
+                    db, tool_state.Receipt("bad", "", "uv", "bad", "relative", None)
+                )
+            for name in ("one", "two", "three", "other"):
+                tool_state.remember(
+                    db,
+                    tool_state.Receipt(
+                        name, "", "uv", name, str(self.root / name), None
+                    ),
+                )
+        with tool_state.receipts(False) as db:
+            db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 2)
+            result = tool_state.list_receipts(db, ["three", "one", "two", "one"])
+            self.assertEqual([r.name for r in result], ["one", "three", "two"])
+
+    def test_checks_ignore_other_scopes_and_isolate_malformed_receipts(self):
+        write_toml(
+            self.registry,
+            {"tool": {"good": {"command": Path(sys.executable).stem}, "bad": {}}},
+        )
+        with tool_state.receipts(True) as db:
+            db.execute(
+                "INSERT INTO installs(name,root,method,package,path) VALUES(?,?,?,?,?)",
+                ("bad", "", "npm", "bad", None),
+            )
+            db.execute(
+                "INSERT INTO installs(name,root,method,package,path) VALUES(?,?,?,?,CAST(x'80' AS TEXT))",
+                ("bad", str(self.root), "uv", "bad"),
+            )
+            tool_state.remember(
+                db,
+                tool_state.Receipt(
+                    "another-workspace", "", "uv", "other", str(sys.executable), None
+                ),
+            )
+        self.assertRegex(self.cli("tool", "check", "good", "--strict"), r"good\s+ok")
+        output = self.cli("tool", "check", code=1)
+        self.assertRegex(output, r"good\s+ok")
+        self.assertEqual(output.count("error: invalid-receipt:"), 2)
+        self.assertNotIn("another-workspace", output)
+        self.assertIn("invalid-receipt", self.cli("tool", "list"))
+        with self.assertRaisesRegex(WorkspaceError, "invalid installation receipt"):
+            from hagency_cli.workspace.operations.tools import choose_receipt
+
+            choose_receipt("bad", None)
+
+    def test_native_path_outside_exact_install_root_is_not_missing_or_probed(self):
+        write_toml(
+            self.registry,
+            {
+                "tool": {
+                    "native": {
+                        "command": Path(sys.executable).stem,
+                        "install": "winget",
+                    }
+                }
+            },
+        )
+        with (
+            patch.object(tool_native, "owned_entry", return_value=Path(sys.executable)),
+            patch(
+                "hagency_cli.workspace.operations.tools.probe",
+                side_effect=AssertionError("out of scope"),
+            ),
+        ):
+            output = self.cli(
+                "tool", "check", "--install-dir", str(self.root), "--strict"
+            )
+        self.assertIn("outside-install-dir", output)
+        self.assertNotIn("missing", output)
+
+    def test_check_checksum_before_probing_recorded_binary(self):
+        write_toml(self.registry, {"tool": {"ffmpeg": {}}})
+        entry = ffmpeg_portable.destination(self.root)
+        entry.parent.mkdir()
+        entry.write_bytes(b"modified")
+        with tool_state.receipts(True) as db:
+            tool_state.remember(
+                db,
+                tool_state.Receipt(
+                    "ffmpeg", str(self.root), "portable", "ffmpeg", str(entry), "old"
+                ),
+            )
+        with patch(
+            "hagency_cli.workspace.operations.tools.probe",
+            side_effect=AssertionError("unverified binary"),
+        ):
+            self.assertIn(
+                "checksum-mismatch",
+                self.cli("tool", "check", "--install-dir", str(self.root), code=1),
+            )
+
+    def test_check_reports_missing_extras_shadowing_age_and_upstream(self):
+        write_toml(
+            self.registry, {"tool": {"demo": {"install": "uv", "package": "demo[x]"}}}
+        )
+        entry = self.root / "entry"
+        entry.touch()
+        os.utime(entry, (1000000000, 1000000000))
+        with tool_state.receipts(True) as db:
+            tool_state.remember(
+                db,
+                tool_state.Receipt(
+                    "demo", str(self.root), "uv", "demo[x]", str(entry), None
+                ),
+            )
+        with (
+            patch(
+                "hagency_cli.workspace.operations.tools.active_path",
+                return_value=Path(sys.executable),
+            ),
+            patch.object(tool_packages, "owned_entry", return_value=entry),
+            patch.object(
+                tool_packages,
+                "uv_receipt",
+                return_value=(self.root, {"requirements": [{"name": "demo"}]}),
+            ),
+            patch(
+                "hagency_cli.workspace.operations.tools.probe",
+                return_value=Status(entry, Version("1"), "available"),
+            ),
+            patch.object(
+                tool_packages, "compatible_version", return_value="2.0"
+            ) as upstream,
+        ):
+            args = (
+                "tool",
+                "check",
+                "--install-dir",
+                str(self.root),
+                "--stale-days",
+                "10",
+            )
+            self.cli(*args, code=1)
+            upstream.assert_not_called()
+            output = self.cli(*args, "--remote", code=1)
+            for status in ("extras-missing", "shadowed", "stale", "outdated"):
+                self.assertIn(status, output)
+
+    def test_remote_backends_choose_highest_compatible_stable_metadata(self):
+        tool = effective_tools(
+            {"tool": {"demo": {"install": ["npm", "pnpm"], "version": "<3"}}}
+        )["demo"]
+        for method in ("npm", "pnpm"):
+            with patch.object(
+                tool_packages, "query_json", return_value=["1", "2", "2.9rc1", "3"]
+            ) as query:
+                self.assertEqual(tool_packages.compatible_version(tool, method), "2")
+                self.assertEqual(
+                    query.call_args.args[0],
+                    [method, "view", "demo", "versions", "--json"],
+                )
+        with patch.object(tool_native, "candidates", return_value=["1", "2", "3"]):
+            self.assertEqual(tool_native.compatible(tool, "brew"), "2")
+        with (
+            patch.object(
+                ffmpeg_portable, "_builds", return_value=iter([("2", "archive")])
+            ),
+            patch.object(
+                ffmpeg_portable,
+                "fetch",
+                side_effect=AssertionError("no archive download"),
+            ),
+        ):
+            self.assertEqual(ffmpeg_portable.compatible_version(tool), "2")
+
+    def test_remote_check_without_applicable_installer_is_advisory(self):
+        command = Path(sys.executable).stem
+        write_toml(
+            self.registry, {"tool": {"demo": {"command": command, "install": "winget"}}}
+        )
+        with patch(
+            "hagency_cli.workspace.operations.tools.ToolInstallerRegistry.available_backends",
+            return_value=[],
+        ):
+            for strict, code in (([], 0), (["--strict"], 1)):
+                result = self.cli("tool", "check", "--remote", *strict, code=code)
+                self.assertIn("warning: upstream-unknown:", result)
+                self.assertIn(str(Path(shutil.which(command)).absolute()), result)
+                self.assertLess(
+                    result.splitlines()[0].index("Upstream"),
+                    result.splitlines()[0].index("Path"),
+                )
+
+    def test_failed_upstream_query_still_reports_detected_version(self):
+        entry = Path(sys.executable)
+        write_toml(
+            self.registry, {"tool": {"demo": {"install": "uv", "command": entry.stem}}}
+        )
+        with tool_state.receipts(True) as db:
+            tool_state.remember(
+                db, tool_state.Receipt("demo", "", "uv", "demo", str(entry), None)
+            )
+        with (
+            patch.object(tool_packages, "owned_entry", return_value=entry),
+            patch.object(
+                tool_packages,
+                "compatible_version",
+                side_effect=WorkspaceError("registry offline"),
+            ),
+        ):
+            result = self.cli("tool", "check", "--remote", code=1)
+            self.assertIn("error: remote-error: registry offline", result)
+            self.assertRegex(result, r"demo\s+remote-error\s+3\.\d+")
 
     def test_unrecognized_external_executable_is_never_uninstalled(self):
         tool = effective_tools(

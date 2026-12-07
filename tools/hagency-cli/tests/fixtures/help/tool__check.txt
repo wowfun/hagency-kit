@@ -1,0 +1,17 @@
+Usage: hgc tool check [OPTIONS] [names]...
+
+  Run version commands and check recorded installations. Errors exit 1.
+
+Arguments:
+  names...
+
+Options:
+  --profile, -P <str>       Use the effective profile catalog
+  --root, -r <str>          Workspace root (default: nearest local workspace)
+  --config, -c <str>        Standalone config directory
+  --global, -g              Use the global configuration node
+  --install-dir <str>       Exact installation root
+  --remote                  Query the latest compatible upstream release
+  --stale-days <int range>  Warn on dates older than DAYS  [x>=0]
+  --strict                  Also exit 1 for warnings
+  --help, -h                Show this message and exit.

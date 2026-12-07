@@ -57,7 +57,7 @@ class ToolLifecycleTests(IsolatedConfig, unittest.TestCase):
 
     def records(self, name):
         with tool_state.receipts(False) as db:
-            return tool_state.lookup(db, name)
+            return tool_state.list_receipts(db, name)
 
     def wheel(self, version):
         name = "hgc_review_fixture"
@@ -79,6 +79,31 @@ class ToolLifecycleTests(IsolatedConfig, unittest.TestCase):
             )
             files = [*wheel.namelist(), prefix + "RECORD"]
             wheel.writestr(files[-1], "".join(f"{item},,\n" for item in files))
+
+    @unittest.skipUnless(shutil.which("uv"), "real uv tool installation")
+    def test_upstream_uv_uses_configured_package_sources_without_installing(self):
+        tool = self.declare(
+            {
+                "demo": {
+                    "install": "uv",
+                    "package": "hgc-review-fixture[x]",
+                    "version": "<3",
+                }
+            }
+        )["demo"]
+        for version in ("1.0", "2.0", "2.9rc1", "3.0"):
+            self.wheel(version)
+        with patch.dict(
+            os.environ,
+            {
+                "UV_NO_INDEX": "1",
+                "UV_OFFLINE": "1",
+                "UV_FIND_LINKS": str(self.root),
+                "UV_TOOL_DIR": str(self.public),
+            },
+        ):
+            self.assertEqual(tool_packages.compatible_version(tool, "uv"), "2.0")
+        self.assertFalse(self.public.exists())
 
     @unittest.skipUnless(shutil.which("uv"), "real uv tool installation")
     def test_offline_uv_cli_install_upgrade_and_uninstall(self):
@@ -113,7 +138,7 @@ class ToolLifecycleTests(IsolatedConfig, unittest.TestCase):
         (record,) = self.records(name)
         self.assertTrue(Path(record.path).is_file())
         self.assertIn(
-            f"Undetected: {name}\n", self.cli("tool", "ls", name, "--strict", code=1)
+            "not-on-path", self.cli("tool", "check", name, "--strict", code=1)
         )
         reused = self.cli("tool", "i", name, "--dry-run")
         self.assertIn(f"Installed: {name}\tavailable\t1.0\t{record.path}", reused)
@@ -137,8 +162,9 @@ class ToolLifecycleTests(IsolatedConfig, unittest.TestCase):
                 {"PATH": str(self.public / "bin") + os.pathsep + os.environ["PATH"]},
             )
         )
-        self.assertIn(
-            f"Detected: {name} v1.0\n", self.cli("tool", "ls", name, "--strict")
+        self.assertEqual(
+            self.cli("tool", "check", name, "--strict").splitlines()[1].split()[:3],
+            [name, "ok", "1.0"],
         )
         if os.name == "nt":
             with tool_state.receipts(False) as db:
@@ -148,15 +174,14 @@ class ToolLifecycleTests(IsolatedConfig, unittest.TestCase):
                 )
         self.wheel("2.0")
         self.cli("tool", "u", name)
-        self.assertIn(
-            f"Detected: {name} v2.0\n", self.cli("tool", "ls", name, "--strict")
+        self.assertEqual(
+            self.cli("tool", "check", name, "--strict").splitlines()[1].split()[:3],
+            [name, "ok", "2.0"],
         )
         self.cli("tool", "uninstall", name)
         self.assertFalse(Path(record.path).exists())
         self.assertEqual(self.records(name), [])
-        self.assertIn(
-            f"Undetected: {name}\n", self.cli("tool", "ls", name, "--strict", code=1)
-        )
+        self.assertIn("missing", self.cli("tool", "check", name, "--strict", code=1))
         if os.name == "nt":
             expose.assert_called_with(Path(record.path).parent, remove=True)
             with tool_state.receipts(False) as db:

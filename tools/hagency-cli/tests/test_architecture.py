@@ -397,6 +397,7 @@ class CommandTreeTests(IsolatedConfig, unittest.TestCase):
         expected = {
             "source": {"list", "ls", "show", "add", "a", "remove", "rm", "sync"},
             "tool": {
+                "check",
                 "list",
                 "ls",
                 "add",
@@ -536,7 +537,9 @@ class CommandTreeTests(IsolatedConfig, unittest.TestCase):
                 "--with-tools",
                 "links may be retargeted",
             ),
-            ("tool", "list"): ("--strict", "Exit 1", "version command", "--no-probe"),
+            ("tool", "list"): ("receipts", "without running tools"),
+            ("tool", "check"): ("--strict", "exit 1", "version commands", "--remote"),
+            ("skill", "check"): ("./.agents/skills", "--strict", "--stale-days"),
             ("file", "push"): ("Destination-only", "--delete", "Connect and compare"),
             ("file", "pull"): ("Local-only", "--delete", "Connect and compare"),
             ("file", "sync"): (

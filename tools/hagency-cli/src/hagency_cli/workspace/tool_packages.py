@@ -6,6 +6,7 @@ import filecmp
 import json
 import os
 import shlex
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -148,16 +149,13 @@ def _owned_entry(tool: Tool, method: str, root: Path | None) -> Path | None:
     return None
 
 
-def npm_spec(tool: Tool, method: str, env: dict) -> str:
-    specifier = version_range(tool.version)
-    if not specifier:
-        return tool.package + "@latest"
-    versions = query_json([method, "view", tool.package, "versions", "--json"], env)
+def _best_stable(tool: Tool, versions, method: str) -> str | None:
     if not isinstance(versions, (str, list)) or (
         isinstance(versions, list) and not all(isinstance(v, str) for v in versions)
     ):
         fail(f"{method} returned invalid version metadata for {tool.package}")
     best = None
+    constraint = version_range(tool.version)
     for raw in versions if isinstance(versions, list) else [versions]:
         try:
             version = Version(raw)
@@ -166,13 +164,64 @@ def npm_spec(tool: Tool, method: str, env: dict) -> str:
         candidate = (version, raw)
         if (
             not version.is_prerelease
-            and version in specifier
+            and version in constraint
             and (best is None or candidate > best)
         ):
             best = candidate
+    return best[1] if best else None
+
+
+def compatible_version(tool: Tool, method: str) -> str | None:
+    if method == "uv":
+        name = canonicalize_name(Requirement(tool.package).name)
+        with tempfile.TemporaryDirectory(prefix="hgc-version-") as directory:
+            requirements = Path(directory) / "tool.in"
+            pins = requirements.with_suffix(".txt")
+            requirements.write_text(
+                f"{name}{version_range(tool.version)}\n", encoding="utf-8"
+            )
+            result = process(
+                [
+                    "uv",
+                    "pip",
+                    "compile",
+                    "--no-deps",
+                    "--no-build",
+                    "--no-python-downloads",
+                    "--resolution",
+                    "highest",
+                    "--prerelease",
+                    "disallow",
+                    "--no-header",
+                    "--no-annotate",
+                    "--no-cache",
+                    "--output-file",
+                    str(pins),
+                    str(requirements),
+                ],
+                timeout=30,
+                check=False,
+            )
+            if result.returncode:
+                fail(f"uv could not resolve {name} from its configured package sources")
+            for line in pins.read_text("utf-8").splitlines():
+                package, pinned, version = line.partition("==")
+                if pinned and canonicalize_name(package) == name:
+                    raw = version.partition(";")[0].strip().removesuffix("\\").strip()
+                    return _best_stable(tool, [raw], method)
+            return None
+    versions = query_json([method, "view", tool.package, "versions", "--json"])
+    return _best_stable(tool, versions, method)
+
+
+def npm_spec(tool: Tool, method: str, env: dict) -> str:
+    if not version_range(tool.version):
+        return tool.package + "@latest"
+    versions = query_json([method, "view", tool.package, "versions", "--json"], env)
+    best = _best_stable(tool, versions, method)
     if best is None:
         fail(f"{method}: no stable version of {tool.package} matches {tool.version}")
-    return f"{tool.package}@{best[1]}"
+    return f"{tool.package}@{best}"
 
 
 def change_package(

@@ -4,7 +4,10 @@ import os
 import shlex
 import shutil
 import sqlite3
+import time
 import zipfile
+from collections import defaultdict
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import cache
@@ -24,18 +27,22 @@ from hagency_cli.paths import expand_path
 from hagency_cli.workspace import ffmpeg_portable, tool_native, tool_packages
 from hagency_cli.workspace.errors import WorkspaceError, fail
 from hagency_cli.workspace.events import Progress, emit_event
+from hagency_cli.workspace.health import CheckedItem, CheckReport, Finding, stale_date
 from hagency_cli.workspace.tool_catalog import (
     LANGUAGE_METHODS,
     METHODS,
     Status,
     Tool,
+    catalog,
     probe,
+    select_tools,
     upstream_version,
 )
 from hagency_cli.workspace.tool_state import (
+    InvalidReceipt,
     Receipt,
     directory_lock,
-    lookup,
+    list_receipts,
     publish,
     receipts,
     release_installation,
@@ -102,6 +109,9 @@ def build_default_tool_installers() -> ToolInstallerRegistry:
                 ),
                 apply_change=lambda req, m=method: _apply_language_change(req, m),
                 supports_custom_root=True,
+                compatible_version=lambda tool, m=method: (
+                    tool_packages.compatible_version(tool, m)
+                ),
                 has_extras=tool_packages.uv_has_extras if method == "uv" else None,
             )
         )
@@ -129,6 +139,7 @@ def build_default_tool_installers() -> ToolInstallerRegistry:
             kind=ToolInstallerKind.PORTABLE,
             is_available=lambda: True,
             supports_tool=ffmpeg_portable.supports,
+            compatible_version=ffmpeg_portable.compatible_version,
             apply_change=_apply_portable_change,
             verify_recorded=_verify_portable_recorded,
         )
@@ -203,13 +214,350 @@ def active_path(tool: Tool) -> Path | None:
     return Path(found).absolute() if found else None
 
 
+@dataclass(frozen=True)
+class ToolListEntry:
+    tool: Tool
+    records: tuple[Receipt | InvalidReceipt, ...]
+
+
+def _read_records(tools: Sequence[Tool]) -> dict[str, list[Receipt | InvalidReceipt]]:
+    by_name = defaultdict(list)
+    if not tools:
+        return by_name
+    try:
+        with receipts(write=False) as db:
+            for record in list_receipts(db, [tool.name for tool in tools]):
+                by_name[record.name].append(record)
+    except (OSError, sqlite3.Error) as exc:
+        raise WorkspaceError(f"cannot read tool receipts: {exc}") from exc
+    return by_name
+
+
+def list_tools(
+    root: Path | str | None = None,
+    profile: str | None = None,
+    name: str | None = None,
+    **scope,
+) -> tuple[ToolListEntry, ...]:
+    tools = select_tools(catalog(root, profile, **scope), name)
+    records = _read_records(tools)
+    return tuple(
+        ToolListEntry(tool, tuple(records.get(tool.name, ()))) for tool in tools
+    )
+
+
+@dataclass(frozen=True)
+class ToolCheckItem(CheckedItem):
+    path: Path | None = None
+    version: str | None = None
+    modified_at: float | None = None
+    method: str | None = None
+    upstream: str | None = None
+
+
+ToolCheckReport = CheckReport[ToolCheckItem]
+
+
+def _receipt_findings(tool, record, backend):
+    path = Path(record.path)
+    root = Path(record.root) if record.root else None
+    if not path.is_file():
+        return [
+            Finding(
+                "receipt-missing",
+                f"recorded executable does not exist: {path}",
+            )
+        ]
+    if (
+        not backend
+        or tool.package.partition("[")[0] != record.package.partition("[")[0]
+        or (root and not path.absolute().is_relative_to(root))
+        or (
+            backend.kind != ToolInstallerKind.PORTABLE
+            and record.method not in tool.methods
+        )
+    ):
+        return [
+            Finding(
+                "config-drift",
+                f"declaration no longer matches {record.method}:{record.package}",
+            )
+        ]
+    if backend.kind is ToolInstallerKind.PORTABLE:
+        if (
+            not root
+            or not ffmpeg_portable.supports(tool)
+            or path != ffmpeg_portable.destination(root)
+        ):
+            return [Finding("config-drift", f"unexpected portable destination: {path}")]
+        try:
+            ffmpeg_portable.verify_destination(path, record.checksum)
+        except WorkspaceError as exc:
+            return [Finding("checksum-mismatch", str(exc))]
+    elif not same_entry(_owned_by_backend(backend, tool, root), path):
+        return [Finding("ownership-lost", f"{record.method} does not own {path}")]
+    return []
+
+
+def _inspect_tool(
+    tool,
+    record,
+    target,
+    active,
+    backend,
+    lookup_upstream,
+    stale_days,
+    now,
+    *,
+    owned=False,
+):
+    path = target.entry
+    findings = []
+    modified = None
+    version = upstream = None
+    try:
+        if record:
+            findings.extend(_receipt_findings(tool, record, backend))
+        if path and path.is_file():
+            modified = path.stat().st_mtime
+        # Never execute a binary that failed its ownership or checksum verification.
+        if not findings:
+            result = probe(tool, path) if path else Status(None, None, "missing")
+            version = str(result.version) if result.version is not None else None
+            if result.status != "available":
+                findings.append(
+                    Finding(
+                        result.status,
+                        f"{tool.command}; configured_version: {tool.version or '*'}",
+                    )
+                )
+            if (
+                path
+                and tool.extras
+                and not (
+                    backend
+                    and backend.has_extras
+                    and (record or owned)
+                    and backend.has_extras(tool, target.root)
+                )
+            ):
+                findings.append(Finding("extras-missing", f"requires {tool.package}"))
+        if (
+            (record or target.root)
+            and modified is not None
+            and not same_entry(path, active)
+        ):
+            findings.append(
+                Finding(
+                    "shadowed" if active else "not-on-path",
+                    f"PATH selects {active}" if active else "not selected by PATH",
+                )
+            )
+        findings.extend(stale_date("Modified", modified, stale_days, now))
+    except (OSError, ValueError, WorkspaceError) as exc:
+        findings.append(Finding("unavailable", str(exc)))
+    if lookup_upstream is not None:
+        upstream, issue = lookup_upstream(tool, target.method)
+        if issue:
+            findings.append(issue)
+        else:
+            detected = upstream_version(version or "")
+            candidate = upstream_version(upstream)
+            if candidate is not None and detected is not None and candidate > detected:
+                findings.append(
+                    Finding(
+                        "outdated",
+                        f"{upstream} is available via {backend.name}",
+                    )
+                )
+    return ToolCheckItem(
+        name=tool.name,
+        findings=tuple(findings),
+        version=version,
+        path=path,
+        method=target.method or None,
+        upstream=upstream,
+        modified_at=modified,
+    )
+
+
+def _unrecorded_target(tool, explicit, active, installers, remote):
+    path = active if explicit is None else None
+    if not (explicit or remote or tool.extras):
+        return Target("", None, path), False
+    available = installers.available_backends(tool.methods)
+    for backend in available:
+        if (
+            explicit
+            and backend.kind is ToolInstallerKind.NATIVE
+            and not backend.supports_custom_root
+        ):
+            continue
+        try:
+            entry = _owned_by_backend(backend, tool, explicit)
+        except (OSError, ValueError, WorkspaceError):
+            if explicit or tool.extras:
+                raise
+            # Ownership was only used to choose an upstream lookup. A broken
+            # manager must not prevent probing the active executable.
+            continue
+        if entry and (explicit or same_entry(entry, active)):
+            return Target(backend.name, explicit, entry), True
+    if explicit:
+        found = shutil.which(
+            tool.command, path=os.pathsep.join(map(str, (explicit / "bin", explicit)))
+        )
+        path = _bounded_entry(Path(found).absolute(), explicit) if found else None
+        if path is None:
+            path = _bounded_entry(active, explicit)
+    method = available[0].name if available and (remote or tool.extras) else ""
+    if not method and remote and ffmpeg_portable.supports(tool):
+        method = "portable"
+    return Target(method, explicit, path), False
+
+
+def _needs_unrecorded_check(records, active, explicit) -> bool:
+    if not records:
+        return True
+    if explicit or not active:
+        return False
+    # An invalid receipt could refer to the active binary: do not execute it.
+    return not any(
+        isinstance(r, InvalidReceipt) or same_entry(Path(r.path), active)
+        for r in records
+    )
+
+
+def _outside_native_install_dir(tool, target, active, installers) -> bool:
+    if not target.root or target.entry:
+        return False
+    methods = [installers.get(m) for m in tool.methods]
+    return all(b.kind is ToolInstallerKind.NATIVE for b in methods) and (
+        active is not None or all(not b.supports_custom_root for b in methods)
+    )
+
+
+def check_tools(
+    root: Path | str | None = None,
+    profile: str | None = None,
+    names: Sequence[str] | None = None,
+    *,
+    install_dir: str | None = None,
+    remote: bool = False,
+    stale_days: int | None = None,
+    **scope,
+) -> ToolCheckReport:
+    declarations = catalog(root, profile, **scope)
+    selected = (
+        [select_tools(declarations, name)[0] for name in dict.fromkeys(names)]
+        if names
+        else list(declarations.values())
+    )
+    records = _read_records(selected)
+    explicit = expand_path(install_dir, Path.cwd()).resolve() if install_dir else None
+    installers = _active_installers()
+
+    @cache
+    def latest(tool, method):
+        backend = installers.get(method)
+        if not backend or not backend.compatible_version:
+            return None, Finding(
+                "upstream-unknown",
+                "no available installer provides upstream version metadata",
+            )
+        try:
+            release = backend.compatible_version(tool)
+        except (OSError, ValueError, WorkspaceError) as exc:
+            return None, Finding("remote-error", str(exc))
+        if not release:
+            return None, Finding(
+                "upstream-unknown", f"no compatible release reported for {tool.package}"
+            )
+        return release, None
+
+    lookup_upstream = latest if remote else None
+    items = []
+    now = time.time()
+    for tool in selected:
+        active = active_path(tool)
+        copies = [
+            r
+            for r in records.get(tool.name, ())
+            if explicit is None or (r.root and Path(r.root) == explicit)
+        ]
+        for record in copies:
+            if isinstance(record, InvalidReceipt):
+                items.append(
+                    ToolCheckItem(
+                        name=tool.name,
+                        findings=(Finding("invalid-receipt", record.reason),),
+                    )
+                )
+                continue
+            target = Target(
+                record.method,
+                Path(record.root) if record.root else None,
+                Path(record.path),
+            )
+            items.append(
+                _inspect_tool(
+                    tool,
+                    record,
+                    target,
+                    active,
+                    installers.get(record.method),
+                    lookup_upstream,
+                    stale_days,
+                    now,
+                )
+            )
+        if not _needs_unrecorded_check(copies, active, explicit):
+            continue
+        try:
+            target, owned = _unrecorded_target(
+                tool, explicit, active, installers, remote
+            )
+            if _outside_native_install_dir(tool, target, active, installers):
+                items.append(
+                    ToolCheckItem(
+                        name=tool.name,
+                        healthy_status="outside-install-dir",
+                        path=active,
+                        hint=f"No native installation found under {explicit}; omit --install-dir to check system availability.",
+                    )
+                )
+                continue
+            item = _inspect_tool(
+                tool,
+                None,
+                target,
+                active,
+                installers.get(target.method),
+                lookup_upstream,
+                stale_days,
+                now,
+                owned=owned,
+            )
+        except (OSError, ValueError, WorkspaceError) as exc:
+            item = ToolCheckItem(
+                name=tool.name, findings=(Finding("unavailable", str(exc)),)
+            )
+        items.append(item)
+    return ToolCheckReport(tuple(items))
+
+
 def choose_receipt(
     name: str, explicit: Path | None, active: Path | None = None
 ) -> Receipt | None:
     with receipts(write=False) as db:
-        records = lookup(db, name)
+        records = list_receipts(db, name)
     if explicit is not None:
-        return next((r for r in records if r.root and Path(r.root) == explicit), None)
+        records = [r for r in records if r.root and Path(r.root) == explicit]
+    for record in records:
+        if isinstance(record, InvalidReceipt):
+            fail(f"invalid installation receipt for {name}: {record.reason}")
+    if explicit is not None:
+        return next(iter(records), None)
     for record in records:
         if same_entry(Path(record.path), active):
             return record

@@ -45,10 +45,32 @@ def read(url: str) -> str:
 
 def release(tool: Tool) -> tuple[str, str]:
     with external_metadata("portable FFmpeg release source"):
-        return _release(tool)
+        for tag, url in _builds(tool):
+            if url is None:
+                assets = json.loads(read(f"{GYAN}/releases/tags/{tag}"))["assets"]
+                for asset in assets:
+                    if asset["name"] == f"ffmpeg-{tag}-essentials_build.zip":
+                        digest = (asset.get("digest") or "").removeprefix("sha256:")
+                        if not digest:
+                            digest = read(
+                                "https://www.gyan.dev/ffmpeg/builds/packages/"
+                                + asset["name"]
+                                + ".sha256"
+                            ).split()[0]
+                        return asset["browser_download_url"], digest
+            else:
+                return url, read(url + ".sha256").split()[0]
+    fail(
+        f"no portable FFmpeg build for {sys.platform}/{platform.machine()} matching {tool.version or '*'}"
+    )
 
 
-def _release(tool: Tool) -> tuple[str, str]:
+def compatible_version(tool: Tool) -> str | None:
+    with external_metadata("portable FFmpeg release source"):
+        return next((tag for tag, _ in _builds(tool)), None)
+
+
+def _builds(tool: Tool):
     machine = platform.machine().lower()
     if os.name == "nt" and machine in {"amd64", "x86_64"}:
         refs = json.loads(read(f"{GYAN}/git/matching-refs/tags/"))
@@ -58,19 +80,8 @@ def _release(tool: Tool) -> tuple[str, str]:
             key=Version,
             reverse=True,
         ):
-            if not tool.accepts(Version(tag)):
-                continue
-            assets = json.loads(read(f"{GYAN}/releases/tags/{tag}"))["assets"]
-            for asset in assets:
-                if asset["name"] == f"ffmpeg-{tag}-essentials_build.zip":
-                    digest = (asset.get("digest") or "").removeprefix("sha256:")
-                    if not digest:
-                        digest = read(
-                            "https://www.gyan.dev/ffmpeg/builds/packages/"
-                            + asset["name"]
-                            + ".sha256"
-                        ).split()[0]
-                    return asset["browser_download_url"], digest
+            if tool.accepts(Version(tag)):
+                yield tag, None
     elif sys.platform in {"darwin", "linux"} and machine in {
         "arm64",
         "aarch64",
@@ -86,10 +97,7 @@ def _release(tool: Tool) -> tuple[str, str]:
         for build, tag in sorted(entries, key=lambda e: Version(e[1]), reverse=True):
             if tool.accepts(Version(tag)):
                 url = f"{RIEDL}/download/{platform_path}/{build}/ffmpeg.zip"
-                return url, read(url + ".sha256").split()[0]
-    fail(
-        f"no portable FFmpeg build for {sys.platform}/{machine} matching {tool.version or '*'}"
-    )
+                yield tag, url
 
 
 def digest(path: Path) -> str:

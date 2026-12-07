@@ -9,6 +9,7 @@ from hagency_cli.commands.completion import (
     complete_profile,
     complete_tool,
 )
+from hagency_cli.commands.health import StaleDays, Strict, date_cell, show_check
 from hagency_cli.commands.options import (
     ConfigDir,
     DryRun,
@@ -21,11 +22,16 @@ from hagency_cli.commands.shared import (
     command_errors,
     make_app,
     render_event,
-    require_at_most_one,
 )
 from hagency_cli.workspace.context import effective_config
-from hagency_cli.workspace.operations.tools import forget_installation, manage_tool
-from hagency_cli.workspace.tool_catalog import catalog, edit_tool, probe, select_tools
+from hagency_cli.workspace.operations.tools import (
+    check_tools,
+    forget_installation,
+    list_tools,
+    manage_tool,
+)
+from hagency_cli.workspace.tool_catalog import catalog, edit_tool, select_tools
+from hagency_cli.workspace.tool_state import InvalidReceipt
 
 tool_app = make_app(
     help_text="Manage workspace and profile tools.",
@@ -58,7 +64,7 @@ Extra = Annotated[list[str] | None, typer.Argument(help="Installer arguments aft
     tool_app,
     "list",
     aliases=("ls",),
-    short_help="List tools and their status on PATH.",
+    short_help="List tool declarations and recorded installations.",
 )
 @command_errors
 def tool_list(
@@ -67,68 +73,84 @@ def tool_list(
     root: WorkspaceRootOption = None,
     config: ConfigDir = None,
     global_scope: GlobalScope = False,
-    strict: Annotated[
-        bool,
-        typer.Option(
-            "--strict",
-            help="Exit 1 if any tool is unavailable or fails its version requirement",
-        ),
-    ] = False,
-    no_probe: Annotated[
-        bool,
-        typer.Option(
-            "--no-probe", help="Show configuration only (incompatible with --strict)"
-        ),
-    ] = False,
 ) -> None:
-    """List tools and run each selected tool's version command on PATH (up to 60 seconds each)."""
-    require_at_most_one({"--strict": strict, "--no-probe": no_probe})
-    selected = select_tools(
-        catalog(
-            root,
-            profile,
-            config_value=config,
-            global_scope=global_scope,
-            progress=render_event,
-        ),
+    """Read effective declarations and installation receipts without running tools."""
+    entries = list_tools(
+        root,
+        profile,
         name,
+        config_value=config,
+        global_scope=global_scope,
+        progress=render_event,
     )
-    failed = False
-    for index, tool in enumerate(selected):
-        heading = tool.name
-        required = tool.version if tool.version != "*" else ""
-        path = ""
-        if not no_probe:
-            status = probe(tool)
-            label = {
-                "available": "Detected",
-                "missing": "Undetected",
-                "unavailable": "Unavailable",
-                "version-mismatch": "Version mismatch",
-                "version-unknown": "Version unknown",
-            }.get(status.status, "Undetected")
-            version = f" v{status.version}" if status.version is not None else ""
-            heading = f"{label}: {tool.name}{version}"
-            if status.path is not None:
-                path = str(status.path)
-            if status.status == "available":
-                required = ""
-            else:
-                failed = True
+    for index, entry in enumerate(entries):
+        tool = entry.tool
         if index:
             print()
-        print(heading)
+        print(tool.name)
         for key, value in (
             ("command", tool.command),
-            ("configured_version", required),
-            ("path", path),
+            ("configured_version", tool.version or "*"),
             ("install", ", ".join(tool.methods)),
             ("package", tool.package),
         ):
-            if value and value != tool.name:
-                print(f"    {key}: {value}")
-    if strict and failed:
-        raise typer.Exit(1)
+            print(f"    {key}: {value}")
+        for record in entry.records:
+            if isinstance(record, InvalidReceipt):
+                print(f"    invalid-receipt: {record.reason}")
+            else:
+                print(f"    recorded: {record.path} ({record.method})")
+
+
+@tool_app.command(
+    "check", short_help="Check tool availability, receipts, age, and upstream updates."
+)
+@command_errors
+def tool_check(
+    names: Annotated[
+        list[str] | None, typer.Argument(autocompletion=complete_tool)
+    ] = None,
+    profile: Profile = None,
+    root: WorkspaceRootOption = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
+    install_dir: Directory = None,
+    remote: Annotated[
+        bool,
+        typer.Option("--remote", help="Query the latest compatible upstream release"),
+    ] = False,
+    stale_days: StaleDays = None,
+    strict: Strict = False,
+) -> None:
+    """Run version commands and check recorded installations. Errors exit 1."""
+    report = check_tools(
+        root,
+        profile,
+        names,
+        install_dir=install_dir,
+        remote=remote,
+        stale_days=stale_days,
+        config_value=config,
+        global_scope=global_scope,
+        progress=render_event,
+    )
+    headers = ("Tool", "Status", "Version", "Modified", "Installer")
+
+    def cells(i):
+        row = (
+            i.name,
+            i.status,
+            i.version or "-",
+            date_cell(i.modified_at),
+            i.method or "-",
+        )
+        if remote:
+            row += (i.upstream or "-",)
+        return (*row, str(i.path or "-"))
+
+    if remote:
+        headers += ("Upstream",)
+    show_check((*headers, "Path"), cells, report, strict)
 
 
 @aliased_command(tool_app, "add", aliases=("a",), short_help="Register or edit a tool.")

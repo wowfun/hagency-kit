@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,7 @@ from hagency_cli.files.sync.config import build_temporary_sftp_config
 from hagency_cli.files.sync.models import FileSyncError, SyncDirection
 from hagency_cli.files.sync.operations import sync_workspace_files
 from hagency_cli.files.sync.sftp import SFTPRemote
-from hagency_cli.workspace import git
+from hagency_cli.workspace import git, git_transfer
 from hagency_cli.workspace.catalog import source_health_warning
 from hagency_cli.workspace.config import write_toml
 from hagency_cli.workspace.errors import SourceBatchError, WorkspaceError
@@ -129,6 +130,63 @@ class ReviewFollowupTests(IsolatedConfig, unittest.TestCase):
         with self.assertRaisesRegex(WorkspaceError, "timed out"):
             git.run([sys.executable, "-c", "import time; time.sleep(60)"], timeout=0.05)
 
+    def test_local_shallow_lock_is_verified_without_an_extra_git_process(self):
+        command = ["git", "fetch", "--depth", "1", "origin"]
+        directory = self.root / ".git"
+        directory.mkdir()
+        lock = directory / "shallow.lock"
+        for path in (lock, self.root / "elsewhere/shallow.lock"):
+            message = f"fatal: Unable to create '{path.as_posix()}': File exists."
+            with (
+                mock.patch.object(
+                    git_transfer,
+                    "run_transfer",
+                    return_value=subprocess.CompletedProcess(command, 128, "", message),
+                ),
+                mock.patch(
+                    "subprocess.run", side_effect=AssertionError("unexpected Git probe")
+                ),
+                self.assertRaises(
+                    WorkspaceError if path == lock else subprocess.CalledProcessError
+                ),
+            ):
+                git.run(command, cwd=self.root)
+
+    def test_transfer_timeout_stops_a_helper_that_ignores_the_interrupt(self):
+        script = self.root / "stubborn.py"
+        with socket.socket() as listener, contextlib.ExitStack() as stack:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(10)
+            script.write_text(
+                "import signal, socket, subprocess, sys\n"
+                "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                "if len(sys.argv) == 1:\n"
+                "    subprocess.run([sys.executable, __file__, 'helper'])\n"
+                "else:\n"
+                f"    with socket.create_connection({listener.getsockname()!r}, timeout=30) as s:\n"
+                "        s.sendall(b'R')\n"
+                "        s.recv(1)\n",
+                encoding="utf-8",
+            )
+            connection = None
+
+            def expire_after_helper_starts(child, timeout):
+                nonlocal connection
+                connection = stack.enter_context(listener.accept()[0])
+                connection.settimeout(3)
+                self.assertEqual(connection.recv(1), b"R")
+                return child.communicate(timeout=0)
+
+            with (
+                mock.patch.object(git_transfer, "_communicate", expire_after_helper_starts),
+                mock.patch.object(git_transfer, "GRACE_SECONDS", 0.2),
+                self.assertRaises(subprocess.TimeoutExpired),
+            ):
+                git_transfer.run_transfer([sys.executable, str(script)], cwd=self.root, timeout=10)
+            with contextlib.suppress(ConnectionResetError):
+                self.assertEqual(connection.recv(1), b"", "helper survived forced stop")
+
     def test_source_timeout_is_reported_and_next_source_is_processed(self):
         sources = [
             Source("slow", self.root / "slow", Remote("origin", "unused", "main")),
@@ -137,7 +195,7 @@ class ReviewFollowupTests(IsolatedConfig, unittest.TestCase):
         events = []
         with (
             mock.patch(
-                "hagency_cli.workspace.git.subprocess.run",
+                "hagency_cli.workspace.git_transfer.run_transfer",
                 side_effect=subprocess.TimeoutExpired(["git", "clone"], 300),
             ),
             self.assertRaises(SourceBatchError) as error,
@@ -160,7 +218,7 @@ class ReviewFollowupTests(IsolatedConfig, unittest.TestCase):
         destination = self.root / "installed"
         with (
             mock.patch(
-                "hagency_cli.workspace.git.subprocess.run",
+                "hagency_cli.workspace.git_transfer.run_transfer",
                 side_effect=subprocess.TimeoutExpired(["git", "clone"], 300),
             ),
             self.assertRaisesRegex(

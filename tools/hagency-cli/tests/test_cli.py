@@ -4,10 +4,12 @@ import contextlib
 import io
 import os
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from tests.support import IsolatedConfig
 from pathlib import Path
@@ -1688,6 +1690,122 @@ class CliTests(IsolatedConfig, unittest.TestCase):
         self.assertIn("sync source [1/1] acme/ExamplePack", stdout)
         self.assertEqual(self.run_git(checkout, "rev-parse", "HEAD"), latest)
         self.assertNotIn("reset", stdout)
+
+    def test_source_sync_reports_shared_shallow_lock_once_and_continues(self) -> None:
+        origin, checkout = self.create_remote_source_checkout()
+        latest = self.commit_file(origin, "two", "two")
+        shared = checkout.rename(self.root / "shared clone")
+        self.run_git(shared, "switch", "--detach")
+        self.run_git(shared, "worktree", "add", str(checkout), "main")
+        self.append_local_source("next")
+        lock = shared / ".git" / "shallow.lock"
+        contents = (shared / ".git" / "shallow").read_bytes()
+        lock.write_bytes(contents)
+
+        stdout, stderr = self.run_cli("s", "sync", "acme/ExamplePack", "next", expected=1)
+
+        self.assertEqual(stdout.count("+ cmd: git fetch"), 1)
+        self.assertNotIn("retry", stdout)
+        self.assertIn("sync source [2/2] next", stdout)
+        self.assertIn(str(lock), stderr)
+        self.assertIn("rename", stderr)
+        self.assertEqual(lock.read_bytes(), contents)
+        lock.rename(lock.with_suffix(".lock.stale"))
+        self.run_cli("s", "sync", "acme/ExamplePack")
+        self.assertEqual(self.run_git(checkout, "rev-parse", "HEAD"), latest)
+
+    @contextlib.contextmanager
+    def paused_pack(self, checkout: Path):
+        """Hold a real file:// transfer open after upload-pack has produced the pack."""
+        config = self.root / "test.gitconfig"
+        hook = self.root / "hold_pack.py"
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(10)
+            hook.write_text(
+                "import socket, subprocess, sys\n"
+                "subprocess.run(sys.argv[1:], check=True)\n"
+                f"with socket.create_connection({listener.getsockname()!r}, timeout=30) as s:\n"
+                "    s.sendall(b'R')\n"
+                "    s.recv(1)\n",
+                encoding="utf-8",
+            )
+            command = shlex.join([Path(sys.executable).as_posix(), hook.as_posix()])
+            self.run_git(
+                None, "config", "--file", str(config), "uploadpack.packObjectsHook", command
+            )
+
+            @contextlib.contextmanager
+            def wait_for_pack():
+                with listener.accept()[0] as connection:
+                    connection.settimeout(10)
+                    self.assertEqual(connection.recv(1), b"R")
+                    lock = checkout / ".git" / "shallow.lock"
+                    deadline = time.monotonic() + 5
+                    while not lock.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(lock.exists(), "fetch did not acquire its lock")
+                    yield connection
+
+            yield {"GIT_CONFIG_GLOBAL": str(config)}, wait_for_pack
+
+    def test_source_sync_leaves_another_running_fetch_and_its_lock_alone(self) -> None:
+        origin, checkout = self.create_remote_source_checkout()
+        latest = self.commit_file(origin, "two", "two")
+        lock = checkout / ".git" / "shallow.lock"
+        with self.paused_pack(checkout) as (env, wait_for_pack):
+            with subprocess.Popen(
+                ["git", "fetch", "--depth", "1", "origin"], cwd=checkout,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={**os.environ, **env},
+            ) as owner:
+                with wait_for_pack() as connection:
+                    contents = lock.read_bytes()
+                    stdout, stderr = self.run_cli("s", "sync", "acme/ExamplePack", expected=1)
+                    self.assertEqual(stdout.count("+ cmd: git fetch"), 1)
+                    self.assertIn(str(lock), stderr)
+                    self.assertEqual(lock.read_bytes(), contents)
+                    self.assertIsNone(owner.poll())
+                    connection.sendall(b"F")
+                _, errors = owner.communicate(timeout=10)
+                self.assertEqual(owner.returncode, 0, errors)
+        self.assertFalse(lock.exists())
+        self.run_cli("s", "sync", "acme/ExamplePack")
+        self.assertEqual(self.run_git(checkout, "rev-parse", "HEAD"), latest)
+
+    def test_source_sync_interrupts_a_fetch_while_git_holds_the_shallow_lock(self) -> None:
+        origin, checkout = self.create_remote_source_checkout()
+        latest = self.commit_file(origin, "two", "two")
+        self.append_local_source("next")
+        with self.paused_pack(checkout) as (env, wait_for_pack):
+            for interrupt in ("timeout", "Ctrl+C"):
+                with self.subTest(interrupt=interrupt), contextlib.ExitStack() as stack:
+                    connection = None
+
+                    def interrupt_when_locked(child, timeout):
+                        nonlocal connection
+                        connection = stack.enter_context(wait_for_pack())
+                        if interrupt == "Ctrl+C":
+                            raise KeyboardInterrupt
+                        return child.communicate(timeout=0)
+
+                    with (
+                        mock.patch.dict(os.environ, env),
+                        mock.patch("hagency_cli.workspace.git_transfer._communicate", interrupt_when_locked),
+                    ):
+                        stdout, stderr = self.run_cli(
+                            "s", "sync", "acme/ExamplePack", "next",
+                            expected=130 if interrupt == "Ctrl+C" else 1,
+                        )
+                    self.assertIsNotNone(connection)
+                    with contextlib.suppress(ConnectionResetError):
+                        self.assertEqual(connection.recv(1), b"", "pack helper survived cancellation")
+                    self.assertFalse((checkout / ".git" / "shallow.lock").exists(), stderr)
+                    self.assertEqual("sync source [2/2] next" in stdout, interrupt == "timeout")
+                    self.assertEqual("timed out" in stderr, interrupt == "timeout")
+
+        self.run_cli("s", "sync", "acme/ExamplePack")
+        self.assertEqual(self.run_git(checkout, "rev-parse", "HEAD"), latest)
 
     def test_source_sync_real_divergence_fails_without_resetting_local_commit(
         self,

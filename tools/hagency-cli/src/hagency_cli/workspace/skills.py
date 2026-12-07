@@ -466,15 +466,11 @@ def resolve_selector(
     return matches
 
 
-def resolve_link_name_conflicts(
+def skill_candidate_groups(
     links: list[SkillLinkCandidate],
-    conflict_ui: SkillConflictUI | None,
-    *,
     sources: dict[str, Source],
-    preview_conflicts: bool = False,
-    destination: Path | None = None,
-    progress: Progress | None = None,
-) -> list[SkillLinkCandidate]:
+    destination: Path | None,
+) -> list[list[SkillLinkCandidate]]:
     candidates_by_name: dict[str, list[SkillLinkCandidate]] = {}
     resolved_by_name: dict[str, set[Path]] = {}
     case_sensitive = destination is None or windows_case_sensitive(destination)
@@ -485,9 +481,25 @@ def resolve_link_name_conflicts(
             continue
         resolved_by_name[name_key].add(resolved)
         candidates_by_name.setdefault(name_key, []).append(link)
+    return list(candidates_by_name.values())
 
+
+def name_conflict_message(candidates: list[SkillLinkCandidate]) -> str:
+    choices = " and ".join(f"{c.source_name}: {c.target}" for c in candidates)
+    return f"duplicate discovered skill name {candidates[0].name!r}: {choices}"
+
+
+def resolve_link_name_conflicts(
+    links: list[SkillLinkCandidate],
+    conflict_ui: SkillConflictUI | None,
+    *,
+    sources: dict[str, Source],
+    preview_conflicts: bool = False,
+    destination: Path | None = None,
+    progress: Progress | None = None,
+) -> list[SkillLinkCandidate]:
     selected: list[SkillLinkCandidate] = []
-    for candidates in candidates_by_name.values():
+    for candidates in skill_candidate_groups(links, sources, destination):
         name = candidates[0].name
         if len(candidates) == 1:
             selected.append(candidates[0])
@@ -505,13 +517,7 @@ def resolve_link_name_conflicts(
                 )
             continue
         if conflict_ui is None or not conflict_ui.is_interactive():
-            choices = " and ".join(
-                f"{candidate.source_name}: {candidate.target}"
-                for candidate in candidates
-            )
-            raise SkillNameConflictError(
-                f"duplicate discovered skill name {name!r}: {choices}"
-            )
+            raise SkillNameConflictError(name_conflict_message(candidates))
 
         try:
             choice = conflict_ui.select(name, tuple(candidates))
@@ -551,6 +557,37 @@ def is_junction(path: Path) -> bool:
         return path.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
     except (FileNotFoundError, NotADirectoryError):
         return False
+
+
+def is_skill_link(path: Path) -> bool:
+    return path.is_symlink() or is_junction(path)
+
+
+def read_skill_link_target(link: Path) -> Path:
+    value = os.readlink(link)
+    if os.name == "nt":
+        value = value.removeprefix("\\\\?\\").removeprefix("\\??\\")
+        if value.startswith("UNC\\"):
+            value = "\\\\" + value[4:]
+    return Path(os.path.abspath(link.parent / value))
+
+
+def directory_latest_mtime(root: Path) -> float | None:
+    def unreadable(exc: OSError):
+        raise exc
+
+    latest = None
+    for directory, children, files in os.walk(root, onerror=unreadable):
+        parent = Path(directory)
+        children[:] = [
+            name
+            for name in children
+            if name not in SKIP_DISCOVERY_DIRS and not is_skill_link(parent / name)
+        ]
+        for name in files:
+            stamp = (parent / name).lstat().st_mtime
+            latest = stamp if latest is None else max(latest, stamp)
+    return latest
 
 
 def junction_failure_message(link: Path, target: Path, error: BaseException) -> str:

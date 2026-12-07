@@ -411,7 +411,7 @@ class CommandTreeTests(IsolatedConfig, unittest.TestCase):
                 "u",
                 "uninstall",
             },
-            "skill": {"list", "ls", "add", "install", "a", "i"},
+            "skill": {"list", "ls", "add", "install", "a", "i", "check"},
             "config": {"init", "list", "ls", "show", "include", "add", "a", "exclude", "remove", "rm", "apply", "install", "i"},
             "file": {
                 "init",

@@ -1,10 +1,12 @@
 Usage: hgc skill [OPTIONS] COMMAND [ARGS]...
 
-  Discover and install skills from local and Git sources.
+  Discover, install, and check skills from local and Git sources.
 
 Options:
   --help, -h  Show this message and exit.
 
 Commands:
+  check               Check installed or profile skills for broken links and
+                      staleness.
   add, a, install, i  Install skills from a source or reference.
   list, ls            List local skill references.

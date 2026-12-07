@@ -10,8 +10,10 @@ from hagency_cli.commands.completion import (
     complete_install_selector,
     complete_profile,
     complete_skill_add,
+    complete_skill_check,
     complete_source,
 )
+from hagency_cli.commands.health import StaleDays, Strict, date_cell, show_check
 from hagency_cli.commands.options import (
     ConfigDir,
     GlobalScope,
@@ -29,11 +31,103 @@ from hagency_cli.commands.shared import (
 from hagency_cli.workspace.catalog import discover_catalog
 from hagency_cli.workspace.context import effective_config
 from hagency_cli.workspace.operations.skills import add_skills
+from hagency_cli.workspace.skill_check import check_skills
 
 skill_app = make_app(
-    help_text="Discover and install skills from local and Git sources.",
+    help_text="Discover, install, and check skills from local and Git sources.",
     add_completion=False,
 )
+
+
+@skill_app.command(
+    "check",
+    short_help="Check installed or profile skills for broken links and staleness.",
+)
+@command_errors
+def skill_check_cli(
+    names: Annotated[
+        list[str] | None, typer.Argument(autocompletion=complete_skill_check)
+    ] = None,
+    skills_path: Annotated[
+        str | None,
+        common_option(
+            "--path", help="Exact skills directory", autocompletion=complete_directory
+        ),
+    ] = None,
+    skills_root: Annotated[
+        str | None,
+        common_option(
+            "--dir",
+            help="Inspect DIR/.agents/skills",
+            autocompletion=complete_directory,
+        ),
+    ] = None,
+    global_destination: Annotated[
+        bool, common_option("--global", help="Inspect ~/.agents/skills")
+    ] = False,
+    profile: ProfileOption = None,
+    sources: Annotated[
+        list[str] | None,
+        common_option(
+            "--source", help="Filter by source", autocompletion=complete_source
+        ),
+    ] = None,
+    remote: Annotated[
+        bool, typer.Option("--remote", help="Compare with the remote branch or tag")
+    ] = False,
+    stale_days: StaleDays = None,
+    strict: Strict = False,
+    root: WorkspaceRootOption = None,
+    config: ConfigDir = None,
+    checkout_dir: Annotated[
+        str | None,
+        typer.Option(
+            "--checkout-dir",
+            help="Checkout base for sources without an explicit path",
+            autocompletion=complete_directory,
+        ),
+    ] = None,
+) -> None:
+    """Check ./.agents/skills by default, or validate a profile's skill selections. Errors exit 1."""
+    require_at_most_one({"--root": root, "--config": config})
+    require_at_most_one(
+        {
+            "--path": skills_path,
+            "--dir": skills_root,
+            "--global": global_destination,
+            "--profile": profile,
+        }
+    )
+    report = check_skills(
+        cwd=Path.cwd(),
+        names=names or (),
+        source_filters=sources or (),
+        skills_path=skills_path,
+        skills_root=skills_root,
+        global_install=global_destination,
+        profile_name=profile,
+        root_value=root,
+        config_value=config,
+        checkout_dir=checkout_dir,
+        remote=remote,
+        stale_days=stale_days,
+    )
+    print(f"Checking {report.mode}: {report.target_label}")
+    headers = ("Skill", "Status", "Source", "Updated", "Synced")
+
+    def cells(i):
+        row = (
+            i.name,
+            i.status,
+            i.source_name or "-",
+            "shallow" if i.updated_shallow else date_cell(i.updated_at),
+            date_cell(i.synced_at),
+        )
+        return (*row, i.remote_state or "-") if remote else row
+
+    if remote:
+        headers += ("Remote",)
+    show_check(headers, cells, report, strict)
 
 
 def skill_list_command(

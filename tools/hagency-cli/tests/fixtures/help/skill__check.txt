@@ -1,0 +1,21 @@
+Usage: hgc skill check [OPTIONS] [names]...
+
+  Check ./.agents/skills by default, or validate a profile's skill selections.
+  Errors exit 1.
+
+Arguments:
+  names...
+
+Options:
+  --path, -p <str>          Exact skills directory
+  --dir, -d <str>           Inspect DIR/.agents/skills
+  --global, -g              Inspect ~/.agents/skills
+  --profile, -P <str>       Profile layer
+  --source, -S <str>        Filter by source
+  --remote                  Compare with the remote branch or tag
+  --stale-days <int range>  Warn on dates older than DAYS  [x>=0]
+  --strict                  Also exit 1 for warnings
+  --root, -r <str>          Workspace root (default: nearest local workspace)
+  --config, -c <str>        Standalone config directory
+  --checkout-dir <str>      Checkout base for sources without an explicit path
+  --help, -h                Show this message and exit.

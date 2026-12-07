@@ -14,7 +14,7 @@ Commands:
   config, c  Manage recursive configuration layers and apply skills.
   ln         Create a link to a file or directory.
   source, s  Manage registered skill sources and their checkouts.
-  skill      Discover and install skills from local and Git sources.
+  skill      Discover, install, and check skills from local and Git sources.
   tool       Manage workspace and profile tools.
   file       Transfer project files and clean up local artifacts.
   service    Manage local background services.

@@ -48,7 +48,11 @@ class DefaultSourcesService:
                 continue
             visited.add(identity)
             path = directory / CONFIG_TOML
-            if source_name in read_toml(path).get("skill", {}):
+            selections = read_toml(path).get("skill", {})
+            entry = selections.get(source_name)
+            if source_name in selections and not (
+                isinstance(entry, dict) and entry.get("enabled") is False
+            ):
                 found.append(path)
             pending.extend(
                 sorted(

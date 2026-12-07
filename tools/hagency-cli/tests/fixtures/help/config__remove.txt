@@ -1,0 +1,19 @@
+Usage: hgc config remove [OPTIONS] {objects}...
+
+  Deselect skills or remove a declaration without uninstalling its files.
+  Removing a profile deletes its directory in the selected node.
+
+Arguments:
+  objects...  Skill references, or one named configuration object  [required]
+
+Options:
+  --type, -t <skill|source|profile|tool>
+                                  Kind of configuration object  [default: skill]
+  --profile, -P <str>             Skill/source/tool: profile layer
+  --root, -r <str>                Workspace whose configuration to edit
+  --config, -c <str>              Standalone config directory
+  --global, -g                    Use the global configuration node
+  --dry-run, -n                   Preview the requested change
+  --force, -f                     Profile: also remove auxiliary files in the
+                                  profile directory
+  --help, -h                      Show this message and exit.

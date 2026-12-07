@@ -208,9 +208,13 @@ def _new_source(
     if name in registry.get("source", {}):
         fail(f"source already exists: {name}")
     proposed = {**registry, "source": {**registry.get("source", {}), name: entry}}
-    source = resolve_sources(proposed, repo_root=root, checkout_override=checkout_dir)[
-        name
-    ]
+    invalid = {}
+    resolved = resolve_sources(
+        proposed, repo_root=root, checkout_override=checkout_dir, invalid=invalid
+    )
+    if name in invalid:
+        fail(invalid[name])
+    source = resolved[name]
     if source.remote is not None:
         if source.path.exists() or source.path.is_symlink():
             fail(

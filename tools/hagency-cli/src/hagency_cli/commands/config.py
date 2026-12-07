@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
+from typer._click.core import ParameterSource
 
-from hagency_cli.commands.completion import complete_directory
+from hagency_cli.commands.completion import (
+    complete_config_object,
+    complete_directory,
+    complete_profile,
+)
 from hagency_cli.commands.options import (
     ConfigDir,
     DryRun,
@@ -32,7 +37,13 @@ from hagency_cli.workspace.operations.config import (
     list_config_layers,
     show_effective_config,
 )
+from hagency_cli.workspace.operations.config_objects import (
+    edit_profile,
+    edit_selections_or_remove_source,
+)
+from hagency_cli.workspace.operations.sources import add_source
 from hagency_cli.workspace.skills import LinkMode
+from hagency_cli.workspace.tool_catalog import edit_tool
 
 config_app = make_app(
     help_text="Manage recursive configuration layers and apply skills.",
@@ -52,10 +63,21 @@ WriteRoot = Annotated[
         autocompletion=complete_directory,
     ),
 ]
+ObjectType = Annotated[
+    Literal["skill", "source", "profile", "tool"],
+    typer.Option("--type", "-t", help="Kind of configuration object"),
+]
+Objects = Annotated[
+    list[str],
+    typer.Argument(
+        help="Skill references, or one named configuration object",
+        autocompletion=complete_config_object,
+    ),
+]
 
 
 def _scope(root, config, global_scope):
-    return dict(root_value=root, config_value=config, global_scope=global_scope)
+    return {"root_value": root, "config_value": config, "global_scope": global_scope}
 
 
 @config_app.command("init", short_help="Initialize a configuration node.")
@@ -81,12 +103,7 @@ def config_init(
     )
 
 
-@aliased_command(
-    config_app,
-    "include",
-    aliases=("add", "a"),
-    short_help="Mount configuration directories.",
-)
+@config_app.command("include", short_help="Mount configuration directories.")
 @command_errors
 def config_include(
     targets: Targets,
@@ -108,12 +125,7 @@ def config_include(
     )
 
 
-@aliased_command(
-    config_app,
-    "exclude",
-    aliases=("remove", "rm"),
-    short_help="Unmount configuration directories.",
-)
+@config_app.command("exclude", short_help="Unmount configuration directories.")
 @command_errors
 def config_exclude(
     targets: Targets,
@@ -133,6 +145,224 @@ def config_exclude(
             **_scope(root, config, global_scope),
         )
     )
+
+
+_OBJECT_OPTION_TYPES = {
+    **dict.fromkeys(
+        ("--path", "--url", "--name", "--ref", "--remote-name"), ("source",)
+    ),
+    **dict.fromkeys(
+        (
+            "--version",
+            "--install",
+            "--package",
+            "--command",
+            "--version-arg",
+            "--install-arg",
+        ),
+        ("tool",),
+    ),
+    "--checkout-dir": ("skill", "source"),
+    "--profile": ("skill", "source", "tool"),
+    "--force": ("profile",),
+}
+
+
+def _object_option(flag, description, *aliases, **kwargs):
+    kinds = "/".join(_OBJECT_OPTION_TYPES[flag]).capitalize()
+    return typer.Option(flag, *aliases, help=f"{kinds}: {description}", **kwargs)
+
+
+ObjectProfile = Annotated[
+    str | None,
+    _object_option("--profile", "profile layer", "-P", autocompletion=complete_profile),
+]
+
+
+def _check_objects(ctx, objects, kind):
+    if kind != "skill" and len(objects) != 1:
+        raise typer.BadParameter(f"--type {kind} takes one object")
+    for flag, kinds in _OBJECT_OPTION_TYPES.items():
+        param = flag[2:].replace("-", "_")
+        if kind not in kinds and ctx.get_parameter_source(param) not in (
+            None,
+            ParameterSource.DEFAULT,
+        ):
+            raise typer.BadParameter(f"{flag} requires --type {' or '.join(kinds)}")
+
+
+@aliased_command(
+    config_app, "add", aliases=("a",), short_help="Add configuration objects."
+)
+@command_errors
+def config_add(
+    ctx: typer.Context,
+    objects: Objects,
+    object_type: ObjectType = "skill",
+    profile: ObjectProfile = None,
+    root: WriteRoot = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
+    dry_run: DryRun = False,
+    path: Annotated[
+        str | None,
+        _object_option(
+            "--path",
+            "local directory or checkout",
+            "-p",
+            autocompletion=complete_directory,
+        ),
+    ] = None,
+    url: Annotated[str | None, _object_option("--url", "Git remote URL")] = None,
+    name: Annotated[
+        str | None, _object_option("--name", "ID for a positional URL")
+    ] = None,
+    ref: Annotated[str | None, _object_option("--ref", "Git branch or tag")] = None,
+    remote_name: Annotated[
+        str | None, _object_option("--remote-name", "Git remote name")
+    ] = None,
+    checkout_dir: Annotated[
+        str | None,
+        _object_option(
+            "--checkout-dir", "checkout base", autocompletion=complete_directory
+        ),
+    ] = None,
+    version: Annotated[
+        str | None, _object_option("--version", "version constraint")
+    ] = None,
+    install: Annotated[
+        list[str] | None,
+        _object_option(
+            "--install", "installer in preference order (repeatable)", "--method", "-i"
+        ),
+    ] = None,
+    package: Annotated[str | None, _object_option("--package", "package name")] = None,
+    command: Annotated[
+        str | None, _object_option("--command", "executable name")
+    ] = None,
+    version_arg: Annotated[
+        list[str] | None,
+        _object_option("--version-arg", "version probe argument (repeatable)"),
+    ] = None,
+    install_arg: Annotated[
+        list[str] | None,
+        _object_option("--install-arg", "installer argument (repeatable)"),
+    ] = None,
+) -> None:
+    """Edit declarations in the nearest workspace (otherwise global), optionally in -P PROFILE.
+    Skill references (SOURCE:selector or GitHub skill directory URLs) form one atomic edit.
+    Quote 'SOURCE:*' to select an entire source."""
+    _check_objects(ctx, objects, object_type)
+    updates = {
+        "version": version,
+        "install": install or None,
+        "package": package,
+        "command": command,
+        "version_args": version_arg or None,
+        "install_args": install_arg or None,
+    }
+    scope = _scope(root, config, global_scope)
+    if object_type == "source":
+        require_at_most_one({"--path": path, "--checkout-dir": checkout_dir})
+        add_source(
+            source_value=objects[0],
+            name_value=name,
+            url_value=url,
+            path_value=path,
+            ref_value=ref,
+            remote_name=remote_name,
+            checkout_dir=checkout_dir,
+            profile_name=profile,
+            sync=False,
+            dry_run=dry_run,
+            progress=render_event,
+            **scope,
+        )
+    elif object_type == "tool":
+        print(
+            edit_tool(
+                root,
+                profile,
+                objects[0],
+                updates,
+                dry_run,
+                config_value=config,
+                global_scope=global_scope,
+                preview_diff=True,
+            )
+        )
+    elif object_type == "profile":
+        print(
+            edit_profile(
+                objects[0], remove=False, force=False, dry_run=dry_run, **scope
+            )
+        )
+    else:
+        print(
+            edit_selections_or_remove_source(
+                objects,
+                section="skill",
+                remove=False,
+                profile_name=profile,
+                dry_run=dry_run,
+                checkout_dir=checkout_dir,
+                **scope,
+            )
+        )
+
+
+@aliased_command(
+    config_app, "remove", aliases=("rm",), short_help="Remove configuration objects."
+)
+@command_errors
+def config_remove(
+    ctx: typer.Context,
+    objects: Objects,
+    object_type: ObjectType = "skill",
+    profile: ObjectProfile = None,
+    root: WriteRoot = None,
+    config: ConfigDir = None,
+    global_scope: GlobalScope = False,
+    dry_run: DryRun = False,
+    force: Annotated[
+        bool,
+        _object_option(
+            "--force", "also remove auxiliary files in the profile directory", "-f"
+        ),
+    ] = False,
+) -> None:
+    """Deselect skills or remove a declaration without uninstalling its files.
+    Removing a profile deletes its directory in the selected node."""
+    _check_objects(ctx, objects, object_type)
+    scope = _scope(root, config, global_scope)
+    if object_type == "tool":
+        print(
+            edit_tool(
+                root,
+                profile,
+                objects[0],
+                None,
+                dry_run,
+                config_value=config,
+                global_scope=global_scope,
+                preview_diff=True,
+            )
+        )
+    elif object_type == "profile":
+        print(
+            edit_profile(objects[0], remove=True, force=force, dry_run=dry_run, **scope)
+        )
+    else:
+        print(
+            edit_selections_or_remove_source(
+                objects,
+                section=object_type,
+                remove=True,
+                profile_name=profile,
+                dry_run=dry_run,
+                **scope,
+            )
+        )
 
 
 @aliased_command(

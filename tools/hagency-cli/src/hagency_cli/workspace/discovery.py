@@ -9,6 +9,7 @@ from typing import Literal
 
 from hagency_cli.paths import expand_path, user_config_dir, user_state_dir
 from hagency_cli.workspace.config import (
+    INITIAL_CONFIG,
     read_node_document,
     read_toml,
     render_toml,
@@ -71,7 +72,7 @@ def ensure_global_config(*, environ=None, home=None) -> Path:
         try:
             write_toml_document(
                 path,
-                "include = []\n",
+                INITIAL_CONFIG,
                 original=None,
                 wait=True,
                 state_dir=user_state_dir(environ=environ, home=home),
@@ -241,10 +242,9 @@ def init_config_node(node: ConfigNode, *, force: bool, dry_run: bool) -> str:
     original = node.path.read_bytes() if node.path.exists() else None
     if original is not None and not force:
         fail(f"config already exists: {node.path}")
-    data = {"include": []}
     if dry_run:
-        return f"Would initialize {node.path}\n{render_toml(data).rstrip()}"
-    write_toml_document(node.path, render_toml(data), original=original)
+        return f"Would initialize {node.path}\n{INITIAL_CONFIG.rstrip()}"
+    write_toml_document(node.path, INITIAL_CONFIG, original=original)
     return f"initialized config: {node.path}"
 
 

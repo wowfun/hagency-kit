@@ -47,16 +47,16 @@ class ConfigStackTests(IsolatedConfig, unittest.TestCase):
         cfg = first / WORKSPACE_CONFIG_REL / "config.toml"
         write_toml(cfg, {"skill": {"app": {}}})
         write_toml(other / WORKSPACE_CONFIG_REL / "config.toml", {})
-        self.command("c", "a", str(first), str(other))
+        self.command("c", "include", str(first), str(other))
         for command in (("skill", "ls"), ("source", "ls"), ("c", "show")):
             warning = self.command(*command).stderr
             self.assertIn("implicit source 'app'", warning)
             self.assertIn(str(first), warning)
             self.assertIn(str(other), warning)
-        self.command("c", "rm", str(first))
+        self.command("c", "exclude", str(first))
         write_toml(cfg, {"name": "stable", "skill": {"stable": {}}})
         renamed = first.rename(first.with_name("renamed"))
-        self.command("c", "a", str(renamed))
+        self.command("c", "include", str(renamed))
         self.assertEqual(self.command("skill", "ls").stdout.strip(), "stable:demo")
         self.command("c", "i", "--copy")
         self.assertEqual(Path(".agents/skills/demo/SKILL.md").read_bytes(), b"demo")
@@ -248,8 +248,8 @@ class ConfigStackTests(IsolatedConfig, unittest.TestCase):
         path = Path.cwd() / WORKSPACE_CONFIG_REL / "config.toml"
         original = path.read_bytes()
         code = (
-            "import sys\nfrom pathlib import Path\nfrom hagency_cli.workspace.config import _config_lock\n"
-            "with _config_lock(Path(sys.argv[1])):\n print('ready', flush=True)\n sys.stdin.read()"
+            "import sys\nfrom pathlib import Path\nfrom hagency_cli.workspace.config import config_lock\n"
+            "with config_lock(Path(sys.argv[1])):\n print('ready', flush=True)\n sys.stdin.read()"
         )
         with subprocess.Popen(
             [sys.executable, "-c", code, str(path)],
@@ -384,20 +384,20 @@ class ConfigStackTests(IsolatedConfig, unittest.TestCase):
             self.command("config", "init", "-c", str(directory))
         for directory in (left, right):
             self.command("config", "include", str(shared), "-c", str(directory))
-        self.command("c", "a", str(left), str(right))
+        self.command("c", "include", str(left), str(right))
         self.assertEqual(
             [n.config_dir for n in resolve_config_stack(Path.cwd())],
             [left, shared, right, user_config_dir()],
         )
         original = (shared / "config.toml").read_bytes()
-        error = self.command("c", "a", str(right), "-c", str(shared), code=1)
+        error = self.command("c", "include", str(right), "-c", str(shared), code=1)
         self.assertIn("config include cycle detected:", error.stderr)
         self.assertEqual((shared / "config.toml").read_bytes(), original)
         write_toml(shared / "config.toml", {"include": [str(left)]})
         with self.assertRaisesRegex(WorkspaceError, "config include cycle detected:"):
             resolve_config_stack(Path.cwd())
         self.command("c", "exclude", str(left), "-c", str(shared))
-        self.command("c", "rm", str(right))
+        self.command("c", "exclude", str(right))
         self.assertEqual(
             read_toml(user_config_dir() / "config.toml")["include"], [str(left)]
         )
@@ -476,7 +476,7 @@ class ConfigStackTests(IsolatedConfig, unittest.TestCase):
         )
         original = (node / "config.toml").read_bytes()
         with contextlib.chdir(ws):
-            self.command("c", "add", ".")
+            self.command("c", "include", ".")
         self.command("tool", "rm", "demo")
         self.assertEqual(
             read_toml(user_config_dir() / "config.toml")["tool"]["demo"],

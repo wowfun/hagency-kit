@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import errno
 import os
 import stat
@@ -11,7 +12,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from hagency_cli.paths import user_state_dir
-from hagency_cli.workspace.errors import fail
+from hagency_cli.workspace.errors import fail, redact_git_text
+
+INITIAL_CONFIG = "include = []\n"
 
 
 def read_toml_document(path: Path) -> tuple[str, dict]:
@@ -72,7 +75,7 @@ def read_node_document(path: Path) -> tuple[str | None, dict]:
 
 
 @contextmanager
-def _config_lock(path: Path, *, wait: bool = False, state_dir: Path | None = None):
+def config_lock(path: Path, *, wait: bool = False, state_dir: Path | None = None):
     directory = state_dir or user_state_dir()
     directory.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + (2 if wait else 0)
@@ -137,6 +140,20 @@ def render_toml(data: dict, *, original: str | None = None) -> str:
 _UNCONDITIONAL = object()
 
 
+def preview_config_edit(path: Path, original: str | None, updated: dict) -> str:
+    rendered = render_toml(updated, original=original)
+    diff = difflib.unified_diff(
+        (original or "").splitlines(),
+        rendered.splitlines(),
+        fromfile="before",
+        tofile="after",
+        n=0,
+        lineterm="",
+    )
+    changes = redact_git_text("\n".join(diff))
+    return f"Would edit {path}\n{changes}" if changes else f"Unchanged: {path}"
+
+
 def write_toml(
     path: Path,
     data: dict,
@@ -165,7 +182,7 @@ def write_toml_document(
         if contents is not None:
             tomllib.loads(contents)
         path = path.resolve()
-        with _config_lock(path, wait=wait, state_dir=state_dir):
+        with config_lock(path, wait=wait, state_dir=state_dir):
             if original is not _UNCONDITIONAL:
                 try:
                     current = path.read_bytes()

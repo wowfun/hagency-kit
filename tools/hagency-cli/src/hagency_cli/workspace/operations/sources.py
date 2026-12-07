@@ -10,7 +10,7 @@ from hagency_cli.paths import expand_path
 from hagency_cli.workspace.config import (
     NodeDocuments,
     read_node_document,
-    render_toml,
+    preview_config_edit,
     write_toml,
     write_toml_document,
 )
@@ -313,13 +313,10 @@ def add_source(
         fail(invalid[source_name])
     source = sources[source_name]
     if dry_run:
-        emit_event(progress, "Would add source:")
         if url:
-            entry = {
-                **entry,
-                "remote": {**entry["remote"], "url": display_remote_url(url)},
-            }
-        emit_event(progress, render_toml({"source": {source_name: entry}}).rstrip())
+            entry = {**entry, "remote": {**entry["remote"], "url": display_remote_url(url)}}
+        emit_event(progress, "Would add source:")
+        emit_event(progress, preview_config_edit(config_path, None, {"source": {source_name: entry}}))
     if sync:
         emit_event(progress, f"sync source [1/1] {source_name}")
     apply_source_registration(
@@ -357,14 +354,15 @@ def remove_source(
     node = resolve_writable_node(Path.cwd(), **scope)
     config_path = node.path
     original, registry = read_node_document(config_path)
+    declared = registry.get("source", {})
+    if isinstance(declared, dict) and "/" not in name and name not in declared:
+        effective = effective_config(**scope)
+        name = resolve_source_id(
+            name, effective.data["source"].keys() | declared.keys()
+        )
     remove_source_entry(registry, name)
 
-    references = _require_sources_service().find_references(node.config_dir, name)
-    if references and not force:
-        refs = ", ".join(str(path.relative_to(node.config_dir)) for path in references)
-        fail(
-            f"source {name} is referenced by {refs}; pass --force to remove only the config entry"
-        )
+    check_source_references(node.config_dir, name, force=force, allow_force=True)
 
     if dry_run:
         emit_event(progress, f"Would remove source: {name}")
@@ -373,3 +371,13 @@ def remove_source(
     write_toml(config_path, registry, original=original)
     emit_event(progress, f"removed source: {name}")
     return name
+
+
+def check_source_references(
+    directory: Path, name: str, *, force: bool = False, allow_force: bool = False
+) -> None:
+    references = _require_sources_service().find_references(directory, name)
+    if references and not force:
+        refs = ", ".join(str(path.relative_to(directory)) for path in references)
+        extra = "; pass --force to remove only the config entry" if allow_force else ""
+        fail(f"source {name} is referenced by {refs}{extra}")

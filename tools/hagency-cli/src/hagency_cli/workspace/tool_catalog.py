@@ -20,6 +20,7 @@ from hagency_cli.kernel.capabilities import (
 from hagency_cli.kernel.services import active_services
 from hagency_cli.workspace.config import (
     NodeDocuments,
+    preview_config_edit,
     render_toml,
     write_toml,
 )
@@ -198,6 +199,8 @@ def edit_tool(
     name: str,
     updates: dict | None,
     dry_run: bool,
+    *,
+    preview_diff: bool = False,
     **scope,
 ) -> str:
     node = resolve_writable_node(
@@ -238,9 +241,14 @@ def edit_tool(
             {key: value for key, value in updates.items() if value is not None}
         )
     effective_tools({"tool": inherited}, doc)
-    if not dry_run:
-        write_toml(path, doc, original=original)
-    return render_toml(doc, original=original) if dry_run else str(path)
+    if dry_run:
+        return (
+            preview_config_edit(path, original, doc)
+            if preview_diff
+            else render_toml(doc, original=original)
+        )
+    write_toml(path, doc, original=original)
+    return str(path)
 
 
 @dataclass(frozen=True)

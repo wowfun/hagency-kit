@@ -32,9 +32,9 @@ uv tool install 'tools/hagency-cli[all]'
 ```text
 hgc ln -s TARGET [DEST]
 hgc source (s)   list|show|add|remove|sync
-hgc skill        add|list
-hgc tool         list|add|remove|install|upgrade|uninstall
-hgc config (c)   init|list|show|include|exclude|apply
+hgc skill        add|list|check
+hgc tool         list|check|add|remove|install|upgrade|uninstall
+hgc config (c)   init|list|show|include|exclude|add|remove|apply
 hgc file         push|pull|sync|init|pack|apply|rule|purge|clean
 hgc service      model-proxy start|stop|restart
 ```
@@ -63,6 +63,8 @@ hgc skill add hagency-kit:skills/analyze-diff
 # Sync profile sources and materialize skills + tools into a project
 hgc source sync --profile dev
 hgc config apply -P dev --dir ./my-project --with-tools
+hgc skill check -d ./my-project
+hgc tool check -P dev --strict
 
 # Create cross-platform links (PowerShell junctions for directories on Windows, symlinks elsewhere)
 hgc ln -s ../assets ./public
@@ -91,7 +93,7 @@ hgc --show-completion bash
 | [Sources](docs/workspace/sources.md) | Register, inspect, slice-sync, `--reanchor`, and remove local or Git skill sources. |
 | [Skills](docs/workspace/skills.md) | Discover `SKILL.md` entries, archive rules, shortcut URL/path acquisition, and duplicate-name resolution. |
 | [Configuration commands](docs/workspace/config.md) | Author reusable skill/tool bundles and apply them with link/copy modes and `--with-tools`. |
-| [Tools](docs/workspace/tools.md) | Probe `PATH` status (`--strict`, `--no-probe`) and manage `uv`, `pnpm`, `npm`, system, and portable FFmpeg installs. |
+| [Tools](docs/workspace/tools.md) | List declarations offline, check executable and receipt health with `hgc tool check`, and manage installations. |
 
 ### File transfer and cleanup
 

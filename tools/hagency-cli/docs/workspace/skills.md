@@ -4,6 +4,20 @@
 
 `hgc skill` discovers `SKILL.md` directories across workspace and external sources and installs them into target `.agents/skills` containers.
 
+## Checking skills (`skill check`)
+
+`hgc skill check [NAMES]...` inspects `./.agents/skills`. Choose `-d DIR` for `DIR/.agents/skills`, `-p PATH` for an exact container, `-g` for `~/.agents/skills`, or `-P NAME` to validate the profile's selections instead. `-S SOURCE` filters by registered source and can be repeated.
+
+An installed-directory scan checks skill links (including dangling links) and directories with `SKILL.md`. Unrelated files and unmarked independent directories are ignored. Naming an entry explicitly checks it even if its marker is missing.
+
+An explicitly requested name with no installation matching the selected scope is `not-found`. Profile selector problems are `selection-error`.
+
+`Updated` is the last Git commit touching the skill directory, or the newest local file modification for a local or copied skill. Offline inspection never downloads missing Git objects. `Synced` uses a nonempty `FETCH_HEAD` or a recorded clone time, otherwise `-`; checkout and pack maintenance times are not sync times. A shallow history boundary is displayed as `shallow` instead of a date. It only generates a warning if the configuration requests full history.
+
+`ok` and `copied` are healthy. `broken`, `invalid` (missing `SKILL.md`), `removed`, `moved`, `source-missing`, and profile selection conflicts are errors. A same-name match is only a possible replacement. `moved` and a reinstall hint require Git history showing an exact rename of the marker to that candidate in the same source. `deprecated`, unexpectedly shallow history, and dates older than `--stale-days N` (`stale`) are warnings. `--remote` also compares the configured branch or tag with the checkout: `behind`, `ahead`, and `diverged` are warnings; `remote-missing` and `remote-error` are errors. Errors exit `1`; `--strict` also exits `1` for warnings.
+
+With `skill check --remote`, the `Remote` column shows the source comparison and each source diagnostic is printed once. An advertised tip not present locally may need a temporary commit-only fetch to distinguish an update from a rewrite. This does not update the source's refs, shallow boundary or fetch timestamp.
+
 ## Discovering skills (`skill list` / `ls`)
 
 `skill list` prints locally available skills as exact `SOURCE:selector` lines ready to pass to `skill add` (`.` denotes a skill at the source root):

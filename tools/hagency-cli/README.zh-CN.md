@@ -32,9 +32,9 @@ uv tool install 'tools/hagency-cli[all]'
 ```text
 hgc ln -s TARGET [DEST]
 hgc source (s)   list|show|add|remove|sync
-hgc skill        add|list
-hgc tool         list|add|remove|install|upgrade|uninstall
-hgc config (c)   init|list|show|include|exclude|apply
+hgc skill        add|list|check
+hgc tool         list|check|add|remove|install|upgrade|uninstall
+hgc config (c)   init|list|show|include|exclude|add|remove|apply
 hgc file         push|pull|sync|init|pack|apply|rule|purge|clean
 hgc service      model-proxy start|stop|restart
 ```
@@ -63,6 +63,8 @@ hgc skill add hagency-kit:skills/analyze-diff
 # 同步 Profile 关联的技能源，并将技能与工具一并物化到目标项目
 hgc source sync --profile dev
 hgc config apply -P dev --dir ./my-project --with-tools
+hgc skill check -d ./my-project
+hgc tool check -P dev --strict
 
 # 创建跨平台链接（Windows 目录使用 PowerShell junction，其余场景使用符号链接）
 hgc ln -s ../assets ./public
@@ -93,7 +95,7 @@ hgc --show-completion bash
 | [技能源（Sources）](docs/workspace/sources.md) | 注册、查看、切片同步、`--reanchor` 重置与移除本地或 Git 技能源。 |
 | [技能（Skills）](docs/workspace/skills.md) | 发现 `SKILL.md` 条目、归档过滤规则、URL/路径快捷获取与重名消歧。 |
 | [配置命令](docs/workspace/config.md) | 编写可复用的技能/工具组合配置，并通过链接/复制模式与 `--with-tools` 应用到项目。 |
-| [工具管理（Tools）](docs/workspace/tools.md) | 探测 `PATH` 状态（`--strict`、`--no-probe`），管理 `uv`、`pnpm`、`npm`、系统包管理器及便携版 FFmpeg。 |
+| [工具管理（Tools）](docs/workspace/tools.md) | 离线查看声明，用 `hgc tool check` 检查可执行文件和安装记录，管理工具安装。 |
 
 ### 文件传输与清理
 

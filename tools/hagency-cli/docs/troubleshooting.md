@@ -42,7 +42,7 @@ These previews still perform [first-run global initialization](configuration.md#
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Command succeeded (including clean no-ops and interactive cleanup cancellation). |
-| `1` | Configuration, environment, validation, missing optional extra, scan-timeout, or runtime operation failure (also `tool list --strict` when any tool is missing or mismatches its version). |
+| `1` | Configuration, environment, validation, missing optional extra, scan-timeout, or runtime operation failure. `skill check` and `tool check` return `1` for errors, or for warnings with `--strict`. |
 | `2` | CLI usage or option validation error (mutually exclusive flags, missing required arguments, invalid rule/agent selection). |
 | `130` | Interrupted by `Ctrl+C` (`SIGINT`) during cleanup scanning or prompts; cleanup never enters deletion after interruption. |
 

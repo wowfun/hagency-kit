@@ -4,6 +4,8 @@
 
 `hgc source` (alias `s`) registers local directories and Git repositories in `config.toml`, inspects checkout health, and synchronizes remote checkouts.
 
+When referring to a registered source on the command line, the exact ID wins. A bare repository name also selects `owner/repo` if exactly one registered ID ends in `/repo`. For example, `hgc s sync archify` and `hgc skill add archify:skills/demo` can refer to `tt-a1i/archify`. If several owners match, the command lists the full IDs and requires an explicit choice. Registrations, saved profile keys, and reported selectors retain their full IDs.
+
 ```sh
 hgc source add local-skills --path ./skills --dry-run
 hgc source add https://github.com/owner/repo.git --ref main --sync
@@ -47,9 +49,12 @@ Both commands inspect local paths on stderr without fetching:
 
 ## Synchronizing checkouts (`source sync`)
 
+- **History**: Without `--depth` or `defaults.depth`, a new checkout requests `--filter=blob:none`: commits and trees are available locally, while file contents are downloaded as needed (servers without filter support may send full objects). Sync reports when it is about to download full history for an existing shallow checkout (`--filter=blob:none --unshallow`); `--dry-run` previews the promotion without downloading. An existing full-history checkout keeps its transfer policy: full clones stay full, and partial clones keep their configured filter. Set an explicit depth to retain shallow history. Source acquisition by `source add --sync` and `skill add` uses the same rules.
 - **Selection**: With no positional names or `--profile`, `sync` selects all registered sources. Passing both positional names and `--profile NAME` syncs their union. Local sources are checked in place without network calls.
 - **Slicing (`--slice` / `-s`)**: Filters the selected list by 1-based inclusive indexes or ranges (for example, `1,3:5`, `:3`, `4:`).
 - **Batch resilience**: Transient Git network errors retry automatically with a 5-minute timeout per Git command. If a source fails, `sync` continues remaining sources and exits `1` at the end; retry failed names or slices directly (no resume cursor is persisted).
+- **Shallow checkout locks**: If Git reports that its `shallow.lock` already exists, the fetch fails once and reports the lock path. Wait for any Git operation using that repository (including linked worktrees) to finish. Only if it was interrupted and the lock remains, rename that lock and rerun sync. Hagency never removes or renames Git locks.
+- **Interrupted transfers**: Foreground Git and SSH commands can prompt on the controlling terminal on POSIX. On timeout or Ctrl+C, Hagency first asks its fetch or clone to stop so Git can release its locks, then forcibly stops any remaining helpers after a short grace period. A timeout fails that source; Ctrl+C stops the batch. A forced stop can leave a Git lock. On Windows, interactive Git credential prompts may appear in the transfer's own minimized console window.
 
 ### Diverged branches and `--reanchor`
 

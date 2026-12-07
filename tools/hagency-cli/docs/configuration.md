@@ -66,7 +66,6 @@ See [config commands](workspace/config.md) for initialization and application.
 [defaults]
 checkout_dir = "~/Projects/references"
 checkout_dir_windows = "/d/Projects/references"
-depth = 1
 remote_name = "origin"
 remote_ref = "main"
 
@@ -90,7 +89,7 @@ ref = "main"
 - **Repository IDs**: By default a Git source is keyed by `owner/repo`, preserving the spelling of the URL's last two path components and removing a trailing slash and `.git`. HTTPS, SSH and `git@host:owner/repo.git` use the same naming rule. Use an explicit source ID (`--name internal-toolkit` or `--name gitlab/acme/toolkit`, for example) to distinguish hosts or nested groups with the same final two components. Reuse is based on the remote URL and ref. Pure local directory sources keep their chosen names.
 - **Checkout paths**: Git checkouts live at `<base>/<source-id>`, choosing `<base>` in order: CLI `--checkout-dir` -> `checkout_dir_windows` (native Windows only) -> `checkout_dir`. An explicit `[source.<name>].path` takes precedence and must end in the full source ID for Git sources; local directory sources may use any path. Native Windows normalizes Git Bash paths such as `/d/Projects/references` to `D:/Projects/references`.
 - Existing checkouts can be reached through symlinks or Windows junctions. For a first clone, components of the source ID beneath the checkout base cannot redirect into another location.
-- **Git defaults**: `remote_name` defaults to `"origin"` and `remote_ref` defaults to `"main"`; per-source `remote.name` and `remote.ref` override them. `depth` sets the default shallow clone/fetch depth.
+- **Git defaults**: `remote_name` defaults to `"origin"` and `remote_ref` defaults to `"main"`; per-source `remote.name` and `remote.ref` override them. Omit `depth` for full history (new checkouts are blobless); set a positive `depth` to truncate history. See [synchronizing checkouts](workspace/sources.md#synchronizing-checkouts-source-sync).
 
 ### `[tool.<name>]`
 

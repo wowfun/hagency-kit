@@ -6,8 +6,7 @@
 
 ```sh
 hgc tool ls
-hgc tool ls --no-probe
-hgc tool ls --profile dev --strict
+hgc tool check --profile dev --strict
 hgc tool a playwright -i pnpm -i npm
 hgc tool a ffmpeg --profile dev --version ">=7,<10"
 hgc tool rm ffmpeg --profile dev
@@ -50,20 +49,19 @@ Tools inherit declarations from lower-priority nodes. Matching tables in `profil
 - **`tool add` (`a`)**: Creates or updates supplied fields (`--install, --method, -i`, `--version-arg`, and `--install-arg` are repeatable; supports `--dry-run`).
 - **`tool remove` (`rm`)**: Deletes a declaration from `config.toml` or a profile-only table, or writes `enabled = false` when masking an inherited tool in the writable node (supports `--dry-run`).
 
-## Probing status (`tool list` / `ls`)
+## Listing tools (`tool list` / `ls`)
 
-`tool list [NAME]` checks selected tools sequentially on `PATH` (up to 60 seconds per version command). Unknown tool names and invalid configurations are always errors:
+`tool list [NAME] [-P PROFILE]` displays the effective command, version requirement, installers, package, and recorded installation locations. It reads receipts without creating a database, starting subprocesses, or querying package registries.
 
-```text
-$ hgc tool ls playwright
-Detected: playwright v1.55.0
-    path: /usr/local/bin/playwright
-    install: pnpm, npm
-```
+## Checking tools (`tool check`)
 
-- **Headings and fields**: Shows `Detected: <name> [v<ver>]` when the executable runs (a working command with an unknown version satisfies an unconstrained `*` requirement) and `Undetected: <name>` when missing or failing to run. Empty fields and values equal to `<name>` are omitted; `configured_version` appears whenever a version constraint is unmet or unverified.
-- **`--strict`**: Prints all selected results and exits `1` if any tool is missing, unavailable, or fails its version requirement.
-- **`--no-probe`**: Reads effective declarations without running tools (filtered by both `NAME` and `--profile`; mutually exclusive with `--strict`).
+`tool check [NAMES]... [-P PROFILE]` runs version probes (up to 60 seconds each) and verifies receipts for the selected declarations. Receipts are shared by all workspaces and profiles: the absence of a declaration here does not establish that a receipt is orphaned. A malformed receipt is reported for its tool without preventing checks on other installations.
+
+`--install-dir DIR` restricts inspection to that root. System-only native installers and native executables on PATH outside the root are `outside-install-dir` when no installation is found there. Omit the option to check system availability. Missing tools for a relocatable installer are still errors in the requested root.
+
+`ok` means the executable satisfies its version requirement (`*` accepts a working command without a known version). `missing`, `unavailable`, `version-mismatch`, `version-unknown`, `invalid-receipt`, `receipt-missing`, `checksum-mismatch`, `ownership-lost`, `config-drift`, and `extras-missing` are errors. `shadowed` and `not-on-path` identify recorded installations the current shell won't select. `Modified` is the binary's modification date. `--stale-days N` flags older files; `--remote` queries installer metadata for the latest compatible release and marks newer releases `outdated`. PATH, age and outdated-release warnings exit `0` unless `--strict` is given. Errors exit `1`.
+
+With `--remote`, `upstream-unknown` is a warning when no available installer provides version metadata or no compatible release is reported. A failed metadata query is `remote-error`; local availability and version findings are preserved in either case. For uv, the check resolves the highest stable version satisfying the declaration using its configured indexes and interpreter. It does not install packages, run source builds or download Python interpreters.
 
 ## Installing, upgrading, and uninstalling
 
@@ -91,7 +89,7 @@ If the selected manager fails during execution, the error is reported directly w
 
 ```bash
 export PATH="/d/hagency/$USERNAME/tools/bin:$PATH"
-hgc tool ls markitdown
+hgc tool check markitdown
 ```
 
 - **Receipts and `--forget`**: Verified installations are recorded in `$XDG_STATE_HOME/hagency/tools/installs.sqlite3` (use `--install-dir` to choose among multiple recorded copies; on Windows, `uninstall` removes a Hagency-published user `PATH` entry once no commands or recorded tools remain in that directory). If an installation was replaced manually or ownership can no longer be verified, run `hgc tool uninstall NAME --forget` (with `--install-dir` when needed, or `--dry-run` to preview) to discard the local receipt while keeping files and `PATH` entries in place — this also works after removing the catalog declaration.

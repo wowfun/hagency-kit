@@ -28,7 +28,19 @@ def require_string_list(value: object, *, field: str, source_name: str) -> list[
 @dataclass
 class SkillSelection:
     links: list[SkillLinkCandidate] = field(default_factory=list)
-    problems: list[str] = field(default_factory=list)
+    issues: list[SelectionIssue] = field(default_factory=list)
+
+    @property
+    def problems(self) -> list[str]:
+        return [issue.message for issue in self.issues]
+
+
+@dataclass(frozen=True)
+class SelectionIssue:
+    source: str
+    message: str
+    selector: str | None = None
+    field: str | None = None
 
 
 def inspect_skill_selections(
@@ -45,7 +57,9 @@ def inspect_skill_selections(
         label = f"profile {profile_name}" if profile_name else "config"
         context = f"{label}, source {source_name}"
         if not isinstance(config, dict):
-            selection.problems.append(f"{context}: skill entry must be a table")
+            selection.issues.append(
+                SelectionIssue(source_name, f"{context}: skill entry must be a table")
+            )
             continue
         scan = scans.get(source_name)
         unavailable = source_path_warning(scan.source) if scan is not None else None
@@ -58,7 +72,9 @@ def inspect_skill_selections(
                     config.get(key, []), field=key, source_name=source_name
                 )
             except WorkspaceError as exc:
-                selection.problems.append(f"{context}: {exc}")
+                selection.issues.append(
+                    SelectionIssue(source_name, f"{context}: {exc}")
+                )
                 continue
             for selector in values or (["*"] if key == "include" else []):
                 label = f"{context}, {key} {selector!r}"
@@ -66,12 +82,18 @@ def inspect_skill_selections(
                     reason = (invalid_sources or {}).get(
                         source_name, f"unknown source: {source_name}"
                     )
-                    selection.problems.append(f"{label}: {reason}")
+                    selection.issues.append(
+                        SelectionIssue(source_name, f"{label}: {reason}", selector, key)
+                    )
                     continue
                 try:
                     if unavailable:
                         validate_skill_selector(scan.source, selector)
-                        selection.problems.append(f"{label}: {unavailable}")
+                        selection.issues.append(
+                            SelectionIssue(
+                                source_name, f"{label}: {unavailable}", selector, key
+                            )
+                        )
                         continue
                     if (
                         key == "include"
@@ -89,7 +111,9 @@ def inspect_skill_selections(
                         allow_name_conflicts=True,
                     )
                 except WorkspaceError as exc:
-                    selection.problems.append(f"{label}: {exc}")
+                    selection.issues.append(
+                        SelectionIssue(source_name, f"{label}: {exc}", selector, key)
+                    )
                     continue
                 if not collect_links:
                     continue

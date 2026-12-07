@@ -88,13 +88,13 @@ class GitHubSkillDirectory:
         sources: dict[str, Source],
         name: str,
         *,
-        dry_run: bool,
+        offline: bool,
         progress: Progress | None,
     ) -> GitHubSkillDirectory:
         registered = self.registered_match(sources, name)
         if registered is not None:
             return registered[0]
-        if dry_run:
+        if offline:
             if self.ambiguous:
                 emit_event(
                     progress,
@@ -248,7 +248,7 @@ def resolve_remote_input(
     registry: dict,
     root: Path,
     checkout_dir: str | None,
-    dry_run: bool,
+    offline: bool,
     progress: Progress | None,
 ) -> SourceSelection:
     url = parsed.value
@@ -264,7 +264,7 @@ def resolve_remote_input(
     if directory is not None:
         if ref is not None:
             fail("a GitHub skill directory URL already specifies the ref; omit --ref")
-        directory = directory.resolve(sources, name, dry_run=dry_run, progress=progress)
+        directory = directory.resolve(sources, name, offline=offline, progress=progress)
         ref = directory.ref
     if name in sources:
         source = sources[name]

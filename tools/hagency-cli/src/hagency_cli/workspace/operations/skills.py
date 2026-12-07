@@ -363,7 +363,7 @@ def add_skills(
             registry=registry,
             root=root,
             checkout_dir=checkout_dir,
-            dry_run=dry_run,
+            offline=dry_run,
             progress=progress,
         )
         if selection.directory is not None:

@@ -20,6 +20,8 @@ Conduct a comprehensive, in-depth, and adversarial review of all uncommitted cha
 - UI/UX and design quality, including clarity, consistency, accessibility, responsiveness, and cognitive load; flag anything that does not clarify intent, enable action, or add meaningful value
 - data and state storage and persistence, including storage suitability, unnecessary or low-value persistence (especially of state and logs), persistence boundaries, fragmented persistence logic, and read/write patterns
 
+Save as .local/review/new.md (overwrite directly if it exists).
+
 ---
 
 Conduct a comprehensive, in-depth, and adversarial audit of the codebase, and provide prioritized MUST and SHOULD recommendations, covering areas including, but not limited to:

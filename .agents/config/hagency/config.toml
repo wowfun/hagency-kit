@@ -54,9 +54,6 @@ url = "https://github.com/anthropics/claude-plugins-official"
 [source."DreambigOu/ELI5".remote]
 url = "https://github.com/DreambigOu/ELI5.git"
 
-[source."Yevanchen/reclaim-code-entropy".remote]
-url = "https://github.com/Yevanchen/reclaim-code-entropy.git"
-
 [source."op7418/guizang-product-video-skill".remote]
 url = "https://github.com/op7418/guizang-product-video-skill.git"
 
@@ -67,3 +64,6 @@ ref = "main"
 [source."GoogleChrome/modern-web-guidance".remote]
 url = "https://github.com/GoogleChrome/modern-web-guidance.git"
 ref = "main"
+
+[source."openartifactsai/open-artifacts".remote]
+url = "https://github.com/openartifactsai/open-artifacts"

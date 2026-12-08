@@ -16,3 +16,6 @@ include = ["eli5"]
 include = ["skills/write"]
 
 [skill."op7418/guizang-product-video-skill"]
+
+[skill."openartifactsai/open-artifacts"]
+include = ["skills/open-artifacts"]

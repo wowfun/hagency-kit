@@ -29,6 +29,8 @@ import {
   type DriverTurnResult,
   type EffortOptionDescriptor,
   type HostEnvironment,
+  type MessageSegmentPhase,
+  type MessageSegmentRole,
   type ModelOptionDescriptor,
   type PendingActionOption,
   type PendingActionQuestion,
@@ -38,6 +40,7 @@ import {
   type SubagentGlobalConfig,
   type TargetDescriptor,
   type TargetModelCatalog,
+  type ToolCallPresentation,
 } from '@hagency/subagent-core';
 import {
   discoverCodexCandidatesAsync,
@@ -57,6 +60,62 @@ import {
 } from './wire.js';
 
 type JsonObject = Record<string, unknown>;
+
+const MAX_CODEX_TOOL_OUTPUT_CHARS = 65_536;
+const MAX_CODEX_TOOL_INPUT_CHARS = 32_768;
+
+function formatCodexMcpToolOutput(item: JsonObject): string | undefined {
+  if (item.result !== undefined && item.result !== null) {
+    if (typeof item.result === 'string' && item.result.trim()) {
+      return appendCappedSurrogateSafe('', item.result, MAX_CODEX_TOOL_OUTPUT_CHARS).next;
+    }
+    if (typeof item.result === 'object') {
+      const resObj = item.result as JsonObject;
+      if (Array.isArray(resObj.content)) {
+        const texts: string[] = [];
+        for (const entry of resObj.content) {
+          if (
+            entry &&
+            typeof entry === 'object' &&
+            (entry as JsonObject).type === 'text' &&
+            typeof (entry as JsonObject).text === 'string'
+          ) {
+            const t = (entry as { text: string }).text;
+            if (t.trim()) texts.push(t);
+          }
+        }
+        if (texts.length > 0) {
+          return appendCappedSurrogateSafe(
+            '',
+            texts.join('\n').replace(/(?:\r?\n)+$/, ''),
+            MAX_CODEX_TOOL_OUTPUT_CHARS,
+          ).next;
+        }
+      }
+      const target = resObj.structuredContent !== undefined ? resObj.structuredContent : resObj;
+      const serialized = JSON.stringify(target, null, 2);
+      if (serialized && serialized !== '{}') {
+        return appendCappedSurrogateSafe('', serialized, MAX_CODEX_TOOL_OUTPUT_CHARS).next;
+      }
+    }
+  }
+  if (item.error !== undefined && item.error !== null) {
+    if (typeof item.error === 'string' && item.error.trim()) {
+      return appendCappedSurrogateSafe('', item.error.trim(), MAX_CODEX_TOOL_OUTPUT_CHARS).next;
+    }
+    if (typeof item.error === 'object') {
+      const errObj = item.error as JsonObject;
+      const msg =
+        typeof errObj.message === 'string' && errObj.message.trim()
+          ? errObj.message.trim()
+          : JSON.stringify(errObj, null, 2);
+      if (msg) {
+        return appendCappedSurrogateSafe('', msg, MAX_CODEX_TOOL_OUTPUT_CHARS).next;
+      }
+    }
+  }
+  return undefined;
+}
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
 const CANCEL_SETTLE_GRACE_MS = 1_500;
@@ -588,27 +647,17 @@ export class CodexSubagentDriver implements SubagentDriver {
     this.hostEnv = options.hostEnv ?? detectHostEnvironment();
   }
 
-  resolveOpenDefaults(config: SubagentGlobalConfig): {
-    readonly runtime?: RuntimePreference;
-    readonly model?: string;
-    readonly effort?: string;
-  } {
-    return {
-      runtime: config.codex.runtime,
-      ...(config.codex.defaultModel ? { model: config.codex.defaultModel } : {}),
-      ...(config.codex.defaultEffort ? { effort: config.codex.defaultEffort } : {}),
-    };
-  }
-
   async listTargets(
     cwd?: string,
     pluginDataDir?: string,
     callerEnv?: Readonly<Record<string, string>>,
+    config?: SubagentGlobalConfig,
   ): Promise<readonly TargetDescriptor[]> {
     return listCodexTargets({
       cwd,
       pluginDataDir,
       ...(callerEnv ? { callerEnv } : {}),
+      ...(config ? { config } : {}),
       hostEnv: this.hostEnv,
     });
   }
@@ -897,17 +946,26 @@ export class CodexSubagentDriver implements SubagentDriver {
             let isClosingHandle = false;
             let startupCompleted = false;
             let activeTurnExitRejecter: ((err: Error) => void) | undefined;
-            let turnStreamedText = '';
             let totalStreamedChars = 0;
             let turnStreamTruncated = false;
             let turnFinalAnswer: string | undefined;
             let turnPartialAnswer: string | undefined;
             let turnUnphasedAnswer: string | undefined;
+            let turnSegSeq = 0;
+            let fallbackAgentSegId: string | undefined;
+            let fallbackThoughtSegId: string | undefined;
+            const knownItemRoleById = new Map<string, MessageSegmentRole>();
+            const knownItemPhaseById = new Map<string, MessageSegmentPhase>();
+            const streamedAssistantBySegId = new Map<string, string>();
             let turnDoneResolver: ((turnObj: JsonObject) => void) | undefined;
             let turnDoneRejecter: ((err: Error) => void) | undefined;
 
             const retiredTurnIds = new Set<string>();
             const activeTurnProcessIds = new Set<string>();
+            const activeCommandMeta = new Map<
+              string,
+              { readonly command?: string; readonly cwd?: string }
+            >();
             const revokedProviderKeys = new Set<string>();
             let preAckBuffer: Array<{ method: string; params: JsonObject; bytes: number }> = [];
             let preAckBytes = 0;
@@ -980,16 +1038,43 @@ export class CodexSubagentDriver implements SubagentDriver {
                   if (activeTurnId && itemTurnId && itemTurnId !== activeTurnId) return;
                   const delta = typeof params.delta === 'string' ? params.delta : '';
                   if (delta) {
-                    totalStreamedChars += delta.length;
-                    turnStreamedText = appendCappedSurrogateSafe(
-                      turnStreamedText,
-                      delta,
-                      MAX_STREAMED_FALLBACK_CHARS,
-                    ).next;
-                    if (totalStreamedChars > turnStreamedText.length) {
-                      turnStreamTruncated = true;
+                    const rawItemId =
+                      typeof params.itemId === 'string' && params.itemId.length > 0
+                        ? params.itemId
+                        : undefined;
+                    fallbackThoughtSegId = undefined;
+                    const segmentId = rawItemId ?? (fallbackAgentSegId ??= `seg-${++turnSegSeq}`);
+                    const role: MessageSegmentRole =
+                      (rawItemId ? knownItemRoleById.get(rawItemId) : undefined) ?? 'assistant';
+                    const phase = rawItemId ? knownItemPhaseById.get(rawItemId) : undefined;
+                    if (role === 'assistant') {
+                      totalStreamedChars += delta.length;
+                      const prevSeg = streamedAssistantBySegId.get(segmentId) ?? '';
+                      if (prevSeg || streamedAssistantBySegId.size < 64) {
+                        const nextSeg = appendCappedSurrogateSafe(
+                          prevSeg,
+                          delta,
+                          MAX_STREAMED_FALLBACK_CHARS,
+                        );
+                        streamedAssistantBySegId.set(segmentId, nextSeg.next);
+                        if (nextSeg.truncated) {
+                          turnStreamTruncated = true;
+                        }
+                      } else {
+                        turnStreamTruncated = true;
+                      }
+                      if (totalStreamedChars > MAX_STREAMED_FALLBACK_CHARS) {
+                        turnStreamTruncated = true;
+                      }
                     }
-                    sink.emit({ type: 'text_delta', text: delta });
+                    sink.emit({
+                      type: 'message_segment',
+                      segmentId,
+                      role,
+                      mode: 'append',
+                      text: delta,
+                      ...(phase ? { phase } : {}),
+                    });
                   }
                   break;
                 }
@@ -1000,7 +1085,20 @@ export class CodexSubagentDriver implements SubagentDriver {
                   if (activeTurnId && itemTurnId && itemTurnId !== activeTurnId) return;
                   const delta = typeof params.delta === 'string' ? params.delta : '';
                   if (delta) {
-                    sink.emit({ type: 'thought_delta', text: delta });
+                    const rawItemId =
+                      typeof params.itemId === 'string' && params.itemId.length > 0
+                        ? params.itemId
+                        : undefined;
+                    fallbackAgentSegId = undefined;
+                    const segmentId =
+                      rawItemId ?? (fallbackThoughtSegId ??= `thought-${++turnSegSeq}`);
+                    sink.emit({
+                      type: 'message_segment',
+                      segmentId,
+                      role: 'thought',
+                      mode: 'append',
+                      text: delta,
+                    });
                   }
                   break;
                 }
@@ -1011,12 +1109,24 @@ export class CodexSubagentDriver implements SubagentDriver {
                   const delta = typeof params.delta === 'string' ? params.delta : '';
                   const itemId = typeof params.itemId === 'string' ? params.itemId : 'cmd';
                   if (delta) {
+                    const cachedCmd = activeCommandMeta.get(itemId);
                     sink.emit({
                       type: 'tool_call',
                       toolCallId: itemId,
-                      title: 'commandExecution',
+                      title: cachedCmd?.command ?? 'commandExecution',
                       kind: 'execute',
                       status: 'in_progress',
+                      ...(cachedCmd?.command || cachedCmd?.cwd
+                        ? {
+                            presentation: {
+                              kind: 'terminal',
+                              ...(cachedCmd.command !== undefined
+                                ? { command: cachedCmd.command }
+                                : {}),
+                              ...(cachedCmd.cwd !== undefined ? { cwd: cachedCmd.cwd } : {}),
+                            },
+                          }
+                        : {}),
                       outputDelta: delta,
                     });
                   }
@@ -1042,65 +1152,265 @@ export class CodexSubagentDriver implements SubagentDriver {
                     }
                   }
 
-                  if (
-                    method === 'item/completed' &&
-                    itemType === 'agentMessage' &&
-                    typeof item.text === 'string'
-                  ) {
-                    // Non-blocking `commentary` / `async` agent messages stay out of `turnFinalAnswer`!
-                    if (item.phase === 'commentary' || item.delivery === 'async') {
-                      if (item.text.trim().length > 0) {
-                        sink.emit({ type: 'thought_delta', text: `${item.text}\n` });
+                  if (itemType === 'agentMessage') {
+                    const rawItemId =
+                      typeof item.id === 'string' && item.id.length > 0 ? item.id : undefined;
+                    const isCommentary =
+                      item.phase === 'commentary' || item.delivery === 'async';
+                    const phase: MessageSegmentPhase | undefined = isCommentary
+                      ? 'commentary'
+                      : item.phase === 'final_answer'
+                        ? 'final_answer'
+                        : item.phase === 'partial_answer'
+                          ? 'partial_answer'
+                          : undefined;
+                    const role: MessageSegmentRole = isCommentary ? 'thought' : 'assistant';
+                    if (rawItemId && (knownItemRoleById.has(rawItemId) || knownItemRoleById.size < 128)) {
+                      knownItemRoleById.set(rawItemId, role);
+                      if (phase) knownItemPhaseById.set(rawItemId, phase);
+                    }
+                    if (method === 'item/completed' && typeof item.text === 'string') {
+                      const segmentId =
+                        rawItemId ?? fallbackAgentSegId ?? `seg-${++turnSegSeq}`;
+                      fallbackAgentSegId = undefined;
+                      // Non-blocking `commentary` / `async` agent messages transition in place to `thought` and stay out of `turnFinalAnswer`!
+                      if (isCommentary) {
+                        streamedAssistantBySegId.delete(segmentId);
+                        if (item.text.trim().length > 0 || rawItemId !== undefined) {
+                          sink.emit({
+                            type: 'message_segment',
+                            segmentId,
+                            role: 'thought',
+                            mode: 'replace',
+                            text: item.text,
+                            phase: 'commentary',
+                            final: true,
+                          });
+                        }
+                      } else {
+                        if (item.phase === 'final_answer') {
+                          turnFinalAnswer = item.text;
+                        } else if (item.phase === 'partial_answer') {
+                          turnPartialAnswer = item.text;
+                        } else if (item.phase === null || item.phase === undefined) {
+                          turnUnphasedAnswer = item.text;
+                        }
+                        if (streamedAssistantBySegId.has(segmentId) || streamedAssistantBySegId.size < 64) {
+                          streamedAssistantBySegId.set(segmentId, item.text);
+                        }
+                        sink.emit({
+                          type: 'message_segment',
+                          segmentId,
+                          role: 'assistant',
+                          mode: 'replace',
+                          text: item.text,
+                          ...(phase ? { phase } : {}),
+                          final: true,
+                        });
                       }
-                    } else if (item.phase === 'final_answer') {
-                      turnFinalAnswer = item.text;
-                    } else if (item.phase === 'partial_answer') {
-                      turnPartialAnswer = item.text;
-                    } else if (item.phase === null || item.phase === undefined) {
-                      turnUnphasedAnswer = item.text;
                     }
                   } else if (
                     itemType === 'commandExecution' ||
                     itemType === 'fileChange' ||
-                    itemType === 'mcpToolCall'
+                    itemType === 'mcpToolCall' ||
+                    itemType === 'webSearch'
                   ) {
+                    fallbackAgentSegId = undefined;
+                    fallbackThoughtSegId = undefined;
+                    const toolCallId = String(item.id ?? itemType);
                     const status =
                       method === 'item/started'
                         ? 'in_progress'
                         : item.status === 'failed' || item.status === 'declined'
                           ? 'failed'
                           : 'completed';
-                    const title =
-                      itemType === 'commandExecution' && typeof item.command === 'string'
-                        ? item.command
-                        : itemType;
 
                     const locations: string[] = [];
-                    if (itemType === 'fileChange' && Array.isArray(item.changes)) {
-                      for (const ch of item.changes) {
-                        if (ch && typeof ch === 'object') {
-                          const rawPath = (ch as JsonObject).path;
+                    let title = itemType;
+                    let inputText: string | undefined;
+                    let outputSnapshot: string | undefined;
+                    let presentation: ToolCallPresentation | undefined;
+
+                    if (itemType === 'commandExecution') {
+                      const prevMeta = activeCommandMeta.get(toolCallId);
+                      const rawCommand =
+                        typeof item.command === 'string'
+                          ? item.command
+                          : Array.isArray(item.command)
+                            ? item.command.map(String).join(' ')
+                            : prevMeta?.command;
+                      const command = rawCommand
+                        ? appendCappedSurrogateSafe('', rawCommand, MAX_CODEX_TOOL_INPUT_CHARS).next
+                        : undefined;
+                      const cwd =
+                        typeof item.cwd === 'string' && item.cwd
+                          ? translatePathFromTarget(item.cwd, chosen.runtime, this.hostEnv)
+                          : prevMeta?.cwd;
+                      const exitCode: number | null | undefined =
+                        typeof item.exitCode === 'number' || item.exitCode === null
+                          ? item.exitCode
+                          : undefined;
+                      title = command ?? 'commandExecution';
+                      if (method === 'item/started') {
+                        if (activeCommandMeta.size >= 64 && !activeCommandMeta.has(toolCallId)) {
+                          const oldest = activeCommandMeta.keys().next().value;
+                          if (oldest !== undefined) activeCommandMeta.delete(oldest);
+                        }
+                        activeCommandMeta.set(toolCallId, {
+                          ...(command !== undefined ? { command } : {}),
+                          ...(cwd !== undefined ? { cwd } : {}),
+                        });
+                      } else {
+                        activeCommandMeta.delete(toolCallId);
+                        if (
+                          typeof item.aggregatedOutput === 'string' &&
+                          item.aggregatedOutput.length > 0
+                        ) {
+                          outputSnapshot = appendCappedSurrogateSafe(
+                            '',
+                            item.aggregatedOutput.replace(/(?:\r?\n)+$/, ''),
+                            MAX_CODEX_TOOL_OUTPUT_CHARS,
+                          ).next;
+                        }
+                      }
+                      presentation = {
+                        kind: 'terminal',
+                        ...(command !== undefined ? { command } : {}),
+                        ...(cwd !== undefined ? { cwd } : {}),
+                        ...(exitCode !== undefined ? { exitCode } : {}),
+                      };
+                    } else if (itemType === 'fileChange') {
+                      const parsedChanges: Array<{
+                        readonly displayPath: string;
+                        readonly oldText?: string;
+                        readonly newText?: string;
+                        readonly diff?: string;
+                      }> = [];
+                      if (Array.isArray(item.changes)) {
+                        for (const ch of item.changes) {
+                          if (!ch || typeof ch !== 'object') continue;
+                          const rec = ch as JsonObject;
+                          const rawPath = rec.path;
                           if (typeof rawPath === 'string' && rawPath) {
-                            locations.push(
-                              translatePathFromTarget(rawPath, chosen.runtime, this.hostEnv),
+                            const displayPath = translatePathFromTarget(
+                              rawPath,
+                              chosen.runtime,
+                              this.hostEnv,
                             );
+                            locations.push(displayPath);
+                            parsedChanges.push({
+                              displayPath,
+                              ...(typeof rec.oldText === 'string' ? { oldText: rec.oldText } : {}),
+                              ...(typeof rec.newText === 'string' ? { newText: rec.newText } : {}),
+                              ...(typeof rec.diff === 'string' ? { diff: rec.diff } : {}),
+                            });
                           }
                         }
+                      }
+                      title = 'File Change';
+                      if (
+                        parsedChanges.length === 1 &&
+                        parsedChanges[0]!.newText !== undefined
+                      ) {
+                        const single = parsedChanges[0]!;
+                        presentation = {
+                          kind: 'diff',
+                          path: single.displayPath,
+                          ...(single.oldText !== undefined
+                            ? {
+                                oldText: appendCappedSurrogateSafe(
+                                  '',
+                                  single.oldText,
+                                  MAX_CODEX_TOOL_OUTPUT_CHARS,
+                                ).next,
+                              }
+                            : {}),
+                          newText: appendCappedSurrogateSafe(
+                            '',
+                            single.newText!,
+                            MAX_CODEX_TOOL_OUTPUT_CHARS,
+                          ).next,
+                        };
+                      } else if (parsedChanges.length > 0) {
+                        const patchParts = parsedChanges
+                          .map((c) =>
+                            c.diff && c.diff.trim()
+                              ? c.diff
+                              : c.newText !== undefined
+                                ? `=== ${c.displayPath} ===\n${c.newText}`
+                                : '',
+                          )
+                          .filter(Boolean);
+                        if (patchParts.length > 0) {
+                          presentation = {
+                            kind: 'code',
+                            language: 'diff',
+                            code: appendCappedSurrogateSafe(
+                              '',
+                              patchParts.join('\n\n'),
+                              MAX_CODEX_TOOL_OUTPUT_CHARS,
+                            ).next,
+                          };
+                        }
+                      }
+                    } else if (itemType === 'mcpToolCall') {
+                      title =
+                        typeof item.server === 'string' &&
+                        item.server &&
+                        typeof item.tool === 'string' &&
+                        item.tool
+                          ? `${item.server}/${item.tool}`
+                          : typeof item.tool === 'string' && item.tool
+                            ? item.tool
+                            : 'mcpToolCall';
+                      if (typeof item.arguments === 'string' && item.arguments.trim()) {
+                        inputText = appendCappedSurrogateSafe(
+                          '',
+                          item.arguments,
+                          MAX_CODEX_TOOL_INPUT_CHARS,
+                        ).next;
+                      } else if (item.arguments !== undefined && item.arguments !== null) {
+                        const serializedArgs = JSON.stringify(item.arguments, null, 2);
+                        if (serializedArgs) {
+                          inputText = appendCappedSurrogateSafe(
+                            '',
+                            serializedArgs,
+                            MAX_CODEX_TOOL_INPUT_CHARS,
+                          ).next;
+                        }
+                      }
+                      if (method === 'item/completed') {
+                        outputSnapshot = formatCodexMcpToolOutput(item);
+                      }
+                    } else if (itemType === 'webSearch') {
+                      title = 'Web Search';
+                      const query = typeof item.query === 'string' ? item.query.trim() : '';
+                      if (query) {
+                        presentation = {
+                          kind: 'web',
+                          mode: 'search',
+                          queryOrUrl: query,
+                        };
                       }
                     }
 
                     sink.emit({
                       type: 'tool_call',
-                      toolCallId: String(item.id ?? itemType),
+                      toolCallId,
                       title,
                       kind:
                         itemType === 'fileChange'
                           ? 'edit'
                           : itemType === 'commandExecution'
                             ? 'execute'
-                            : 'other',
+                            : itemType === 'webSearch'
+                              ? 'web'
+                              : 'other',
                       status,
                       ...(locations.length > 0 ? { locations } : {}),
+                      ...(inputText !== undefined ? { inputText } : {}),
+                      ...(presentation !== undefined ? { presentation } : {}),
+                      ...(outputSnapshot !== undefined ? { outputSnapshot } : {}),
                     });
                   }
                   break;
@@ -1383,7 +1693,7 @@ export class CodexSubagentDriver implements SubagentDriver {
                 }
 
                 case 'item/permissions/requestApproval': {
-                  if (sink.getMaxPermissionTier() === 'read-only') {
+                  if (currentTier === 'read-only') {
                     return { permissions: {}, scope: 'turn' };
                   }
                   if (currentTier === 'full-access' && !hasManagedPolicyOverride) {
@@ -1509,7 +1819,11 @@ export class CodexSubagentDriver implements SubagentDriver {
                   const secretQuestions = questions.filter((q) => q.isSecret === true);
                   if (secretQuestions.length > 0) {
                     sink.emit({
-                      type: 'thought_delta',
+                      type: 'message_segment',
+                      segmentId: `security-${++turnSegSeq}`,
+                      role: 'thought',
+                      mode: 'replace',
+                      final: true,
                       text: `[security] Declined Codex secret user-input question(s) [${secretQuestions
                         .map((q) => q.id)
                         .join(', ')}]: MCP subagent transcripts cannot safely transport secret values. Configure credentials via environment variables or native CLI authentication instead.\n`,
@@ -1806,20 +2120,28 @@ export class CodexSubagentDriver implements SubagentDriver {
                 if (turnOptions?.model) currentModel = turnOptions.model;
                 if (turnOptions?.effort) currentEffort = turnOptions.effort;
 
-                activeTurnProcessIds.clear();
+                if (activeTurnProcessIds.size > 0) {
+                  void terminateActiveTurnTerminals().catch(() => {});
+                }
                 preAckBuffer = [];
                 preAckBytes = 0;
                 preAckOverflowed = false;
                 preAckTurnFailed = false;
                 awaitingTurnStartAck = true;
                 activeTurnId = undefined;
+                activeCommandMeta.clear();
 
-                turnStreamedText = '';
                 totalStreamedChars = 0;
                 turnStreamTruncated = false;
                 turnFinalAnswer = undefined;
                 turnPartialAnswer = undefined;
                 turnUnphasedAnswer = undefined;
+                turnSegSeq = 0;
+                fallbackAgentSegId = undefined;
+                fallbackThoughtSegId = undefined;
+                knownItemRoleById.clear();
+                knownItemPhaseById.clear();
+                streamedAssistantBySegId.clear();
 
                 const turnCompletion = new Promise<JsonObject>((resolve, reject) => {
                   turnDoneResolver = resolve;
@@ -1867,11 +2189,19 @@ export class CodexSubagentDriver implements SubagentDriver {
                   const cleanPrompt = sanitizeUnicodeText(prompt);
                   const turnModel = turnOptions?.model ?? currentModel;
                   const turnEffort = turnOptions?.effort ?? currentEffort;
+                  const turnInput: Array<Record<string, unknown>> = [
+                    { type: 'text', text: cleanPrompt, text_elements: [] },
+                  ];
+                  for (const att of turnOptions?.attachments ?? []) {
+                    if (att.kind === 'image' && att.targetPath) {
+                      turnInput.push({ type: 'localImage', path: att.targetPath });
+                    }
+                  }
                   const rawTurnStart = peer.requestWithReceipt(
                     'turn/start',
                     {
                       threadId: threadId!,
-                      input: [{ type: 'text', text: cleanPrompt, text_elements: [] }],
+                      input: turnInput,
                       ...(turnModel ? { model: turnModel } : {}),
                       ...(turnEffort ? { effort: turnEffort } : {}),
                       ...mapPermissionTierToTurnStartParams(
@@ -1914,6 +2244,16 @@ export class CodexSubagentDriver implements SubagentDriver {
                     await Promise.race([rawTurnStart, abortSignalPromise, midTurnExit]);
                   } catch (startErr: unknown) {
                     const timedOut = turnStartTimedOut || isCodexRpcTimeoutError(startErr);
+                    if (
+                      !timedOut &&
+                      startErr &&
+                      typeof startErr === 'object' &&
+                      typeof (startErr as { code?: unknown }).code === 'number' &&
+                      !isClosingHandle &&
+                      thisTurnId === undefined
+                    ) {
+                      (startErr as { promptDispatched?: boolean }).promptDispatched = false;
+                    }
                     if (timedOut && !signal.aborted) {
                       const knownTurnId =
                         thisTurnId ?? (turnEpoch === myEpoch ? activeTurnId : undefined);
@@ -1937,13 +2277,20 @@ export class CodexSubagentDriver implements SubagentDriver {
                     midTurnExit,
                   ]);
 
+                  const joinedSegments = [...streamedAssistantBySegId.values()]
+                    .filter((s) => s.length > 0)
+                    .join('\n\n');
                   const explicitAnswer =
-                    turnFinalAnswer ?? turnPartialAnswer ?? turnUnphasedAnswer;
-                  const usingStreamFallback = explicitAnswer === undefined;
+                    turnFinalAnswer ?? (joinedSegments || turnPartialAnswer || turnUnphasedAnswer);
+                  const usingStreamFallback =
+                    turnFinalAnswer === undefined &&
+                    turnPartialAnswer === undefined &&
+                    turnUnphasedAnswer === undefined;
+                  const fallbackText = joinedSegments;
                   const finalText =
-                    usingStreamFallback && turnStreamTruncated
-                      ? `${turnStreamedText}\n\n[Output capture capped at ${turnStreamedText.length} of ${totalStreamedChars} chars]`
-                      : (explicitAnswer ?? turnStreamedText);
+                    usingStreamFallback && turnStreamTruncated && fallbackText.length > 0
+                      ? `${fallbackText}\n\n[Output capture capped at ${fallbackText.length} of ${totalStreamedChars} chars]`
+                      : (explicitAnswer ?? fallbackText);
                   const terminal = classifyCodexTurnTerminal(completedTurn);
                   const diagParts = [
                     ...(terminal.diagnostic ? [terminal.diagnostic] : []),
@@ -1971,17 +2318,20 @@ export class CodexSubagentDriver implements SubagentDriver {
                       },
                     });
 
+                    const abortedText = [...streamedAssistantBySegId.values()]
+                      .filter((s) => s.length > 0)
+                      .join('\n\n');
                     retireTurnId(thisTurnId ?? activeTurnId);
                     if (!settledCleanly) {
                       return {
                         stopReason: 'cancelled',
-                        finalText: turnStreamedText,
+                        finalText: abortedText,
                         handleClosed: true,
                       };
                     }
                     return {
                       stopReason: 'cancelled',
-                      finalText: turnStreamedText,
+                      finalText: abortedText,
                     };
                   }
                   throw err;
@@ -1990,12 +2340,16 @@ export class CodexSubagentDriver implements SubagentDriver {
                   preAckBuffer = [];
                   preAckBytes = 0;
                   preAckOverflowed = false;
-                  turnStreamedText = '';
                   totalStreamedChars = 0;
                   turnStreamTruncated = false;
                   turnFinalAnswer = undefined;
                   turnPartialAnswer = undefined;
                   turnUnphasedAnswer = undefined;
+                  fallbackAgentSegId = undefined;
+                  fallbackThoughtSegId = undefined;
+                  knownItemRoleById.clear();
+                  knownItemPhaseById.clear();
+                  streamedAssistantBySegId.clear();
                   activeTurnExitRejecter = undefined;
                   signal.removeEventListener('abort', onAbort);
                   if (turnEpoch === myEpoch) {
@@ -2042,6 +2396,7 @@ export class CodexSubagentDriver implements SubagentDriver {
               },
               close: async () => {
                 isClosingHandle = true;
+                await terminateActiveTurnTerminals();
                 if (threadId) {
                   await peer.request('thread/unsubscribe', { threadId }, 1_000).catch(() => {});
                 }

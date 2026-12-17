@@ -222,7 +222,7 @@ export async function discoverCodexCandidatesAsync(
       ? getEnvCaseInsensitive(options.callerEnv, 'CODEX_HOME')
       : process.env.CODEX_HOME);
   const explicitConfigCodexHome = getEnvCaseInsensitive(config.codex.env, 'CODEX_HOME');
-  const configuredPosixCmd = config.codex.commands.posix ?? config.codex.commands.wsl;
+  const configuredPosixCmd = config.codex.commands.posix;
   const configuredWinCmd = config.codex.commands.windows;
   const disableImplicitDirs =
     getEnvCaseInsensitive(options.callerEnv ?? process.env, 'HAGENCY_DISABLE_IMPLICIT_SEARCH_DIRS') ===

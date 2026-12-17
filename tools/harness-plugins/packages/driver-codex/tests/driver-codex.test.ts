@@ -3,7 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
-import { detectHostEnvironment, parseComparableVersion, SessionPool } from '@hagency/subagent-core';
+import {
+  detectHostEnvironment,
+  mintCallerPrincipal,
+  parseComparableVersion,
+  SessionPool,
+} from '@hagency/subagent-core';
 import {
   buildCodexAppServerLaunchArgs,
   CodexJsonRpcPeer,
@@ -134,7 +139,7 @@ describe('Codex WSL + Windows dual-runtime selection priority & wire validation'
         envPath: '',
         config: {
           defaultPermissionTier: 'workspace-write',
-          maxPermissionTier: 'workspace-write',
+          retainTranscripts: true,
           sessionIdleTtlMs: 60_000,
           daemonIdleTtlMs: 60_000,
           maxActiveSessions: 4,
@@ -198,7 +203,7 @@ describe('Codex WSL + Windows dual-runtime selection priority & wire validation'
     const nativeHost = detectHostEnvironment({ windowsUserDirs: [] });
     const baseCfg = {
       defaultPermissionTier: 'workspace-write' as const,
-      maxPermissionTier: 'workspace-write' as const,
+      retainTranscripts: true,
       sessionIdleTtlMs: 60_000,
       daemonIdleTtlMs: 60_000,
       maxActiveSessions: 4,
@@ -298,7 +303,7 @@ rl.on('line', (line) => {
       JSON.stringify({
         codex: {
           runtime: 'native',
-          commands: { wsl: mockCodexBin, windows: mockCodexBin },
+          commands: { posix: mockCodexBin, windows: mockCodexBin },
         },
       }),
     );
@@ -311,24 +316,27 @@ rl.on('line', (line) => {
 
     const driver = new CodexSubagentDriver({ customStateDir: stateDir });
     const pool = new SessionPool({ drivers: new Map([['codex', driver]]) });
+    const ownerCodex = mintCallerPrincipal({
+      kind: 'mcp_model',
+      ownerConversationId: 'owner-codex',
+      uiNegotiated: false,
+    });
 
     try {
-      const s1 = await pool.run({
-        driver: 'codex',
+      const s1 = await pool.runSubagent(ownerCodex, {
+        agent: 'codex',
         prompt: 'CHECK_RETRY',
         cwd: workspaceDir,
         pluginDataDir,
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(s1.status).toBe('settled');
       expect(s1.stopReason).toBe('completed');
       expect(s1.output).toBe('attempts=3');
 
-      const sCrash = await pool.resume({
+      const sCrash = await pool.sendSubagent(ownerCodex, {
         sessionId: s1.session.sessionId,
         prompt: 'EXIT_BEFORE_ACK',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(sCrash.status).toBe('settled');
@@ -358,17 +366,16 @@ process.exit(1);
         JSON.stringify({
           codex: {
             runtime: 'native',
-            commands: { posix: corruptBin, wsl: corruptBin, windows: corruptBin },
+            commands: { posix: corruptBin, windows: corruptBin },
           },
         }),
       );
       await expect(
-        pool.run({
-          driver: 'codex',
+        pool.runSubagent(ownerCodex, {
+          agent: 'codex',
           prompt: 'NEVER',
           cwd: workspaceDir,
           pluginDataDir: corruptDataDir,
-          callerOwnerId: 'owner-codex',
           waitMs: 5_000,
         }),
       ).rejects.toThrow(/sqlite_corrupt/);
@@ -634,26 +641,29 @@ rl.on('line', async (line) => {
       join(pluginDataDir, 'config.json'),
       JSON.stringify({
         defaultPermissionTier: 'full-access',
-        maxPermissionTier: 'full-access',
         codex: {
           runtime: 'native',
-          commands: { wsl: mockCodexBin, windows: mockCodexBin },
+          commands: { posix: mockCodexBin, windows: mockCodexBin },
         },
       }),
     );
 
     const driver = new CodexSubagentDriver({ customStateDir: stateDir });
     const pool = new SessionPool({ drivers: new Map([['codex', driver]]) });
+    const ownerCodex = mintCallerPrincipal({
+      kind: 'mcp_model',
+      ownerConversationId: 'owner-codex',
+      uiNegotiated: false,
+    });
 
     try {
-      const t1 = await pool.run({
-        driver: 'codex',
+      const t1 = await pool.runSubagent(ownerCodex, {
+        agent: 'codex',
         prompt: 'INSPECT_POLICY',
         cwd: workspaceDir,
         additionalDirectories: [extraDir],
         permissionTier: 'full-access',
         pluginDataDir,
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(t1.status).toBe('settled');
@@ -673,33 +683,30 @@ rl.on('line', async (line) => {
 
       // Round 6 Finding #4: At `full-access`, `item/permissions/requestApproval` MUST grant `scope: "turn"`
       // (NOT `"session"`), so later downgrade to `workspace-write`/`read-only` remains allowed!
-      const tFullPerms = await pool.resume({
+      const tFullPerms = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'TRIGGER_PERMS_APPROVAL',
         permissionTier: 'full-access',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(tFullPerms.status).toBe('settled');
       expect(tFullPerms.stopReason).toBe('completed');
       expect(tFullPerms.output).toBe('permsRes={"permissions":{"network":{"enabled":true}},"scope":"turn"}');
 
-      const t2 = await pool.resume({
+      const t2 = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'INSPECT_POLICY',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       const parsed2 = JSON.parse(t2.output!);
       expect(parsed2.sandboxPolicy.type).toBe('workspaceWrite');
       expect(parsed2.sandboxPolicy.writableRoots).toContain(extraDir);
 
-      const t3 = await pool.resume({
+      const t3 = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'INSPECT_POLICY',
         permissionTier: 'read-only',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       const parsed3 = JSON.parse(t3.output!);
@@ -707,19 +714,17 @@ rl.on('line', async (line) => {
 
       // H-1 regression: a session initially started at `full-access` and resumed at `read-only`
       // MUST escalate `item/commandExecution/requestApproval` to `requires_action` instead of auto-accepting!
-      const tCmdRo = await pool.resume({
+      const tCmdRo = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'TRIGGER_COMMAND_APPROVAL',
         permissionTier: 'read-only',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(tCmdRo.status).toBe('requires_action');
-      const cmdResolved = await pool.respond({
+      const cmdResolved = await pool.respond(ownerCodex, {
         sessionId: t1.session.sessionId,
         requestId: tCmdRo.pendingRequests![0]!.requestId,
         resolution: { outcome: 'denied' },
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(cmdResolved.status).toBe('settled');
@@ -728,19 +733,17 @@ rl.on('line', async (line) => {
 
       // P1 #4 regression: `approved` + `rememberForSession: true` sends one-shot `"accept"` (NEVER `"acceptForSession"`),
       // scopes bridge grant to exact command, AND preserves subsequent `read-only` downgrade!
-      const tRemember1 = await pool.resume({
+      const tRemember1 = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'TRIGGER_COMMAND_APPROVAL',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(tRemember1.status).toBe('requires_action');
-      const tRemember1Done = await pool.respond({
+      const tRemember1Done = await pool.respond(ownerCodex, {
         sessionId: t1.session.sessionId,
         requestId: tRemember1.pendingRequests![0]!.requestId,
         resolution: { outcome: 'approved', rememberForSession: true },
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(tRemember1Done.status).toBe('settled');
@@ -748,11 +751,10 @@ rl.on('line', async (line) => {
       expect(tRemember1Done.output).toBe('cmdDecision="accept"');
 
       // Same command at `workspace-write` auto-approves via bridge `sessionGrants` without prompting!
-      const tRemember2 = await pool.resume({
+      const tRemember2 = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'TRIGGER_COMMAND_APPROVAL',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(tRemember2.status).toBe('settled');
@@ -760,115 +762,80 @@ rl.on('line', async (line) => {
       expect(tRemember2.output).toBe('cmdDecision="accept"');
 
       // Different command (`rm -rf build`) at `workspace-write` STILL escalates!
-      const tDiffCmd = await pool.resume({
+      const tDiffCmd = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'TRIGGER_COMMAND_APPROVAL_RM',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(tDiffCmd.status).toBe('requires_action');
-      await pool.respond({
+      await pool.respond(ownerCodex, {
         sessionId: t1.session.sessionId,
         requestId: tDiffCmd.pendingRequests![0]!.requestId,
         resolution: { outcome: 'denied' },
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
 
       // Round 6 Finding #3: Same `[cwd, command]` WITH `networkApprovalContext` OR `kind: "stdin"` MUST NOT reuse grant!
-      const tNetDiff = await pool.resume({
+      const tNetDiff = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'TRIGGER_COMMAND_APPROVAL_NET',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(tNetDiff.status).toBe('requires_action');
-      await pool.respond({
+      await pool.respond(ownerCodex, {
         sessionId: t1.session.sessionId,
         requestId: tNetDiff.pendingRequests![0]!.requestId,
         resolution: { outcome: 'denied' },
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
 
-      const tStdinKind = await pool.resume({
+      const tStdinKind = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'TRIGGER_COMMAND_STDIN',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(tStdinKind.status).toBe('requires_action');
-      await pool.respond({
+      await pool.respond(ownerCodex, {
         sessionId: t1.session.sessionId,
         requestId: tStdinKind.pendingRequests![0]!.requestId,
         resolution: { outcome: 'denied' },
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
 
-      // Round 6 Finding #4: Tightening `maxPermissionTier` in config to `"read-only"` before `resume`
-      // MUST make `item/permissions/requestApproval` auto-deny (`permissions: {}`) via `sink.getMaxPermissionTier()`!
-      writeFileSync(
-        join(pluginDataDir, 'config.json'),
-        JSON.stringify({
-          defaultPermissionTier: 'read-only',
-          maxPermissionTier: 'read-only',
-          codex: {
-            runtime: 'native',
-            commands: { wsl: mockCodexBin, windows: mockCodexBin },
-          },
-        }),
-      );
-      const tTightenedCeiling = await pool.resume({
+      // Switching `permissionTier` to `"read-only"` on `sendSubagent` auto-denies `item/permissions/requestApproval` (`permissions: {}`)!
+      const tReadOnlyPerms = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'TRIGGER_PERMS_APPROVAL',
-        permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-codex',
+        permissionTier: 'read-only',
         waitMs: 10_000,
       });
-      expect(tTightenedCeiling.status).toBe('settled');
-      expect(tTightenedCeiling.stopReason).toBe('completed');
-      expect(tTightenedCeiling.session.permissionTier).toBe('read-only');
-      expect(tTightenedCeiling.output).toBe('permsRes={"permissions":{},"scope":"turn"}');
-
-      // Restore `maxPermissionTier: "full-access"` for remaining turn checks
-      writeFileSync(
-        join(pluginDataDir, 'config.json'),
-        JSON.stringify({
-          defaultPermissionTier: 'full-access',
-          maxPermissionTier: 'full-access',
-          codex: {
-            runtime: 'native',
-            commands: { wsl: mockCodexBin, windows: mockCodexBin },
-          },
-        }),
-      );
+      expect(tReadOnlyPerms.status).toBe('settled');
+      expect(tReadOnlyPerms.stopReason).toBe('completed');
+      expect(tReadOnlyPerms.session.permissionTier).toBe('read-only');
+      expect(tReadOnlyPerms.output).toBe('permsRes={"permissions":{},"scope":"turn"}');
 
       // Subsequent downgrade to `read-only` SUCCEEDS cleanly and pauses bridge grant!
-      const tDowngradedAfterRemember = await pool.resume({
+      const tDowngradedAfterRemember = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'TRIGGER_COMMAND_APPROVAL',
         permissionTier: 'read-only',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(tDowngradedAfterRemember.status).toBe('requires_action');
-      await pool.respond({
+      await pool.respond(ownerCodex, {
         sessionId: t1.session.sessionId,
         requestId: tDowngradedAfterRemember.pendingRequests![0]!.requestId,
         resolution: { outcome: 'denied' },
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
 
       // Secret `isSecret: true` user_input question MUST be declined automatically without exposing to host transcript!
-      const tSecret = await pool.resume({
+      const tSecret = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'ASK_SECRET_QUESTION',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(tSecret.status).toBe('settled');
@@ -876,36 +843,33 @@ rl.on('line', async (line) => {
       expect(tSecret.output).toBe('secretAnswers={}');
 
       // `onApprovalRequest: 'deny'` auto-declines command, permission-grant, and public `user_input` prompts per-turn!
-      const tAutoDenyCmd = await pool.resume({
+      const tAutoDenyCmd = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'TRIGGER_COMMAND_APPROVAL_RM',
         permissionTier: 'workspace-write',
         onApprovalRequest: 'deny',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(tAutoDenyCmd.status).toBe('settled');
       expect(tAutoDenyCmd.autoDeniedCount).toBe(1);
       expect(tAutoDenyCmd.output).toBe('cmdDecision="decline"');
 
-      const tAutoDenyPerms = await pool.resume({
+      const tAutoDenyPerms = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'TRIGGER_PERMS_APPROVAL',
         permissionTier: 'workspace-write',
         onApprovalRequest: 'deny',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(tAutoDenyPerms.status).toBe('settled');
       expect(tAutoDenyPerms.autoDeniedCount).toBe(1);
       expect(tAutoDenyPerms.output).toBe('permsRes={"permissions":{},"scope":"turn"}');
 
-      const tAutoDenyQuestion = await pool.resume({
+      const tAutoDenyQuestion = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'ASK_PUBLIC_QUESTION',
         permissionTier: 'workspace-write',
         onApprovalRequest: 'deny',
-        callerOwnerId: 'owner-codex',
         waitMs: 10_000,
       });
       expect(tAutoDenyQuestion.status).toBe('settled');
@@ -913,31 +877,25 @@ rl.on('line', async (line) => {
       expect(tAutoDenyQuestion.output).toBe('secretAnswers={}');
 
       // Cancel BEFORE turn/start ack arrives
-      const runningDelayed = await pool.resume({
+      const runningDelayed = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'DELAYED_ACK_TURN',
-        callerOwnerId: 'owner-codex',
         waitMs: 20,
       });
       expect(runningDelayed.status).toBe('running');
-      await pool.interrupt(t1.session.sessionId, 'owner-codex', 'codex');
+      await pool.cancel(ownerCodex, t1.session.sessionId, 'turn');
       await new Promise((r) => setTimeout(r, 250));
       const { readFileSync } = await import('node:fs');
       expect(readFileSync(interruptMarker, 'utf8')).toMatch(/^turn-\d+$/);
 
       // P1.6 regression: when peer ignores turn/interrupt, force-dispose MUST detach dead handle & transition to 'closed'!
-      const hungSnap = await pool.resume({
+      const hungSnap = await pool.sendSubagent(ownerCodex, {
         sessionId: t1.session.sessionId,
         prompt: 'HANG_IGNORE_INTERRUPT',
-        callerOwnerId: 'owner-codex',
         waitMs: 40,
       });
       expect(hungSnap.status).toBe('running');
-      const afterHungInterrupt = await pool.interrupt(
-        t1.session.sessionId,
-        'owner-codex',
-        'codex',
-      );
+      const afterHungInterrupt = await pool.cancel(ownerCodex, t1.session.sessionId, 'turn');
       expect(afterHungInterrupt.state).toBe('closed');
       expect(pool.activeSessionCount).toBe(0);
     } finally {
@@ -959,7 +917,7 @@ describe('Milestone 1-4 Codex Hardening & Catalog Probing', () => {
     };
     const cfg = {
       defaultPermissionTier: 'workspace-write' as const,
-      maxPermissionTier: 'workspace-write' as const,
+      retainTranscripts: true,
       sessionIdleTtlMs: 60_000,
       daemonIdleTtlMs: 60_000,
       maxActiveSessions: 4,
@@ -1219,11 +1177,80 @@ rl.on('line', (line) => {
       });
       send({
         jsonrpc: '2.0',
+        method: 'item/started',
+        params: {
+          threadId: 'thr-v7',
+          turnId: tid,
+          item: {
+            id: 'cmd-long-1',
+            type: 'commandExecution',
+            command: 'pnpm test\\npnpm typecheck',
+            cwd: ${JSON.stringify(workspaceDir)},
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'item/commandExecution/outputDelta',
+        params: {
+          threadId: 'thr-v7',
+          turnId: tid,
+          itemId: 'cmd-long-1',
+          delta: 'chunk-1\\n',
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: {
+          threadId: 'thr-v7',
+          turnId: tid,
+          item: {
+            id: 'cmd-long-1',
+            type: 'commandExecution',
+            status: 'failed',
+            command: 'pnpm test\\npnpm typecheck',
+            cwd: ${JSON.stringify(workspaceDir)},
+            exitCode: 1,
+            aggregatedOutput: 'chunk-1\\n' + 'Z'.repeat(5_500),
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        method: 'item/completed',
+        params: {
+          threadId: 'thr-v7',
+          turnId: tid,
+          item: {
+            id: 'mcp-1',
+            type: 'mcpToolCall',
+            status: 'completed',
+            server: 'github',
+            tool: 'list_issues',
+            arguments: { repo: 'pretty-aui', limit: 25 },
+            result: { content: [{ type: 'text', text: 'Issue #1\\nIssue #2' }] },
+          },
+        },
+      });
+      send({
+        jsonrpc: '2.0',
         method: 'item/completed',
         params: {
           threadId: 'thr-v7',
           turn: { id: tid },
-          item: { id: 'fc-1', type: 'fileChange', status: 'completed', changes: [{ path: ${JSON.stringify(join(workspaceDir, 'patched.ts'))} }] },
+          item: {
+            id: 'fc-1',
+            type: 'fileChange',
+            status: 'completed',
+            changes: [
+              {
+                path: ${JSON.stringify(join(workspaceDir, 'patched.ts'))},
+                oldText: 'export const x = 1;\\n',
+                newText: 'export const x = 2;\\n',
+              },
+            ],
+          },
         },
       });
       send({
@@ -1350,10 +1377,9 @@ rl.on('line', (line) => {
       join(pluginDataDir, 'config.json'),
       JSON.stringify({
         defaultPermissionTier: 'full-access',
-        maxPermissionTier: 'full-access',
         codex: {
           runtime: 'native',
-          commands: { posix: mockCodexBin, wsl: mockCodexBin, windows: mockCodexBin },
+          commands: { posix: mockCodexBin, windows: mockCodexBin },
         },
       }),
     );
@@ -1368,29 +1394,30 @@ rl.on('line', (line) => {
     expect(readFileSync(threadStartCountFile, 'utf8')).toBe('0');
 
     const pool = new SessionPool({ drivers: new Map([['codex', driver]]), stateDir });
+    const ownerV7 = mintCallerPrincipal({
+      kind: 'mcp_model',
+      ownerConversationId: 'owner-v7',
+      uiNegotiated: false,
+    });
     try {
       // 2. Pre-ack `turn/completed` + `turn.id` correlation + `commentary` excluded from `finalText` + `fileChange` locations!
-      const s1 = await pool.run({
-        driver: 'codex',
+      const s1 = await pool.runSubagent(ownerV7, {
+        agent: 'codex',
         prompt: 'PRE_ACK_AND_COMMENTARY',
         cwd: workspaceDir,
         permissionTier: 'full-access',
         pluginDataDir,
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(s1.status).toBe('settled');
       expect(s1.stopReason).toBe('completed');
       expect(s1.output).toBe('CLEAN_FINAL_ANSWER');
-      const tr1 = pool.readTranscript({
-        sessionId: s1.session.sessionId,
-        callerOwnerId: 'owner-v7',
-        expectedDriver: 'codex',
-      });
+      const tr1 = pool.readTranscript(ownerV7, s1.session.sessionId);
       expect(
         tr1.events.some(
           (e) =>
-            e.payload.type === 'thought_delta' &&
+            e.payload.type === 'message_segment' &&
+            e.payload.role === 'thought' &&
             e.payload.text.includes('Checking files first...'),
         ),
       ).toBe(true);
@@ -1398,27 +1425,56 @@ rl.on('line', (line) => {
         tr1.events.some(
           (e) =>
             e.payload.type === 'tool_call' &&
-            e.payload.locations?.includes(join(workspaceDir, 'patched.ts')),
+            e.payload.locations?.includes(join(workspaceDir, 'patched.ts')) &&
+            e.payload.presentation?.kind === 'diff' &&
+            e.payload.presentation.oldText === 'export const x = 1;\n' &&
+            e.payload.presentation.newText === 'export const x = 2;\n',
+        ),
+      ).toBe(true);
+      expect(
+        tr1.events.some(
+          (e) =>
+            e.payload.type === 'tool_call' &&
+            e.payload.toolCallId === 'cmd-long-1' &&
+            e.payload.outputDelta === 'chunk-1\n' &&
+            e.payload.title === 'pnpm test\npnpm typecheck' &&
+            e.payload.presentation?.kind === 'terminal',
+        ),
+      ).toBe(true);
+      expect(
+        tr1.events.some(
+          (e) =>
+            e.payload.type === 'tool_call' &&
+            e.payload.toolCallId === 'cmd-long-1' &&
+            e.payload.status === 'failed' &&
+            e.payload.outputSnapshot?.length === 5_508 &&
+            e.payload.presentation?.kind === 'terminal' &&
+            e.payload.presentation.exitCode === 1,
+        ),
+      ).toBe(true);
+      expect(
+        tr1.events.some(
+          (e) =>
+            e.payload.type === 'tool_call' &&
+            e.payload.toolCallId === 'mcp-1' &&
+            e.payload.title === 'github/list_issues' &&
+            e.payload.inputText?.includes('"repo": "pretty-aui"') &&
+            e.payload.outputSnapshot === 'Issue #1\nIssue #2',
         ),
       ).toBe(true);
 
       // 3. `serverRequest/resolved` revokes pending request automatically and settles turn without `respond()`!
-      const sRevoked = await pool.resume({
+      const sRevoked = await pool.sendSubagent(ownerV7, {
         sessionId: s1.session.sessionId,
         prompt: 'REVOKED_REQUEST',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       if (sRevoked.status === 'requires_action') {
         await new Promise((r) => setTimeout(r, 120));
-        const sRevokedSettled = await pool.wait(
-          s1.session.sessionId,
-          5_000,
-          0,
-          'owner-v7',
-          'codex',
-        );
+        const sRevokedSettled = await pool.wait(ownerV7, s1.session.sessionId, {
+          waitMs: 5_000,
+        });
         expect(sRevokedSettled.status).toBe('settled');
         expect(sRevokedSettled.stopReason).toBe('completed');
         expect(sRevokedSettled.output).toBe('revoked-cleanly');
@@ -1429,11 +1485,10 @@ rl.on('line', (line) => {
       }
 
       // 4. `mcpServer/elicitation/request` with `mode: 'url'` auto-cancels cleanly
-      const sUrlElic = await pool.resume({
+      const sUrlElic = await pool.sendSubagent(ownerV7, {
         sessionId: s1.session.sessionId,
         prompt: 'URL_ELICITATION',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(JSON.parse(sUrlElic.output!.slice('elicRes='.length))).toMatchObject({
@@ -1441,52 +1496,47 @@ rl.on('line', (line) => {
       });
 
       // 5. `item/tool/call` returns deterministic failure object instead of hanging
-      const sDynTool = await pool.resume({
+      const sDynTool = await pool.sendSubagent(ownerV7, {
         sessionId: s1.session.sessionId,
         prompt: 'DYNAMIC_TOOL_CALL',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sDynTool.output).toContain('"success":false');
 
       // 6. `full-access` auto-accept guard: `networkApprovalContext` escalates instead of auto-accepting!
-      const sFullNet = await pool.resume({
+      const sFullNet = await pool.sendSubagent(ownerV7, {
         sessionId: s1.session.sessionId,
         prompt: 'FULL_ACCESS_NET_GUARD',
         permissionTier: 'full-access',
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sFullNet.status).toBe('requires_action');
-      const sFullNetDone = await pool.respond({
+      const sFullNetDone = await pool.respond(ownerV7, {
         sessionId: s1.session.sessionId,
         requestId: sFullNet.pendingRequests![0]!.requestId,
         resolution: { outcome: 'denied' },
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sFullNetDone.output).toBe('fullEsc="decline"');
 
       // 7. `onApprovalRequest: 'deny'` on `AMENDMENT_POLARITY` chooses one-shot `'decline'` (NEVER persistent `reject_always` amendment!),
       //    then default `'ask'` escalates and verifies amendment polarity (`allow` -> `allow_always`, `deny` -> `reject_always`)!
-      const sAmendAutoDeny = await pool.resume({
+      const sAmendAutoDeny = await pool.sendSubagent(ownerV7, {
         sessionId: s1.session.sessionId,
         prompt: 'AMENDMENT_POLARITY',
         permissionTier: 'workspace-write',
         onApprovalRequest: 'deny',
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sAmendAutoDeny.status).toBe('settled');
       expect(sAmendAutoDeny.autoDeniedCount).toBe(1);
       expect(sAmendAutoDeny.output).toBe('netAmend="decline"');
 
-      const sAmend = await pool.resume({
+      const sAmend = await pool.sendSubagent(ownerV7, {
         sessionId: s1.session.sessionId,
         prompt: 'AMENDMENT_POLARITY',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sAmend.status).toBe('requires_action');
@@ -1500,31 +1550,28 @@ rl.on('line', (line) => {
       expect(allowAmend.kind).toBe('allow_always');
       expect(denyAmend.kind).toBe('reject_always');
 
-      const sAmendDone = await pool.respond({
+      const sAmendDone = await pool.respond(ownerV7, {
         sessionId: s1.session.sessionId,
         requestId: sAmend.pendingRequests![0]!.requestId,
         resolution: { outcome: 'selected', optionId: allowAmend.optionId },
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sAmendDone.output).toContain('"action":"allow"');
 
       // Because an agent-side persistent amendment was granted, in-place downgrade to `read-only` MUST be rejected!
       await expect(
-        pool.resume({
+        pool.sendSubagent(ownerV7, {
           sessionId: s1.session.sessionId,
           prompt: 'EOF_DRAIN_EXIT',
           permissionTier: 'read-only',
-          callerOwnerId: 'owner-v7',
         }),
       ).rejects.toThrow(/persistent grant|downgrade/i);
 
       // 8. `250 ms` stdout EOF drain: `turn/completed` flushed right before `process.exit(0)` settles `completed` cleanly!
-      const sDrain = await pool.resume({
+      const sDrain = await pool.sendSubagent(ownerV7, {
         sessionId: s1.session.sessionId,
         prompt: 'EOF_DRAIN_EXIT',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sDrain.status).toBe('settled');
@@ -1663,62 +1710,79 @@ rl.on('line', (line) => {
       join(pluginDataDir, 'config.json'),
       JSON.stringify({
         defaultPermissionTier: 'full-access',
-        maxPermissionTier: 'full-access',
         codex: {
           runtime: 'native',
-          commands: { posix: mockCodexBin, wsl: mockCodexBin, windows: mockCodexBin },
+          commands: { posix: mockCodexBin, windows: mockCodexBin },
         },
       }),
     );
 
     const driver = new CodexSubagentDriver({ customStateDir: stateDir });
-    const pool = new SessionPool({ drivers: new Map([['codex', driver]]), stateDir });
+    const globalConfigPath = join(stateDir, 'global-config.json');
+    const pool = new SessionPool({
+      drivers: new Map([['codex', driver]]),
+      stateDir,
+      globalConfigPath,
+    });
+    const ownerManaged = mintCallerPrincipal({
+      kind: 'mcp_model',
+      ownerConversationId: 'owner-managed',
+      uiNegotiated: false,
+    });
+    const appManaged = mintCallerPrincipal({
+      kind: 'mcp_app',
+      ownerConversationId: 'owner-managed',
+    });
     try {
       // 1. Even under `full-access`, `hasManagedPolicyOverride` prevents `evaluateAccess` fallback from auto-approving!
       //    And explicit `effort: 'high'` survives `thread/start`'s `reasoningEffort: 'low'`, with `targetId === 'codex'`!
-      const s1 = await pool.run({
-        driver: 'codex',
+      const s1 = await pool.runSubagent(ownerManaged, {
+        agent: 'codex',
         prompt: 'MANAGED_PERM_CHECK',
         cwd: workspaceDir,
         permissionTier: 'full-access',
         effort: 'high',
         pluginDataDir,
-        callerOwnerId: 'owner-managed',
         waitMs: 10_000,
       });
       expect(s1.session.targetId).toBe('codex');
       expect(s1.status).toBe('requires_action');
-      const s1Settled = await pool.respond({
+      const s1Settled = await pool.respond(ownerManaged, {
         sessionId: s1.session.sessionId,
         requestId: s1.pendingRequests![0]!.requestId,
         resolution: { outcome: 'selected', optionId: 'deny' },
-        callerOwnerId: 'owner-managed',
         waitMs: 10_000,
       });
       expect(s1Settled.output).toBe('granted=false,model=gpt-default,effort=high');
 
-      // 2. Conversation override stored under `codex` applies on `resume` because `session.targetId` remains `'codex'`!
-      await pool.setConversationDefaults({
-        driver: 'codex',
-        callerOwnerId: 'owner-managed',
-        cwd: workspaceDir,
-        pluginDataDir,
-        patch: {
-          targetOverrides: {
-            codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
+      // 2. Subagent overrides isolate existing session `s1` (`pinnedChoices`) while seeding future `codex` sessions!
+      await pool.setGlobalPreferences(
+        appManaged,
+        {
+          subagent: {
+            codex: { defaultModel: 'gpt-6.2-sol', defaultEffort: 'xhigh' },
           },
         },
-      });
+        { cwd: workspaceDir, pluginDataDir },
+      );
 
-      const s2 = await pool.resume({
+      const s1Unchanged = await pool.sendSubagent(ownerManaged, {
         sessionId: s1.session.sessionId,
-        prompt: 'RESUME_WITH_OVERRIDE',
-        callerOwnerId: 'owner-managed',
+        prompt: 'RESUME_EXISTING_PINNED',
         waitMs: 10_000,
       });
-      expect(s2.status).toBe('settled');
-      expect(s2.stopReason).toBe('completed');
-      expect(s2.output).toBe('resumed:model=gpt-6.2-sol,effort=xhigh');
+      expect(s1Unchanged.output).toBe('resumed:model=gpt-default,effort=high');
+
+      const sFuture = await pool.runSubagent(ownerManaged, {
+        agent: 'codex',
+        prompt: 'FUTURE_WITH_OVERRIDE',
+        cwd: workspaceDir,
+        pluginDataDir,
+        waitMs: 10_000,
+      });
+      expect(sFuture.status).toBe('settled');
+      expect(sFuture.stopReason).toBe('completed');
+      expect(sFuture.output).toBe('resumed:model=gpt-6.2-sol,effort=xhigh');
     } finally {
       await pool.disposeAll();
     }
@@ -1823,10 +1887,9 @@ rl.on('line', (line) => {
       join(pluginDataDir, 'config.json'),
       JSON.stringify({
         defaultPermissionTier: 'workspace-write',
-        maxPermissionTier: 'workspace-write',
         codex: {
           runtime: 'native',
-          commands: { posix: mockCodexBin, wsl: mockCodexBin, windows: mockCodexBin },
+          commands: { posix: mockCodexBin, windows: mockCodexBin },
         },
       }),
     );
@@ -1837,13 +1900,17 @@ rl.on('line', (line) => {
       stateDir,
       globalConfigPath: join(pluginDataDir, 'config.json'),
     });
+    const ownerV10 = mintCallerPrincipal({
+      kind: 'mcp_model',
+      ownerConversationId: 'owner-v10',
+      uiNegotiated: false,
+    });
     try {
-      const res = await pool.run({
-        driver: 'codex',
+      const res = await pool.runSubagent(ownerV10, {
+        agent: 'codex',
         prompt: 'PRE_ACK_BURST',
         cwd: workspaceDir,
         pluginDataDir,
-        callerOwnerId: 'owner-v10',
         waitMs: 10_000,
       });
       expect(res.status).toBe('settled');
@@ -1851,14 +1918,13 @@ rl.on('line', (line) => {
       expect(res.output).toBe('clean-after-burst');
 
       // Turn 2: start active background terminals and interrupt -> verifies singular `{ threadId, processId }` RPCs!
-      const runningBg = await pool.resume({
+      const runningBg = await pool.sendSubagent(ownerV10, {
         sessionId: res.session.sessionId,
         prompt: 'INTERRUPT_BG_TERMS',
-        callerOwnerId: 'owner-v10',
         waitMs: 80,
       });
       expect(runningBg.status).toBe('running');
-      await pool.interrupt(res.session.sessionId, 'owner-v10', 'codex');
+      await pool.cancel(ownerV10, res.session.sessionId, 'turn');
 
       await new Promise((r) => setTimeout(r, 80));
       const termCalls = readFileSync(termLogFile, 'utf8')

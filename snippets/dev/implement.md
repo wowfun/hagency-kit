@@ -1,3 +1,4 @@
+Edit maintained upstream sources rather than generated or vendored copies — identify ownership via generator manifests, lockfiles, or file headers first (for example, UI files managed via `pretty-aui.json` must be edited in upstream `pretty-aui` and resynced, not hand-patched locally).
 
 ---
 

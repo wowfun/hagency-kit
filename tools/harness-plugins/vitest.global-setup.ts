@@ -1,25 +1,73 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 export default function setup(): () => void {
-  const previousXdg = process.env.XDG_CONFIG_HOME;
-  const previousDisableImplicit = process.env.HAGENCY_DISABLE_IMPLICIT_SEARCH_DIRS;
-  const isolatedXdgConfigHome = mkdtempSync(join(tmpdir(), 'hagency-vitest-xdg-'));
+  const savedKeys = [
+    'HOME',
+    'USERPROFILE',
+    'XDG_CONFIG_HOME',
+    'XDG_STATE_HOME',
+    'XDG_DATA_HOME',
+    'XDG_RUNTIME_DIR',
+    'LOCALAPPDATA',
+    'PLUGIN_DATA',
+    'TMPDIR',
+    'TMP',
+    'TEMP',
+    'HAGENCY_DISABLE_IMPLICIT_SEARCH_DIRS',
+  ] as const;
+  const previous = new Map<string, string | undefined>();
+  for (const key of savedKeys) {
+    previous.set(key, process.env[key]);
+  }
+
+  const sysTmp = tmpdir();
+  const nativeBase = process.platform === 'linux' && sysTmp.startsWith('/mnt/') ? '/tmp' : sysTmp;
+  const isolatedRoot = mkdtempSync(join(nativeBase, 'hagency-vitest-env-'));
+  const isolatedHome = join(isolatedRoot, 'home');
+  const isolatedTmp = join(isolatedRoot, 'tmp');
+  const isolatedXdgConfigHome = join(isolatedHome, '.config');
+  const isolatedXdgStateHome = join(isolatedHome, '.local', 'state');
+  const isolatedXdgDataHome = join(isolatedHome, '.local', 'share');
+  const isolatedRuntimeDir = join(isolatedRoot, 'run');
+  const isolatedLocalAppData = join(isolatedHome, 'AppData', 'Local');
+  const isolatedPluginData = join(isolatedHome, '.gemini', 'antigravity', 'plugin_data', 'agy-extra-harness');
+
+  for (const dir of [
+    isolatedHome,
+    isolatedTmp,
+    isolatedXdgConfigHome,
+    isolatedXdgStateHome,
+    isolatedXdgDataHome,
+    isolatedRuntimeDir,
+    isolatedLocalAppData,
+    isolatedPluginData,
+  ]) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+
+  process.env.HOME = isolatedHome;
+  process.env.USERPROFILE = isolatedHome;
   process.env.XDG_CONFIG_HOME = isolatedXdgConfigHome;
+  process.env.XDG_STATE_HOME = isolatedXdgStateHome;
+  process.env.XDG_DATA_HOME = isolatedXdgDataHome;
+  process.env.XDG_RUNTIME_DIR = isolatedRuntimeDir;
+  process.env.LOCALAPPDATA = isolatedLocalAppData;
+  process.env.PLUGIN_DATA = isolatedPluginData;
+  process.env.TMPDIR = isolatedTmp;
+  process.env.TMP = isolatedTmp;
+  process.env.TEMP = isolatedTmp;
   process.env.HAGENCY_DISABLE_IMPLICIT_SEARCH_DIRS = '1';
 
   return () => {
-    if (previousXdg === undefined) {
-      delete process.env.XDG_CONFIG_HOME;
-    } else {
-      process.env.XDG_CONFIG_HOME = previousXdg;
+    for (const [key, val] of previous.entries()) {
+      if (val === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = val;
+      }
     }
-    if (previousDisableImplicit === undefined) {
-      delete process.env.HAGENCY_DISABLE_IMPLICIT_SEARCH_DIRS;
-    } else {
-      process.env.HAGENCY_DISABLE_IMPLICIT_SEARCH_DIRS = previousDisableImplicit;
-    }
-    rmSync(isolatedXdgConfigHome, { recursive: true, force: true });
+    rmSync(isolatedRoot, { recursive: true, force: true });
   };
 }

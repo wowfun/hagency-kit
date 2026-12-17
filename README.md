@@ -14,7 +14,7 @@ Reusable Agent skills, workflow profiles, prompt snippets, cross-harness subagen
 | [`.agents/config/hagency/config.toml`](.agents/config/hagency/config.toml) | Workspace checkout defaults, shared tool declarations (`playwright`, `ffmpeg`, `gh`, `rg`, `markitdown`), and external Git skill sources. |
 | [`.agents/config/hagency/cleanup.toml`](.agents/config/hagency/cleanup.toml) | Repository cleanup policy (`clean.project_default`) for `hgc file clean`. |
 | [`tools/hagency-cli/`](tools/hagency-cli/README.md) | Python CLI (`hgc`) for workspace management, file sync, artifact cleanup, and local model proxying. |
-| [`tools/harness-plugins/`](tools/harness-plugins/README.md) | TypeScript runtime and host plugins (`agy-subagent-acp`, `agy-subagent-codex`) for invoking external coding harnesses as stateful, bidirectional subagents across Linux, macOS, Windows, and WSL. |
+| [`tools/harness-plugins/`](tools/harness-plugins/README.md) | TypeScript runtime, `pretty-aui` MCP Apps workbench, and unified Antigravity plugin (`agy-extra-harness`) for invoking extra coding harnesses as stateful subagents and user-driven side chats (isolated from main-chat history, with removable context pills in Extra Side Chat / workbench splits and a zero-context terminal REPL) across Linux, macOS, Windows, and WSL. |
 
 ## Quick start (`hgc`)
 
@@ -65,7 +65,7 @@ Sync a profile's external sources first (`hgc source sync --profile <name>`), th
 
 ## Harness plugins (`tools/harness-plugins/`)
 
-Requires Node.js 22.12+ (or 20.19+) and `pnpm`. Build, validate, and install the Antigravity subagent plugins from `tools/harness-plugins`:
+Requires Node.js 22.12+ (or 20.19+) and `pnpm`. Build, validate, and install the unified `agy-extra-harness` Antigravity plugin from `tools/harness-plugins`:
 
 ```sh
 cd tools/harness-plugins
@@ -73,14 +73,13 @@ pnpm install
 pnpm run build
 pnpm run validate:agy
 
-agy plugin install ./plugins/agy-subagent-acp
-agy plugin install ./plugins/agy-subagent-codex
+agy plugin install ./plugins/agy-extra-harness
+node ~/.gemini/config/plugins/agy-extra-harness/scripts/side-entry.mjs --install-bin
 ```
 
 | Plugin | Target harnesses | Capabilities |
 | --- | --- | --- |
-| [`agy-subagent-acp`](tools/harness-plugins/plugins/agy-subagent-acp/README.md) | ACP-compatible harnesses (`dsh`, `agy`, `opencode`, `codex-acp`, `gemini`, custom profiles) | Direct MCP subagent tools (`7+1`), persistent `SessionPool`, `_session/steering`, `requestPermission` & `elicitation` bridging, inline status cards, live transcripts, and `subagent-acp` skill. |
-| [`agy-subagent-codex`](tools/harness-plugins/plugins/agy-subagent-codex/README.md) | OpenAI Codex (`codex app-server --stdio`) | Direct MCP subagent tools (`7+1`), native + WSL<->Windows discovery and `WSLENV` bridging, per-turn sandbox mirroring, live `turn/steer`, reverse approval/question RPCs, inline cards, live transcripts, and `subagent-codex` skill. |
+| [`agy-extra-harness`](tools/harness-plugins/plugins/agy-extra-harness/README.md) | OpenAI Codex (`codex app-server --stdio`) and ACP-compatible harnesses (`dsh`, `agy`, `opencode`, `codex-acp`, `gemini`, custom `acp.targets`) | 7 MCP subagent delegation tools (`run`, `send`, `steer`, `wait`, `respond`, `inspect`, `cancel`), full-page **Extra Harness** workbench (fresh drafts open empty; opening a companion split from an active left session seeds a removable **Left chat context** pill), **Extra Side Chat** companion pane (`open_side_chat`, seeded by default with recent main-chat messages as a removable **Main chat context** pill — dismiss `×` before sending for zero shared context), standalone zero-context `agx`/`side-extra` terminal REPL (`--new` for a fresh session), generation-fenced `SessionPool` with Portable Context Handoff, live `turn/steer` & `_session/steering`, approval/elicitation bridging, inline cards, and `extra-agents` skill. |
 
 - **WSL & Windows cross-environment priority**: Under `runtime="auto"`, WSL prefers same-environment WSL binaries and falls back automatically to current-user Windows installations (`codex.exe`, `.cmd` shims, `%USERPROFILE%\.codex`) with explicit overrides via `~/.config/hagency/harness-plugins.json`.
 - **Full plugin reference**: See the [Harness Plugins guide](tools/harness-plugins/README.md#documentation) and [Architecture](tools/harness-plugins/docs/architecture.md).

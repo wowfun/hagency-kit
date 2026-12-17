@@ -10,9 +10,12 @@ Write a handoff document to `<path>`. Capture essential context, decisions, prog
 
 ---
 
-Implement this plan. perform targeted validation, including visual checks and live verification, except for tests that require a native `<platform>` environment.
+Implement this plan. Perform targeted validation, including visual checks and live verification, except for tests that require a native `<platform>` environment.
 
 ---
 
-Evidence over claims. Document resolved issues and any truly unavoidable trade-offs in `<path>`.
+Evidence over claims. Document resolved issues and any truly unavoidable trade-offs in `.local/audit/<MMDD>/`.
 
+---
+
+Prefer storing build artifacts prone to substantial growth in `~/lfs/<project>/` (or `F:/lfs/<project>/` on Windows), either directly or via symlinks (e.g., `<project>/target -> ~/lfs/<project>/target`). Consult the user if the designated storage directory does not exist.

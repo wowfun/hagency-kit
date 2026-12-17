@@ -10,6 +10,8 @@ install = ["pnpm", "npm"]
 
 [tool.ffmpeg]
 
+[tool.gh]
+
 [tool.rg]
 package = "ripgrep"
 

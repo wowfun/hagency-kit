@@ -20,11 +20,11 @@ Conduct a comprehensive, in-depth, and adversarial review of all uncommitted cha
 - UI/UX and design quality, including clarity, consistency, accessibility, responsiveness, and cognitive load; flag anything that does not clarify intent, enable action, or add meaningful value
 - data and state storage and persistence, including storage suitability, **unnecessary or low-value persistence** (especially of state and logs), persistence boundaries, fragmented persistence logic, and read/write patterns
 
-Save as `.local/review/new.md` (delete it first if it exists).
+Save as .local/review/new.md (delete it first if it exists).
 
 ---
 
-Conduct a high-level, architecture-focused, and critical review of `<file>`. Save the review beside it as `<stem>-review.md` (for example, `plan-review.md` beside `plan.md`).
+Conduct a high-level, architecture-focused, and critical review of `<file>`. Save it beside.
 
 ---
 

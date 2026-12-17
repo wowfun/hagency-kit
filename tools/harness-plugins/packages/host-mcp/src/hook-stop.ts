@@ -1,68 +1,216 @@
-import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const MAX_HOOK_STDIN_BYTES = 64 * 1024;
+const MAX_RECORDED_WORKSPACES = 128;
+const RECORDED_WORKSPACE_TTL_MS = 7 * 24 * 60 * 60_000;
+const RECORDED_WORKSPACE_TOUCH_INTERVAL_MS = 6 * 60 * 60_000;
 
-async function readStdinText(): Promise<string> {
+async function readStdinText(maxBytes = MAX_HOOK_STDIN_BYTES): Promise<string> {
   if (process.stdin.isTTY) return '';
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+    totalBytes += buf.byteLength;
+    if (totalBytes <= maxBytes) {
+      chunks.push(buf);
+    } else {
+      process.stdin.destroy();
+      return '';
+    }
   }
   return Buffer.concat(chunks).toString('utf8');
 }
 
+function isSafeConversationId(id: unknown): id is string {
+  return (
+    typeof id === 'string' &&
+    id.length > 0 &&
+    id.length <= 128 &&
+    !id.includes('\0') &&
+    id !== '.' &&
+    id !== '..' &&
+    !/[/\\]/.test(id)
+  );
+}
+
+function resolveHookPluginDataDir(): string {
+  const fromEnv = process.env.PLUGIN_DATA?.trim();
+  if (fromEnv && isAbsolute(fromEnv)) return fromEnv;
+  return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-extra-harness');
+}
+
+function pruneRecordedWorkspaces(workspacesDir: string, now = Date.now()): void {
+  try {
+    const entries = readdirSync(workspacesDir);
+    const survivors: Array<{ readonly filePath: string; readonly mtimeMs: number }> = [];
+    for (const name of entries) {
+      if (!name.endsWith('.json')) continue;
+      const filePath = join(workspacesDir, name);
+      try {
+        const st = statSync(filePath);
+        if (!st.isFile()) continue;
+        if (now - st.mtimeMs >= RECORDED_WORKSPACE_TTL_MS) {
+          rmSync(filePath, { force: true });
+        } else {
+          survivors.push({ filePath, mtimeMs: st.mtimeMs });
+        }
+      } catch {}
+    }
+    if (survivors.length > MAX_RECORDED_WORKSPACES) {
+      survivors.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      const excess = survivors.length - MAX_RECORDED_WORKSPACES;
+      for (let i = 0; i < excess; i++) {
+        try {
+          rmSync(survivors[i]!.filePath, { force: true });
+        } catch {}
+      }
+    }
+  } catch {}
+}
+
+function recordConversationWorkspace(
+  payload: Record<string, unknown>,
+  skipDirectoryPrune = false,
+): void {
+  const conversationId = payload.conversationId ?? payload.conversation_id;
+  if (!isSafeConversationId(conversationId)) return;
+
+  const rawWsList = Array.isArray(payload.workspacePaths)
+    ? payload.workspacePaths
+    : Array.isArray(payload.workspace_paths)
+      ? payload.workspace_paths
+      : [];
+  const workspacePaths = rawWsList.filter(
+    (p): p is string => typeof p === 'string' && isAbsolute(p.trim()),
+  );
+  const rawCwd =
+    typeof payload.cwd === 'string' && isAbsolute(payload.cwd.trim())
+      ? payload.cwd.trim()
+      : workspacePaths[0]?.trim();
+  const rawTranscript = payload.transcriptPath ?? payload.transcript_path;
+  const transcriptPath =
+    typeof rawTranscript === 'string' && isAbsolute(rawTranscript.trim())
+      ? rawTranscript.trim()
+      : undefined;
+  if (!rawCwd && !transcriptPath) return;
+
+  const now = Date.now();
+  const workspacesDir = join(resolveHookPluginDataDir(), 'workspaces');
+  const targetFile = join(workspacesDir, `${conversationId}.json`);
+  let existedBefore = false;
+  let preservedTranscriptPath = transcriptPath;
+  try {
+    if (existsSync(targetFile)) {
+      existedBefore = true;
+      const existing = JSON.parse(readFileSync(targetFile, 'utf8')) as {
+        cwd?: string;
+        transcriptPath?: string;
+        updatedAt?: number;
+      };
+      if (!preservedTranscriptPath && typeof existing.transcriptPath === 'string') {
+        preservedTranscriptPath = existing.transcriptPath;
+      }
+      const isFresh =
+        typeof existing.updatedAt === 'number' &&
+        now - existing.updatedAt < RECORDED_WORKSPACE_TOUCH_INTERVAL_MS;
+      if (
+        isFresh &&
+        existing.cwd === rawCwd &&
+        existing.transcriptPath === preservedTranscriptPath
+      ) {
+        return;
+      }
+    }
+  } catch {
+    // Overwrite malformed cache entry below.
+  }
+
+  mkdirSync(workspacesDir, { recursive: true, mode: 0o700 });
+  const tmpFile = `${targetFile}.${process.pid}-${now}.tmp`;
+  writeFileSync(
+    tmpFile,
+    JSON.stringify({
+      ...(rawCwd ? { cwd: rawCwd } : {}),
+      ...(preservedTranscriptPath ? { transcriptPath: preservedTranscriptPath } : {}),
+      updatedAt: now,
+    }),
+    { encoding: 'utf8', mode: 0o600 },
+  );
+  renameSync(tmpFile, targetFile);
+  if (!skipDirectoryPrune && !existedBefore) {
+    pruneRecordedWorkspaces(workspacesDir, now);
+  }
+}
+
 /**
- * Zero-import fast-path Stop hook:
- * - On normal turn completions (99.9% of turns), reads stdin and exits with `{}` without
- *   dynamically loading `@hagency/subagent-core` or touching any IPC socket.
- * - On `USER_CANCELED`, lazily loads `DaemonClient`, skips connecting on POSIX when no
- *   socket file exists, and scopes `interruptByOwner` to `--driver` (`acp` or `codex`)
- *   so dual-plugin installations never send duplicate cancellation RPCs for the same session.
+ * Zero-import fast-path lifecycle hook (`SessionStart`, `Stop`):
+ * - Best-effort records `{ cwd, transcriptPath, updatedAt }` per `conversationId` under
+ *   `<PLUGIN_DATA>/workspaces/<conversationId>.json` so out-of-band Side Chat sessions inherit the
+ *   main conversation's exact workspace even when opened from UI entrypoints with `{}` args.
+ * - On `Stop` with `USER_CANCELED`, lazily loads `DaemonClient` and invokes `interruptByOwner`
+ *   independently of workspace cache I/O so unwritable cache paths never block cancellation.
  */
 export async function runStopHook(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   try {
     const raw = await readStdinText();
-    if (raw.includes('USER_CANCELED')) {
+    if (raw.includes('conversationId') || raw.includes('conversation_id')) {
       const payload = JSON.parse(raw) as Record<string, unknown>;
-      const terminationReason = payload.terminationReason;
-      const conversationId = payload.conversationId;
+      const terminationReason = payload.terminationReason ?? payload.termination_reason;
+      const conversationId = payload.conversationId ?? payload.conversation_id;
+      const isUserCanceled = terminationReason === 'USER_CANCELED';
+
+      try {
+        recordConversationWorkspace(payload, isUserCanceled);
+      } catch {
+        // Best-effort workspace hint; never prevent USER_CANCELED from interrupting active subagents!
+      }
 
       if (
-        terminationReason === 'USER_CANCELED' &&
+        isUserCanceled &&
         typeof conversationId === 'string' &&
         conversationId.length > 0
       ) {
         const { values } = parseArgs({
           args: [...argv],
           options: {
-            driver: { type: 'string' },
             'state-dir': { type: 'string' },
           },
           strict: false,
         });
         const customStateDir =
           typeof values['state-dir'] === 'string' ? values['state-dir'] : undefined;
-        const driverFilter =
-          values.driver === 'acp' || values.driver === 'codex' ? values.driver : undefined;
 
-        const { DaemonClient, resolveDaemonPaths } = await import('@hagency/subagent-core');
+        const [{ DaemonClient, resolveDaemonPaths }, { resolveBundledDaemonEntryScript }] =
+          await Promise.all([import('@hagency/subagent-core'), import('./format.js')]);
         const paths = resolveDaemonPaths(customStateDir);
         if (process.platform === 'win32' || existsSync(paths.socketPath)) {
+          const daemonEntryScript = resolveBundledDaemonEntryScript(__dirname);
           const client = new DaemonClient({
-            daemonEntryScript: join(__dirname, 'daemon-main.js'),
+            daemonEntryScript,
             customStateDir,
-            ...(driverFilter ? { expectedDriver: driverFilter } : {}),
             autoStart: false,
           });
-          await client.interruptByOwner(conversationId, false, driverFilter).catch(() => {});
+          await client.interruptByOwner(conversationId, false).catch(() => {});
         }
       }
     }
   } catch {
-    // Hooks fail open per Antigravity contract; never block host termination.
+    // Hooks fail open per Antigravity contract; never block host lifecycle.
   }
 
   process.stdout.write('{}\n');

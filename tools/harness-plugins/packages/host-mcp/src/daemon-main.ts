@@ -150,7 +150,6 @@ export function appendRollingLog(logFilePath: string, message: string): Promise<
 
 function createLazyDriver(
   driverId: string,
-  resolveOpenDefaults: NonNullable<SubagentDriver['resolveOpenDefaults']>,
   loader: () => Promise<SubagentDriver>,
 ): SubagentDriver {
   let instancePromise: Promise<SubagentDriver> | undefined;
@@ -167,13 +166,10 @@ function createLazyDriver(
   return {
     driverId,
     supportsColdResume: driverId === 'acp',
-    resolveOpenDefaults,
     async listTargets(
-      cwd?: string,
-      pluginDataDir?: string,
-      callerEnv?: Readonly<Record<string, string>>,
+      ...args: Parameters<SubagentDriver['listTargets']>
     ): Promise<readonly TargetDescriptor[]> {
-      return (await getDriver()).listTargets(cwd, pluginDataDir, callerEnv);
+      return (await getDriver()).listTargets(...args);
     },
     async probeCatalog(options: {
       readonly targetId?: string;
@@ -255,34 +251,14 @@ export async function runDaemonMain(argv: readonly string[] = process.argv.slice
     customStateDir,
     ...(startupConfigPath ? { startupConfigPath } : {}),
     drivers: [
-      createLazyDriver(
-        'acp',
-        (config, targetId) => {
-          const effTarget = targetId ?? config.acp.defaultTarget;
-          const td = effTarget ? config.acp.targetDefaults[effTarget] : undefined;
-          return {
-            runtime: config.acp.runtime,
-            ...(td?.defaultModel ? { model: td.defaultModel } : {}),
-            ...(td?.defaultEffort ? { effort: td.defaultEffort } : {}),
-          };
-        },
-        async () => {
-          const { AcpSubagentDriver } = await import('@hagency/subagent-driver-acp');
-          return new AcpSubagentDriver({ customStateDir });
-        },
-      ),
-      createLazyDriver(
-        'codex',
-        (config) => ({
-          runtime: config.codex.runtime,
-          ...(config.codex.defaultModel ? { model: config.codex.defaultModel } : {}),
-          ...(config.codex.defaultEffort ? { effort: config.codex.defaultEffort } : {}),
-        }),
-        async () => {
-          const { CodexSubagentDriver } = await import('@hagency/subagent-driver-codex');
-          return new CodexSubagentDriver({ customStateDir });
-        },
-      ),
+      createLazyDriver('acp', async () => {
+        const { AcpSubagentDriver } = await import('@hagency/subagent-driver-acp');
+        return new AcpSubagentDriver({ customStateDir });
+      }),
+      createLazyDriver('codex', async () => {
+        const { CodexSubagentDriver } = await import('@hagency/subagent-driver-codex');
+        return new CodexSubagentDriver({ customStateDir });
+      }),
     ],
   });
 

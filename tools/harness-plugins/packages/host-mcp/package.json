@@ -21,6 +21,14 @@
     "./daemon-main": {
       "types": "./dist/daemon-main.d.ts",
       "default": "./dist/daemon-main.js"
+    },
+    "./side-cli": {
+      "types": "./dist/side-cli.d.ts",
+      "default": "./dist/side-cli.js"
+    },
+    "./wait-cli": {
+      "types": "./dist/wait-cli.d.ts",
+      "default": "./dist/wait-cli.js"
     }
   },
   "files": [

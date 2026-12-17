@@ -1,13 +1,16 @@
 import {
   chmodSync,
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
-  readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
+  writeSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,12 +24,13 @@ import {
   MAX_HOST_WAIT_MS,
   MAX_INLINE_OUTPUT_CHARS,
   MAX_RETAINED_TURN_OUTPUT_BYTES,
+  readRetainedTurnRecord,
   resolveDaemonPaths,
   tightenWindowsPrivateDirAcl,
-  writeAtomicPrivateJsonFile,
+  type CallerPrincipalPayload,
   type WaitSnapshot,
 } from '@hagency/subagent-core';
-import { formatSnapshotText, type McpDriverMode } from './format.js';
+import { formatSnapshotText, resolveBundledDaemonEntryScript } from './format.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_BG_WAIT_TIMEOUT_MS = 30 * 60_000;
@@ -34,9 +38,66 @@ const MAX_BG_WAIT_TIMEOUT_MS = 2 * 60 * 60_000;
 export const DEFAULT_WAIT_CLI_MAX_INLINE_BYTES = 6 * 1024;
 const MAX_WAIT_OUTPUT_FILES = 32;
 const WAIT_OUTPUT_TTL_MS = 24 * 60 * 60_000;
+const OWNED_WAIT_OUTPUT_FILE_RE =
+  /^output-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-[a-zA-Z0-9_-]+\.txt$/i;
 
 function sanitizeFileSegment(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'item';
+}
+
+function resolveWaitOutputsDir(params: {
+  readonly transcriptFileUri?: string;
+  readonly pluginDataDir?: string;
+  readonly customStateDir?: string;
+}): string {
+  let baseDir: string | undefined = params.pluginDataDir ? resolve(params.pluginDataDir) : undefined;
+  if (!baseDir && params.transcriptFileUri?.startsWith('file://')) {
+    try {
+      const stubPath = fileURLToPath(params.transcriptFileUri);
+      baseDir = resolve(dirname(stubPath), '..');
+    } catch {
+      baseDir = undefined;
+    }
+  }
+  if (!baseDir) {
+    baseDir = ensureDaemonStateDir(resolveDaemonPaths(params.customStateDir)).stateDir;
+  }
+  return join(baseDir, 'wait-outputs');
+}
+
+export function pruneOwnedWaitOutputFiles(
+  outDir: string,
+  now = Date.now(),
+  reserveSlot = false,
+): void {
+  if (!existsSync(outDir)) return;
+  try {
+    const ownedNames = readdirSync(outDir, { withFileTypes: true })
+      .filter((ent) => ent.isFile() && OWNED_WAIT_OUTPUT_FILE_RE.test(ent.name))
+      .map((ent) => ent.name);
+    const survivors: Array<{ readonly full: string; readonly mtimeMs: number }> = [];
+    for (const name of ownedNames) {
+      const full = join(outDir, name);
+      try {
+        const st = statSync(full);
+        if (now - st.mtimeMs > WAIT_OUTPUT_TTL_MS) {
+          rmSync(full, { force: true });
+        } else {
+          survivors.push({ full, mtimeMs: st.mtimeMs });
+        }
+      } catch {}
+    }
+    const cap = reserveSlot ? MAX_WAIT_OUTPUT_FILES - 1 : MAX_WAIT_OUTPUT_FILES;
+    if (survivors.length > cap) {
+      survivors.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      const excess = survivors.length - Math.max(0, cap);
+      for (let i = 0; i < excess; i += 1) {
+        try {
+          rmSync(survivors[i]!.full, { force: true });
+        } catch {}
+      }
+    }
+  } catch {}
 }
 
 function assertSafeExplicitOutputFile(rawPath: string, customStateDir?: string): string {
@@ -105,131 +166,128 @@ function assertSafeExplicitOutputFile(rawPath: string, customStateDir?: string):
   return resolved;
 }
 
-function tryResolveExistingRetainedTurnOutput(params: {
+async function streamSpillWaitOutputToFile(params: {
   readonly sessionId: string;
   readonly turnId?: string;
-  readonly minExpectedBytes: number;
-  readonly customStateDir?: string;
-}):
-  | {
-      readonly filePath: string;
-      readonly byteLength: number;
-      readonly outputTruncated: boolean;
-      readonly savedChars?: number;
-    }
-  | undefined {
-  if (!params.turnId || !isExactUuid(params.sessionId)) return undefined;
-  const safeTurn = params.turnId.trim();
-  if (!/^[a-zA-Z0-9_-]+$/.test(safeTurn)) return undefined;
-  try {
-    const turnDir = join(
-      resolveDaemonPaths(params.customStateDir).transcriptsDir,
-      params.sessionId,
-      'turns',
-      safeTurn,
-    );
-    const metaPath = join(turnDir, 'meta.json');
-    const candidate = join(turnDir, 'output.txt');
-    if (!existsSync(metaPath) || !existsSync(candidate)) return undefined;
-    const rawMeta = JSON.parse(readFileSync(metaPath, 'utf8')) as Record<string, unknown>;
-    if (
-      typeof rawMeta.completedAt !== 'number' ||
-      typeof rawMeta.outputTotalChars !== 'number'
-    ) {
-      return undefined;
-    }
-    const st = statSync(candidate);
-    if (!st.isFile() || st.size < params.minExpectedBytes) return undefined;
-    const outputTruncated = Boolean(rawMeta.outputTruncated);
-    if (!outputTruncated && st.size < rawMeta.outputTotalChars) {
-      return undefined;
-    }
-    return {
-      filePath: candidate,
-      byteLength: st.size,
-      outputTruncated,
-      savedChars: rawMeta.outputTotalChars,
-    };
-  } catch {
-    return undefined;
-  }
-}
-
-async function writeBoundedWaitOutputFile(params: {
-  readonly fullOutput: string;
-  readonly sessionId: string;
-  readonly turnId?: string;
+  readonly initialOutput: string;
+  readonly initialHasMore: boolean;
   readonly transcriptFileUri?: string;
-  readonly explicitOutputFile?: string;
+  readonly validatedExplicitOutputFile?: string;
   readonly pluginDataDir?: string;
   readonly customStateDir?: string;
-}): Promise<string> {
-  if (params.explicitOutputFile) {
-    const outPath = assertSafeExplicitOutputFile(params.explicitOutputFile, params.customStateDir);
-    await writeAtomicPrivateJsonFile(outPath, params.fullOutput);
-    return outPath;
-  }
-
-  let baseDir: string | undefined = params.pluginDataDir ? resolve(params.pluginDataDir) : undefined;
-  if (!baseDir && params.transcriptFileUri?.startsWith('file://')) {
-    try {
-      const stubPath = fileURLToPath(params.transcriptFileUri);
-      baseDir = resolve(dirname(stubPath), '..');
-    } catch {
-      baseDir = undefined;
-    }
-  }
-  if (!baseDir) {
-    baseDir = ensureDaemonStateDir(resolveDaemonPaths(params.customStateDir)).stateDir;
-  }
-
-  const outDir = join(baseDir, 'wait-outputs');
-  mkdirSync(outDir, { recursive: true, mode: 0o700 });
-  if (process.platform === 'win32') {
-    tightenWindowsPrivateDirAcl(outDir);
+  readonly fetchNextPage: (charOffset: number) => Promise<{
+    readonly slice: string;
+    readonly hasMore: boolean;
+  }>;
+}): Promise<{
+  readonly savedFilePath: string;
+  readonly writtenChars: number;
+  readonly writtenBytes: number;
+  readonly hasMore: boolean;
+}> {
+  let targetFile: string;
+  if (params.validatedExplicitOutputFile) {
+    targetFile = params.validatedExplicitOutputFile;
   } else {
-    try {
-      chmodSync(outDir, 0o700);
-    } catch {}
-  }
-
-  try {
-    const now = Date.now();
-    const entries: Array<{ name: string; full: string; mtimeMs: number }> = [];
-    for (const ent of readdirSync(outDir, { withFileTypes: true })) {
-      if (!ent.isFile() || !ent.name.endsWith('.txt')) continue;
-      const full = join(outDir, ent.name);
+    const outDir = resolveWaitOutputsDir({
+      transcriptFileUri: params.transcriptFileUri,
+      pluginDataDir: params.pluginDataDir,
+      customStateDir: params.customStateDir,
+    });
+    mkdirSync(outDir, { recursive: true, mode: 0o700 });
+    if (process.platform === 'win32') {
+      tightenWindowsPrivateDirAcl(outDir);
+    } else {
       try {
-        const st = statSync(full);
-        if (now - st.mtimeMs > WAIT_OUTPUT_TTL_MS) {
-          rmSync(full, { force: true });
-        } else {
-          entries.push({ name: ent.name, full, mtimeMs: st.mtimeMs });
-        }
+        chmodSync(outDir, 0o700);
       } catch {}
     }
-    if (entries.length >= MAX_WAIT_OUTPUT_FILES) {
-      entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
-      const excess = entries.length - MAX_WAIT_OUTPUT_FILES + 1;
-      for (let i = 0; i < excess; i++) {
-        rmSync(entries[i]!.full, { force: true });
+    pruneOwnedWaitOutputFiles(outDir, Date.now(), true);
+    const fileName = `output-${sanitizeFileSegment(params.sessionId)}-${sanitizeFileSegment(
+      params.turnId ?? 'latest',
+    )}.txt`;
+    targetFile = join(outDir, fileName);
+  }
+
+  const tmpPath = `${targetFile}.${process.pid}-${Date.now()}.tmp`;
+  const fd = openSync(tmpPath, 'w', 0o600);
+  let writtenChars = 0;
+  let writtenBytes = 0;
+  let hasMore = params.initialHasMore;
+  let succeeded = false;
+
+  try {
+    // Fast read-only retained turn check (NEVER constructs RetainedTranscriptStore or triggers eviction!)
+    let localFullText: string | undefined;
+    if (hasMore && params.transcriptFileUri && params.turnId) {
+      const localTurn = readRetainedTurnRecord(
+        resolveDaemonPaths(params.customStateDir).transcriptsDir,
+        params.sessionId,
+        params.turnId,
+      );
+      if (
+        localTurn?.outputText &&
+        localTurn.outputText.length >= params.initialOutput.length
+      ) {
+        localFullText = localTurn.outputText;
+        hasMore = Boolean(localTurn.outputTruncated);
       }
     }
-  } catch {}
 
-  const fileName = `output-${sanitizeFileSegment(params.sessionId)}-${sanitizeFileSegment(
-    params.turnId ?? 'latest',
-  )}.txt`;
-  const targetFile = join(outDir, fileName);
-  await writeAtomicPrivateJsonFile(targetFile, params.fullOutput);
-  return targetFile;
+    if (localFullText !== undefined) {
+      const buf = Buffer.from(localFullText, 'utf8');
+      writeSync(fd, buf);
+      writtenChars = localFullText.length;
+      writtenBytes = buf.byteLength;
+    } else {
+      const firstBuf = Buffer.from(params.initialOutput, 'utf8');
+      writeSync(fd, firstBuf);
+      writtenChars = params.initialOutput.length;
+      writtenBytes = firstBuf.byteLength;
+
+      while (hasMore && writtenBytes < MAX_RETAINED_TURN_OUTPUT_BYTES) {
+        const page = await params.fetchNextPage(writtenChars);
+        if (!page.slice || page.slice.length === 0) {
+          break;
+        }
+        const pageBuf = Buffer.from(page.slice, 'utf8');
+        writeSync(fd, pageBuf);
+        writtenChars += page.slice.length;
+        writtenBytes += pageBuf.byteLength;
+        hasMore = page.hasMore;
+      }
+    }
+
+    closeSync(fd);
+    if (process.platform !== 'win32') {
+      try {
+        chmodSync(tmpPath, 0o600);
+      } catch {}
+    }
+    renameSync(tmpPath, targetFile);
+    succeeded = true;
+    return {
+      savedFilePath: targetFile,
+      writtenChars,
+      writtenBytes,
+      hasMore,
+    };
+  } finally {
+    if (!succeeded) {
+      try {
+        closeSync(fd);
+      } catch {}
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {}
+    }
+  }
 }
 
 export async function runWaitCli(
   argv: readonly string[] = process.argv.slice(2),
   io: {
     readonly daemonClient?: DaemonClient;
-    readonly defaultDriver?: McpDriverMode;
     readonly writeStdout?: (text: string) => void;
     readonly sliceWaitMs?: number;
     readonly maxInlineBytes?: number;
@@ -239,7 +297,6 @@ export async function runWaitCli(
     args: [...argv],
     options: {
       session: { type: 'string' },
-      driver: { type: 'string' },
       turn: { type: 'string' },
       'wait-token': { type: 'string' },
       'output-file': { type: 'string' },
@@ -265,23 +322,23 @@ export async function runWaitCli(
 
   if (!sessionId) {
     throw new Error(
-      'Usage: wait-entry.mjs --session <sessionUUID> [--wait-token <token>] [--driver acp|codex] [--turn <turnId>] [--output-file <absPath>] [--timeout-ms <ms>]',
+      'Usage: wait-entry.mjs --session <sessionUUID> --wait-token <token> [--turn <turnId>] [--output-file <absPath>] [--timeout-ms <ms>]',
     );
   }
   if (!isExactUuid(sessionId)) {
     throw new Error(`wait-entry.mjs requires an exact session UUID (received "${sessionId}").`);
   }
+  if (!waitToken) {
+    throw new Error('wait-entry.mjs requires --wait-token <token> minted by run or send.');
+  }
+
   const customStateDir =
     typeof values['state-dir'] === 'string' && values['state-dir'].trim()
       ? values['state-dir'].trim()
       : undefined;
-  if (explicitOutputFile) {
-    assertSafeExplicitOutputFile(explicitOutputFile, customStateDir);
-  }
-  if (values.driver !== undefined && values.driver !== 'acp' && values.driver !== 'codex') {
-    throw new Error(`Invalid --driver "${values.driver}": expected "acp" or "codex".`);
-  }
-  const expectedDriver: McpDriverMode | undefined = values.driver ?? io.defaultDriver;
+  const validatedExplicitOutputFile = explicitOutputFile
+    ? assertSafeExplicitOutputFile(explicitOutputFile, customStateDir)
+    : undefined;
   const turnId =
     typeof values.turn === 'string' && values.turn.trim() ? values.turn.trim() : undefined;
   const pluginDataDir =
@@ -302,12 +359,26 @@ export async function runWaitCli(
         : DEFAULT_WAIT_CLI_MAX_INLINE_BYTES;
   const maxSliceMs = Math.min(Math.max(50, io.sliceWaitMs ?? 120_000), MAX_HOST_WAIT_MS);
 
+  // Opportunistically clean expired owned automatic spill files on startup even without new spills
+  pruneOwnedWaitOutputFiles(
+    resolveWaitOutputsDir({ pluginDataDir, customStateDir }),
+    Date.now(),
+    false,
+  );
+
+  const principal: CallerPrincipalPayload = {
+    kind: 'waiter',
+    boundSessionId: sessionId,
+    waitToken,
+  };
+
+  const daemonEntryScript = resolveBundledDaemonEntryScript(__dirname);
   const client =
     io.daemonClient ??
     new DaemonClient({
-      daemonEntryScript: join(__dirname, 'daemon-main.js'),
+      daemonEntryScript,
       ...(customStateDir ? { customStateDir } : {}),
-      ...(expectedDriver ? { expectedDriver } : {}),
+      defaultPrincipal: principal,
       autoStart: false,
     });
 
@@ -340,8 +411,8 @@ export async function runWaitCli(
       }
       const sliceMs = Math.min(remaining, maxSliceMs);
       try {
-        lastSnap = await client.wait(sessionId, sliceMs, 0, {
-          ...(waitToken ? { waitToken, origin: 'mcp' } : { origin: 'observer' }),
+        lastSnap = await client.wait(sessionId, sliceMs, {
+          principal,
           ...(turnId ? { turnId } : {}),
           signal: abortCtrl.signal,
         });
@@ -361,8 +432,8 @@ export async function runWaitCli(
       const quickTimer = setTimeout(() => quickCtrl.abort(), 1_500);
       quickTimer.unref?.();
       try {
-        lastSnap = await client.wait(sessionId, 0, 0, {
-          ...(waitToken ? { waitToken, origin: 'mcp' } : { origin: 'observer' }),
+        lastSnap = await client.wait(sessionId, 0, {
+          principal,
           ...(turnId ? { turnId } : {}),
           signal: quickCtrl.signal,
         });
@@ -389,96 +460,77 @@ export async function runWaitCli(
       return undefined;
     }
 
-    const fullInlineFormatted = formatSnapshotText(lastSnap);
-    const shouldSpillLongOutputToFile =
-      Boolean(waitToken) &&
+    const rawOutputLong =
       lastSnap.status === 'settled' &&
       lastSnap.output !== undefined &&
       lastSnap.output.length > 0 &&
       (Boolean(lastSnap.outputTruncated) ||
+        Buffer.byteLength(lastSnap.output, 'utf8') > maxInlineBytes);
+    const fullInlineFormatted = rawOutputLong ? '' : formatSnapshotText(lastSnap);
+    const shouldSpillLongOutputToFile =
+      rawOutputLong ||
+      (lastSnap.status === 'settled' &&
+        lastSnap.output !== undefined &&
+        lastSnap.output.length > 0 &&
         Buffer.byteLength(fullInlineFormatted, 'utf8') > maxInlineBytes);
 
     if (shouldSpillLongOutputToFile) {
       const lightweightHeader = formatSnapshotText(lastSnap, { omitOutputBody: true });
       try {
-        const firstPageBytes = Buffer.byteLength(lastSnap.output!, 'utf8');
-        const existingRetained = !explicitOutputFile
-          ? tryResolveExistingRetainedTurnOutput({
-              sessionId: lastSnap.session.sessionId,
-              turnId: lastSnap.turnId,
-              minExpectedBytes: firstPageBytes,
-              customStateDir,
-            })
-          : undefined;
-
-        let savedFilePath: string;
-        let totalChars: number;
-        let totalBytes: number;
-        let spillTruncated = false;
-        let nextOffsetHint: number | undefined;
-
-        if (existingRetained) {
-          savedFilePath = existingRetained.filePath;
-          totalChars =
-            lastSnap.outputTotalChars ?? existingRetained.savedChars ?? lastSnap.output!.length;
-          totalBytes = existingRetained.byteLength;
-          spillTruncated = existingRetained.outputTruncated;
-        } else {
-          const chunks: string[] = [lastSnap.output!];
-          let charOffset = lastSnap.output!.length;
-          let accumulatedBytes = firstPageBytes;
-          let hasMore = Boolean(lastSnap.outputTruncated);
-          while (hasMore && accumulatedBytes < MAX_RETAINED_TURN_OUTPUT_BYTES) {
-            const peeked = await client.peek(lastSnap.session.sessionId, 0, 0, {
-              origin: 'mcp',
-              waitToken,
-              ...(lastSnap.turnId ? { turnId: lastSnap.turnId } : {}),
+        const spilled = await streamSpillWaitOutputToFile({
+          sessionId: lastSnap.session.sessionId,
+          turnId: lastSnap.turnId,
+          initialOutput: lastSnap.output!,
+          initialHasMore: Boolean(lastSnap.outputTruncated),
+          transcriptFileUri: lastSnap.session.transcriptFileUri,
+          validatedExplicitOutputFile,
+          pluginDataDir,
+          customStateDir,
+          fetchNextPage: async (charOffset) => {
+            const peeked = await client.peek(lastSnap!.session.sessionId, {
+              principal,
+              ...(lastSnap!.turnId ? { turnId: lastSnap!.turnId } : {}),
               outputOffset: charOffset,
               outputLimit: MAX_INLINE_OUTPUT_CHARS,
             });
-            if (!peeked.outputSlice || peeked.outputSlice.length === 0) {
-              break;
-            }
-            chunks.push(peeked.outputSlice);
-            charOffset += peeked.outputSlice.length;
-            accumulatedBytes += Buffer.byteLength(peeked.outputSlice, 'utf8');
-            hasMore = Boolean(peeked.outputHasMore);
-          }
-          const fullOutput = chunks.length === 1 ? chunks[0]! : chunks.join('');
-          savedFilePath = await writeBoundedWaitOutputFile({
-            fullOutput,
-            sessionId: lastSnap.session.sessionId,
-            turnId: lastSnap.turnId,
-            transcriptFileUri: lastSnap.session.transcriptFileUri,
-            explicitOutputFile,
-            pluginDataDir,
-            customStateDir,
-          });
-          totalChars = lastSnap.outputTotalChars ?? fullOutput.length;
-          totalBytes = accumulatedBytes;
-          if (hasMore || totalChars > fullOutput.length) {
-            spillTruncated = true;
-            nextOffsetHint = fullOutput.length;
-          }
-        }
+            return {
+              slice: peeked.outputSlice ?? '',
+              hasMore: Boolean(peeked.outputHasMore),
+            };
+          },
+        });
+
+        const totalChars = lastSnap.outputTotalChars ?? spilled.writtenChars;
+        const totalBytes = spilled.writtenBytes;
+        const spillTruncated = spilled.hasMore || totalChars > spilled.writtenChars;
+        const nextOffsetHint = spillTruncated ? spilled.writtenChars : undefined;
+        const lifetimeHint = validatedExplicitOutputFile ? '' : ' (temporary 24h TTL)';
 
         const outLines = [
           lightweightHeader,
           `outputChars: ${totalChars}`,
           `outputBytes: ${totalBytes}`,
           ...(spillTruncated ? [`outputTruncated: true`] : []),
-          `outputFile: ${savedFilePath}`,
-          `[Long final answer (${totalChars} chars, ${totalBytes} B) saved to outputFile to avoid context duplication — call read_file on "${savedFilePath}" to read it.]`,
+          `outputFile: ${spilled.savedFilePath}`,
+          `[Long final answer (${totalChars} chars, ${totalBytes} B) saved to outputFile${lifetimeHint} to avoid context duplication — call read_file on "${spilled.savedFilePath}" to read it.]`,
         ];
         if (spillTruncated) {
           const offPart = nextOffsetHint !== undefined ? `, offset=${nextOffsetHint}` : '';
           outLines.push(
-            `[Output exceeded the 2 MiB file cap; call inspect(action="output", sessionId="${lastSnap.session.sessionId}"${
+            `[Output exceeded file cap; call inspect(action="output", sessionId="${lastSnap.session.sessionId}"${
               lastSnap.turnId ? `, turnId="${lastSnap.turnId}"` : ''
             }${offPart}) for remaining slices.]`,
           );
         }
         write(outLines.join('\n'));
+        if (!spillTruncated && lastSnap.status === 'settled') {
+          await client
+            .ackDelivery(lastSnap.session.sessionId, {
+              principal,
+              ...(lastSnap.turnId ? { turnId: lastSnap.turnId } : {}),
+            })
+            .catch(() => {});
+        }
         return lastSnap;
       } catch (spillErr: unknown) {
         const errMsg = spillErr instanceof Error ? spillErr.message : String(spillErr);
@@ -502,6 +554,14 @@ export async function runWaitCli(
     }
 
     write(fullInlineFormatted);
+    if (lastSnap.status === 'settled' && !lastSnap.outputTruncated) {
+      await client
+        .ackDelivery(lastSnap.session.sessionId, {
+          principal,
+          ...(lastSnap.turnId ? { turnId: lastSnap.turnId } : {}),
+        })
+        .catch(() => {});
+    }
     return lastSnap;
   } finally {
     clearTimeout(deadlineTimer);

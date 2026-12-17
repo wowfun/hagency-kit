@@ -1,13 +1,20 @@
+import { existsSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import {
   extractElicitationSchemaLines,
   isChooserGuardRequest,
+  type NativeSessionListPage,
   type PeekSessionResult,
   type PendingActionRequest,
+  type SessionSummary,
   type TargetDescriptor,
   type WaitSnapshot,
 } from '@hagency/subagent-core';
 
-export type McpDriverMode = 'acp' | 'codex';
+export function resolveBundledDaemonEntryScript(callerDir: string): string {
+  const sibling = join(callerDir, 'daemon-main.js');
+  return existsSync(sibling) ? sibling : resolve(callerDir, '..', 'dist', 'daemon-main.js');
+}
 
 const MAX_DETAILS_RENDER_CHARS = 4_096;
 
@@ -91,12 +98,13 @@ export function formatSnapshotText(
   options?: { readonly compactRunning?: boolean; readonly omitOutputBody?: boolean },
 ): string {
   const runtimeLabel = snapshot.session.resolvedRuntime ?? 'pending';
+  const agentId = snapshot.session.agentId ?? snapshot.session.targetId;
   if (options?.compactRunning && snapshot.status === 'running') {
     return [
       `status: running`,
       `sessionId: ${snapshot.session.sessionId}`,
       ...(snapshot.waitToken ? [`waitToken: ${snapshot.waitToken}`] : []),
-      `${snapshot.turnId ? `turnId: ${snapshot.turnId} ` : ''}(runtime: ${runtimeLabel}, cursor: ${snapshot.cursor})`,
+      `${snapshot.turnId ? `turnId: ${snapshot.turnId} ` : ''}(agent: ${agentId}, runtime: ${runtimeLabel}, cursor: ${snapshot.cursor})`,
     ].join('\n');
   }
   const lines: string[] = [
@@ -112,12 +120,15 @@ export function formatSnapshotText(
       ? [`nativeSessionId: ${snapshot.session.nativeSessionId}`]
       : []),
     ...(snapshot.session.label ? [`label: ${snapshot.session.label}`] : []),
+    ...(snapshot.session.title ? [`title: ${snapshot.session.title}`] : []),
     ...(snapshot.session.transcriptFileUri
       ? [`transcriptFileUri: ${snapshot.session.transcriptFileUri}`]
       : []),
-    `target: ${snapshot.session.targetId} (runtime: ${runtimeLabel}, permissionTier: ${snapshot.session.permissionTier}${
-      snapshot.session.model ? `, model: ${snapshot.session.model}` : ''
-    }${snapshot.session.effort ? `, effort: ${snapshot.session.effort}` : ''})`,
+    `agent: ${agentId} (driver: ${snapshot.session.driver}, runtime: ${runtimeLabel}, permissionTier: ${snapshot.session.permissionTier}${
+      snapshot.session.reviewLocked ? ', reviewLocked: true' : ''
+    }${snapshot.session.model ? `, model: ${snapshot.session.model}` : ''}${
+      snapshot.session.effort ? `, effort: ${snapshot.session.effort}` : ''
+    })`,
     `cursor: ${snapshot.cursor}`,
   ];
 
@@ -126,6 +137,9 @@ export function formatSnapshotText(
   }
   if (snapshot.stopReason) {
     lines.push(`stopReason: ${snapshot.stopReason}`);
+  }
+  if (snapshot.deliveryUncertain) {
+    lines.push('deliveryUncertain: true');
   }
   if (snapshot.autoDeniedCount && snapshot.autoDeniedCount > 0) {
     lines.push(
@@ -144,7 +158,7 @@ export function formatSnapshotText(
   if (snapshot.status === 'requires_action' && totalPendingCount > 0) {
     lines.push('');
     lines.push(
-      `=== ACTION REQUIRED FROM PARENT (${totalPendingCount} pending request${
+      `=== ACTION REQUIRED (${totalPendingCount} pending request${
         totalPendingCount > 1 ? 's' : ''
       }) ===`,
     );
@@ -172,7 +186,9 @@ export function formatSnapshotText(
   if (snapshot.status === 'running') {
     lines.push('');
     lines.push(
-      'Turn is actively running in the session pool. Call `wait` to continue waiting for settlement or `requires_action`, `steer` to inject mid-turn guidance, or `cancel` to stop.',
+      snapshot.session.role === 'side_chat'
+        ? 'Turn is running in the session pool. Use /wait to observe settlement, /steer <text> to inject guidance, or /cancel to interrupt.'
+        : 'Turn is actively running in the session pool. Call `wait` to continue waiting for settlement or `requires_action`, `steer` to inject mid-turn guidance, or `cancel` to stop.',
     );
   } else if (
     !options?.omitOutputBody &&
@@ -180,7 +196,11 @@ export function formatSnapshotText(
     snapshot.output.length > 0
   ) {
     lines.push('');
-    lines.push('=== SUBAGENT OUTPUT ===');
+    lines.push(
+      snapshot.session.role === 'side_chat'
+        ? '=== EXTRA AGENT OUTPUT ==='
+        : '=== SUBAGENT OUTPUT ===',
+    );
     lines.push(snapshot.output);
     if (snapshot.outputTruncated) {
       const turnParam = snapshot.turnId ? `, turnId="${snapshot.turnId}"` : '';
@@ -194,12 +214,13 @@ export function formatSnapshotText(
   return lines.join('\n');
 }
 
-export function formatTargetsText(targets: readonly TargetDescriptor[]): string {
-  if (targets.length === 0) return 'No targets discovered.';
-  return targets
+export function formatAgentsText(agents: readonly TargetDescriptor[]): string {
+  if (agents.length === 0) return 'No extra agents discovered.';
+  return agents
     .map((t) => {
       const flags = [
         t.available ? 'available' : 'unavailable',
+        `driver=${t.driver}`,
         `runtime=${t.runtime}`,
         ...(t.isDefault ? ['default'] : []),
       ].join(', ');
@@ -212,11 +233,62 @@ export function formatTargetsText(targets: readonly TargetDescriptor[]): string 
     .join('\n');
 }
 
+export function formatSessionsText(sessions: readonly SessionSummary[]): string {
+  if (sessions.length === 0) return 'No sessions found for this conversation.';
+  return sessions
+    .map((s) => {
+      const aliasPart = s.name ? ` [${s.name}]` : '';
+      const titleText = s.title ?? s.label;
+      const labelPart = titleText ? ` "${titleText}"` : '';
+      const runtimePart = s.resolvedRuntime ?? 'pending';
+      const nativePart = s.nativeSessionId ? `, nativeId=${s.nativeSessionId}` : '';
+      const turnPart = s.activeTurnId
+        ? `, activeTurn=${s.activeTurnId}`
+        : s.lastTurnId
+          ? `, lastTurn=${s.lastTurnId}`
+          : '';
+      const stopPart = s.lastStopReason ? `, stop=${s.lastStopReason}` : '';
+      const pendingPart = s.pendingRequestCount > 0 ? `, pending=${s.pendingRequestCount}` : '';
+      const lockPart = s.reviewLocked ? ', reviewLocked=true' : '';
+      return `- ${s.sessionId}${aliasPart}${labelPart}: state=${s.state}, canSend=${s.canSend}, agent=${s.agentId}, runtime=${runtimePart}, tier=${s.permissionTier}${lockPart}, turns=${s.turnCount}${turnPart}${stopPart}, seq=${s.latestSeq}${nativePart}${pendingPart}`;
+    })
+    .join('\n');
+}
+
+export function formatNativeSessionsText(page: NativeSessionListPage): string {
+  if (page.sessions.length === 0) {
+    return `No native sessions reported by extra agent "${page.targetId}"${
+      page.cwd ? ` for cwd=${page.cwd}` : ''
+    }.`;
+  }
+  const lines = page.sessions.map((s) => {
+    const titlePart = s.title ? ` "${s.title}"` : '';
+    const updatedPart = s.updatedAt ? `, updatedAt=${s.updatedAt}` : '';
+    const boundPart = s.boundSessionId
+      ? `, boundSession=${s.boundSessionId}${
+          s.boundSessionName ? ` [${s.boundSessionName}]` : ''
+        } (historyHydrated=${Boolean(s.historyHydrated)})`
+      : s.boundElsewhere
+        ? ', boundElsewhere=true'
+        : '';
+    return `- ${s.nativeSessionId}${titlePart}: agent=${s.targetId}, cwd=${s.cwd}${updatedPart}${boundPart}`;
+  });
+  if (page.nextCursor) {
+    lines.push(
+      `\nnextCursor: ${page.nextCursor} (pass cursor=${JSON.stringify(page.nextCursor)} to inspect(action="native_sessions") for the next page)`,
+    );
+  }
+  lines.push(
+    `\nHint: For unbound sessions, pass resumeNativeSessionId="<nativeSessionId>" to run (or import from the Extra Side Chat history dialog). For sessions showing boundSession=<id>, call send(sessionId="<id>") instead; boundElsewhere=true sessions belong to another conversation and cannot be attached.`,
+  );
+  return lines.join('\n');
+}
+
 export function formatPeekText(peeked: PeekSessionResult, requestedId?: string): string {
   const lines = [
     `sessionId: ${peeked.session.sessionId}${peeked.session.name ? ` [${peeked.session.name}]` : ''}${
       peeked.session.label ? ` ("${peeked.session.label}")` : ''
-    } (state: ${peeked.session.state}, canSend: ${peeked.session.canSend}, runtime: ${
+    } (agent: ${peeked.session.agentId}, state: ${peeked.session.state}, canSend: ${peeked.session.canSend}, runtime: ${
       peeked.session.resolvedRuntime ?? 'pending'
     }${peeked.turnId ? `, turnId: ${peeked.turnId}` : ''}, cursor: ${peeked.cursor})`,
   ];

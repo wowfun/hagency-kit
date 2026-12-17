@@ -1,12 +1,10 @@
-# Harness Plugins
+# Harness Plugins (`agy-extra-harness`)
 
 Language: English | [简体中文](README.zh-CN.md)
 
-Shared TypeScript runtime, MCP Apps UI, and host plugin bundles for invoking coding harness **A** directly over MCP as a stateful, bidirectional subagent inside coding harness **B** across Linux, macOS, Windows, and WSL — with zero wrapper-LLM overhead.
+Unified TypeScript runtime, upstream `pretty-aui` MCP Apps workbench, and the **`agy-extra-harness`** Antigravity plugin (`agy-extra-harness_ext`) for both **main-agent subagent delegation** and **user-driven extra-agent chat** (isolated from the main agent's trajectory across the **Extra Harness** full-page workbench, **Extra Side Chat** companion pane with removable context pills, and standalone zero-context `agx` / `side-extra` terminal REPL) across OpenAI Codex (`codex app-server --stdio`) and ACP harnesses (`dsh`, `agy`, `opencode`, `codex-acp`, `gemini`, and custom profiles) on Linux, macOS, Windows, and WSL.
 
-Targets speaking the [Agent Client Protocol (ACP)](https://agentclientprotocol.com) natively are wrapped via `@hagency/subagent-driver-acp` (`dsh`, `agy`, `opencode`, `codex-acp`, `gemini`, and custom profiles), while OpenAI Codex is driven directly over `codex app-server --stdio` via `@hagency/subagent-driver-codex`. All sessions share an on-demand local Session Daemon (versioned `UDS` on POSIX/WSL, versioned `Named Pipe` on Windows) with 4-tier permission clamping, symlink-safe workspace containment, owner-bound `RetainedTranscriptStore`, and interactive MCP App views in the Antigravity App.
-
-## Installation and Antigravity plugins
+## Installation
 
 Requires Node.js `>= 22.12` (or `^20.19.0`) and `pnpm`. Build, validate, and install from `tools/harness-plugins`:
 
@@ -15,53 +13,46 @@ pnpm install
 pnpm run build
 pnpm run validate:agy
 
-# Install into Antigravity (~/.gemini/config/plugins/)
-agy plugin install ./plugins/agy-subagent-acp
-agy plugin install ./plugins/agy-subagent-codex
+# Install into Antigravity (~/.gemini/config/plugins/) and optionally add `agx` / `side-extra` to ~/.local/bin
+agy plugin install ./plugins/agy-extra-harness
+node ~/.gemini/config/plugins/agy-extra-harness/scripts/side-entry.mjs --install-bin
 ```
 
-| Plugin / Package | Target harnesses | Included capabilities |
-| --- | --- | --- |
-| [`plugins/agy-subagent-acp`](plugins/agy-subagent-acp/README.md) | `agy`, `dsh`, `opencode`, `codex-acp`, `gemini`, custom `acp.targets` | MCP server `acp` (`agy-subagent-acp_acp`, `7+1` tools), inline Subagent Card + Side-Panel Live Transcript (`.acp-subagent`) + Control Panel, `subagent-acp` skill, and `Stop` cancel hook |
-| [`plugins/agy-subagent-codex`](plugins/agy-subagent-codex/README.md) | OpenAI `codex app-server --stdio` (WSL, Linux, macOS, Windows) | MCP server `codex` (`agy-subagent-codex_codex`, `7+1` tools), inline Subagent Card + Side-Panel Live Transcript (`.codex-subagent`) + Control Panel, `subagent-codex` skill, and `Stop` cancel hook |
-| `packages/core` (`@hagency/subagent-core`) | Shared runtime | Detached Session Daemon, `SessionPool` with unified `finalizeClose` & 3-minute ephemeral linger, `RetainedTranscriptStore`, 6-layer choice resolver, CAS config writer, 4-tier permission & symlink policy, WSL/Windows interop, and process-group supervisor |
-| `packages/driver-acp` (`@hagency/subagent-driver-acp`) | ACP targets | Tolerant NDJSON framing, preset discovery, live `configOptions` sync, Chooser Guard, verified `rawInput` permission checks, and `_session/steering` |
-| `packages/driver-codex` (`@hagency/subagent-driver-codex`) | OpenAI Codex | Native + WSL->Windows discovery, Windows 11 `mxc` AppContainer sandbox support, `model/list` catalog probe, `turn/steer`, and reverse approval/question RPCs |
-| `packages/panel-ui` (`@hagency/subagent-panel-ui`) | MCP App hosts | Build-time single-file Preact + `@modelcontextprotocol/ext-apps` bundler (`card.html` & `panel.html`, zero staged browser `node_modules`) |
-| `packages/host-mcp` (`@hagency/subagent-host-mcp`) | MCP hosts | Zero-SDK stdio MCP server (`io.modelcontextprotocol/ui` capability gating, `_meta` conversation ownership, `notifications/progress` heartbeats, `notifications/cancelled`) and fast-path `Stop` hook |
+| Surface / Package | Role & capabilities |
+| --- | --- |
+| [`plugins/agy-extra-harness`](plugins/agy-extra-harness/README.md) | Unified MCP server `ext` (`agy-extra-harness_ext`), Inline Session Card (`ui://extra/card.html`) + Extra Harness / Extra Side Chat responsive workbench (`ui://extra/workbench.html`) + Extra Subagent Transcript Viewer (`ui://extra/viewer.html`, `.extra-agent`), zero-context terminal REPL (`agx` / `side-extra` / `scripts/side-entry.mjs`), `extra-agents` delegation skill, and `Stop` cancel hook |
+| `packages/core` (`@hagency/subagent-core`) | Shared detached daemon (`hagency-extra-harness`), `OpaqueCallerPrincipal` RBAC policy, `SessionPool` (`LogicalSession` + per-session transition chain + generation-fenced driver handles + CSPRNG nonce handoff), coalesced JSONL `RetainedTranscriptStore` + `NativePrivacyTombstones`, `Chat`/`Subagent` scoped choice resolver, `WorkspaceRegistryStore`, and process-group supervisor |
+| `packages/driver-acp` (`@hagency/subagent-driver-acp`) | ACP targets (`agy`, `dsh`, `opencode`, `codex-acp`, `gemini`, custom `acp.targets`), live `configOptions` sync, Chooser Guard, `session/list` + `session/load`, and `_session/steering` |
+| `packages/driver-codex` (`@hagency/subagent-driver-codex`) | OpenAI Codex (`codex app-server --stdio`), native + WSL->Windows discovery, Windows 11 `mxc` sandbox, `model/list` catalog probe, `turn/steer`, and reverse approval/question RPCs |
+| `packages/panel-ui` (`@hagency/subagent-panel-ui`) | Upstream `pretty-aui` `web-dom` recipes (`session-panel`, `session-organizer`, `session-card`, `workbench-shell`, `workspace-picker`, `directory-picker`, `settings-dialog`) and `@pretty-aui/session` compiled to self-contained `card.html`, `viewer.html`, & `workbench.html` |
+| `packages/host-mcp` (`@hagency/subagent-host-mcp`) | Zero-SDK stdio MCP server (`io.modelcontextprotocol/ui` two-legged view-boot leases), `wait-entry.mjs`, `side-entry.mjs` terminal REPL, and fast-path `Stop` hook |
 
-> **Linux / WSL Desktop note:** `mcp_config.json` and `hooks.json` invoke `node` directly for cross-platform portability. If your desktop environment does not source `~/.nvm`, symlink Node into `~/.local/bin` (`ln -sf "$(command -v node)" ~/.local/bin/node`).
+> **Linux / WSL Desktop note:** If your desktop launcher does not source `~/.nvm`, symlink Node into `~/.local/bin` (`ln -sf "$(command -v node)" ~/.local/bin/node`).
 
-## Direct MCP delegation workflow
+## Two collaboration modes, one unified workbench
 
-The host agent calls the 7 model-facing MCP tools directly (`run`, `send`, `steer`, `wait`, `respond`, `inspect`, `cancel`, plus `panel` on UI hosts):
-
-- `run` mounts a single live Inline Subagent Card per turn (with **Open Live Transcript** into the right-hand Side Panel), supports `promptFile` so large plans or specs are read directly from disk without inline copying, and uses a `3 min` ephemeral linger window by default (`keepOpen: true` for full multi-turn retention via `send`).
-- See [MCP tools](docs/mcp-tools.md) for the authoritative tool contracts, status table, parallel fan-out (`waitMs: 0`), detached wake notifications, and `onApprovalRequest` ("ask" \| "deny") rules.
+1. **Main-Agent Subagent Delegation (`run`, `send`, `steer`, `wait`, `respond`, `inspect`, `cancel`)**:
+   - The main agent delegates coding, research, or `intent="review"` tasks directly to `"codex"` or any ACP agent using `subagent` overrides (falling back to top-level `global` defaults), mounting an Inline Session Card per turn (`ui://extra/card.html`) and a `.extra-agent` transcript viewer (`ui://extra/viewer.html`) where Workspace/Agent/Mode/Model controls are locked (`readOnly: true`) while the user can `Steer`, `Stop`, or answer `InteractionCard` prompts.
+2. **Direct User Chat (`Extra Harness`, `+` -> `Extra Side Chat`, & `agx` / `side-extra`)**:
+   - **Full-page (`Extra Harness` in left sidebar)**: Responsive 3-column workbench whose primary draft opens with no shared context by default. Opening the right-hand **Extra Side Chat** companion split from an active left-pane session seeds a removable **Left chat context** pill from the peer transcript before the first message is sent — dismiss (`×`) the pill in the composer before sending for zero shared context. Includes workspace-grouped session tree, composer `WorkspacePicker` + in-app `DirectoryBrowser`, persistent composer Agent / Model / Permissions controls (serving as the live `global` configuration across Extra Harness and Extra Side Chat), and `General` / `Agent` Settings (`Subagent` overrides + runtime & transcript controls).
+   - **Side pane (`+` -> `Extra Side Chat`)**: Compact single-column chat that seeds recent main-conversation messages by default as a removable **Main chat context** pill before the first message is sent — dismiss (`×`) the pill in the composer before sending so nothing from the main chat is sent to the target harness. Side-chat turns stay out of the main agent's trajectory unless explicitly attached via **Attach to main chat** (see [Architecture](docs/architecture.md) for byte, delivery, and storage contracts).
+   - **Terminal / TUI**: Run `agx` or `side-extra` in a split terminal pane (`node ~/.gemini/config/plugins/agy-extra-harness/scripts/side-entry.mjs --install-bin` once, or run `scripts/side-extra` directly); terminal sessions never seed main-chat context (pass `--new` to force a fresh session instead of resuming the latest local session).
 
 ## Configuration quick start
 
-User defaults live in `~/.config/hagency/harness-plugins.json` (while `<workspace>/.agents/config/hagency/harness-plugins.json` supports untrusted narrowing-only overrides; see [Configuration](docs/configuration.md)):
+User defaults live in `~/.config/hagency/harness-plugins.json` with two tiers — top-level **`global`** defaults and optional **`subagent`** overrides where any non-empty `subagent` field overrides the same-named `global` field (see [Configuration](docs/configuration.md)):
 
 ```json
 {
-  "defaultPermissionTier": "workspace-write",
-  "maxPermissionTier": "workspace-write",
-  "acp": {
-    "defaultTarget": "dsh"
-  },
-  "codex": {
-    "runtime": "auto",
-    "windowsSandbox": "auto",
-    "defaultEffort": "high",
-    "commands": {
-      "posix": "/home/alice/.local/bin/codex",
-      "windows": "C:\\Users\\alice\\scoop\\shims\\codex.exe"
-    }
+  "defaultAgent": "dsh",
+  "defaultPermissionTier": "full-access",
+  "subagent": {
+    "defaultAgent": "codex",
+    "defaultPermissionTier": "workspace-write"
   }
 }
 ```
 
 ## Documentation
 
-Authoritative specifications live in [Configuration](docs/configuration.md), [MCP tools](docs/mcp-tools.md), [Drivers](docs/drivers.md), [Architecture](docs/architecture.md), [Development](docs/development.md), and [Troubleshooting](docs/troubleshooting.md).
+Authoritative contracts live in [Architecture](docs/architecture.md), [MCP tools](docs/mcp-tools.md), [Configuration](docs/configuration.md), [Drivers](docs/drivers.md), [Development](docs/development.md), and [Troubleshooting](docs/troubleshooting.md).

@@ -32,6 +32,16 @@ class ToolTests(IsolatedConfig, unittest.TestCase):
             with self.subTest(method=method):
                 self.assertEqual(tool_native.package_id(tool, method), "ripgrep")
 
+    def test_gh_uses_native_packages_and_winget_user_scope(self):
+        gh = effective_tools({"tool": {"gh": {}}})["gh"]
+        self.assertEqual(gh.command, "gh")
+        self.assertEqual(gh.package, "gh")
+        self.assertEqual(tool_native.package_id(gh, "winget"), "GitHub.cli")
+        self.assertEqual(tool_native.package_id(gh, "pacman"), "github-cli")
+        for method in ("brew", "apt", "dnf"):
+            with self.subTest(method=method):
+                self.assertEqual(tool_native.package_id(gh, method), "gh")
+
     def test_native_package_install_uses_the_terminal_for_sudo_authentication(self):
         tool = effective_tools({"tool": {"demo": {}}}, {})["demo"]
         with (
@@ -72,6 +82,7 @@ class ToolTests(IsolatedConfig, unittest.TestCase):
             ("demo 1.2.post1", "1.2.post1"),
             ("demo version 2", "2"),
             ("ffmpeg version 7:6.1.1-3ubuntu5", "6.1.1"),
+            ("gh version 2.106.1 (2026-12-04)", "2.106.1"),
         ):
             with self.subTest(banner=banner):
                 self.assertEqual(upstream_version(banner), Version(expected))

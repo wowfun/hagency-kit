@@ -15,13 +15,20 @@ from hagency_cli.workspace.tool_catalog import Tool, upstream_version, version_r
 from hagency_cli.workspace.tool_process import external_metadata, process, query_json
 
 
+NATIVE_PACKAGES: dict[str, dict[str, str]] = {
+    "winget": {
+        "ffmpeg": "Gyan.FFmpeg",
+        "gh": "GitHub.cli",
+        "ripgrep": "BurntSushi.ripgrep.MSVC",
+    },
+    "pacman": {
+        "gh": "github-cli",
+    },
+}
+
+
 def package_id(tool: Tool, method: str) -> str:
-    if method == "winget":
-        return {
-            "ffmpeg": "Gyan.FFmpeg",
-            "ripgrep": "BurntSushi.ripgrep.MSVC",
-        }.get(tool.package, tool.package)
-    return tool.package
+    return NATIVE_PACKAGES.get(method, {}).get(tool.package, tool.package)
 
 
 def winget_location(package: str) -> Path | None:

@@ -1,9 +1,11 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
-import { detectHostEnvironment, SessionPool } from '@hagency/subagent-core';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { detectHostEnvironment, mintCallerPrincipal, SessionPool } from '@hagency/subagent-core';
 import {
   AcpSubagentDriver,
   createTolerantAcpStream,
@@ -13,6 +15,44 @@ import {
 } from '../src/index.js';
 
 const tempDirs: string[] = [];
+let bundledSdkDir: string | undefined;
+let fastSdkUrl = new URL(
+  '../node_modules/@agentclientprotocol/sdk/dist/v1/stable/acp.js',
+  import.meta.url,
+).href;
+
+beforeAll(() => {
+  try {
+    const req = createRequire(new URL('../../../package.json', import.meta.url));
+    const { buildSync } = req('esbuild') as {
+      buildSync(opts: Record<string, unknown>): void;
+    };
+    bundledSdkDir = mkdtempSync(join(tmpdir(), 'acp-sdk-bundle-'));
+    const outFile = join(bundledSdkDir, 'acp.mjs');
+    buildSync({
+      entryPoints: [
+        fileURLToPath(
+          new URL('../node_modules/@agentclientprotocol/sdk/dist/v1/stable/acp.js', import.meta.url),
+        ),
+      ],
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      target: 'node20',
+      outfile: outFile,
+    });
+    fastSdkUrl = pathToFileURL(outFile).href;
+  } catch {
+    // Fallback to direct node_modules URL if esbuild is unavailable.
+  }
+});
+
+afterAll(() => {
+  if (bundledSdkDir) {
+    rmSync(bundledSdkDir, { recursive: true, force: true });
+    bundledSdkDir = undefined;
+  }
+});
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -27,7 +67,7 @@ afterEach(() => {
 });
 
 describe('AcpSubagentDriver mode contracts, spawn-isolation protection, verified permissions, steering, & unresponsive cancel', () => {
-  it('enforces agy/opencode spawn isolation, rejects allow_always substitution, joins toolCallId context, negotiates _session/steering, and reaps unresponsive ACP peers on cancel', async () => {
+  function setupStandardAcpFixture(cancelSettleGraceMs = 400) {
     const dir = makeTempDir('acp-driver-test-');
     const stateDir = join(dir, 'state');
     const pluginDataDir = join(dir, 'plugin-data');
@@ -40,10 +80,7 @@ describe('AcpSubagentDriver mode contracts, spawn-isolation protection, verified
     mkdirSync(binDir, { recursive: true });
 
     const mockAgentScript = join(dir, 'mock-acp-agent.mjs');
-    const sdkUrl = new URL(
-      '../node_modules/@agentclientprotocol/sdk/dist/v1/stable/acp.js',
-      import.meta.url,
-    ).href;
+    const sdkUrl = fastSdkUrl;
 
     writeFileSync(
       mockAgentScript,
@@ -134,8 +171,6 @@ const app = agent({ name: 'mock-acp-agent' })
     }
 
     if (text === 'DSH_SPLIT_TOOL_PERMISSION') {
-      // DeepSeek-style: send tool details via session/update first, then bare toolCallId in requestPermission,
-      // and offer ONLY allow_always + reject_once (no allow_once!) so auto-approval MUST escalate!
       await connRef.client.notify(methods.client.session.update, {
         sessionId: params.sessionId,
         update: {
@@ -208,7 +243,6 @@ const app = agent({ name: 'mock-acp-agent' })
 
     if (text === 'HANG_IGNORE_CANCEL') {
       writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
-      // Ignore session/cancel and never settle prompt!
       await new Promise(() => {});
     }
 
@@ -267,7 +301,6 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       join(pluginDataDir, 'config.json'),
       JSON.stringify({
         defaultPermissionTier: 'workspace-write',
-        maxPermissionTier: 'full-access',
         acp: {
           defaultTarget: 'with-modes',
           targets: {
@@ -291,14 +324,26 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       }),
     );
 
-    const driver = new AcpSubagentDriver({ customStateDir: stateDir });
+    const driver = new AcpSubagentDriver({ customStateDir: stateDir, cancelSettleGraceMs });
     const pool = new SessionPool({
+      stateDir,
       drivers: new Map([['acp', driver]]),
+    });
+    const ownerAcp = mintCallerPrincipal({
+      kind: 'mcp_model',
+      ownerConversationId: 'owner-acp',
+      uiNegotiated: false,
     });
     const pathEnv =
       process.platform === 'win32'
         ? `${binDir};${process.env.SystemRoot ?? 'C:\\Windows'}\\System32`
         : binDir;
+
+    return { dir, stateDir, pluginDataDir, workspaceDir, pidFile, pool, ownerAcp, pathEnv };
+  }
+
+  it('enforces target mode contracts, opencode/agy spawn isolation, and fail-closed extractVerifiedTargetScope', async () => {
+    const { pluginDataDir, workspaceDir, pool, ownerAcp, pathEnv } = setupStandardAcpFixture();
 
     try {
       // D-11 regression: AMBIGUOUS_INPUT_KEYS (`command`, `shell`, etc.) MUST fail closed even when `kind === "think"`!
@@ -336,48 +381,41 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
 
       // 1. Custom target without modes: fails closed on read-only AND rejects fake in-place tier transitions!
       await expect(
-        pool.run({
-          driver: 'acp',
-          target: 'no-modes',
+        pool.runSubagent(ownerAcp, {
+          agent: 'no-modes',
           prompt: 'CHECK_MODE',
           permissionTier: 'read-only',
           cwd: workspaceDir,
           pluginDataDir,
-          callerOwnerId: 'owner-acp',
           waitMs: 30_000,
         }),
       ).rejects.toThrow(/does not advertise a read-only\/plan mode/);
 
-      const noModeSess = await pool.run({
-        driver: 'acp',
-        target: 'no-modes',
+      const noModeSess = await pool.runSubagent(ownerAcp, {
+        agent: 'no-modes',
         prompt: 'CHECK_MODE',
         permissionTier: 'workspace-write',
         cwd: workspaceDir,
         pluginDataDir,
-        callerOwnerId: 'owner-acp',
         waitMs: 30_000,
       });
       await expect(
-        pool.resume({
+        pool.sendSubagent(ownerAcp, {
           sessionId: noModeSess.session.sessionId,
           prompt: 'CHECK_MODE',
           permissionTier: 'full-access',
-          callerOwnerId: 'owner-acp',
           waitMs: 30_000,
         }),
       ).rejects.toThrow(/does not advertise a runtime mode/);
-      await pool.close(noModeSess.session.sessionId, 'owner-acp', 'acp');
+      await pool.cancel(ownerAcp, noModeSess.session.sessionId, 'session');
 
       // 2. OpenCode AND Antigravity (`agy --dangerously-skip-permissions`) reject cross-bucket tier changes!
-      const ocSession = await pool.run({
-        driver: 'acp',
-        target: 'opencode',
+      const ocSession = await pool.runSubagent(ownerAcp, {
+        agent: 'opencode',
         prompt: 'CHECK_MODE',
         permissionTier: 'read-only',
         cwd: workspaceDir,
         pluginDataDir,
-        callerOwnerId: 'owner-acp',
         callerEnv: { PATH: pathEnv },
         waitMs: 30_000,
       });
@@ -385,87 +423,84 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       expect(ocSession.output).toContain('"*":"deny"');
 
       await expect(
-        pool.resume({
+        pool.sendSubagent(ownerAcp, {
           sessionId: ocSession.session.sessionId,
           prompt: 'CHECK_MODE',
           permissionTier: 'workspace-write',
-          callerOwnerId: 'owner-acp',
           waitMs: 30_000,
         }),
       ).rejects.toThrow(/static OPENCODE_PERMISSION/);
-      await pool.close(ocSession.session.sessionId, 'owner-acp', 'acp');
+      await pool.cancel(ownerAcp, ocSession.session.sessionId, 'session');
 
-      const agyFull = await pool.run({
-        driver: 'acp',
-        target: 'agy',
+      const agyFull = await pool.runSubagent(ownerAcp, {
+        agent: 'agy',
         prompt: 'CHECK_MODE',
         permissionTier: 'full-access',
         cwd: workspaceDir,
         pluginDataDir,
-        callerOwnerId: 'owner-acp',
         callerEnv: { PATH: pathEnv },
         waitMs: 30_000,
       });
       expect(agyFull.output).toContain('--dangerously-skip-permissions');
       // HP-2 regression: `agy` launched with `--dangerously-skip-permissions` MUST reject downgrading in-place!
       await expect(
-        pool.resume({
+        pool.sendSubagent(ownerAcp, {
           sessionId: agyFull.session.sessionId,
           prompt: 'CHECK_MODE',
           permissionTier: 'workspace-write',
-          callerOwnerId: 'owner-acp',
           waitMs: 30_000,
         }),
       ).rejects.toThrow(/dangerously-skip-permissions/);
-      await pool.close(agyFull.session.sessionId, 'owner-acp', 'acp');
+      await pool.cancel(ownerAcp, agyFull.session.sessionId, 'session');
 
       // Round 6 Finding #2: `agy` without advertised `plan`/`read-only` mode MUST fail closed on `read-only`
-      // (both at `run` AND on `resume` downgrade from `workspace-write`), never relying on `--sandbox` alone!
+      // (both at `run` AND on `send` downgrade from `workspace-write`), never relying on `--sandbox` alone!
       await expect(
-        pool.run({
-          driver: 'acp',
-          target: 'agy',
+        pool.runSubagent(ownerAcp, {
+          agent: 'agy',
           prompt: 'CHECK_MODE',
           permissionTier: 'read-only',
           cwd: workspaceDir,
           pluginDataDir,
-          callerOwnerId: 'owner-acp',
           callerEnv: { PATH: pathEnv, HAGENCY_MOCK_NO_AGY_MODES: '1' },
           waitMs: 30_000,
         }),
       ).rejects.toThrow(/does not advertise a read-only\/plan mode/);
 
-      const agyNoModesWs = await pool.run({
-        driver: 'acp',
-        target: 'agy',
+      const agyNoModesWs = await pool.runSubagent(ownerAcp, {
+        agent: 'agy',
         prompt: 'CHECK_MODE',
         permissionTier: 'workspace-write',
         cwd: workspaceDir,
         pluginDataDir,
-        callerOwnerId: 'owner-acp',
         callerEnv: { PATH: pathEnv, HAGENCY_MOCK_NO_AGY_MODES: '1' },
         waitMs: 30_000,
       });
       await expect(
-        pool.resume({
+        pool.sendSubagent(ownerAcp, {
           sessionId: agyNoModesWs.session.sessionId,
           prompt: 'CHECK_MODE',
           permissionTier: 'read-only',
-          callerOwnerId: 'owner-acp',
           waitMs: 30_000,
         }),
       ).rejects.toThrow(/does not advertise a runtime mode for permissionTier="read-only"/);
-      await pool.close(agyNoModesWs.session.sessionId, 'owner-acp', 'acp');
+      await pool.cancel(ownerAcp, agyNoModesWs.session.sessionId, 'session');
+    } finally {
+      await pool.disposeAll();
+    }
+  });
 
+  it('verifies rawInput one-shot auto-approval, joins split toolCallId metadata, blocks downgrade after allow_always, and streams 8 MiB frames', async () => {
+    const { pluginDataDir, workspaceDir, pool, ownerAcp } = setupStandardAcpFixture();
+
+    try {
       // 3. Verified `rawInput` auto-approves with `once-1` (never `always-1`), while split tool_call + allow_always-only escalates!
-      const r1 = await pool.run({
-        driver: 'acp',
-        target: 'with-modes',
+      const r1 = await pool.runSubagent(ownerAcp, {
+        agent: 'with-modes',
         prompt: 'EDIT_VERIFIED_RAW_INPUT',
         permissionTier: 'workspace-write',
         cwd: workspaceDir,
         pluginDataDir,
-        callerOwnerId: 'owner-acp',
         waitMs: 30_000,
       });
       expect(r1.status).toBe('settled');
@@ -473,10 +508,9 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       expect(r1.output).toBe('mode=auto;picked=once-1');
       expect(r1.session.capabilities.steer).toBe(false);
 
-      const dshSplit = await pool.resume({
+      const dshSplit = await pool.sendSubagent(ownerAcp, {
         sessionId: r1.session.sessionId,
         prompt: 'DSH_SPLIT_TOOL_PERMISSION',
-        callerOwnerId: 'owner-acp',
         waitMs: 30_000,
       });
       // Escalated because only `allow_always` was offered, AND joined `title` + `toolKind` + `locations` from cached `tool_call`!
@@ -488,20 +522,18 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
 
       // M-6: `approved` when NO `allow_once` option exists rejects non-destructively at `respond` time, keeping request pending!
       await expect(
-        pool.respond({
+        pool.respond(ownerAcp, {
           sessionId: r1.session.sessionId,
           requestId: dshReq.requestId,
           resolution: { outcome: 'approved', rememberForSession: false },
-          callerOwnerId: 'owner-acp',
           waitMs: 5_000,
         }),
       ).rejects.toThrow(/no one-shot allow option/);
 
-      const dshResolved = await pool.respond({
+      const dshResolved = await pool.respond(ownerAcp, {
         sessionId: r1.session.sessionId,
         requestId: dshReq.requestId,
         resolution: { outcome: 'denied' },
-        callerOwnerId: 'owner-acp',
         waitMs: 30_000,
       });
       expect(dshResolved.status).toBe('settled');
@@ -509,11 +541,10 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       expect(dshResolved.output).toContain('"optionId":"reject-only"');
 
       // 3b. `onApprovalRequest: 'deny'` selects `reject_once` (`reject-only`) without prompting and falls back to `cancelled` when only `reject_always` exists!
-      const autoDeniedOnce = await pool.resume({
+      const autoDeniedOnce = await pool.sendSubagent(ownerAcp, {
         sessionId: r1.session.sessionId,
         prompt: 'DSH_SPLIT_TOOL_PERMISSION',
         onApprovalRequest: 'deny',
-        callerOwnerId: 'owner-acp',
         waitMs: 30_000,
       });
       expect(autoDeniedOnce.status).toBe('settled');
@@ -521,11 +552,10 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       expect(autoDeniedOnce.autoDeniedCount).toBe(1);
       expect(autoDeniedOnce.output).toContain('"optionId":"reject-only"');
 
-      const autoDeniedCancelled = await pool.resume({
+      const autoDeniedCancelled = await pool.sendSubagent(ownerAcp, {
         sessionId: r1.session.sessionId,
         prompt: 'REJECT_ALWAYS_ONLY_PERMISSION',
         onApprovalRequest: 'deny',
-        callerOwnerId: 'owner-acp',
         waitMs: 30_000,
       });
       expect(autoDeniedCancelled.status).toBe('settled');
@@ -535,30 +565,27 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       expect(autoDeniedCancelled.output).not.toContain('always-reject');
 
       // 4. Downgrading permissionTier on resume switches native ACP mode to `plan`
-      const r2 = await pool.resume({
+      const r2 = await pool.sendSubagent(ownerAcp, {
         sessionId: r1.session.sessionId,
         prompt: 'CHECK_MODE',
         permissionTier: 'read-only',
-        callerOwnerId: 'owner-acp',
         waitMs: 30_000,
       });
       expect(r2.output).toContain('mode=plan');
       expect(r2.session.permissionTier).toBe('read-only');
 
       // 4b. M-6: Once `allow_always` IS explicitly selected by caller, subsequent downgrade to `read-only` is blocked!
-      const dshGrantReq = await pool.resume({
+      const dshGrantReq = await pool.sendSubagent(ownerAcp, {
         sessionId: r1.session.sessionId,
         prompt: 'DSH_SPLIT_TOOL_PERMISSION',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-acp',
         waitMs: 30_000,
       });
       expect(dshGrantReq.status).toBe('requires_action');
-      const dshGranted = await pool.respond({
+      const dshGranted = await pool.respond(ownerAcp, {
         sessionId: r1.session.sessionId,
         requestId: dshGrantReq.pendingRequests![0]!.requestId,
         resolution: { outcome: 'selected', optionId: 'always-only' },
-        callerOwnerId: 'owner-acp',
         waitMs: 30_000,
       });
       expect(dshGranted.status).toBe('settled');
@@ -566,104 +593,126 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       expect(dshGranted.output).toContain('"optionId":"always-only"');
 
       await expect(
-        pool.resume({
+        pool.sendSubagent(ownerAcp, {
           sessionId: r1.session.sessionId,
           prompt: 'CHECK_MODE',
           permissionTier: 'read-only',
-          callerOwnerId: 'owner-acp',
           waitMs: 30_000,
         }),
       ).rejects.toThrow(/persistent agent-side permission/);
 
       // 5. 8 MiB single-line frame parses cleanly without activeTurnText blowup
-      const rBig = await pool.resume({
+      const rBig = await pool.sendSubagent(ownerAcp, {
         sessionId: r1.session.sessionId,
         prompt: 'LARGE_8MB',
-        callerOwnerId: 'owner-acp',
         waitMs: 30_000,
       });
       expect(rBig.status).toBe('settled');
       expect(rBig.stopReason).toBe('completed');
       expect(rBig.output).toBe(`len=${8 * 1024 * 1024}`);
-      await pool.close(r1.session.sessionId, 'owner-acp', 'acp');
+      await pool.cancel(ownerAcp, r1.session.sessionId, 'session');
+    } finally {
+      await pool.disposeAll();
+    }
+  });
+
+  it('negotiates _session/steering, warns on non-vision ACP image attachment fallback, and reaps unresponsive ACP peers on cancel', async () => {
+    const { pluginDataDir, workspaceDir, pidFile, pool, ownerAcp } = setupStandardAcpFixture(400);
+    const sideOwner = mintCallerPrincipal({
+      kind: 'mcp_app',
+      ownerConversationId: 'owner-acp-side',
+    });
+
+    try {
+      // Non-vision ACP target emits explicit status_note warning when user attaches an image
+      const imgSnap = await pool.sendSideChat(sideOwner, {
+        agent: 'with-modes',
+        prompt: 'CHECK_MODE',
+        cwd: workspaceDir,
+        pluginDataDir,
+        attachments: [
+          {
+            kind: 'image',
+            name: 'diagram.png',
+            mimeType: 'image/png',
+            byteLength: 4,
+            dataBase64: Buffer.from('PNG!').toString('base64'),
+          },
+        ],
+        waitMs: 10_000,
+      });
+      const imgTr = pool.readTranscript(sideOwner, imgSnap.session.sessionId, 0, {
+        scope: 'full',
+      });
+      expect(
+        imgTr.events.some(
+          (e) =>
+            e.payload.type === 'status_note' &&
+            e.payload.tone === 'warn' &&
+            e.payload.text.includes('promptCapabilities.image'),
+        ),
+      ).toBe(true);
+      await pool.cancel(sideOwner, imgSnap.session.sessionId, 'session');
 
       // 6. Real `_meta.steering.supported` negotiation + `_session/steering` request + unresponsive cancel reap!
-      const steerRunning = await pool.run({
-        driver: 'acp',
-        target: 'with-steer',
+      const steerRunning = await pool.runSubagent(ownerAcp, {
+        agent: 'with-steer',
         prompt: 'WAIT_FOR_STEER',
         permissionTier: 'read-only',
         cwd: workspaceDir,
         pluginDataDir,
-        callerOwnerId: 'owner-acp',
         waitMs: 50,
       });
       expect(steerRunning.status).toBe('running');
 
       // Deterministically wait for child ESM cold-boot + `WAIT_FOR_STEER` prompt handler readiness
       const readyDeadline = Date.now() + 20_000;
-      let trReady = pool.readTranscript({
-        sessionId: steerRunning.session.sessionId,
-        callerOwnerId: 'owner-acp',
-        expectedDriver: 'acp',
-      });
+      let trReady = pool.readTranscript(ownerAcp, steerRunning.session.sessionId);
       while (
         Date.now() < readyDeadline &&
         !trReady.events.some(
-          (e) => e.payload.type === 'thought_delta' && e.payload.text.includes('STEER_READY'),
+          (e) =>
+            e.payload.type === 'message_segment' &&
+            e.payload.role === 'thought' &&
+            e.payload.text.includes('STEER_READY'),
         )
       ) {
         await new Promise((r) => setTimeout(r, 40));
-        trReady = pool.readTranscript({
-          sessionId: steerRunning.session.sessionId,
-          callerOwnerId: 'owner-acp',
-          expectedDriver: 'acp',
-        });
+        trReady = pool.readTranscript(ownerAcp, steerRunning.session.sessionId);
       }
       expect(trReady.session!.state).toBe('running');
       expect(trReady.session!.capabilities.steer).toBe(true);
 
       const rejectedSteer = await pool.steer(
+        ownerAcp,
         steerRunning.session.sessionId,
         'STEER_WHEN_NO_TURN',
-        'owner-acp',
-        'acp',
       );
       expect(rejectedSteer.accepted).toBe(false);
       expect(rejectedSteer.reason).toContain('promptRequired');
 
       const acceptedSteer = await pool.steer(
+        ownerAcp,
         steerRunning.session.sessionId,
         'FOCUS_SECURITY',
-        'owner-acp',
-        'acp',
       );
       expect(acceptedSteer.accepted).toBe(true);
 
-      const steerDone = await pool.wait(
-        steerRunning.session.sessionId,
-        5_000,
-        0,
-        'owner-acp',
-        'acp',
-      );
+      const steerDone = await pool.wait(ownerAcp, steerRunning.session.sessionId, {
+        waitMs: 5_000,
+      });
       expect(steerDone.status).toBe('settled');
       expect(steerDone.stopReason).toBe('completed');
       expect(steerDone.output).toBe('steered=FOCUS_SECURITY;idleBehavior=promptRequired');
 
       // HP-5 regression: non-cooperative ACP child ignoring `session/cancel` is terminated within bounded grace!
-      const hungSnap = await pool.resume({
+      const hungSnap = await pool.sendSubagent(ownerAcp, {
         sessionId: steerRunning.session.sessionId,
         prompt: 'HANG_IGNORE_CANCEL',
-        callerOwnerId: 'owner-acp',
         waitMs: 250,
       });
       expect(hungSnap.status).toBe('running');
-      const interruptedHung = await pool.interrupt(
-        steerRunning.session.sessionId,
-        'owner-acp',
-        'acp',
-      );
+      const interruptedHung = await pool.cancel(ownerAcp, steerRunning.session.sessionId, 'turn');
       expect(interruptedHung.state).toBe('closed');
       expect(pool.activeSessionCount).toBe(0);
 
@@ -736,10 +785,7 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
     mkdirSync(extraDir, { recursive: true });
     mkdirSync(binDir, { recursive: true });
 
-    const sdkUrl = new URL(
-      '../node_modules/@agentclientprotocol/sdk/dist/v1/stable/acp.js',
-      import.meta.url,
-    ).href;
+    const sdkUrl = fastSdkUrl;
 
     const mockDshScript = join(dir, 'mock-dsh.mjs');
     writeFileSync(
@@ -860,7 +906,6 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       join(pluginDataDir, 'config.json'),
       JSON.stringify({
         defaultPermissionTier: 'workspace-write',
-        maxPermissionTier: 'full-access',
         acp: {
           targets: {
             'slow-mode': {
@@ -873,8 +918,13 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       }),
     );
 
-    const driver = new AcpSubagentDriver({ customStateDir: stateDir });
-    const pool = new SessionPool({ drivers: new Map([['acp', driver]]) });
+    const driver = new AcpSubagentDriver({ customStateDir: stateDir, cancelSettleGraceMs: 400 });
+    const pool = new SessionPool({ stateDir, drivers: new Map([['acp', driver]]) });
+    const ownerDsh = mintCallerPrincipal({
+      kind: 'mcp_model',
+      ownerConversationId: 'owner-dsh',
+      uiNegotiated: false,
+    });
     const pathEnv =
       process.platform === 'win32'
         ? `${binDir};${process.env.SystemRoot ?? 'C:\\Windows'}\\System32`
@@ -883,30 +933,26 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
     try {
       // 1. P2 #21: `additionalDirectories` rejected cleanly when agent does not advertise capability
       await expect(
-        pool.run({
-          driver: 'acp',
-          target: 'dsh',
+        pool.runSubagent(ownerDsh, {
+          agent: 'dsh',
           prompt: 'CHECK',
           permissionTier: 'read-only',
           cwd: workspaceDir,
           additionalDirectories: [extraDir],
           pluginDataDir,
-          callerOwnerId: 'owner-dsh',
           callerEnv: { PATH: pathEnv },
           waitMs: 10_000,
         }),
       ).rejects.toThrow(/sessionCapabilities\.additionalDirectories/);
 
       // 2. P1 #1 + P2 #21: `dsh` works at `read-only` via `DSH_PERMISSION_MODE=read-only` AND resolves bare `deepseek-v4-flash` to grouped tuple!
-      const dshRo = await pool.run({
-        driver: 'acp',
-        target: 'dsh',
+      const dshRo = await pool.runSubagent(ownerDsh, {
+        agent: 'dsh',
         prompt: 'CHECK',
         model: 'deepseek-v4-flash',
         permissionTier: 'read-only',
         cwd: workspaceDir,
         pluginDataDir,
-        callerOwnerId: 'owner-dsh',
         callerEnv: { PATH: pathEnv },
         waitMs: 10_000,
       });
@@ -918,64 +964,54 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
 
       // Spawn-isolation: `dsh` launched at `read-only` rejects in-place escalation to `workspace-write`!
       await expect(
-        pool.resume({
+        pool.sendSubagent(ownerDsh, {
           sessionId: dshRo.session.sessionId,
           prompt: 'CHECK',
           permissionTier: 'workspace-write',
-          callerOwnerId: 'owner-dsh',
           waitMs: 5_000,
         }),
       ).rejects.toThrow(/DSH_PERMISSION_MODE/);
 
       // 3. P1 #9: 2.25 MiB multi-chunk answer is NOT truncated at 2 MiB; paging recovers exact suffix!
-      const bigMulti = await pool.resume({
+      const bigMulti = await pool.sendSubagent(ownerDsh, {
         sessionId: dshRo.session.sessionId,
         prompt: 'MULTI_CHUNK_2_25MB',
-        callerOwnerId: 'owner-dsh',
         waitMs: 15_000,
       });
       expect(bigMulti.status).toBe('settled');
       expect(bigMulti.stopReason).toBe('completed');
       expect(bigMulti.outputTruncated).toBe(true);
       expect(bigMulti.outputTotalChars).toBe(36 * 65_536 + '__TAIL_2_25MB__'.length);
-      const tailPeek = pool.peek(
-        dshRo.session.sessionId,
-        0,
-        0,
-        'owner-dsh',
-        'acp',
-        bigMulti.outputTotalChars! - '__TAIL_2_25MB__'.length,
-        64,
-      );
+      const tailPeek = pool.peek(ownerDsh, dshRo.session.sessionId, {
+        outputOffset: bigMulti.outputTotalChars! - '__TAIL_2_25MB__'.length,
+        outputLimit: 64,
+      });
       expect(tailPeek.outputSlice).toBe('__TAIL_2_25MB__');
-      await pool.close(dshRo.session.sessionId, 'owner-dsh', 'acp');
+      await pool.cancel(ownerDsh, dshRo.session.sessionId, 'session');
 
       // 4. P1 #3: Cancelling a turn while `session/set_mode` is still pending retires the handle instead of returning indeterminate mode to `idle`!
-      const slowModeInit = await pool.run({
-        driver: 'acp',
-        target: 'slow-mode',
+      const slowModeInit = await pool.runSubagent(ownerDsh, {
+        agent: 'slow-mode',
         prompt: 'CHECK',
         permissionTier: 'read-only',
         cwd: workspaceDir,
         pluginDataDir,
-        callerOwnerId: 'owner-dsh',
         waitMs: 10_000,
       });
       expect(slowModeInit.status).toBe('settled');
       expect(slowModeInit.stopReason).toBe('completed');
 
-      const midSwitchResume = await pool.resume({
+      const midSwitchResume = await pool.sendSubagent(ownerDsh, {
         sessionId: slowModeInit.session.sessionId,
         prompt: 'CHECK',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-dsh',
         waitMs: 50,
       });
       expect(midSwitchResume.status).toBe('running');
-      const afterMidSwitchInterrupt = await pool.interrupt(
+      const afterMidSwitchInterrupt = await pool.cancel(
+        ownerDsh,
         slowModeInit.session.sessionId,
-        'owner-dsh',
-        'acp',
+        'turn',
       );
       expect(afterMidSwitchInterrupt.state).toBe('closed');
     } finally {
@@ -983,7 +1019,7 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
     }
   });
 
-  it('covers live ACP config_option_update control sync, full-bridge Chooser Guard, OpenCode qN_custom pairing, and scoped agy quirks (>32 openNonDaemonToolIds, trailing error detection, bounded session/close)', async () => {
+  function setupV7QuirksFixture() {
     const dir = makeTempDir('acp-v7-quirks-');
     const stateDir = join(dir, 'state');
     const pluginDataDir = join(dir, 'plugin-data');
@@ -994,10 +1030,7 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
     mkdirSync(workspaceDir, { recursive: true });
     mkdirSync(binDir, { recursive: true });
 
-    const sdkUrl = new URL(
-      '../node_modules/@agentclientprotocol/sdk/dist/v1/stable/acp.js',
-      import.meta.url,
-    ).href;
+    const sdkUrl = fastSdkUrl;
 
     // Mock 1: `agy` target exercising AGY_CLI_DISABLE_AUTO_UPDATE=true, >32 concurrent non-daemon tool calls
     // (plus IsDaemon:true & schedule), unquoted vs fenced trailing executor errors, Chooser Guard, and session/close!
@@ -1427,8 +1460,82 @@ const app = agent({ name: 'opencode-mock' })
       await connRef.client.notify(methods.client.session.update, {
         sessionId: params.sessionId,
         update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_bash_long',
+          title: 'bash',
+          kind: 'execute',
+          status: 'in_progress',
+          rawInput: {
+            command: 'for i in $(seq 1 120); do\\n  echo "row-$i"\\ndone',
+            cwd: ${JSON.stringify(workspaceDir)},
+          },
+        },
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call_bash_long',
+          status: 'completed',
+          rawOutput: {
+            exitCode: 2,
+            stdout: 'L'.repeat(6_000),
+          },
+        },
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call_diff_1',
+          title: 'edit',
+          kind: 'edit',
+          status: 'completed',
+          content: [
+            {
+              type: 'diff',
+              path: ${JSON.stringify(join(workspaceDir, 'src/app.ts'))},
+              oldText: 'const a = 1;\\n',
+              newText: 'const a = 2;\\nconst b = 3;\\n',
+            },
+          ],
+        },
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: 'Trajectory OK' },
+        },
+      });
+      return { stopReason: 'end_turn' };
+    }
+    if (promptText === 'RETRY_SPLIT_CHECK') {
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Partial before drop.' },
+        },
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'session_info_update',
+          _meta: {
+            'opencode/retry': {
+              attempt: 2,
+              nextRetryAt: '2026-12-05T12:00:05Z',
+              error: { name: 'ConnectionError', data: { message: 'ECONNRESET' } },
+            },
+          },
+        },
+      });
+      await connRef.client.notify(methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'No tests were run, as requested.' },
         },
       });
       return { stopReason: 'end_turn' };
@@ -1485,16 +1592,27 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       join(pluginDataDir, 'config.json'),
       JSON.stringify({
         defaultPermissionTier: 'full-access',
-        maxPermissionTier: 'full-access',
       }),
     );
 
-    const driver = new AcpSubagentDriver({ customStateDir: stateDir });
+    const driver = new AcpSubagentDriver({ customStateDir: stateDir, cancelSettleGraceMs: 400 });
     const pool = new SessionPool({ drivers: new Map([['acp', driver]]), stateDir });
+    const ownerV7 = mintCallerPrincipal({
+      kind: 'mcp_model',
+      ownerConversationId: 'owner-v7',
+      uiNegotiated: false,
+    });
     const pathEnv =
       process.platform === 'win32'
         ? `${binDir};${process.env.SystemRoot ?? 'C:\\Windows'}\\System32`
         : binDir;
+
+    return { dir, pluginDataDir, workspaceDir, sessionCloseMarker, driver, pool, ownerV7, pathEnv };
+  }
+
+  it('covers probeCatalog session/close, full-bridge Chooser Guard, live config_option_update sync, and scoped agy deferred-tool & trailing-error quirks', async () => {
+    const { pluginDataDir, workspaceDir, sessionCloseMarker, driver, pool, ownerV7, pathEnv } =
+      setupV7QuirksFixture();
 
     try {
       // 1. Passive `probeCatalog` (`force !== true`) returns `origin: 'unknown'` without spawning;
@@ -1520,52 +1638,46 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
 
       // 2. Full-bridge Chooser Guard: even at `full-access` on a verified workspace path,
       //    multiple `allow_once` choices MUST escalate, reject generic `approved`, and require `selected`!
-      const sChooser = await pool.run({
-        driver: 'acp',
-        target: 'agy',
+      const sChooser = await pool.runSubagent(ownerV7, {
+        agent: 'agy',
         prompt: 'CHOOSER_GUARD',
         permissionTier: 'full-access',
         cwd: workspaceDir,
         pluginDataDir,
-        callerOwnerId: 'owner-v7',
         callerEnv: { PATH: pathEnv },
         waitMs: 10_000,
       });
       expect(sChooser.status).toBe('requires_action');
       expect(sChooser.pendingRequests![0]!.requiresExplicitSelection).toBe(true);
       await expect(
-        pool.respond({
+        pool.respond(ownerV7, {
           sessionId: sChooser.session.sessionId,
           requestId: sChooser.pendingRequests![0]!.requestId,
           resolution: { outcome: 'approved', rememberForSession: true },
-          callerOwnerId: 'owner-v7',
         }),
       ).rejects.toThrow(/explicit option selection|optionId/i);
 
-      const sChosen = await pool.respond({
+      const sChosen = await pool.respond(ownerV7, {
         sessionId: sChooser.session.sessionId,
         requestId: sChooser.pendingRequests![0]!.requestId,
         resolution: { outcome: 'selected', optionId: 'slot_green' },
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sChosen.output).toContain('"optionId":"slot_green"');
 
       // 3. Live `config_option_update` sync: switching model to `gemini-2.5-flash` updates effort options (`low`) cleanly!
-      const sModelSwitch = await pool.resume({
+      const sModelSwitch = await pool.sendSubagent(ownerV7, {
         sessionId: sChooser.session.sessionId,
         prompt: 'CHECK_CONTROLS',
         model: 'gemini-2.5-flash',
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sModelSwitch.output).toBe('model=gemini-2.5-flash;effort=low');
 
       // 4. Scoped `agy` >32 (`36`) concurrent `openNonDaemonToolIds` defers premature `end_turn` while ignoring `IsDaemon` & `schedule`!
-      const sDeferred = await pool.resume({
+      const sDeferred = await pool.sendSubagent(ownerV7, {
         sessionId: sChooser.session.sessionId,
         prompt: 'DEFERRED_36_TOOLS',
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sDeferred.status).toBe('settled');
@@ -1573,35 +1685,39 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       expect(sDeferred.output).toBe('all-36-settled;autoUpdateDisabled=true');
 
       // 5. Scoped `agy` trailing executor error detection: fenced code block is `completed`, unquoted trailing error fails (`failed`)!
-      const sFencedOk = await pool.resume({
+      const sFencedOk = await pool.sendSubagent(ownerV7, {
         sessionId: sChooser.session.sessionId,
         prompt: 'TRAILING_FENCED_ERROR_DOC',
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sFencedOk.status).toBe('settled');
       expect(sFencedOk.stopReason).toBe('completed');
 
-      const sUnquotedErr = await pool.resume({
+      const sUnquotedErr = await pool.sendSubagent(ownerV7, {
         sessionId: sChooser.session.sessionId,
         prompt: 'TRAILING_UNQUOTED_ERROR',
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sUnquotedErr.status).toBe('settled');
       expect(sUnquotedErr.session.state).toBe('failed');
       expect(sUnquotedErr.stopReason).toBe('error');
+    } finally {
+      await pool.disposeAll();
+    }
+  });
 
+  it('pairs OpenCode q0_custom freeform elicitations, projects trajectory events, and cold-resumes over session/resume', async () => {
+    const { pluginDataDir, workspaceDir, pool, ownerV7, pathEnv } = setupV7QuirksFixture();
+
+    try {
       // 6. Scoped OpenCode `q0` + `q0_custom` elicitation pairing: `onApprovalRequest: 'deny'` auto-cancels Turn 1 without leaking to Turn 2!
-      const sOcAutoDenied = await pool.run({
-        driver: 'acp',
-        target: 'opencode',
+      const sOcAutoDenied = await pool.runSubagent(ownerV7, {
+        agent: 'opencode',
         prompt: 'ASK_Q',
         permissionTier: 'workspace-write',
         onApprovalRequest: 'deny',
         cwd: workspaceDir,
         pluginDataDir,
-        callerOwnerId: 'owner-v7',
         callerEnv: { PATH: pathEnv },
         waitMs: 10_000,
       });
@@ -1609,37 +1725,31 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       expect(sOcAutoDenied.autoDeniedCount).toBe(1);
       expect(sOcAutoDenied.output).toContain('"action":"cancel"');
 
-      const sOc = await pool.resume({
+      const sOc = await pool.sendSubagent(ownerV7, {
         sessionId: sOcAutoDenied.session.sessionId,
         prompt: 'ASK_Q',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sOc.status).toBe('requires_action');
       expect(sOc.pendingRequests![0]!.kind).toBe('elicitation');
-      const sOcDone = await pool.respond({
+      const sOcDone = await pool.respond(ownerV7, {
         sessionId: sOc.session.sessionId,
         requestId: sOc.pendingRequests![0]!.requestId,
         resolution: { outcome: 'answers', answers: { q0: 'Node test runner' } },
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sOcDone.output).toContain('"q0":"Other (specify)"');
       expect(sOcDone.output).toContain('"q0_custom":"Node test runner"');
 
-      const sOcTraj = await pool.resume({
+      const sOcTraj = await pool.sendSubagent(ownerV7, {
         sessionId: sOc.session.sessionId,
         prompt: 'TRAJECTORY_CHECK',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-v7',
         waitMs: 10_000,
       });
       expect(sOcTraj.output).toBe('Trajectory OK');
-      const ocTranscript = pool.readTranscript({
-        sessionId: sOc.session.sessionId,
-        afterSeq: 0,
-        callerOwnerId: 'owner-v7',
+      const ocTranscript = pool.readTranscript(ownerV7, sOc.session.sessionId, 0, {
         scope: 'full',
       });
       expect(
@@ -1653,7 +1763,8 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       expect(
         ocTranscript.events.some(
           (e) =>
-            e.payload.type === 'thought_delta' &&
+            e.payload.type === 'message_segment' &&
+            e.payload.role === 'thought' &&
             e.payload.text.includes('Inspecting package metadata'),
         ),
       ).toBe(true);
@@ -1663,29 +1774,85 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
             e.payload.type === 'tool_call' &&
             e.payload.toolCallId === 'call_read_1' &&
             e.payload.status === 'completed' &&
-            e.payload.outputSnapshot === 'Read 12 lines',
+            e.payload.outputSnapshot === 'Read 12 lines' &&
+            e.payload.presentation?.kind === 'read' &&
+            e.payload.presentation.path === join(workspaceDir, 'package.json'),
+        ),
+      ).toBe(true);
+      expect(
+        ocTranscript.events.some(
+          (e) =>
+            e.payload.type === 'tool_call' &&
+            e.payload.toolCallId === 'call_bash_long' &&
+            e.payload.status === 'completed' &&
+            e.payload.outputSnapshot?.length === 6_000 &&
+            e.payload.presentation?.kind === 'terminal' &&
+            e.payload.presentation.command === 'for i in $(seq 1 120); do\n  echo "row-$i"\ndone' &&
+            e.payload.presentation.cwd === workspaceDir &&
+            e.payload.presentation.exitCode === 2,
+        ),
+      ).toBe(true);
+      expect(
+        ocTranscript.events.some(
+          (e) =>
+            e.payload.type === 'tool_call' &&
+            e.payload.toolCallId === 'call_diff_1' &&
+            e.payload.presentation?.kind === 'diff' &&
+            e.payload.presentation.path === join(workspaceDir, 'src/app.ts') &&
+            e.payload.presentation.oldText === 'const a = 1;\n' &&
+            e.payload.presentation.newText === 'const a = 2;\nconst b = 3;\n',
         ),
       ).toBe(true);
 
-      // Cold-resume over real ACP `session/resume` wire after `close()`!
-      await pool.close(sOc.session.sessionId, 'owner-v7', 'acp');
-      const sOcColdResumed = await pool.resume({
+      const sOcRetrySplit = await pool.sendSubagent(ownerV7, {
+        sessionId: sOc.session.sessionId,
+        prompt: 'RETRY_SPLIT_CHECK',
+        permissionTier: 'workspace-write',
+        waitMs: 10_000,
+      });
+      expect(sOcRetrySplit.status).toBe('settled');
+      const retrySplitEvents = pool
+        .readTranscript(ownerV7, sOc.session.sessionId, 0, { scope: 'full' })
+        .events.filter((e) => e.turnId === sOcRetrySplit.turnId);
+      const preIdx = retrySplitEvents.findIndex(
+        (e) =>
+          e.payload.type === 'message_segment' &&
+          e.payload.text.includes('Partial before drop.'),
+      );
+      const noteIdx = retrySplitEvents.findIndex(
+        (e) =>
+          e.payload.type === 'status_note' &&
+          e.payload.text.includes('attempt #2') &&
+          e.payload.text.includes('ECONNRESET'),
+      );
+      const postIdx = retrySplitEvents.findIndex(
+        (e) =>
+          e.payload.type === 'message_segment' &&
+          e.payload.text.includes('No tests were run, as requested.'),
+      );
+      expect(preIdx).toBeGreaterThanOrEqual(0);
+      expect(noteIdx).toBeGreaterThan(preIdx);
+      expect(postIdx).toBeGreaterThan(noteIdx);
+      const preSeg = retrySplitEvents[preIdx]!.payload as { segmentId: string };
+      const postSeg = retrySplitEvents[postIdx]!.payload as { segmentId: string };
+      expect(postSeg.segmentId).not.toBe(preSeg.segmentId);
+
+      // Cold-resume over real ACP `session/resume` wire after `cancel(..., 'session')`!
+      await pool.cancel(ownerV7, sOc.session.sessionId, 'session');
+      const sOcColdResumed = await pool.sendSubagent(ownerV7, {
         sessionId: sOc.session.sessionId,
         prompt: 'COLD_RESUME_CHECK',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-v7',
         callerEnv: { PATH: pathEnv },
         pluginDataDir,
         waitMs: 10_000,
       });
       expect(sOcColdResumed.output).toBe('Resumed native=oc-sess-1');
 
-      // 6b. On-demand ACP `session/list` (`listNativeSessions`) + `session/load` native history import!
-      const nativePage = await pool.listNativeSessions({
-        driver: 'acp',
-        target: 'opencode',
+      // 6b. On-demand ACP `session/list` (`listNativeSessions`) sees live bound `sOc` alongside unbound external sessions!
+      const nativePage = await pool.listNativeSessions(ownerV7, {
+        agent: 'opencode',
         cwd: workspaceDir,
-        callerOwnerId: 'owner-v7',
         callerEnv: { PATH: pathEnv },
         pluginDataDir,
       });
@@ -1697,14 +1864,20 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       expect(nativePage.sessions[1]?.boundSessionId).toBe(sOc.session.sessionId);
       expect(nativePage.sessions[1]?.historyHydrated).toBe(true);
       expect(nativePage.sessions[1]?.parentSessionId).toBe('ses_parent_0');
+    } finally {
+      await pool.disposeAll();
+    }
+  });
 
-      const importedSummary = await pool.importNativeSession({
-        driver: 'acp',
-        target: 'opencode',
+  it('hydrates bounded native history via session/load with session/resume fallback, legacy models catalog, and WSL->Windows Git Bash resolution', async () => {
+    const { dir, pluginDataDir, workspaceDir, pool, ownerV7, pathEnv } = setupV7QuirksFixture();
+
+    try {
+      const importedSummary = await pool.importNativeSession(ownerV7, {
+        agent: 'opencode',
         nativeSessionId: 'ses_ext_history_1',
         cwd: workspaceDir,
         label: 'Refactor hgc recursive config',
-        callerOwnerId: 'owner-v7',
         callerEnv: { PATH: pathEnv },
         pluginDataDir,
       });
@@ -1712,10 +1885,7 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       expect(importedSummary.state).toBe('closed');
       expect(importedSummary.turnCount).toBe(1);
 
-      const importedTr = pool.readTranscript({
-        sessionId: importedSummary.sessionId,
-        afterSeq: 0,
-        callerOwnerId: 'owner-v7',
+      const importedTr = pool.readTranscript(ownerV7, importedSummary.sessionId, 0, {
         scope: 'full',
       });
       expect(importedTr.status).toBe('retained');
@@ -1723,10 +1893,14 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       expect(importedTr.turns[0]?.turnId).toBe('turn-1');
       expect(importedTr.turns[0]?.promptText).toBe('Implement recursive hgc config stack');
       expect(importedTr.turns[0]?.outputText).toBe('Completed turn-1 recursive config refactor.');
+      expect(importedTr.turns[0]?.timingProvenance).toBe('unmeasured');
+      expect(importedTr.turns[0]?.startedAt).toBeUndefined();
+      expect(importedTr.turns[0]?.completedAt).toBeUndefined();
       expect(
         importedTr.events.some(
           (e) =>
-            e.payload.type === 'thought_delta' &&
+            e.payload.type === 'message_segment' &&
+            e.payload.role === 'thought' &&
             e.payload.text === 'Checking config merge precedence rules.',
         ),
       ).toBe(true);
@@ -1741,12 +1915,11 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         ),
       ).toBe(true);
 
-      // Follow-up `resume` on imported session runs as `turn-2` over fast `session/resume` without duplicating `turn-1`!
-      const importedTurn2 = await pool.resume({
+      // Follow-up `sendSubagent` on imported session runs as `turn-2` over fast `session/resume` without duplicating `turn-1`!
+      const importedTurn2 = await pool.sendSubagent(ownerV7, {
         sessionId: importedSummary.sessionId,
         prompt: 'COLD_RESUME_CHECK',
         permissionTier: 'workspace-write',
-        callerOwnerId: 'owner-v7',
         callerEnv: { PATH: pathEnv },
         pluginDataDir,
         waitMs: 10_000,
@@ -1756,37 +1929,30 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
 
       // 6c. Failed `session/load` handshake with invalid model does NOT invoke `onHistoryHydrated` or leave ghost retained records!
       await expect(
-        pool.run({
-          driver: 'acp',
-          target: 'opencode',
+        pool.runSubagent(ownerV7, {
+          agent: 'opencode',
           prompt: 'COLD_RESUME_CHECK',
           resumeNativeSessionId: 'ses_70_turns',
           cwd: workspaceDir,
           model: 'nonexistent-model-xyz',
-          callerOwnerId: 'owner-v7',
           callerEnv: { PATH: pathEnv },
           pluginDataDir,
         }),
       ).rejects.toThrow(/not advertised/i);
-      const afterFailedImport = pool.listSessions(true, 'owner-v7', 'acp');
+      const afterFailedImport = pool.listSessions(ownerV7, { includeClosed: true });
       expect(afterFailedImport.some((s) => s.nativeSessionId === 'ses_70_turns')).toBe(false);
 
       // 6d. Bounded `session/load` replay (`70` turns -> retains sliding window `turn-7..turn-70`, preserves `turnCount=70`, finalizes open tool calls to `completed`)!
-      const imported70 = await pool.importNativeSession({
-        driver: 'acp',
-        target: 'opencode',
+      const imported70 = await pool.importNativeSession(ownerV7, {
+        agent: 'opencode',
         nativeSessionId: 'ses_70_turns',
         cwd: workspaceDir,
-        callerOwnerId: 'owner-v7',
         callerEnv: { PATH: pathEnv },
         pluginDataDir,
       });
       expect(imported70.turnCount).toBe(70);
       expect(imported70.lastTurnId).toBe('turn-70');
-      const tr70 = pool.readTranscript({
-        sessionId: imported70.sessionId,
-        afterSeq: 0,
-        callerOwnerId: 'owner-v7',
+      const tr70 = pool.readTranscript(ownerV7, imported70.sessionId, 0, {
         scope: 'full',
         turnsLimit: 64,
       });
@@ -1802,25 +1968,23 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       ).toBe(true);
 
       // 6e. When `session/load` fails on a target advertising `sessionCapabilities.resume`, `driver-acp` falls back to `session/resume` and emits a warning `status_note`!
-      const fallbackResumed = await pool.run({
-        driver: 'acp',
-        target: 'opencode',
+      const fallbackResumed = await pool.runSubagent(ownerV7, {
+        agent: 'opencode',
         prompt: 'COLD_RESUME_CHECK',
         cwd: workspaceDir,
         resumeNativeSessionId: 'ses_load_throws_fallback',
-        callerOwnerId: 'owner-v7',
         callerEnv: { PATH: pathEnv },
         pluginDataDir,
         waitMs: 10_000,
       });
       expect(fallbackResumed.status).toBe('settled');
       expect(fallbackResumed.output).toBe('Resumed native=ses_load_throws_fallback');
-      const fallbackTr = pool.readTranscript({
-        sessionId: fallbackResumed.session.sessionId,
-        afterSeq: 0,
-        callerOwnerId: 'owner-v7',
-        scope: 'full',
-      });
+      const fallbackTr = pool.readTranscript(
+        ownerV7,
+        fallbackResumed.session.sessionId,
+        0,
+        { scope: 'full' },
+      );
       expect(
         fallbackTr.events.some(
           (e) =>
@@ -1920,6 +2084,375 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       expect(resolvedRejectedCallerShells.env.OPENCODE_GIT_BASH_PATH).toBe(
         'D:\\Program Files\\Git\\bin\\bash.exe',
       );
+    } finally {
+      await pool.disposeAll();
+    }
+  });
+
+  it('projects real-time OpenCode ACP subagents (parentCallId + agent kind) and holds turn open across outliving background subagents and post-end_turn synthesis streaming', async () => {
+    const dir = makeTempDir('acp-opencode-outliving-subagents-');
+    const stateDir = join(dir, 'state');
+    const pluginDataDir = join(dir, 'plugin-data');
+    const workspaceDir = join(dir, 'workspace');
+    const binDir = join(dir, 'bin');
+    mkdirSync(pluginDataDir, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+
+    const mockOpenCodeScript = join(dir, 'mock-opencode-acp.mjs');
+    writeFileSync(
+      mockOpenCodeScript,
+      `import { Readable, Writable } from 'node:stream';
+import { agent, methods, ndJsonStream, PROTOCOL_VERSION } from ${JSON.stringify(fastSdkUrl)};
+
+if (process.argv.includes('--version')) {
+  process.stdout.write('opencode 2.5.1\\n');
+  process.exit(0);
+}
+
+let negotiatedChildUpdates = false;
+let connRef;
+
+const app = agent({ name: 'OpenCode' })
+  .onRequest(methods.agent.initialize, async ({ params }) => {
+    negotiatedChildUpdates =
+      Boolean(params.clientCapabilities?._meta?.['opencode/child-session-updates']);
+    return {
+      protocolVersion: PROTOCOL_VERSION,
+      agentCapabilities: {
+        loadSession: true,
+        _meta: { 'opencode/child-session-updates': true },
+      },
+      authMethods: [],
+      _meta: { steering: { supported: true } },
+      agentInfo: { name: 'OpenCode', version: '2.5.1' },
+    };
+  })
+  .onRequest(methods.agent.session.new, async () => ({
+    sessionId: 'ses_root_parent',
+    modes: {
+      currentModeId: 'build',
+      availableModes: [
+        { id: 'plan', name: 'Plan' },
+        { id: 'build', name: 'Build' },
+      ],
+    },
+  }))
+  .onRequest(methods.agent.session.setMode, async () => ({}))
+  .onRequest(methods.agent.session.prompt, async ({ params }) => {
+    const sid = params.sessionId;
+    const clientConn = connRef.client;
+    const sendChildExt = async (payload) => {
+      await clientConn.notify('opencode/session/child_update', payload);
+    };
+
+    // 1. Initial commentary chunk
+    await clientConn.notify(methods.client.session.update, {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'msg_1',
+        content: { type: 'text', text: 'Launching parallel reviewers...' },
+      },
+    });
+
+    // 2. Launch background subagent tool call (returns completed at launch with metadata.status="running" + sessionID)
+    await clientConn.notify(methods.client.session.update, {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_sub_1',
+        name: 'subagent',
+        title: 'subagent',
+        kind: 'think',
+        status: 'pending',
+        rawInput: {
+          agent: 'explore',
+          description: 'Review core daemon pool',
+          prompt: 'Audit packages/core',
+        },
+      },
+    });
+
+    if (negotiatedChildUpdates) {
+      await sendChildExt({
+        rootSessionId: sid,
+        childSessionId: 'ses_child_1',
+        parentSessionId: sid,
+        depth: 1,
+        title: 'Review core daemon pool',
+        type: 'status',
+        status: 'created',
+      });
+      await sendChildExt({
+        rootSessionId: sid,
+        childSessionId: 'ses_child_1',
+        parentSessionId: sid,
+        depth: 1,
+        title: 'Review core daemon pool',
+        type: 'status',
+        status: 'running',
+      });
+    }
+
+    await clientConn.notify(methods.client.session.update, {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_sub_1',
+        status: 'completed',
+        content: [
+          {
+            type: 'content',
+            content: {
+              type: 'text',
+              text: 'The subagent is working in the background (sessionID: ses_child_1). You will receive a <background-result kind="subagent"> message when it goes idle.',
+            },
+          },
+        ],
+        rawOutput: {
+          metadata: {
+            sessionID: 'ses_child_1',
+            status: 'running',
+          },
+        },
+      },
+    });
+
+    // 3. Child tool call while session/prompt is still open
+    if (negotiatedChildUpdates) {
+      await sendChildExt({
+        rootSessionId: sid,
+        childSessionId: 'ses_child_1',
+        parentSessionId: sid,
+        depth: 1,
+        title: 'Review core daemon pool',
+        type: 'update',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'ses_child_1:call_child_read_1',
+          name: 'read',
+          title: 'Review core daemon pool: read',
+          kind: 'read',
+          status: 'in_progress',
+          locations: [{ path: ${JSON.stringify(join(workspaceDir, 'session-pool.ts'))} }],
+          _meta: {
+            'opencode/child-session': {
+              id: 'ses_child_1',
+              parentID: sid,
+              depth: 1,
+              title: 'Review core daemon pool',
+            },
+          },
+        },
+      });
+    }
+
+    await clientConn.notify(methods.client.session.update, {
+      sessionId: sid,
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'msg_2',
+        content: { type: 'text', text: 'Awaiting sub-reviewer reports before synthesis.' },
+      },
+    });
+
+    // 4. Schedule background child completion + parent multi-chunk synthesis AFTER session/prompt returns end_turn!
+    setTimeout(async () => {
+      try {
+        if (negotiatedChildUpdates) {
+          await sendChildExt({
+            rootSessionId: sid,
+            childSessionId: 'ses_child_1',
+            parentSessionId: sid,
+            depth: 1,
+            title: 'Review core daemon pool',
+            type: 'update',
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'ses_child_1:call_child_read_1',
+              status: 'completed',
+              locations: [{ path: ${JSON.stringify(join(workspaceDir, 'session-pool.ts'))} }],
+            },
+          });
+          await sendChildExt({
+            rootSessionId: sid,
+            childSessionId: 'ses_child_1',
+            parentSessionId: sid,
+            depth: 1,
+            title: 'Review core daemon pool',
+            type: 'update',
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              messageId: 'msg_child_ans',
+              content: { type: 'text', text: 'SUBAGENT_INTERNAL_FINDING_ONLY' },
+            },
+          });
+          await sendChildExt({
+            rootSessionId: sid,
+            childSessionId: 'ses_child_1',
+            parentSessionId: sid,
+            depth: 1,
+            title: 'Review core daemon pool',
+            type: 'status',
+            status: 'completed',
+          });
+        }
+
+        // Parent wakes and writes report + streams multi-chunk final synthesis
+        await clientConn.notify(methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'call_parent_write',
+            name: 'write',
+            title: 'write',
+            kind: 'edit',
+            status: 'in_progress',
+            locations: [{ path: ${JSON.stringify(join(workspaceDir, 'review.md'))} }],
+          },
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        await clientConn.notify(methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'call_parent_write',
+            status: 'completed',
+            locations: [{ path: ${JSON.stringify(join(workspaceDir, 'review.md'))} }],
+          },
+        });
+
+        for (const chunk of ['Review complete ', 'and saved to ', 'review.md (0 blockers).']) {
+          await new Promise((r) => setTimeout(r, 15));
+          await clientConn.notify(methods.client.session.update, {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              messageId: 'msg_final_synthesis',
+              content: { type: 'text', text: chunk },
+            },
+          });
+        }
+      } catch {}
+    }, 50);
+
+    return {
+      stopReason: 'end_turn',
+    };
+  });
+
+connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
+`,
+      'utf8',
+    );
+
+    const wrapperPath = join(binDir, 'opencode');
+    writeFileSync(
+      wrapperPath,
+      `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(mockOpenCodeScript)} "$@"\n`,
+      'utf8',
+    );
+    chmodSync(wrapperPath, 0o755);
+
+    const driver = new AcpSubagentDriver({
+      customStateDir: stateDir,
+      deferredFinalizeQuietMs: 120,
+    } as never);
+    const pool = new SessionPool({
+      stateDir,
+      drivers: new Map([['acp', driver]]),
+    });
+    const uiPrincipal = mintCallerPrincipal({
+      kind: 'mcp_app',
+      appScope: 'workbench',
+    });
+
+    try {
+      const started = await pool.sendSideChat(uiPrincipal, {
+        cwd: workspaceDir,
+        agent: 'opencode',
+        permissionTier: 'full-access',
+        prompt: 'Conduct adversarial review with subagents',
+        pluginDataDir,
+        callerEnv: {
+          PATH: `${binDir}:${process.env.PATH ?? ''}`,
+          HOME: dir,
+        },
+        waitMs: 100,
+      });
+
+      const sessionId = started.session.sessionId;
+
+      // Wait until turn settles completely (including post-end_turn subagent + synthesis)
+      let transcript = pool.readTranscript(uiPrincipal, sessionId, 0, {
+        scope: 'full',
+      });
+      const deadline = Date.now() + 8_000;
+      while (transcript.session?.state === 'running' || transcript.session?.state === 'starting') {
+        if (Date.now() > deadline) {
+          throw new Error('Timed out waiting for outliving subagent turn to settle');
+        }
+        await new Promise((r) => setTimeout(r, 40));
+        transcript = pool.readTranscript(uiPrincipal, sessionId, 0, {
+          scope: 'full',
+        });
+      }
+
+      expect(transcript.session?.state).toBe('idle');
+      expect(transcript.turns).toHaveLength(1);
+      const turn1 = transcript.turns[0]!;
+      expect(turn1.stopReason).toBe('completed');
+      // Must include final post-end_turn synthesis AND must NOT leak child subagent internal text!
+      expect(turn1.outputText).toContain('Review complete and saved to review.md (0 blockers).');
+      expect(turn1.outputText).not.toContain('SUBAGENT_INTERNAL_FINDING_ONLY');
+
+      // Every message_segment and tool_call event must carry turnId === "turn-1" (zero orphaned undefined turnIds!)
+      const msgEvents = transcript.events.filter((e) => e.payload.type === 'message_segment');
+      expect(msgEvents.length).toBeGreaterThanOrEqual(5);
+      expect(msgEvents.every((e) => e.turnId === 'turn-1')).toBe(true);
+
+      // Subagent tool call must have kind === "agent", formatted title, and eventually status === "completed" with child outputSnapshot!
+      const subagentUpdates = transcript.events.filter(
+        (e) => e.payload.type === 'tool_call' && e.payload.toolCallId === 'call_sub_1',
+      );
+      expect(subagentUpdates.length).toBeGreaterThanOrEqual(2);
+      const runningSubUpdate = subagentUpdates.find(
+        (e) => e.payload.type === 'tool_call' && e.payload.status === 'in_progress',
+      );
+      expect(runningSubUpdate?.payload).toMatchObject({
+        type: 'tool_call',
+        toolCallId: 'call_sub_1',
+        kind: 'agent',
+        title: 'explore · Review core daemon pool',
+        status: 'in_progress',
+      });
+      const completedSubUpdate = subagentUpdates.at(-1);
+      expect(completedSubUpdate?.payload).toMatchObject({
+        type: 'tool_call',
+        toolCallId: 'call_sub_1',
+        kind: 'agent',
+        status: 'completed',
+      });
+      if (completedSubUpdate?.payload.type === 'tool_call') {
+        expect(completedSubUpdate.payload.outputSnapshot).toContain(
+          'SUBAGENT_INTERNAL_FINDING_ONLY',
+        );
+      }
+
+      // Child tool call must be linked via parentCallId === "call_sub_1" with clean title "read"!
+      const childToolEvents = transcript.events.filter(
+        (e) =>
+          e.payload.type === 'tool_call' &&
+          e.payload.toolCallId === 'ses_child_1:call_child_read_1',
+      );
+      expect(childToolEvents.length).toBeGreaterThanOrEqual(1);
+      expect(childToolEvents[0]!.payload).toMatchObject({
+        type: 'tool_call',
+        toolCallId: 'ses_child_1:call_child_read_1',
+        parentCallId: 'call_sub_1',
+        title: 'read',
+      });
     } finally {
       await pool.disposeAll();
     }

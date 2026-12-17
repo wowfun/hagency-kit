@@ -3,7 +3,6 @@ import {
   client as createAcpClientApp,
   methods,
   PROTOCOL_VERSION,
-  type ContentBlock as AcpContentBlock,
   type StopReason as AcpStopReason,
 } from '@agentclientprotocol/sdk';
 import {
@@ -37,12 +36,14 @@ import {
   type PermissionTier,
   type ResolvedRuntime,
   type RuntimePreference,
+  type SessionCommandDescriptor,
   type SessionEventPayload,
   type StopReason,
   type SubagentDriver,
   type SubagentGlobalConfig,
   type TargetDescriptor,
   type TargetModelCatalog,
+  type ToolCallPresentation,
 } from '@hagency/subagent-core';
 import { createTolerantAcpStream } from './ndjson-stream.js';
 import {
@@ -64,6 +65,128 @@ const MAX_REPLAYED_TURN_EVENTS = 256;
 const SESSION_STEERING_METHOD = '_session/steering';
 const SESSION_CLOSE_METHOD = 'session/close';
 const SESSION_SET_MODEL_METHOD = 'session/set_model';
+const OPENCODE_CHILD_UPDATE_METHOD = 'opencode/session/child_update';
+const OPENCODE_CHILD_UPDATES_CAP = 'opencode/child-session-updates';
+const OPENCODE_CHILD_META_KEY = 'opencode/child-session';
+const DEFAULT_DEFERRED_FINALIZE_QUIET_MS = 2_500;
+const DEFAULT_DEFERRED_FINALIZE_WAKE_TIMEOUT_MS = 45_000;
+const SUBAGENT_SESSION_ID_RE = /\(\s*sessionID:\s*(ses_[A-Za-z0-9_-]+)\s*\)/;
+
+function stringifyToolObjectBounded(obj: Record<string, unknown>, maxChars: number): string {
+  const valueCap = Math.max(4_096, maxChars);
+  const raw = JSON.stringify(
+    obj,
+    (_key, val: unknown) =>
+      typeof val === 'string' && val.length > valueCap ? `${val.slice(0, valueCap)}…` : val,
+    2,
+  );
+  return appendCappedSurrogateSafe('', raw, maxChars).next;
+}
+
+function isSubagentLaunchTool(
+  rawNameOrTitle: string | undefined,
+  rawKind: string | undefined,
+  inputObj: Record<string, unknown> | undefined,
+  rawOutMeta: Record<string, unknown> | undefined,
+  outputSnapshot: string | undefined,
+): boolean {
+  if (rawKind === 'agent') return true;
+  if (
+    rawNameOrTitle &&
+    /^(?:subagent|task|agent|invoke_subagent|spawn_agent|delegate)$/i.test(rawNameOrTitle.trim())
+  ) {
+    return true;
+  }
+  if (inputObj) {
+    if (typeof inputObj.subagent_type === 'string' && inputObj.subagent_type.trim()) {
+      return true;
+    }
+    if (
+      typeof inputObj.agent === 'string' &&
+      inputObj.agent.trim() &&
+      (typeof inputObj.prompt === 'string' || typeof inputObj.description === 'string')
+    ) {
+      return true;
+    }
+  }
+  if (typeof rawOutMeta?.sessionID === 'string' && rawOutMeta.sessionID.startsWith('ses_')) {
+    return true;
+  }
+  if (outputSnapshot && SUBAGENT_SESSION_ID_RE.test(outputSnapshot)) {
+    return true;
+  }
+  return false;
+}
+
+function formatSubagentDisplayTitle(
+  inputObj: Record<string, unknown> | undefined,
+  fallbackTitle: string | undefined,
+): { readonly displayTitle: string; readonly description?: string } {
+  const agentName =
+    typeof inputObj?.agent === 'string' && inputObj.agent.trim()
+      ? inputObj.agent.trim()
+      : typeof inputObj?.subagent_type === 'string' && inputObj.subagent_type.trim()
+        ? inputObj.subagent_type.trim()
+        : typeof inputObj?.role === 'string' && inputObj.role.trim()
+          ? inputObj.role.trim()
+          : undefined;
+  const description =
+    typeof inputObj?.description === 'string' && inputObj.description.trim()
+      ? inputObj.description.trim()
+      : typeof inputObj?.title === 'string' && inputObj.title.trim()
+        ? inputObj.title.trim()
+        : typeof inputObj?.task === 'string' && inputObj.task.trim()
+          ? inputObj.task.trim()
+          : undefined;
+  if (agentName && description) {
+    return { displayTitle: `${agentName} · ${description}`, description };
+  }
+  if (description) {
+    return { displayTitle: description, description };
+  }
+  if (agentName) {
+    return { displayTitle: `subagent · ${agentName}` };
+  }
+  return {
+    displayTitle:
+      fallbackTitle && fallbackTitle !== 'tool' ? fallbackTitle : 'subagent',
+  };
+}
+
+function extractSubagentChildSessionId(
+  update: Record<string, unknown>,
+  rawOutObj: Record<string, unknown> | undefined,
+  rawOutMeta: Record<string, unknown> | undefined,
+  outputSnapshot: string | undefined,
+): string | undefined {
+  for (const cand of [
+    rawOutMeta?.sessionID,
+    rawOutMeta?.childSessionId,
+    rawOutObj?.sessionID,
+    rawOutObj?.childSessionId,
+    (update._meta as Record<string, unknown> | undefined)?.childSessionId,
+  ]) {
+    if (typeof cand === 'string' && cand.trim()) return cand.trim();
+  }
+  if (outputSnapshot) {
+    const m = SUBAGENT_SESSION_ID_RE.exec(outputSnapshot);
+    if (m?.[1]) return m[1];
+  }
+  return undefined;
+}
+
+function isSubagentBackgroundLaunchOutput(
+  rawOutMeta: Record<string, unknown> | undefined,
+  outputSnapshot: string | undefined,
+): boolean {
+  if (rawOutMeta?.status === 'running' || rawOutMeta?.background === true) {
+    return true;
+  }
+  if (outputSnapshot && /\bworking in the background\b/i.test(outputSnapshot)) {
+    return true;
+  }
+  return false;
+}
 
 const AMBIGUOUS_INPUT_KEYS = [
   'command',
@@ -137,10 +260,57 @@ function mapToolKindToOperation(
   }
 }
 
-function extractTextFromContent(content: AcpContentBlock | undefined): string {
-  if (!content) return '';
-  if (content.type === 'text') return content.text;
+function extractAcpContentText(rawContent: unknown): string {
+  if (typeof rawContent === 'string') return rawContent;
+  if (Array.isArray(rawContent)) {
+    return rawContent.map(extractAcpContentText).join('');
+  }
+  if (!rawContent || typeof rawContent !== 'object') return '';
+  const b = rawContent as Record<string, unknown>;
+  if (typeof b.text === 'string') return b.text;
+  if (b.type === 'resource_link' && typeof b.uri === 'string') {
+    const label = typeof b.name === 'string' && b.name ? b.name : b.uri;
+    return `[${label}](${b.uri})`;
+  }
+  if (b.resource && typeof b.resource === 'object') {
+    const r = b.resource as Record<string, unknown>;
+    if (typeof r.text === 'string' && r.text) return r.text;
+    if (typeof r.uri === 'string' && r.uri) return `[Resource](${r.uri})`;
+  }
   return '';
+}
+
+function normalizeAcpCommands(raw: unknown): SessionCommandDescriptor[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SessionCommandDescriptor[] = [];
+  const seen = new Set<string>();
+  for (const item of raw.slice(0, 256)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const rawName = typeof rec.name === 'string' ? rec.name.trim().replace(/^\/+/, '') : '';
+    if (!rawName) continue;
+    const key = rawName.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const desc =
+      typeof rec.description === 'string' && rec.description.trim()
+        ? rec.description.trim()
+        : undefined;
+    const inputObj =
+      rec.input && typeof rec.input === 'object' && !Array.isArray(rec.input)
+        ? (rec.input as Record<string, unknown>)
+        : undefined;
+    const hint =
+      typeof inputObj?.hint === 'string' && inputObj.hint.trim()
+        ? inputObj.hint.trim()
+        : undefined;
+    out.push({
+      name: rawName,
+      ...(desc !== undefined ? { description: desc } : {}),
+      ...(hint !== undefined ? { inputHint: hint } : {}),
+    });
+  }
+  return out;
 }
 
 function extractReplayContentBlockText(block: unknown): string {
@@ -174,15 +344,96 @@ function extractReplayUpdateText(content: unknown): {
   return { text, isNonTextAttachment };
 }
 
-const MAX_ACP_TOOL_OUTPUT_CHARS = 4_096;
+const MAX_ACP_TOOL_OUTPUT_CHARS = 65_536;
+const MAX_ACP_TOOL_INPUT_CHARS = 32_768;
 
-function extractToolCallOutputText(
+function mergeAcpToolPresentations(
+  prev: ToolCallPresentation | undefined,
+  next: ToolCallPresentation | undefined,
+): ToolCallPresentation | undefined {
+  if (!next) return prev;
+  if (!prev || prev.kind !== next.kind) return next;
+  if (prev.kind === 'terminal' && next.kind === 'terminal') {
+    const command = next.command ?? prev.command;
+    const cwd = next.cwd ?? prev.cwd;
+    const exitCode = next.exitCode !== undefined ? next.exitCode : prev.exitCode;
+    const signal = next.signal ?? prev.signal;
+    const background = next.background !== undefined ? next.background : prev.background;
+    return {
+      kind: 'terminal',
+      ...(command !== undefined ? { command } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(signal !== undefined ? { signal } : {}),
+      ...(background !== undefined ? { background } : {}),
+    };
+  }
+  if (prev.kind === 'read' && next.kind === 'read') {
+    const startLine = next.startLine !== undefined ? next.startLine : prev.startLine;
+    const endLine = next.endLine !== undefined ? next.endLine : prev.endLine;
+    const totalLines = next.totalLines !== undefined ? next.totalLines : prev.totalLines;
+    return {
+      kind: 'read',
+      path: next.path || prev.path,
+      ...(startLine !== undefined ? { startLine } : {}),
+      ...(endLine !== undefined ? { endLine } : {}),
+      ...(totalLines !== undefined ? { totalLines } : {}),
+    };
+  }
+  return next;
+}
+
+function extractAcpToolCallDetails(
   update: Record<string, unknown>,
-  status: string,
-  runtime: ResolvedRuntime,
-  hostEnv: HostEnvironment,
-): string | undefined {
+  options: {
+    readonly effectiveTitle: string | undefined;
+    readonly effectiveKind: string | undefined;
+    readonly displayLocations: readonly string[];
+    readonly prevInputText: string | undefined;
+    readonly prevPresentation: ToolCallPresentation | undefined;
+    readonly status: string;
+    readonly runtime: ResolvedRuntime;
+    readonly hostEnv: HostEnvironment;
+  },
+): {
+  readonly inputText?: string;
+  readonly outputSnapshot?: string;
+  readonly presentation?: ToolCallPresentation;
+} {
+  const {
+    effectiveTitle,
+    effectiveKind,
+    displayLocations,
+    prevInputText,
+    prevPresentation,
+    status,
+    runtime,
+    hostEnv,
+  } = options;
+
+  const inputObj =
+    update.rawInput && typeof update.rawInput === 'object' && !Array.isArray(update.rawInput)
+      ? (update.rawInput as Record<string, unknown>)
+      : undefined;
+
+  let rawInputText: string | undefined;
+  if (update.rawInput !== undefined) {
+    if (typeof update.rawInput === 'string' && update.rawInput.trim()) {
+      rawInputText = appendCappedSurrogateSafe('', update.rawInput, MAX_ACP_TOOL_INPUT_CHARS).next;
+    } else if (inputObj && Object.keys(inputObj).length > 0) {
+      rawInputText = stringifyToolObjectBounded(inputObj, MAX_ACP_TOOL_INPUT_CHARS);
+    }
+  }
+  const inputText = rawInputText ?? prevInputText;
+
   const parts: string[] = [];
+  const diffs: Array<{
+    readonly path: string;
+    readonly oldText?: string;
+    readonly newText: string;
+  }> = [];
+  let contentExitCode: number | null | undefined;
+
   if (Array.isArray(update.content)) {
     for (const rawItem of update.content) {
       if (!rawItem || typeof rawItem !== 'object') continue;
@@ -198,32 +449,226 @@ function extractToolCallOutputText(
       ) {
         const txt = (item.content as { text: string }).text;
         if (txt.trim()) parts.push(txt);
+      } else if (item.type === 'terminal') {
+        if (typeof item.output === 'string' && item.output.trim()) {
+          parts.push(item.output);
+        }
+        if (typeof item.exitCode === 'number' || item.exitCode === null) {
+          contentExitCode = item.exitCode;
+        }
       } else if (item.type === 'diff' && typeof item.path === 'string') {
         const displayPath = translatePathFromTarget(item.path, runtime, hostEnv);
-        const lineCount =
-          typeof item.newText === 'string' ? item.newText.split('\n').length : undefined;
-        parts.push(
-          lineCount !== undefined
-            ? `Updated ${displayPath} (${lineCount} lines)`
-            : `Updated ${displayPath}`,
-        );
+        const oldText = typeof item.oldText === 'string' ? item.oldText : undefined;
+        const newText = typeof item.newText === 'string' ? item.newText : '';
+        diffs.push({
+          path: displayPath,
+          ...(oldText !== undefined ? { oldText } : {}),
+          newText,
+        });
       }
     }
   }
-  if (
-    parts.length === 0 &&
-    status === 'failed' &&
-    update.rawOutput &&
-    typeof update.rawOutput === 'object' &&
-    typeof (update.rawOutput as { error?: unknown }).error === 'string'
-  ) {
-    const errText = (update.rawOutput as { error: string }).error.trim();
-    if (errText) parts.push(errText);
+
+  const rawOutObj =
+    update.rawOutput && typeof update.rawOutput === 'object' && !Array.isArray(update.rawOutput)
+      ? (update.rawOutput as Record<string, unknown>)
+      : undefined;
+  const rawOutMeta =
+    rawOutObj?.metadata &&
+    typeof rawOutObj.metadata === 'object' &&
+    !Array.isArray(rawOutObj.metadata)
+      ? (rawOutObj.metadata as Record<string, unknown>)
+      : undefined;
+
+  const exitCode: number | null | undefined =
+    contentExitCode !== undefined
+      ? contentExitCode
+      : typeof rawOutObj?.exitCode === 'number' || rawOutObj?.exitCode === null
+        ? (rawOutObj.exitCode as number | null)
+        : typeof rawOutObj?.exit_code === 'number'
+          ? rawOutObj.exit_code
+          : typeof rawOutMeta?.exit === 'number'
+            ? rawOutMeta.exit
+            : typeof rawOutMeta?.exitCode === 'number'
+              ? rawOutMeta.exitCode
+              : undefined;
+  const signal =
+    typeof rawOutObj?.signal === 'string' && rawOutObj.signal ? rawOutObj.signal : undefined;
+
+  const isTerminalLike =
+    effectiveKind === 'execute' ||
+    effectiveKind === 'terminal' ||
+    /^(?:bash|shell|terminal|execute|run_command|exec_command)$/i.test(effectiveTitle ?? '') ||
+    prevPresentation?.kind === 'terminal';
+
+  if (parts.length === 0 && diffs.length === 0) {
+    if (typeof update.rawOutput === 'string' && update.rawOutput.trim()) {
+      parts.push(update.rawOutput);
+    } else if (rawOutObj) {
+      if (typeof rawOutObj.output === 'string' && rawOutObj.output.trim()) {
+        parts.push(rawOutObj.output);
+      } else if (typeof rawOutObj.stdout === 'string' || typeof rawOutObj.stderr === 'string') {
+        if (typeof rawOutObj.stdout === 'string' && rawOutObj.stdout.length > 0) {
+          parts.push(rawOutObj.stdout);
+        }
+        if (typeof rawOutObj.stderr === 'string' && rawOutObj.stderr.length > 0) {
+          parts.push(rawOutObj.stderr);
+        }
+      } else if (typeof rawOutMeta?.output === 'string' && rawOutMeta.output.trim()) {
+        parts.push(rawOutMeta.output);
+      } else if (
+        status === 'failed' &&
+        typeof rawOutObj.error === 'string' &&
+        rawOutObj.error.trim()
+      ) {
+        parts.push(rawOutObj.error.trim());
+      } else if (
+        !isTerminalLike &&
+        (status === 'completed' || status === 'failed') &&
+        Object.keys(rawOutObj).length > 0
+      ) {
+        parts.push(stringifyToolObjectBounded(rawOutObj, MAX_ACP_TOOL_OUTPUT_CHARS));
+      }
+    }
   }
-  if (parts.length === 0) return undefined;
-  const joined = parts.join('\n').trim();
-  if (!joined) return undefined;
-  return appendCappedSurrogateSafe('', joined, MAX_ACP_TOOL_OUTPUT_CHARS).next;
+
+  if (diffs.length > 1 && parts.length === 0) {
+    parts.push(diffs.map((d) => `=== ${d.path} ===\n${d.newText}`).join('\n\n'));
+  }
+
+  const joined = parts.join('\n').replace(/(?:\r?\n)+$/, '');
+  const outputSnapshot =
+    joined.trim().length > 0
+      ? appendCappedSurrogateSafe('', joined, MAX_ACP_TOOL_OUTPUT_CHARS).next
+      : undefined;
+
+  let nextPresentation: ToolCallPresentation | undefined;
+  if (diffs.length === 1) {
+    nextPresentation = { kind: 'diff', ...diffs[0]! };
+  } else if (diffs.length > 1) {
+    nextPresentation = {
+      kind: 'code',
+      language: 'diff',
+      code: outputSnapshot ?? diffs.map((d) => d.path).join('\n'),
+    };
+  } else if (isTerminalLike) {
+    const rawCmd =
+      typeof inputObj?.command === 'string'
+        ? inputObj.command
+        : typeof inputObj?.cmd === 'string'
+          ? inputObj.cmd
+          : typeof inputObj?.CommandLine === 'string'
+            ? inputObj.CommandLine
+            : Array.isArray(inputObj?.command)
+              ? inputObj.command.map(String).join(' ')
+              : typeof update.rawInput === 'string'
+                ? update.rawInput
+                : undefined;
+    const command = rawCmd
+      ? appendCappedSurrogateSafe('', rawCmd, MAX_ACP_TOOL_INPUT_CHARS).next
+      : undefined;
+    const rawCwd =
+      typeof inputObj?.cwd === 'string'
+        ? inputObj.cwd
+        : typeof inputObj?.workdir === 'string'
+          ? inputObj.workdir
+          : undefined;
+    const cwd = rawCwd ? translatePathFromTarget(rawCwd, runtime, hostEnv) : undefined;
+    const background =
+      inputObj?.background === true ||
+      inputObj?.run_in_background === true ||
+      inputObj?.IsDaemon === true
+        ? true
+        : undefined;
+    nextPresentation = {
+      kind: 'terminal',
+      ...(command !== undefined ? { command } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(signal !== undefined ? { signal } : {}),
+      ...(background ? { background: true } : {}),
+    };
+  } else if (effectiveKind === 'read' || prevPresentation?.kind === 'read') {
+    const rawReadPath =
+      typeof inputObj?.filePath === 'string'
+        ? inputObj.filePath
+        : typeof inputObj?.file_path === 'string'
+          ? inputObj.file_path
+          : typeof inputObj?.path === 'string'
+            ? inputObj.path
+            : typeof inputObj?.Path === 'string'
+              ? inputObj.Path
+              : undefined;
+    const readPath =
+      displayLocations[0] ??
+      (rawReadPath ? translatePathFromTarget(rawReadPath, runtime, hostEnv) : undefined);
+    const startLine =
+      typeof inputObj?.startLine === 'number'
+        ? inputObj.startLine
+        : typeof inputObj?.StartLine === 'number'
+          ? inputObj.StartLine
+          : typeof inputObj?.offset === 'number'
+            ? inputObj.offset
+            : undefined;
+    const endLine =
+      typeof inputObj?.endLine === 'number'
+        ? inputObj.endLine
+        : typeof inputObj?.EndLine === 'number'
+          ? inputObj.EndLine
+          : startLine !== undefined && typeof inputObj?.limit === 'number'
+            ? startLine + inputObj.limit - 1
+            : undefined;
+    if (readPath) {
+      nextPresentation = {
+        kind: 'read',
+        path: readPath,
+        ...(startLine !== undefined ? { startLine } : {}),
+        ...(endLine !== undefined ? { endLine } : {}),
+      };
+    }
+  } else if (effectiveKind === 'search') {
+    const query =
+      typeof inputObj?.pattern === 'string'
+        ? inputObj.pattern
+        : typeof inputObj?.query === 'string'
+          ? inputObj.query
+          : undefined;
+    const glob =
+      typeof inputObj?.include === 'string'
+        ? inputObj.include
+        : typeof inputObj?.glob === 'string'
+          ? inputObj.glob
+          : undefined;
+    if (query) {
+      nextPresentation = {
+        kind: 'search',
+        query,
+        ...(glob !== undefined ? { glob } : {}),
+      };
+    }
+  } else if (effectiveKind === 'fetch' || effectiveKind === 'web') {
+    const url =
+      typeof inputObj?.url === 'string'
+        ? inputObj.url
+        : typeof inputObj?.uri === 'string'
+          ? inputObj.uri
+          : undefined;
+    const query = typeof inputObj?.query === 'string' ? inputObj.query : undefined;
+    if (url || query) {
+      nextPresentation = {
+        kind: 'web',
+        mode: url ? 'fetch' : 'search',
+        queryOrUrl: (url ?? query)!,
+      };
+    }
+  }
+
+  const presentation = mergeAcpToolPresentations(prevPresentation, nextPresentation);
+  return {
+    ...(inputText !== undefined ? { inputText } : {}),
+    ...(outputSnapshot !== undefined ? { outputSnapshot } : {}),
+    ...(presentation !== undefined ? { presentation } : {}),
+  };
 }
 
 function formatOpenCodeRetryNote(meta: Record<string, unknown> | undefined): string | undefined {
@@ -507,6 +952,8 @@ interface CachedToolCallContext {
   readonly kind?: string;
   readonly rawPaths?: readonly string[];
   readonly slimInput?: Record<string, unknown>;
+  readonly inputText?: string;
+  readonly presentation?: ToolCallPresentation;
 }
 
 interface AdvertisedModelChoice {
@@ -963,6 +1410,9 @@ function selectMatchingModeId(
 export interface AcpDriverOptions {
   readonly hostEnv?: HostEnvironment;
   readonly customStateDir?: string;
+  readonly cancelSettleGraceMs?: number;
+  readonly deferredFinalizeQuietMs?: number;
+  readonly deferredFinalizeWakeTimeoutMs?: number;
 }
 
 export class AcpSubagentDriver implements SubagentDriver {
@@ -974,32 +1424,17 @@ export class AcpSubagentDriver implements SubagentDriver {
     this.hostEnv = options.hostEnv ?? detectHostEnvironment();
   }
 
-  resolveOpenDefaults(
-    config: SubagentGlobalConfig,
-    targetId?: string,
-  ): {
-    readonly runtime?: RuntimePreference;
-    readonly model?: string;
-    readonly effort?: string;
-  } {
-    const effTarget = targetId ?? config.acp.defaultTarget;
-    const td = effTarget ? config.acp.targetDefaults[effTarget] : undefined;
-    return {
-      runtime: config.acp.runtime,
-      ...(td?.defaultModel ? { model: td.defaultModel } : {}),
-      ...(td?.defaultEffort ? { effort: td.defaultEffort } : {}),
-    };
-  }
-
   async listTargets(
     cwd?: string,
     pluginDataDir?: string,
     callerEnv?: Readonly<Record<string, string>>,
+    config?: SubagentGlobalConfig,
   ): Promise<readonly TargetDescriptor[]> {
     return listAvailableAcpTargetsAsync({
       cwd,
       pluginDataDir,
       ...(callerEnv ? { callerEnv } : {}),
+      ...(config ? { config } : {}),
       hostEnv: this.hostEnv,
     });
   }
@@ -1070,7 +1505,25 @@ export class AcpSubagentDriver implements SubagentDriver {
       hostEnv: this.hostEnv,
     });
 
-    const clientApp = createAcpClientApp({ name: 'hagency-subagent-acp-probe' });
+    let controls = inspectSessionControls({});
+    let resolveAsyncControls: (() => void) | undefined;
+    const clientApp = createAcpClientApp({ name: 'hagency-subagent-acp-probe' }).onNotification(
+      methods.client.session.update,
+      async ({ params }) => {
+        try {
+          const update = params.update as Record<string, unknown>;
+          const kind = update?.sessionUpdate;
+          if (kind === 'config_option_update' || kind === 'config_options_update') {
+            controls = inspectSessionControls(update, controls);
+            if (controls.modelChoices.length > 0) {
+              resolveAsyncControls?.();
+            }
+          }
+        } catch {
+          // Ignore malformed probe notifications
+        }
+      },
+    );
     const stream = createTolerantAcpStream(proc.stdin, proc.stdout);
     const connection = clientApp.connect(stream);
     const agent = connection.agent;
@@ -1100,7 +1553,16 @@ export class AcpSubagentDriver implements SubagentDriver {
       if (typeof created?.sessionId === 'string') {
         probeSessionId = created.sessionId;
       }
-      const controls = inspectSessionControls(created ?? {});
+      controls = inspectSessionControls(created ?? {}, controls);
+      if (controls.modelChoices.length === 0) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 120);
+          resolveAsyncControls = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+      }
       return buildAcpCatalogFromControls(launch.id, controls, 'probed');
     } finally {
       if (supportsClose && probeSessionId) {
@@ -1378,10 +1840,15 @@ export class AcpSubagentDriver implements SubagentDriver {
     proc.stdout.once('close', resolveStdoutEnded);
     proc.stdout.once('error', () => resolveStdoutEnded());
 
-    let activeTurnText = '';
     let totalTurnTextChars = 0;
     let turnCaptureTruncated = false;
     let turnNoRejectOptionCancelled = false;
+    let acpSegSeq = 0;
+    let currentAssistantSegId: string | undefined;
+    let currentThoughtSegId: string | undefined;
+    const assistantTextBySegId = new Map<string, string>();
+    const computeActiveTurnText = (): string =>
+      [...assistantTextBySegId.values()].filter((s) => s.length > 0).join('\n\n');
     let currentTier: PermissionTier = spec.permissionTier;
     let currentModel: string | undefined = spec.model;
     let currentEffort: string | undefined = spec.effort;
@@ -1463,6 +1930,36 @@ export class AcpSubagentDriver implements SubagentDriver {
     };
     const openNonDaemonToolIds = new Set<string>();
     const daemonToolIds = new Set<string>();
+    const openParentToolIds = new Set<string>();
+    const openBackgroundChildren = new Set<string>();
+    let sawBackgroundChildInTurn = false;
+    let inPostPromptBackgroundPhase = false;
+    let awaitingParentWake = false;
+    let lastPostHoldActivityAt = Date.now();
+    let activeClientRpcCount = 0;
+    let activeRetryUntilMs = 0;
+    interface ChildSubagentRuntimeState {
+      childSessionId: string;
+      parentSessionId?: string;
+      title?: string;
+      subagentCallId?: string;
+      displayTitle?: string;
+      inputText?: string;
+      status: 'created' | 'running' | 'completed' | 'interrupted' | 'failed';
+      outputText: string;
+      error?: string;
+    }
+    const childStates = new Map<string, ChildSubagentRuntimeState>();
+    const subagentCalls = new Map<
+      string,
+      {
+        childSessionId?: string;
+        displayTitle: string;
+        description?: string;
+        inputText?: string;
+      }
+    >();
+    const pendingSubagentLaunches: string[] = [];
     const deferredTurnWaiters = new Set<() => void>();
     let lastStreamActivityAt = Date.now();
 
@@ -1472,14 +1969,260 @@ export class AcpSubagentDriver implements SubagentDriver {
       }
     };
 
+    const ensureChildState = (
+      childSessionId: string,
+      patch?: {
+        readonly parentSessionId?: string;
+        readonly title?: string;
+      },
+    ): ChildSubagentRuntimeState => {
+      let state = childStates.get(childSessionId);
+      if (!state) {
+        state = {
+          childSessionId,
+          status: 'created',
+          outputText: '',
+        };
+        childStates.set(childSessionId, state);
+      }
+      if (patch?.parentSessionId) state.parentSessionId = patch.parentSessionId;
+      if (patch?.title) state.title = patch.title;
+      if (!state.subagentCallId && pendingSubagentLaunches.length > 0) {
+        const matchedCallId =
+          (state.title
+            ? pendingSubagentLaunches.find(
+                (cid) => subagentCalls.get(cid)?.description === state!.title,
+              )
+            : undefined) ??
+          (pendingSubagentLaunches.length === 1 ? pendingSubagentLaunches[0] : undefined);
+        if (matchedCallId) {
+          const entry = subagentCalls.get(matchedCallId);
+          state.subagentCallId = matchedCallId;
+          if (entry) {
+            entry.childSessionId = childSessionId;
+            state.displayTitle = entry.displayTitle;
+            state.inputText = entry.inputText;
+          }
+          const idx = pendingSubagentLaunches.indexOf(matchedCallId);
+          if (idx !== -1) pendingSubagentLaunches.splice(idx, 1);
+        }
+      }
+      return state;
+    };
+
+    const resolveOwningSubagentCallId = (childSessionId: string): string | undefined => {
+      let cursor: string | undefined = childSessionId;
+      for (let depth = 0; depth < 8 && cursor; depth += 1) {
+        const st = childStates.get(cursor);
+        if (!st) break;
+        if (st.subagentCallId) return st.subagentCallId;
+        cursor = st.parentSessionId;
+      }
+      return undefined;
+    };
+
+    const processChildToolUpdate = (
+      childState: ChildSubagentRuntimeState,
+      update: Record<string, unknown>,
+    ): void => {
+      const toolCallId = String(update.toolCallId ?? 'unknown');
+      const rawLocations = Array.isArray(update.locations) ? update.locations : undefined;
+      const rawPaths = rawLocations
+        ?.map((loc: unknown) =>
+          loc &&
+          typeof loc === 'object' &&
+          typeof (loc as { path?: unknown }).path === 'string'
+            ? (loc as { path: string }).path
+            : undefined,
+        )
+        .filter((x): x is string => Boolean(x));
+      let rawTitle =
+        typeof update.title === 'string'
+          ? update.title
+          : typeof update.name === 'string'
+            ? update.name
+            : undefined;
+      if (rawTitle && childState.title && rawTitle.startsWith(`${childState.title}: `)) {
+        rawTitle = rawTitle.slice(childState.title.length + 2);
+      }
+      const rawKind = typeof update.kind === 'string' ? update.kind : undefined;
+      const statusRaw = typeof update.status === 'string' ? update.status : 'in_progress';
+      const status =
+        statusRaw === 'pending' ||
+        statusRaw === 'in_progress' ||
+        statusRaw === 'completed' ||
+        statusRaw === 'failed'
+          ? statusRaw
+          : 'in_progress';
+
+      const prevCached = toolCallCache.get(toolCallId);
+      const displayLocations = (rawPaths ?? prevCached?.rawPaths ?? []).map((p) =>
+        translatePathFromTarget(p, launch.runtime, this.hostEnv),
+      );
+      const effectiveTitle = rawTitle ?? prevCached?.title;
+      const effectiveKind = rawKind ?? prevCached?.kind;
+      const details = extractAcpToolCallDetails(update, {
+        effectiveTitle,
+        effectiveKind,
+        displayLocations,
+        prevInputText: prevCached?.inputText,
+        prevPresentation: prevCached?.presentation,
+        status,
+        runtime: launch.runtime,
+        hostEnv: this.hostEnv,
+      });
+      const parentCallId = resolveOwningSubagentCallId(childState.childSessionId);
+
+      if (status === 'completed' || status === 'failed') {
+        toolCallCache.delete(toolCallId);
+      } else {
+        const slimInput = prevCached?.inputText ? undefined : compactRawInputForCache(update.rawInput);
+        rememberToolCallContext(toolCallId, {
+          ...(effectiveTitle ? { title: effectiveTitle } : {}),
+          ...(effectiveKind ? { kind: effectiveKind } : {}),
+          ...(rawPaths && rawPaths.length > 0 ? { rawPaths } : {}),
+          ...(slimInput ? { slimInput } : {}),
+          ...(details.inputText !== undefined ? { inputText: details.inputText } : {}),
+          ...(details.presentation !== undefined ? { presentation: details.presentation } : {}),
+        });
+      }
+
+      sink.emit({
+        type: 'tool_call',
+        toolCallId,
+        ...(parentCallId ? { parentCallId } : {}),
+        title: effectiveTitle ?? 'tool',
+        ...(effectiveKind ? { kind: effectiveKind } : {}),
+        status,
+        ...(displayLocations.length > 0 ? { locations: displayLocations } : {}),
+        ...(details.inputText !== undefined ? { inputText: details.inputText } : {}),
+        ...(details.presentation !== undefined ? { presentation: details.presentation } : {}),
+        ...(details.outputSnapshot !== undefined ? { outputSnapshot: details.outputSnapshot } : {}),
+      });
+    };
+
+    const handleChildSessionExtension = (rawParams: Record<string, unknown>): void => {
+      if (isReplayingHistory) return;
+      const childSessionId =
+        typeof rawParams.childSessionId === 'string' ? rawParams.childSessionId.trim() : '';
+      if (!childSessionId) return;
+      lastStreamActivityAt = Date.now();
+      lastPostHoldActivityAt = lastStreamActivityAt;
+
+      const parentSessionId =
+        typeof rawParams.parentSessionId === 'string' && rawParams.parentSessionId.trim()
+          ? rawParams.parentSessionId.trim()
+          : undefined;
+      const title =
+        typeof rawParams.title === 'string' && rawParams.title.trim()
+          ? rawParams.title.trim()
+          : undefined;
+      const childState = ensureChildState(childSessionId, {
+        ...(parentSessionId ? { parentSessionId } : {}),
+        ...(title ? { title } : {}),
+      });
+
+      const eventType = rawParams.type;
+      if (eventType === 'status') {
+        const nextStatus = rawParams.status;
+        if (nextStatus === 'created' || nextStatus === 'running') {
+          childState.status = nextStatus;
+          sawBackgroundChildInTurn = true;
+          openBackgroundChildren.add(childSessionId);
+          notifyDeferredToolWaiters();
+          return;
+        }
+        if (
+          nextStatus === 'completed' ||
+          nextStatus === 'interrupted' ||
+          nextStatus === 'failed'
+        ) {
+          childState.status = nextStatus;
+          if (typeof rawParams.error === 'string' && rawParams.error.trim()) {
+            childState.error = rawParams.error.trim();
+          }
+          openBackgroundChildren.delete(childSessionId);
+          awaitingParentWake = true;
+          lastPostHoldActivityAt = Date.now();
+          if (childState.subagentCallId) {
+            const finalOut =
+              childState.outputText.trim() ||
+              (nextStatus === 'failed' && childState.error
+                ? childState.error
+                : nextStatus === 'interrupted'
+                  ? 'Subagent interrupted.'
+                  : undefined);
+            sink.emit({
+              type: 'tool_call',
+              toolCallId: childState.subagentCallId,
+              title: childState.displayTitle ?? childState.title ?? 'subagent',
+              kind: 'agent',
+              status: nextStatus === 'completed' ? 'completed' : 'failed',
+              ...(childState.inputText !== undefined ? { inputText: childState.inputText } : {}),
+              ...(finalOut !== undefined ? { outputSnapshot: finalOut } : {}),
+            });
+          }
+          notifyDeferredToolWaiters();
+        }
+        return;
+      }
+
+      if (eventType === 'update' && rawParams.update && typeof rawParams.update === 'object') {
+        const inner = rawParams.update as Record<string, unknown>;
+        const innerKind = inner.sessionUpdate;
+        if (innerKind === 'tool_call' || innerKind === 'tool_call_update') {
+          processChildToolUpdate(childState, inner);
+          notifyDeferredToolWaiters();
+          return;
+        }
+        if (
+          innerKind === 'agent_message_chunk' ||
+          innerKind === 'session_message_chunk' ||
+          innerKind === 'agent_message' ||
+          innerKind === 'session_message'
+        ) {
+          const txt = extractAcpContentText(inner.content ?? inner.text);
+          if (txt.length > 0) {
+            const isReplace = innerKind === 'agent_message' || innerKind === 'session_message';
+            childState.outputText = appendCappedSurrogateSafe(
+              isReplace ? '' : childState.outputText,
+              txt,
+              MAX_ACP_TOOL_OUTPUT_CHARS,
+            ).next;
+            if (childState.subagentCallId) {
+              const isStillActive =
+                childState.status === 'created' || childState.status === 'running';
+              sink.emit({
+                type: 'tool_call',
+                toolCallId: childState.subagentCallId,
+                title: childState.displayTitle ?? childState.title ?? 'subagent',
+                kind: 'agent',
+                status: isStillActive
+                  ? 'in_progress'
+                  : childState.status === 'completed'
+                    ? 'completed'
+                    : 'failed',
+                ...(childState.inputText !== undefined ? { inputText: childState.inputText } : {}),
+                outputSnapshot: childState.outputText,
+              });
+            }
+          }
+        }
+      }
+    };
+
     const syncControlsFromPayload = (payload: unknown): void => {
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
-      controls = inspectSessionControls(payload as Record<string, unknown>, controls);
+      const obj = payload as Record<string, unknown>;
+      controls = inspectSessionControls(obj, controls);
       if (controls.currentModelValue) {
         currentModel = controls.currentModelValue;
       }
       if (controls.currentEffortValue) {
         currentEffort = controls.currentEffortValue;
+      }
+      if (Array.isArray(obj.availableCommands) || Array.isArray(obj.commands)) {
+        sink.onCommandsObserved?.(normalizeAcpCommands(obj.availableCommands ?? obj.commands));
       }
       spec.onCatalogObserved?.(buildAcpCatalogFromControls(launch.id, controls, 'live-session'));
     };
@@ -1510,11 +2253,22 @@ export class AcpSubagentDriver implements SubagentDriver {
         const oldest = toolCallCache.keys().next().value;
         if (oldest !== undefined) toolCallCache.delete(oldest);
       }
+      const nextTitle = patch.title ?? prev?.title;
+      const nextKind = patch.kind ?? prev?.kind;
+      const nextRawPaths = patch.rawPaths ?? prev?.rawPaths;
+      const nextSlimInput = patch.slimInput ?? prev?.slimInput;
+      const nextInputText = patch.inputText ?? prev?.inputText;
+      const nextPresentation = mergeAcpToolPresentations(
+        prev?.presentation,
+        patch.presentation,
+      );
       toolCallCache.set(toolCallId, {
-        title: patch.title ?? prev?.title,
-        kind: patch.kind ?? prev?.kind,
-        rawPaths: patch.rawPaths ?? prev?.rawPaths,
-        slimInput: patch.slimInput ?? prev?.slimInput,
+        ...(nextTitle !== undefined ? { title: nextTitle } : {}),
+        ...(nextKind !== undefined ? { kind: nextKind } : {}),
+        ...(nextRawPaths !== undefined ? { rawPaths: nextRawPaths } : {}),
+        ...(nextSlimInput !== undefined ? { slimInput: nextSlimInput } : {}),
+        ...(nextInputText !== undefined ? { inputText: nextInputText } : {}),
+        ...(nextPresentation !== undefined ? { presentation: nextPresentation } : {}),
       });
     };
 
@@ -1525,8 +2279,14 @@ export class AcpSubagentDriver implements SubagentDriver {
           const update = params.update as Record<string, unknown>;
           const kind = update.sessionUpdate;
 
-          if (kind === 'config_option_update') {
+          if (kind === 'config_option_update' || kind === 'config_options_update') {
             syncControlsFromPayload(update);
+            return;
+          }
+          if (kind === 'available_commands_update') {
+            sink.onCommandsObserved?.(
+              normalizeAcpCommands(update.availableCommands ?? update.commands),
+            );
             return;
           }
           if (kind === 'current_mode_update') {
@@ -1587,15 +2347,25 @@ export class AcpSubagentDriver implements SubagentDriver {
                 const turn = ensureReplayTurn();
                 lastReplayPhase = 'assistant';
                 const prev = turn.events[turn.events.length - 1];
-                if (prev?.type === 'thought_delta') {
+                if (
+                  kind === 'agent_thought_chunk' &&
+                  prev?.type === 'message_segment' &&
+                  prev.role === 'thought'
+                ) {
                   turn.events[turn.events.length - 1] = {
-                    type: 'thought_delta',
+                    ...prev,
+                    mode: 'replace',
                     text: appendCappedSurrogateSafe(prev.text, text, 32_768).next,
+                    final: true,
                   };
                 } else {
                   pushReplayEvent(turn, {
-                    type: 'thought_delta',
+                    type: 'message_segment',
+                    segmentId: `replay-thought-${turn.events.length + 1}`,
+                    role: 'thought',
+                    mode: 'replace',
                     text: appendCappedSurrogateSafe('', text, 32_768).next,
+                    final: true,
                   });
                 }
               }
@@ -1646,40 +2416,61 @@ export class AcpSubagentDriver implements SubagentDriver {
                   ? statusRaw
                   : 'in_progress';
               const prevCached = replayToolCache.get(toolCallId);
-              if (status === 'completed' || status === 'failed') {
-                replayToolCache.delete(toolCallId);
-              } else if (toolCallId !== 'unknown') {
-                replayToolCache.set(toolCallId, {
-                  title: rawTitle ?? prevCached?.title,
-                  kind: rawKind ?? prevCached?.kind,
-                  rawPaths: rawPaths && rawPaths.length > 0 ? rawPaths : prevCached?.rawPaths,
-                });
-              }
               const mergedPaths =
                 rawPaths && rawPaths.length > 0 ? rawPaths : (prevCached?.rawPaths ?? []);
               const displayLocations = mergedPaths.map((p) =>
                 translatePathFromTarget(p, launch.runtime, this.hostEnv),
               );
-              const outputSnapshot = extractToolCallOutputText(
-                update,
+              const effectiveTitle = rawTitle ?? prevCached?.title;
+              const effectiveKind = rawKind ?? prevCached?.kind;
+              const details = extractAcpToolCallDetails(update, {
+                effectiveTitle,
+                effectiveKind,
+                displayLocations,
+                prevInputText: prevCached?.inputText,
+                prevPresentation: prevCached?.presentation,
                 status,
-                launch.runtime,
-                this.hostEnv,
-              );
+                runtime: launch.runtime,
+                hostEnv: this.hostEnv,
+              });
+              if (status === 'completed' || status === 'failed') {
+                replayToolCache.delete(toolCallId);
+              } else if (toolCallId !== 'unknown') {
+                replayToolCache.set(toolCallId, {
+                  ...(effectiveTitle !== undefined ? { title: effectiveTitle } : {}),
+                  ...(effectiveKind !== undefined ? { kind: effectiveKind } : {}),
+                  ...(mergedPaths.length > 0 ? { rawPaths: mergedPaths } : {}),
+                  ...(details.inputText !== undefined ? { inputText: details.inputText } : {}),
+                  ...(details.presentation !== undefined
+                    ? { presentation: details.presentation }
+                    : {}),
+                });
+              }
               const nextPayload: SessionEventPayload = {
                 type: 'tool_call',
                 toolCallId,
-                title: rawTitle ?? prevCached?.title ?? 'tool',
-                ...(rawKind ?? prevCached?.kind ? { kind: rawKind ?? prevCached?.kind } : {}),
+                title: effectiveTitle ?? 'tool',
+                ...(effectiveKind ? { kind: effectiveKind } : {}),
                 status,
                 ...(displayLocations.length > 0 ? { locations: displayLocations } : {}),
-                ...(outputSnapshot ? { outputSnapshot } : {}),
+                ...(details.inputText !== undefined ? { inputText: details.inputText } : {}),
+                ...(details.presentation !== undefined
+                  ? { presentation: details.presentation }
+                  : {}),
+                ...(details.outputSnapshot !== undefined
+                  ? { outputSnapshot: details.outputSnapshot }
+                  : {}),
               };
               const existingIdx =
                 toolCallId !== 'unknown' ? turn.toolIndexByCallId.get(toolCallId) : undefined;
               const existingEv =
                 existingIdx !== undefined ? turn.events[existingIdx] : undefined;
               if (existingIdx !== undefined && existingEv?.type === 'tool_call') {
+                const mergedPres = mergeAcpToolPresentations(
+                  existingEv.presentation,
+                  details.presentation,
+                );
+                const mergedIn = details.inputText ?? existingEv.inputText;
                 turn.events[existingIdx] = {
                   ...existingEv,
                   ...nextPayload,
@@ -1690,8 +2481,10 @@ export class AcpSubagentDriver implements SubagentDriver {
                     : existingEv.locations
                       ? { locations: existingEv.locations }
                       : {}),
-                  ...(outputSnapshot !== undefined
-                    ? { outputSnapshot }
+                  ...(mergedIn !== undefined ? { inputText: mergedIn } : {}),
+                  ...(mergedPres !== undefined ? { presentation: mergedPres } : {}),
+                  ...(details.outputSnapshot !== undefined
+                    ? { outputSnapshot: details.outputSnapshot }
                     : existingEv.outputSnapshot !== undefined
                       ? { outputSnapshot: existingEv.outputSnapshot }
                       : {}),
@@ -1727,21 +2520,107 @@ export class AcpSubagentDriver implements SubagentDriver {
               update._meta && typeof update._meta === 'object'
                 ? (update._meta as Record<string, unknown>)
                 : undefined;
+            const retryObj =
+              meta?.['opencode/retry'] && typeof meta['opencode/retry'] === 'object'
+                ? (meta['opencode/retry'] as Record<string, unknown>)
+                : undefined;
+            if (typeof retryObj?.next === 'number' && Number.isFinite(retryObj.next)) {
+              activeRetryUntilMs = Math.max(activeRetryUntilMs, retryObj.next);
+            } else {
+              activeRetryUntilMs = 0;
+            }
             const retryNote = formatOpenCodeRetryNote(meta);
             if (retryNote) {
+              currentAssistantSegId = undefined;
+              currentThoughtSegId = undefined;
               sink.emit({ type: 'status_note', tone: 'warn', text: retryNote });
             }
+            notifyDeferredToolWaiters();
+            return;
+          }
+
+          // Fallback isolation when an ACP server attaches `_meta["opencode/child-session"]` on `session/update`
+          const childMeta =
+            update._meta &&
+            typeof update._meta === 'object' &&
+            (update._meta as Record<string, unknown>)[OPENCODE_CHILD_META_KEY] &&
+            typeof (update._meta as Record<string, unknown>)[OPENCODE_CHILD_META_KEY] === 'object'
+              ? ((update._meta as Record<string, unknown>)[OPENCODE_CHILD_META_KEY] as Record<
+                  string,
+                  unknown
+                >)
+              : undefined;
+          if (childMeta && typeof childMeta.id === 'string' && childMeta.id.trim()) {
+            handleChildSessionExtension({
+              childSessionId: childMeta.id.trim(),
+              ...(typeof childMeta.parentID === 'string'
+                ? { parentSessionId: childMeta.parentID }
+                : {}),
+              ...(typeof childMeta.title === 'string' ? { title: childMeta.title } : {}),
+              type: 'update',
+              update,
+            });
+            return;
+          }
+
+          if (kind === 'subagent_update') {
+            const subId =
+              typeof update.subagentId === 'string' && update.subagentId.trim()
+                ? update.subagentId.trim()
+                : typeof update.sessionId === 'string' && update.sessionId.trim()
+                  ? update.sessionId.trim()
+                  : 'subagent';
+            const subTitle =
+              typeof update.title === 'string' && update.title.trim()
+                ? update.title.trim()
+                : typeof update.name === 'string' && update.name.trim()
+                  ? update.name.trim()
+                  : subId;
+            const rawSt = typeof update.status === 'string' ? update.status : 'in_progress';
+            const st =
+              rawSt === 'completed'
+                ? 'completed'
+                : rawSt === 'failed' || rawSt === 'interrupted' || rawSt === 'cancelled'
+                  ? 'failed'
+                  : rawSt === 'pending'
+                    ? 'pending'
+                    : 'in_progress';
+            if (st === 'pending' || st === 'in_progress') {
+              sawBackgroundChildInTurn = true;
+              openBackgroundChildren.add(subId);
+            } else {
+              openBackgroundChildren.delete(subId);
+              awaitingParentWake = true;
+            }
+            currentAssistantSegId = undefined;
+            currentThoughtSegId = undefined;
+            lastPostHoldActivityAt = Date.now();
+            sink.emit({
+              type: 'tool_call',
+              toolCallId: `subagent:${subId}`,
+              title: subTitle,
+              kind: 'agent',
+              status: st,
+              ...(typeof update.summary === 'string' && update.summary.trim()
+                ? { outputSnapshot: update.summary.trim() }
+                : {}),
+            });
+            notifyDeferredToolWaiters();
             return;
           }
 
           if (kind === 'compaction_update') {
             if (update.status === 'in_progress') {
+              currentAssistantSegId = undefined;
+              currentThoughtSegId = undefined;
               sink.emit({
                 type: 'status_note',
                 tone: 'info',
                 text: 'Compacting session context...',
               });
             } else if (update.status === 'failed' && typeof update.error === 'string' && update.error.trim()) {
+              currentAssistantSegId = undefined;
+              currentThoughtSegId = undefined;
               sink.emit({
                 type: 'status_note',
                 tone: 'warn',
@@ -1755,26 +2634,115 @@ export class AcpSubagentDriver implements SubagentDriver {
             return;
           }
 
-          if (kind === 'agent_message_chunk') {
-            const text = extractTextFromContent(update.content as AcpContentBlock | undefined);
-            if (text) {
-              totalTurnTextChars += text.length;
-              activeTurnText = appendCappedSurrogateSafe(
-                activeTurnText,
-                text,
-                MAX_CAPTURED_TURN_TEXT_CHARS,
-              ).next;
-              if (totalTurnTextChars > activeTurnText.length) {
+          if (
+            kind === 'agent_message_chunk' ||
+            kind === 'session_message_chunk' ||
+            kind === 'agent_message' ||
+            kind === 'session_message' ||
+            (kind === 'message' && update.role !== 'user' && update.role !== 'thought')
+          ) {
+            const isChunk = kind === 'agent_message_chunk' || kind === 'session_message_chunk';
+            const text = extractAcpContentText(update.content ?? update.text);
+            const rawMsgId =
+              typeof update.messageId === 'string' && update.messageId.trim()
+                ? update.messageId.trim()
+                : undefined;
+            currentThoughtSegId = undefined;
+            if (isChunk) {
+              if (text.length > 0) {
+                const segId = rawMsgId ?? (currentAssistantSegId ??= `acp-msg-${++acpSegSeq}`);
+                totalTurnTextChars += text.length;
+                const prevSeg = assistantTextBySegId.get(segId) ?? '';
+                if (prevSeg || assistantTextBySegId.size < 64) {
+                  const nextSeg = appendCappedSurrogateSafe(
+                    prevSeg,
+                    text,
+                    MAX_CAPTURED_TURN_TEXT_CHARS,
+                  );
+                  assistantTextBySegId.set(segId, nextSeg.next);
+                  if (nextSeg.truncated) turnCaptureTruncated = true;
+                }
+                if (inPostPromptBackgroundPhase) {
+                  awaitingParentWake = false;
+                  lastPostHoldActivityAt = Date.now();
+                  notifyDeferredToolWaiters();
+                }
+                sink.emit({
+                  type: 'message_segment',
+                  segmentId: segId,
+                  role: 'assistant',
+                  mode: 'append',
+                  text,
+                });
+              }
+            } else if (text.length > 0 || rawMsgId !== undefined || currentAssistantSegId !== undefined) {
+              const segId = rawMsgId ?? currentAssistantSegId ?? `acp-msg-${++acpSegSeq}`;
+              currentAssistantSegId = undefined;
+              const capped = appendCappedSurrogateSafe('', text, MAX_CAPTURED_TURN_TEXT_CHARS);
+              if (assistantTextBySegId.has(segId) || assistantTextBySegId.size < 64) {
+                assistantTextBySegId.set(segId, capped.next);
+              }
+              if (capped.truncated) {
+                totalTurnTextChars = Math.max(totalTurnTextChars, text.length);
                 turnCaptureTruncated = true;
               }
-              sink.emit({ type: 'text_delta', text });
+              if (inPostPromptBackgroundPhase && text.length > 0) {
+                awaitingParentWake = false;
+                lastPostHoldActivityAt = Date.now();
+                notifyDeferredToolWaiters();
+              }
+              sink.emit({
+                type: 'message_segment',
+                segmentId: segId,
+                role: 'assistant',
+                mode: 'replace',
+                text,
+                final: update.streaming !== true,
+              });
             }
-          } else if (kind === 'agent_thought_chunk') {
-            const text = extractTextFromContent(update.content as AcpContentBlock | undefined);
-            if (text) {
-              sink.emit({ type: 'thought_delta', text });
+          } else if (
+            kind === 'agent_thought_chunk' ||
+            kind === 'agent_thought' ||
+            (kind === 'message' && update.role === 'thought')
+          ) {
+            const isChunk = kind === 'agent_thought_chunk';
+            const text = extractAcpContentText(update.content ?? update.text);
+            const rawMsgId =
+              typeof update.messageId === 'string' && update.messageId.trim()
+                ? update.messageId.trim()
+                : undefined;
+            currentAssistantSegId = undefined;
+            if (inPostPromptBackgroundPhase && text.length > 0) {
+              awaitingParentWake = true;
+              lastPostHoldActivityAt = Date.now();
+              notifyDeferredToolWaiters();
+            }
+            if (isChunk) {
+              if (text.length > 0) {
+                const segId = rawMsgId ?? (currentThoughtSegId ??= `acp-thought-${++acpSegSeq}`);
+                sink.emit({
+                  type: 'message_segment',
+                  segmentId: segId,
+                  role: 'thought',
+                  mode: 'append',
+                  text,
+                });
+              }
+            } else if (text.length > 0 || rawMsgId !== undefined || currentThoughtSegId !== undefined) {
+              const segId = rawMsgId ?? currentThoughtSegId ?? `acp-thought-${++acpSegSeq}`;
+              currentThoughtSegId = undefined;
+              sink.emit({
+                type: 'message_segment',
+                segmentId: segId,
+                role: 'thought',
+                mode: 'replace',
+                text,
+                final: update.streaming !== true,
+              });
             }
           } else if (kind === 'tool_call' || kind === 'tool_call_update') {
+            currentAssistantSegId = undefined;
+            currentThoughtSegId = undefined;
             const toolCallId = String(update.toolCallId ?? 'unknown');
             const rawLocations = Array.isArray(update.locations) ? update.locations : undefined;
             const rawPaths = rawLocations
@@ -1822,56 +2790,194 @@ export class AcpSubagentDriver implements SubagentDriver {
               }
             }
 
-            const outputSnapshot = extractToolCallOutputText(
-              update,
-              status,
-              launch.runtime,
-              this.hostEnv,
+            const prevCached = toolCallCache.get(toolCallId);
+            const displayLocations = (rawPaths ?? prevCached?.rawPaths ?? []).map((p) =>
+              translatePathFromTarget(p, launch.runtime, this.hostEnv),
             );
+            const rawName = typeof update.name === 'string' ? update.name : undefined;
+            const inputObj =
+              update.rawInput &&
+              typeof update.rawInput === 'object' &&
+              !Array.isArray(update.rawInput)
+                ? (update.rawInput as Record<string, unknown>)
+                : undefined;
+            const rawOutObj =
+              update.rawOutput &&
+              typeof update.rawOutput === 'object' &&
+              !Array.isArray(update.rawOutput)
+                ? (update.rawOutput as Record<string, unknown>)
+                : undefined;
+            const rawOutMeta =
+              rawOutObj?.metadata &&
+              typeof rawOutObj.metadata === 'object' &&
+              !Array.isArray(rawOutObj.metadata)
+                ? (rawOutObj.metadata as Record<string, unknown>)
+                : undefined;
 
-            if (status === 'completed' || status === 'failed') {
-              const cachedBeforeDelete = toolCallCache.get(toolCallId);
-              toolCallCache.delete(toolCallId);
-              const displayLocations = (rawPaths ?? cachedBeforeDelete?.rawPaths ?? []).map((p) =>
-                translatePathFromTarget(p, launch.runtime, this.hostEnv),
+            const preEffectiveTitle = rawTitle ?? prevCached?.title;
+            const preEffectiveKind = rawKind ?? prevCached?.kind;
+            const details = extractAcpToolCallDetails(update, {
+              effectiveTitle: preEffectiveTitle,
+              effectiveKind: preEffectiveKind,
+              displayLocations,
+              prevInputText: prevCached?.inputText,
+              prevPresentation: prevCached?.presentation,
+              status,
+              runtime: launch.runtime,
+              hostEnv: this.hostEnv,
+            });
+
+            const existingSubCall = subagentCalls.get(toolCallId);
+            const isSubagent =
+              Boolean(existingSubCall) ||
+              prevCached?.kind === 'agent' ||
+              isSubagentLaunchTool(
+                rawName ?? preEffectiveTitle,
+                preEffectiveKind,
+                inputObj,
+                rawOutMeta,
+                details.outputSnapshot,
               );
+
+            let effectiveTitle = preEffectiveTitle;
+            let effectiveKind = preEffectiveKind;
+            let effectiveStatus: 'pending' | 'in_progress' | 'completed' | 'failed' = status;
+            let effectiveOutputSnapshot = details.outputSnapshot;
+
+            if (isSubagent) {
+              effectiveKind = 'agent';
+              const formatted = inputObj
+                ? formatSubagentDisplayTitle(inputObj, preEffectiveTitle)
+                : undefined;
+              const subDisplayTitle =
+                formatted?.displayTitle ??
+                existingSubCall?.displayTitle ??
+                preEffectiveTitle ??
+                'subagent';
+              const subDesc = formatted?.description ?? existingSubCall?.description;
+              const subInputText = details.inputText ?? existingSubCall?.inputText;
+              effectiveTitle = subDisplayTitle;
+
+              const childSid =
+                extractSubagentChildSessionId(
+                  update,
+                  rawOutObj,
+                  rawOutMeta,
+                  details.outputSnapshot,
+                ) ?? existingSubCall?.childSessionId;
+
+              const subMetaEntry = {
+                ...(childSid ? { childSessionId: childSid } : {}),
+                displayTitle: subDisplayTitle,
+                ...(subDesc ? { description: subDesc } : {}),
+                ...(subInputText !== undefined ? { inputText: subInputText } : {}),
+              };
+              subagentCalls.set(toolCallId, subMetaEntry);
+
+              if (childSid) {
+                const idx = pendingSubagentLaunches.indexOf(toolCallId);
+                if (idx !== -1) pendingSubagentLaunches.splice(idx, 1);
+                const cState = ensureChildState(childSid, {
+                  ...(subDesc ? { title: subDesc } : {}),
+                });
+                cState.subagentCallId = toolCallId;
+                cState.displayTitle = subDisplayTitle;
+                if (subInputText !== undefined) cState.inputText = subInputText;
+                const childTerminal =
+                  cState.status === 'completed' ||
+                  cState.status === 'interrupted' ||
+                  cState.status === 'failed';
+                if (
+                  !childTerminal &&
+                  (cState.status === 'created' ||
+                    cState.status === 'running' ||
+                    isSubagentBackgroundLaunchOutput(rawOutMeta, details.outputSnapshot))
+                ) {
+                  sawBackgroundChildInTurn = true;
+                  openBackgroundChildren.add(childSid);
+                  effectiveStatus = 'in_progress';
+                  if (cState.outputText.trim()) {
+                    effectiveOutputSnapshot = cState.outputText;
+                  }
+                } else if (childTerminal) {
+                  effectiveStatus = cState.status === 'completed' ? 'completed' : 'failed';
+                  if (cState.outputText.trim()) {
+                    effectiveOutputSnapshot = cState.outputText;
+                  }
+                }
+              } else if (
+                status === 'pending' ||
+                status === 'in_progress'
+              ) {
+                if (!pendingSubagentLaunches.includes(toolCallId)) {
+                  pendingSubagentLaunches.push(toolCallId);
+                }
+              }
+            }
+
+            if (toolCallId !== 'unknown' && !isSubagent) {
+              if (effectiveStatus === 'completed' || effectiveStatus === 'failed') {
+                openParentToolIds.delete(toolCallId);
+                if (inPostPromptBackgroundPhase) {
+                  awaitingParentWake = true;
+                  lastPostHoldActivityAt = Date.now();
+                }
+              } else if (!isDaemonBackgroundToolCall(effectiveTitle, update.rawInput)) {
+                openParentToolIds.add(toolCallId);
+                lastPostHoldActivityAt = Date.now();
+              }
+            } else {
+              lastPostHoldActivityAt = Date.now();
+            }
+            notifyDeferredToolWaiters();
+
+            if (effectiveStatus === 'completed' || effectiveStatus === 'failed') {
+              toolCallCache.delete(toolCallId);
               sink.emit({
                 type: 'tool_call',
                 toolCallId,
-                title: rawTitle ?? cachedBeforeDelete?.title ?? 'tool',
-                ...(rawKind ?? cachedBeforeDelete?.kind
-                  ? { kind: rawKind ?? cachedBeforeDelete?.kind }
-                  : {}),
-                status,
+                title: effectiveTitle ?? 'tool',
+                ...(effectiveKind ? { kind: effectiveKind } : {}),
+                status: effectiveStatus,
                 ...(displayLocations.length > 0 ? { locations: displayLocations } : {}),
-                ...(outputSnapshot ? { outputSnapshot } : {}),
+                ...(details.inputText !== undefined ? { inputText: details.inputText } : {}),
+                ...(details.presentation !== undefined
+                  ? { presentation: details.presentation }
+                  : {}),
+                ...(effectiveOutputSnapshot !== undefined
+                  ? { outputSnapshot: effectiveOutputSnapshot }
+                  : {}),
               });
               return;
             }
 
-            const slimInput = compactRawInputForCache(update.rawInput);
+            const slimInput = prevCached?.inputText ? undefined : compactRawInputForCache(update.rawInput);
             rememberToolCallContext(toolCallId, {
-              ...(rawTitle ? { title: rawTitle } : {}),
-              ...(rawKind ? { kind: rawKind } : {}),
+              ...(effectiveTitle ? { title: effectiveTitle } : {}),
+              ...(effectiveKind ? { kind: effectiveKind } : {}),
               ...(rawPaths && rawPaths.length > 0 ? { rawPaths } : {}),
               ...(slimInput ? { slimInput } : {}),
+              ...(details.inputText !== undefined ? { inputText: details.inputText } : {}),
+              ...(details.presentation !== undefined ? { presentation: details.presentation } : {}),
             });
 
             const cached = toolCallCache.get(toolCallId);
-            const displayLocations = (rawPaths ?? cached?.rawPaths ?? []).map((p) =>
-              translatePathFromTarget(p, launch.runtime, this.hostEnv),
-            );
-
             sink.emit({
               type: 'tool_call',
               toolCallId,
-              title: rawTitle ?? cached?.title ?? 'tool',
-              ...(rawKind ?? cached?.kind ? { kind: rawKind ?? cached?.kind } : {}),
-              status,
+              title: effectiveTitle ?? cached?.title ?? 'tool',
+              ...(effectiveKind ?? cached?.kind ? { kind: effectiveKind ?? cached?.kind } : {}),
+              status: effectiveStatus,
               ...(displayLocations.length > 0 ? { locations: displayLocations } : {}),
-              ...(outputSnapshot ? { outputSnapshot } : {}),
+              ...(details.inputText !== undefined ? { inputText: details.inputText } : {}),
+              ...(details.presentation !== undefined ? { presentation: details.presentation } : {}),
+              ...(effectiveOutputSnapshot !== undefined
+                ? { outputSnapshot: effectiveOutputSnapshot }
+                : {}),
             });
           } else if (kind === 'plan' && Array.isArray(update.entries)) {
+            currentAssistantSegId = undefined;
+            currentThoughtSegId = undefined;
             const entries = update.entries
               .map((e: unknown) => {
                 if (!e || typeof e !== 'object') return undefined;
@@ -1888,7 +2994,22 @@ export class AcpSubagentDriver implements SubagentDriver {
           // Never allow malformed notification payloads to crash the shared daemon
         }
       })
+      .onNotification(
+        OPENCODE_CHILD_UPDATE_METHOD as never,
+        ((raw: unknown) => raw) as never,
+        async ({ params }) => {
+          try {
+            if (params && typeof params === 'object') {
+              handleChildSessionExtension(params as Record<string, unknown>);
+            }
+          } catch {
+            // Ignore malformed extension notifications
+          }
+        },
+      )
       .onRequest(methods.client.session.requestPermission, async ({ params }) => {
+        activeClientRpcCount += 1;
+        try {
         const rawOptions = Array.isArray(params.options) ? params.options : [];
         const mappedOptions: PendingActionOption[] = rawOptions.map((opt) => ({
           optionId: opt.optionId,
@@ -2007,8 +3128,15 @@ export class AcpSubagentDriver implements SubagentDriver {
           turnNoRejectOptionCancelled = true;
         }
         return { outcome: { outcome: 'cancelled' } };
+        } finally {
+          activeClientRpcCount = Math.max(0, activeClientRpcCount - 1);
+          lastPostHoldActivityAt = Date.now();
+          notifyDeferredToolWaiters();
+        }
       })
       .onRequest(methods.client.elicitation.create, async ({ params }) => {
+        activeClientRpcCount += 1;
+        try {
         const p = params as unknown as Record<string, unknown>;
         if (p.mode === 'url') {
           return { action: 'cancel' } as never;
@@ -2038,6 +3166,11 @@ export class AcpSubagentDriver implements SubagentDriver {
           return { action: 'decline' } as never;
         }
         return { action: 'cancel' } as never;
+        } finally {
+          activeClientRpcCount = Math.max(0, activeClientRpcCount - 1);
+          lastPostHoldActivityAt = Date.now();
+          notifyDeferredToolWaiters();
+        }
       });
 
     const stream = createTolerantAcpStream(proc.stdin, proc.stdout);
@@ -2047,6 +3180,7 @@ export class AcpSubagentDriver implements SubagentDriver {
     let nativeSessionId!: string;
     let peerSupportsSteer = false;
     let peerSupportsSessionClose = false;
+    let peerSupportsImagePrompt = false;
     const initialIsolationBucket = launch.getSpawnIsolationBucket?.(spec.permissionTier);
 
     const assertTierCompatible = (
@@ -2224,6 +3358,9 @@ export class AcpSubagentDriver implements SubagentDriver {
             session: {
               compaction: {},
             },
+            _meta: {
+              [OPENCODE_CHILD_UPDATES_CAP]: true,
+            },
           } as never,
           clientInfo: {
             name: 'hagency-subagent-acp',
@@ -2233,6 +3370,15 @@ export class AcpSubagentDriver implements SubagentDriver {
 
         peerSupportsSteer = detectPeerSteeringSupport(initRes);
         peerSupportsSessionClose = detectSessionCloseSupport(initRes);
+        const agentCaps =
+          initRes.agentCapabilities && typeof initRes.agentCapabilities === 'object'
+            ? (initRes.agentCapabilities as Record<string, unknown>)
+            : undefined;
+        const promptCaps =
+          agentCaps?.promptCapabilities && typeof agentCaps.promptCapabilities === 'object'
+            ? (agentCaps.promptCapabilities as Record<string, unknown>)
+            : undefined;
+        peerSupportsImagePrompt = Boolean(promptCaps?.image);
 
         if (targetExtraDirs.length > 0 && !detectAdditionalDirectoriesSupport(initRes)) {
           throw new Error(
@@ -2398,18 +3544,87 @@ export class AcpSubagentDriver implements SubagentDriver {
       }
     };
 
+    const waitForOutlivingBackgroundTurn = async (
+      abortPromise: Promise<never>,
+      exitPromise: Promise<never>,
+    ): Promise<void> => {
+      if (
+        openBackgroundChildren.size === 0 &&
+        !(sawBackgroundChildInTurn && awaitingParentWake)
+      ) {
+        return;
+      }
+      const quietMs = this.options.deferredFinalizeQuietMs ?? DEFAULT_DEFERRED_FINALIZE_QUIET_MS;
+      const wakeTimeoutMs =
+        this.options.deferredFinalizeWakeTimeoutMs ?? DEFAULT_DEFERRED_FINALIZE_WAKE_TIMEOUT_MS;
+      inPostPromptBackgroundPhase = true;
+      lastPostHoldActivityAt = Date.now();
+      try {
+        while (true) {
+          const now = Date.now();
+          const retryActive = activeRetryUntilMs > now;
+          const hasActiveHold =
+            openBackgroundChildren.size > 0 ||
+            openParentToolIds.size > 0 ||
+            activeClientRpcCount > 0 ||
+            retryActive;
+
+          let waitDurationMs: number;
+          if (hasActiveHold) {
+            // Re-check periodically or when retry timer expires while event waiter wakes immediately on updates
+            waitDurationMs = retryActive
+              ? Math.max(50, Math.min(activeRetryUntilMs - now, 5_000))
+              : 5_000;
+            // Safety cap: if 30 minutes pass with zero wire frames at all while children appear stuck, break
+            if (now - lastStreamActivityAt >= 30 * 60_000 && activeClientRpcCount === 0) {
+              return;
+            }
+          } else {
+            const targetQuietMs = awaitingParentWake ? wakeTimeoutMs : quietMs;
+            const elapsedQuietMs = now - lastPostHoldActivityAt;
+            if (elapsedQuietMs >= targetQuietMs) {
+              return;
+            }
+            waitDurationMs = targetQuietMs - elapsedQuietMs;
+          }
+
+          let timer: NodeJS.Timeout | undefined;
+          let onActivity: (() => void) | undefined;
+          try {
+            await Promise.race([
+              new Promise<void>((resolve) => {
+                onActivity = resolve;
+                deferredTurnWaiters.add(resolve);
+              }),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, waitDurationMs);
+              }),
+              abortPromise,
+              exitPromise,
+            ]);
+          } finally {
+            if (timer) clearTimeout(timer);
+            if (onActivity) deferredTurnWaiters.delete(onActivity);
+          }
+        }
+      } finally {
+        inPostPromptBackgroundPhase = false;
+      }
+    };
+
     const finalizeTurnTextAndDiag = (
       baseStopReason: StopReason,
       rawPeerStopReason?: string,
     ): { stopReason: StopReason; finalText: string; diagnostic?: string } => {
+      const joinedTurnText = computeActiveTurnText();
       let effectiveStopReason = baseStopReason;
       const text = turnCaptureTruncated
-        ? `${activeTurnText}\n\n[Output capture capped at ${activeTurnText.length} of ${totalTurnTextChars} chars]`
-        : activeTurnText;
+        ? `${joinedTurnText}\n\n[Output capture capped at ${joinedTurnText.length} of ${totalTurnTextChars} chars]`
+        : joinedTurnText;
       const diagParts: string[] = [];
 
       if (effectiveStopReason === 'completed' && launch.id === 'agy') {
-        const trailingErr = detectAgyTrailingExecutorError(activeTurnText);
+        const trailingErr = detectAgyTrailingExecutorError(joinedTurnText);
         if (trailingErr) {
           effectiveStopReason = 'error';
           diagParts.push(trailingErr);
@@ -2425,7 +3640,7 @@ export class AcpSubagentDriver implements SubagentDriver {
       }
       if (turnCaptureTruncated) {
         diagParts.push(
-          `ACP output exceeded the ${MAX_CAPTURED_TURN_TEXT_CHARS}-char capture cap (${totalTurnTextChars} chars streamed; retained first ${activeTurnText.length} chars).`,
+          `ACP output exceeded the ${MAX_CAPTURED_TURN_TEXT_CHARS}-char capture cap (${totalTurnTextChars} chars streamed; retained first ${joinedTurnText.length} chars).`,
         );
       }
       return {
@@ -2512,14 +3727,27 @@ export class AcpSubagentDriver implements SubagentDriver {
         signal: AbortSignal,
         turnOptions?: DriverTurnOptions,
       ): Promise<DriverTurnResult> => {
-        activeTurnText = '';
         totalTurnTextChars = 0;
         turnCaptureTruncated = false;
         turnNoRejectOptionCancelled = false;
+        acpSegSeq = 0;
+        currentAssistantSegId = undefined;
+        currentThoughtSegId = undefined;
+        assistantTextBySegId.clear();
         toolCallCache.clear();
         openNonDaemonToolIds.clear();
         daemonToolIds.clear();
+        openParentToolIds.clear();
+        openBackgroundChildren.clear();
+        sawBackgroundChildInTurn = false;
+        inPostPromptBackgroundPhase = false;
+        awaitingParentWake = false;
+        activeRetryUntilMs = 0;
+        childStates.clear();
+        subagentCalls.clear();
+        pendingSubagentLaunches.length = 0;
         lastStreamActivityAt = Date.now();
+        lastPostHoldActivityAt = lastStreamActivityAt;
         let aborted = false;
         let cancelSent = false;
         let rejectAbortRace: ((err: Error) => void) | undefined;
@@ -2583,9 +3811,35 @@ export class AcpSubagentDriver implements SubagentDriver {
             ]);
           }
 
+          const promptBlocks: Array<
+            | { readonly type: 'text'; readonly text: string }
+            | { readonly type: 'image'; readonly data: string; readonly mimeType: string }
+          > = [{ type: 'text', text: prompt }];
+          if (turnOptions?.attachments?.length) {
+            const imageAttachments = turnOptions.attachments.filter((att) => att.kind === 'image');
+            if (imageAttachments.length > 0) {
+              if (peerSupportsImagePrompt) {
+                for (const att of imageAttachments) {
+                  if (att.dataBase64 && att.mimeType) {
+                    promptBlocks.push({
+                      type: 'image',
+                      data: att.dataBase64,
+                      mimeType: att.mimeType,
+                    });
+                  }
+                }
+              } else {
+                sink.emit({
+                  type: 'status_note',
+                  tone: 'warn',
+                  text: `ACP target "${launch.id}" does not advertise promptCapabilities.image; attached image(s) were provided via staged local file paths only.`,
+                });
+              }
+            }
+          }
           promptPromise = agent.request(methods.agent.session.prompt, {
             sessionId: nativeSessionId,
-            prompt: [{ type: 'text', text: prompt }],
+            prompt: promptBlocks,
           });
           promptPromise.catch(() => {});
 
@@ -2598,6 +3852,12 @@ export class AcpSubagentDriver implements SubagentDriver {
           const initialStop = aborted ? 'cancelled' : mapAcpStopReason(promptRes.stopReason);
           if (initialStop === 'completed' && launch.id === 'agy' && openNonDaemonToolIds.size > 0) {
             await waitForAgyDeferredTools(abortSignalPromise, midTurnExitPromise);
+          }
+          if (
+            initialStop === 'completed' &&
+            (openBackgroundChildren.size > 0 || (sawBackgroundChildInTurn && awaitingParentWake))
+          ) {
+            await waitForOutlivingBackgroundTurn(abortSignalPromise, midTurnExitPromise);
           }
 
           const finalized = finalizeTurnTextAndDiag(
@@ -2618,10 +3878,11 @@ export class AcpSubagentDriver implements SubagentDriver {
                 ? controlSyncPromise.then(() => true).catch(() => false)
                 : Promise.resolve(true);
 
+            const cancelGraceMs = this.options.cancelSettleGraceMs ?? CANCEL_SETTLE_GRACE_MS;
             const settledCleanly = await awaitCancelSettleOrDispose({
               turnSettlementPromise: settlementPromise,
               proc,
-              graceMs: CANCEL_SETTLE_GRACE_MS,
+              graceMs: cancelGraceMs,
               onForceClose: () => {
                 isClosingHandle = true;
                 connection.close();
@@ -2631,23 +3892,45 @@ export class AcpSubagentDriver implements SubagentDriver {
             if (!settledCleanly) {
               return {
                 stopReason: 'cancelled',
-                finalText: activeTurnText,
+                finalText: computeActiveTurnText(),
                 handleClosed: true,
-                diagnostic: `ACP target "${launch.id}" did not reach a clean state within ${CANCEL_SETTLE_GRACE_MS}ms of cancellation; subprocess was terminated.`,
+                diagnostic: `ACP target "${launch.id}" did not reach a clean state within ${cancelGraceMs}ms of cancellation; subprocess was terminated.`,
               };
             }
             return {
               stopReason: 'cancelled',
-              finalText: activeTurnText,
+              finalText: computeActiveTurnText(),
             };
+          }
+          if (err && typeof err === 'object') {
+            const explicitRpcRejection =
+              typeof (err as { code?: unknown }).code === 'number' &&
+              !isClosingHandle &&
+              totalTurnTextChars === 0 &&
+              assistantTextBySegId.size === 0 &&
+              toolCallCache.size === 0;
+            if (promptPromise === undefined || explicitRpcRejection) {
+              (err as { promptDispatched?: boolean }).promptDispatched = false;
+            }
           }
           throw err;
         } finally {
-          activeTurnText = '';
           totalTurnTextChars = 0;
           turnCaptureTruncated = false;
+          currentAssistantSegId = undefined;
+          currentThoughtSegId = undefined;
+          assistantTextBySegId.clear();
           toolCallCache.clear();
           openNonDaemonToolIds.clear();
+          openParentToolIds.clear();
+          openBackgroundChildren.clear();
+          sawBackgroundChildInTurn = false;
+          inPostPromptBackgroundPhase = false;
+          awaitingParentWake = false;
+          activeRetryUntilMs = 0;
+          childStates.clear();
+          subagentCalls.clear();
+          pendingSubagentLaunches.length = 0;
           activeTurnExitRejecter = undefined;
           signal.removeEventListener('abort', onAbort);
         }
@@ -2682,6 +3965,20 @@ export class AcpSubagentDriver implements SubagentDriver {
                   return { accepted: true };
                 }
                 if (outcome === 'promptRequired') {
+                  if (inPostPromptBackgroundPhase) {
+                    currentAssistantSegId = undefined;
+                    currentThoughtSegId = undefined;
+                    awaitingParentWake = true;
+                    lastPostHoldActivityAt = Date.now();
+                    notifyDeferredToolWaiters();
+                    void agent
+                      .request(methods.agent.session.prompt, {
+                        sessionId: nativeSessionId,
+                        prompt: [{ type: 'text', text: message }],
+                      })
+                      .catch(() => {});
+                    return { accepted: true };
+                  }
                   return {
                     accepted: false,
                     reason:

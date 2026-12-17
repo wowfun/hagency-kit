@@ -160,7 +160,7 @@ const BUILTIN_ACP_PRESETS: readonly BuiltinAcpPreset[] = [
     label: 'Codex ACP Adapter',
     binaryNames: ['codex-acp'],
     baseArgs: [],
-    description: 'External @agentclientprotocol/codex-acp stdio server.',
+    description: 'Extra @agentclientprotocol/codex-acp stdio server.',
     enforcesReadOnlyNatively: true,
     preferredModesByTier: {
       'read-only': ['read-only'],

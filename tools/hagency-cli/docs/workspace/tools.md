@@ -7,10 +7,12 @@
 ```sh
 hgc tool ls
 hgc tool check --profile dev --strict
-hgc tool a playwright -i pnpm -i npm
+hgc tool a playwright -i pnpm -i npm --post-install-arg install-deps --post-install-arg chromium
 hgc tool a ffmpeg --profile dev --version ">=7,<10"
 hgc tool rm ffmpeg --profile dev
 hgc tool i playwright --install-dir ./tools
+hgc tool i playwright --post-install
+hgc tool i gh
 hgc tool i rg
 hgc tool i markitdown --install-dir ./tools -- --offline
 hgc tool update markitdown -- --offline
@@ -23,8 +25,11 @@ hgc config i -P dev -T --dry-run
 ```toml
 [tool.playwright]
 install = ["pnpm", "npm"]
+post_install_args = ["install-deps", "chromium"]
 
 [tool.ffmpeg]
+
+[tool.gh]
 
 [tool.rg]
 package = "ripgrep"
@@ -42,11 +47,12 @@ package = "markitdown[pdf,docx,pptx]"
 | `version` | `"*"` | Exact version, PEP 440 range (for example, `">=1.50,<2"`), or `"*"` (omitting accepts any version). |
 | `install` | Platform native manager(s) | Ordered installer preference list (`pnpm`, `npm`, `uv`, `winget`, `brew`, `apt`, `dnf`, `pacman`, plus any non-portable `ToolInstallerBackend` registered in `ToolInstallerRegistry`). |
 | `version_args` | `["--version"]` (`["-version"]` for `ffmpeg`) | Arguments passed when probing the executable's version. |
-| `install_args` | `[]` | Extra argv tokens passed to the selected package manager on `install` and `upgrade`. |
+| `install_args` | `[]` | Saved argv tokens passed to the selected package manager whenever `install` or `upgrade` runs the manager (does not prevent `install` from reusing a compatible installation). |
+| `post_install_args` | `[]` | Optional arguments passed to the verified installed executable when `--post-install` is passed to `tool install` or `tool upgrade`. |
 
 Tools inherit declarations from lower-priority nodes. Matching tables in `profiles/<name>/config.toml` override individual fields (array fields replace the inherited array).
 
-- **`tool add` (`a`)**: Creates or updates supplied fields (`--install, --method, -i`, `--version-arg`, and `--install-arg` are repeatable; supports `--dry-run`).
+- **`tool add` (`a`)**: Creates or updates supplied fields (`--install, --method, -i`, `--version-arg`, `--install-arg`, and `--post-install-arg` are repeatable; supports `--dry-run`).
 - **`tool remove` (`rm`)**: Deletes a declaration from `config.toml` or a profile-only table, or writes `enabled = false` when masking an inherited tool in the writable node (supports `--dry-run`).
 
 ## Listing tools (`tool list` / `ls`)
@@ -67,17 +73,17 @@ With `--remote`, `upstream-unknown` is a warning when no available installer pro
 
 ### Manager selection and package notes
 
-`tool install` (`i`) reuses a compatible active or recorded installation when no extra installer arguments are passed, or installs the latest compatible stable release. `tool upgrade` (`update`, `u`) selects a compatible release again within the configured range, and `tool uninstall` removes the installed software while keeping its catalog declaration (`--dry-run` previews all three). Extra manager arguments can be passed after `--`, and installer output streams live as it runs.
+`tool install` (`i`) reuses a compatible active or recorded installation when no passthrough arguments are given after `--` (even when `install_args` are configured), or installs the latest compatible stable release. `tool upgrade` (`update`, `u`) selects a compatible release again within the configured range, and `tool uninstall` removes the installed software while keeping its catalog declaration (`--dry-run` previews all three). Passthrough manager arguments after `--` force `install` through the selected manager, and installer output streams live as it runs. Configured `post_install_args` are opt-in and never run implicitly during default installs, upgrades, or `config apply --with-tools`; pass `--post-install` to `tool install` or `tool upgrade` to run them (including when reusing an existing compatible installation). `--post-install` fails if the tool declares no `post_install_args`, and `--dry-run` previews the post-install command. A hook launched from a terminal can prompt there. Hook failure leaves the verified installation recorded and available for retry: `hgc tool` commands report a scoped `hgc tool install ... --post-install` command preserving the originating `--profile`, `--root`, `--config`, `--global`, and `--install-dir` selectors alongside the direct verified executable command, whereas `config apply --with-tools` prints only the direct verified executable and `post_install_args` so it never points at an ambient catalog. The kit’s Playwright hook (`playwright install-deps chromium`) runs `sudo apt-get` on Debian/Ubuntu Linux (requiring an interactive terminal or passwordless `sudo`; non-Debian Linux distributions install host browser libraries via their native package manager, while macOS and Windows need none). Run `playwright install chromium` to download the browser binary.
 
 Hagency selects the first available manager from `ToolInstallerRegistry` in declared `install` order (`apt` checks `apt-get`):
 
 | Manager | Installation behavior |
 | --- | --- |
-| `pnpm`, `npm` | Install a global Node.js command (supports isolated `--install-dir`). `playwright` installs the `playwright` npm package; run `playwright install` separately when browser downloads are needed. |
+| `pnpm`, `npm` | Install a global Node.js command (supports isolated `--install-dir`). Package-specific setup commands (such as browser binaries or system dependency scripts) are not run implicitly; invoke them via `--post-install` when declared in `config.toml`, or run the tool's own setup command directly. |
 | `uv` | Install an isolated Python tool environment with declared extras (supports `--install-dir`). `markitdown[pdf,docx,pptx]` ensures configured PDF, Word, and PowerPoint extras even when a base `uv` installation already exists. |
-| `winget` | Select the exact Windows package ID. Hagency maps `ffmpeg` to `Gyan.FFmpeg` and `ripgrep` to `BurntSushi.ripgrep.MSVC`. Supports `--install-dir`. |
+| `winget` | Select the exact Windows package ID. Hagency maps `ffmpeg` to `Gyan.FFmpeg`, `gh` to `GitHub.cli`, and `ripgrep` to `BurntSushi.ripgrep.MSVC`. Supports `--install-dir` and uses `--scope user` when managing installations under a root. |
 | `brew` | Select the matching macOS Homebrew formula. |
-| `apt`, `dnf`, `pacman` | Install the distribution package (interactive terminals can authenticate with `sudo`; unattended runs need existing credentials or passwordless `sudo`). |
+| `apt`, `dnf`, `pacman` | Install the distribution package (`pacman` maps `gh` to `github-cli`; interactive terminals can authenticate with `sudo`; unattended runs need existing credentials or passwordless `sudo`). |
 | Portable FFmpeg | For a new `ffmpeg` installation whose version or `--install-dir` destination the native manager cannot satisfy (or when no declared manager is installed), download, SHA-256-verify, and extract a Gyan Windows x64 build or Martin Riedl Linux/macOS (`amd64` / `arm64`) archive. Upgrades retain the recorded installation and manager. |
 
 If the selected manager fails during execution, the error is reported directly without retrying later managers. `upgrade` and `uninstall` can also act on external installations when the manager identifies ownership of the package and matching executable.
@@ -93,4 +99,4 @@ hgc tool check markitdown
 ```
 
 - **Receipts and `--forget`**: Verified installations are recorded in `$XDG_STATE_HOME/hagency/tools/installs.sqlite3` (use `--install-dir` to choose among multiple recorded copies; on Windows, `uninstall` removes a Hagency-published user `PATH` entry once no commands or recorded tools remain in that directory). If an installation was replaced manually or ownership can no longer be verified, run `hgc tool uninstall NAME --forget` (with `--install-dir` when needed, or `--dry-run` to preview) to discard the local receipt while keeping files and `PATH` entries in place — this also works after removing the catalog declaration.
-- **Concurrency locks**: Separate tools can install concurrently; a concurrent operation on the same tool name, package, or command reports the lock conflict immediately and can be retried after the first operation finishes.
+- **Concurrency locks**: Separate tools can install concurrently; a concurrent operation on the same tool name, package, or command reports the lock conflict immediately and can be retried after the first operation finishes. Opt-in `post_install_args` hooks resolve symlinked entrypoints to their verified target and spawn the hook process after the receipt is recorded while still holding the tool lock, then release the lock while waiting for the hook process to complete.

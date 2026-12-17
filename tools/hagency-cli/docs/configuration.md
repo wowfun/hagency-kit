@@ -71,6 +71,9 @@ remote_ref = "main"
 
 [tool.playwright]
 install = ["pnpm", "npm"]
+post_install_args = ["install-deps", "chromium"]
+
+[tool.gh]
 
 [tool.markitdown]
 install = ["uv"]

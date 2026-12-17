@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -107,6 +108,7 @@ def process(
     *,
     env: dict | None = None,
     check: bool = True,
+    interactive: bool = False,
     timeout: int = 600,
     progress: Progress | None = None,
 ) -> subprocess.CompletedProcess:
@@ -129,10 +131,12 @@ def process(
                     fail(
                         f"cannot pass shell metacharacters through batch wrapper {shim}"
                     )
-        result = (
-            _stream(command, env, timeout, progress)
-            if progress is not None
-            else subprocess.run(
+        if interactive and sys.stdin is not None and sys.stdin.isatty():
+            result = subprocess.run(command, check=False, env=env, timeout=timeout)
+        elif progress is not None:
+            result = _stream(command, env, timeout, progress)
+        else:
+            result = subprocess.run(
                 command,
                 check=False,
                 env=env,
@@ -142,7 +146,6 @@ def process(
                 errors="replace",
                 timeout=timeout,
             )
-        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         fail(f"cannot run {argv[0]}: {exc}")
     if check and result.returncode:

@@ -452,6 +452,32 @@ class ToolLifecycleTests(IsolatedConfig, unittest.TestCase):
                 timeout=0.2,
             )
 
+    @unittest.skipUnless(os.name == "posix", "requires a pseudo-terminal")
+    def test_interactive_hook_can_prompt_but_noninteractive_hook_has_no_stdin(self):
+        import pty
+
+        command = (
+            "import sys; from hagency_cli.workspace.tool_process import process; "
+            "process([sys.executable, '-c', 'import sys; print(sys.stdin.isatty(), input())'], "
+            "interactive=True, timeout=5)"
+        )
+        with contextlib.ExitStack() as stack:
+            master, slave = pty.openpty()
+            stack.callback(os.close, master)
+            stack.callback(os.close, slave)
+            os.write(master, b"yes\n")
+            result = subprocess.run(
+                [sys.executable, "-c", command], stdin=slave, capture_output=True,
+                check=True, text=True, timeout=10,
+            )
+        self.assertIn("True yes", result.stdout)
+        with patch.object(sys.stdin, "isatty", return_value=False):
+            result = process(
+                [sys.executable, "-c", "import sys; print(sys.stdin.read() == '')"],
+                interactive=True,
+            )
+        self.assertEqual(result.stdout.strip(), "True")
+
     def test_profile_continues_after_one_tool_fails(self):
         self.declare({name: {"install": "uv"} for name in ("first", "second", "last")})
         profile = self.root / ".agents/config/hagency/profiles/dev/config.toml"

@@ -24,6 +24,10 @@ Save as `.local/review/new.md` (delete it first if it exists).
 
 ---
 
+Conduct a high-level, architecture-focused, and critical review of `<file>`. Save the review beside it as `<stem>-review.md` (for example, `plan-review.md` beside `plan.md`).
+
+---
+
 Conduct a comprehensive, in-depth, and adversarial audit of the codebase, and provide prioritized MUST and SHOULD recommendations, covering areas including, but not limited to:
 ...
 

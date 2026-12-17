@@ -20,7 +20,7 @@ Conduct a comprehensive, in-depth, and adversarial review of all uncommitted cha
 - UI/UX and design quality, including clarity, consistency, accessibility, responsiveness, and cognitive load; flag anything that does not clarify intent, enable action, or add meaningful value
 - data and state storage and persistence, including storage suitability, **unnecessary or low-value persistence** (especially of state and logs), persistence boundaries, fragmented persistence logic, and read/write patterns
 
-Save as .local/review/new.md (overwrite directly if it exists).
+Save as `.local/review/new.md` (delete it first if it exists).
 
 ---
 
@@ -36,7 +36,7 @@ Conduct a comprehensive, in-depth, and adversarial simplification audit of the c
 
 ---
 
-Read `<file>`. Verify and fix substantive issues; selectively adopt improvement suggestions based on their expected benefit.
+Read `.local/review/new.md`. Verify and fix substantive issues; selectively adopt improvement suggestions based on their expected benefit.
 
 ---
 

@@ -2,3 +2,7 @@ packages:
   - "packages/*"
 allowBuilds:
   esbuild: true
+overrides:
+  '@pretty-aui/core': file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1.tgz
+  '@pretty-aui/session': file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1.tgz
+  'pretty-aui': file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1.tgz

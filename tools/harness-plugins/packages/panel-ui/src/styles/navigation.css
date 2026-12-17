@@ -1,0 +1,99 @@
+@layer aui.tokens, aui.base, aui.components;
+
+@layer aui.components {
+  .aui-tabs {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .aui-tabs__list {
+    display: flex;
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-block-end: var(--aui-border-hairline) solid var(--aui-border-l2);
+    gap: var(--aui-space-1);
+  }
+
+  .aui-tabs__tab {
+    position: relative;
+    flex: none;
+    min-block-size: var(--aui-space-control-md);
+    padding: var(--aui-space-2) var(--aui-space-3);
+    border: 0;
+    background: transparent;
+    color: var(--aui-ink-tertiary);
+    font: var(--aui-font-ui-sm-medium);
+    cursor: pointer;
+  }
+
+  .aui-tabs__tab[aria-selected="true"] {
+    color: var(--aui-ink-primary);
+  }
+
+  .aui-tabs__tab[aria-selected="true"]::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    border-block-end: 2px solid var(--aui-accent-solid);
+  }
+
+  .aui-tabs__panel-inner {
+    padding: var(--aui-space-3) 0;
+  }
+
+  .aui-choice-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: var(--aui-space-2);
+  }
+
+  .aui-choice-grid__item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--aui-space-2);
+    min-block-size: var(--aui-space-control-lg);
+    padding: var(--aui-space-2) var(--aui-space-3);
+    border: 1px solid var(--aui-border-l3);
+    border-radius: var(--aui-radius-md);
+    background: var(--aui-surface-module);
+    color: var(--aui-ink-primary);
+    font: var(--aui-font-ui-sm-medium);
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .aui-choice-grid__item[data-selected="true"] {
+    border-color: var(--aui-accent-brand);
+    background: var(--aui-interactive-selected);
+  }
+
+  .aui-choice-grid__desc {
+    font: var(--aui-font-ui-xs);
+    color: var(--aui-ink-secondary);
+  }
+
+  @media (hover: hover) {
+    .aui-tabs__tab:hover:not(:disabled) {
+      color: var(--aui-ink-primary);
+    }
+
+    .aui-choice-grid__item:hover:not(:disabled) {
+      background: var(--aui-interactive-hover);
+    }
+  }
+
+  .aui-backlinks {
+    display: flex;
+    flex-direction: column;
+    gap: var(--aui-space-2);
+  }
+
+  .aui-backlinks__list {
+    margin: 0;
+    padding-inline-start: var(--aui-space-4);
+    display: flex;
+    flex-direction: column;
+    gap: var(--aui-space-1);
+  }
+}

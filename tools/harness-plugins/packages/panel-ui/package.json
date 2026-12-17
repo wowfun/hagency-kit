@@ -3,5 +3,14 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Self-contained build-time MCP App bundles (card.html and panel.html) for Antigravity subagent plugins."
+  "description": "Self-contained build-time MCP App bundles (card.html, viewer.html, and workbench.html) for agy-extra-harness.",
+  "scripts": {
+    "ui:check": "node ./scripts/manage-ui.mjs check",
+    "ui:sync": "node ./scripts/manage-ui.mjs sync"
+  },
+  "devDependencies": {
+    "@pretty-aui/core": "0.3.0-rc.1",
+    "@pretty-aui/session": "0.3.0-rc.1",
+    "pretty-aui": "0.3.0-rc.1"
+  }
 }

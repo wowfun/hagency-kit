@@ -1,0 +1,132 @@
+@import "./styles/tokens.css";
+@import "./styles/base.css";
+@import "./styles/controls.css";
+@import "./styles/markdown.css";
+@import "./styles/tool-blocks.css";
+@import "./styles/interactions.css";
+@import "./styles/session.css";
+
+@layer aui.base {
+  * {
+    box-sizing: border-box;
+  }
+  :root {
+    color-scheme: light dark;
+  }
+  html,
+  body {
+    margin: 0;
+    max-inline-size: 100%;
+    background: var(--color-background-primary, var(--aui-surface-base));
+    color: var(--aui-ink-primary);
+  }
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+  }
+}
+
+@media not (forced-colors: active) {
+  @layer aui.tokens {
+    :root,
+    .aui-root {
+      --aui-font-sans: var(--font-sans, Inter, system-ui, sans-serif);
+      --aui-surface-base: var(--color-background-primary, light-dark(#ffffff, #0b0e14));
+      --aui-ink-primary: var(--color-text-primary, light-dark(#0b0e14, #f1f5f9));
+      --aui-ink-secondary: var(
+        --color-text-secondary,
+        color-mix(in oklab, var(--aui-ink-primary) 76%, var(--aui-surface-base))
+      );
+      --aui-ink-tertiary: var(
+        --color-text-tertiary,
+        color-mix(in oklab, var(--aui-ink-primary) 56%, var(--aui-surface-base))
+      );
+      --aui-surface-layer-1: var(
+        --color-background-secondary,
+        color-mix(in oklab, var(--aui-surface-base) 95%, var(--aui-ink-primary))
+      );
+      --aui-surface-layer-2: var(
+        --color-background-tertiary,
+        color-mix(in oklab, var(--aui-surface-base) 90%, var(--aui-ink-primary))
+      );
+      --aui-surface-layer-3: color-mix(
+        in oklab,
+        var(--aui-surface-layer-2) 91%,
+        var(--aui-ink-primary)
+      );
+      --aui-surface-module: light-dark(
+        color-mix(in oklab, var(--aui-surface-base) 97%, var(--aui-ink-primary)),
+        color-mix(in oklab, var(--aui-surface-base) 82%, var(--aui-ink-primary))
+      );
+      --aui-surface-input: light-dark(
+        color-mix(in oklab, var(--aui-surface-base) 97%, var(--aui-ink-primary)),
+        color-mix(in oklab, var(--aui-surface-base) 80%, var(--aui-ink-primary))
+      );
+      --aui-surface-bubble: light-dark(
+        color-mix(in oklab, var(--aui-surface-base) 93%, var(--aui-ink-primary)),
+        color-mix(in oklab, var(--aui-surface-base) 79%, var(--aui-ink-primary))
+      );
+      --aui-surface-code: var(
+        --color-background-secondary,
+        light-dark(
+          color-mix(in oklab, var(--aui-surface-base) 96%, var(--aui-ink-primary)),
+          color-mix(in oklab, var(--aui-surface-base) 86%, var(--aui-ink-primary))
+        )
+      );
+      --aui-surface-code-banner: color-mix(
+        in oklab,
+        var(--aui-surface-code) 92%,
+        var(--aui-ink-primary)
+      );
+      --aui-surface-menu: color-mix(
+        in oklab,
+        light-dark(
+            color-mix(in oklab, var(--aui-surface-base) 98%, var(--aui-ink-primary)),
+            color-mix(in oklab, var(--aui-surface-base) 79%, var(--aui-ink-primary))
+          )
+          94%,
+        transparent
+      );
+      --aui-interactive-hover: color-mix(in oklab, var(--aui-ink-primary) 8%, transparent);
+      --aui-interactive-active: color-mix(in oklab, var(--aui-ink-primary) 14%, transparent);
+      --aui-border-l1: color-mix(in oklab, var(--aui-ink-primary) 8%, transparent);
+      --aui-border-l2: var(
+        --color-border-secondary,
+        color-mix(in oklab, var(--aui-ink-primary) 14%, transparent)
+      );
+      --aui-border-l3: var(
+        --color-border-primary,
+        color-mix(in oklab, var(--aui-ink-primary) 24%, transparent)
+      );
+      --aui-focus-ring: var(--color-ring-primary, light-dark(#2563eb, #60a5fa));
+      --aui-diff-add-fg: var(--color-text-success, light-dark(#166534, #86efac));
+      --aui-diff-add-bg: var(--color-background-success, light-dark(#16a34a1a, #22c55e24));
+      --aui-diff-add-bar: var(--color-border-success, light-dark(#16a34a, #22c55e));
+      --aui-diff-del-fg: var(--color-text-danger, light-dark(#b91c1c, #fca5a5));
+      --aui-diff-del-bg: var(--color-background-danger, light-dark(#dc26261a, #ef444424));
+      --aui-diff-del-bar: var(--color-border-danger, light-dark(#dc2626, #ef4444));
+      --aui-state-info-fg: var(--color-text-info, light-dark(#1d4ed8, #93c5fd));
+      --aui-state-info-bg: var(--color-background-info, light-dark(#2563eb14, #3b82f626));
+      --aui-state-info-border: var(--color-border-info, light-dark(#2563eb5c, #60a5fa6b));
+      --aui-state-info-solid: var(--color-text-info, light-dark(#2563eb, #3b82f6));
+      --aui-state-warn-fg: var(--color-text-warning, light-dark(#92400e, #fcd34d));
+      --aui-state-warn-bg: var(--color-background-warning, light-dark(#d977061a, #f59e0b26));
+      --aui-state-warn-border: var(--color-border-warning, light-dark(#d9770666, #fbbf246b));
+      --aui-state-warn-solid: var(--color-text-warning, light-dark(#d97706, #f59e0b));
+      --aui-state-danger-fg: var(--color-text-danger, light-dark(#b91c1c, #fca5a5));
+      --aui-state-danger-bg: var(--color-background-danger, light-dark(#dc262614, #ef444429));
+      --aui-state-danger-border: var(--color-border-danger, light-dark(#dc262661, #f871716b));
+      --aui-state-danger-solid: var(--color-text-danger, light-dark(#dc2626, #ef4444));
+      --aui-state-success-fg: var(--color-text-success, light-dark(#166534, #86efac));
+      --aui-state-success-bg: var(--color-background-success, light-dark(#16a34a17, #22c55e26));
+      --aui-state-success-border: var(--color-border-success, light-dark(#16a34a5c, #4ade8066));
+      --aui-state-success-solid: var(--color-text-success, light-dark(#16a34a, #22c55e));
+    }
+  }
+}
+
+:root[data-theme] .aui-root {
+  color-scheme: inherit;
+}

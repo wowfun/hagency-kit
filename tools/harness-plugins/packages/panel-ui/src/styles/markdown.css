@@ -1,0 +1,198 @@
+@layer aui.tokens, aui.base, aui.components;
+
+@layer aui.components {
+  .aui-md {
+    display: flex;
+    flex-direction: column;
+    gap: var(--aui-space-2-5);
+    font-size: var(--aui-content-font-size);
+    line-height: 1.55;
+    color: var(--aui-ink-primary);
+    overflow-wrap: break-word;
+  }
+
+  .aui-md :where(p, ul, ol, blockquote, pre, table, hr) {
+    margin: 0;
+  }
+
+  .aui-md :where(p, li) {
+    text-wrap: pretty;
+  }
+
+  .aui-md :where(h1, h2, h3, h4, h5, h6) {
+    margin: var(--aui-space-2) 0 0;
+    font-weight: 600;
+    line-height: 1.35;
+    text-wrap: balance;
+  }
+
+  .aui-md h1 {
+    font-size: 1.35em;
+  }
+  .aui-md h2 {
+    font-size: 1.2em;
+  }
+  .aui-md h3 {
+    font-size: 1.08em;
+  }
+  .aui-md :where(h4, h5, h6) {
+    font-size: 1em;
+  }
+
+  .aui-md :where(ul, ol) {
+    padding-inline-start: var(--aui-space-5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--aui-space-1);
+  }
+
+  .aui-md blockquote {
+    padding-inline-start: var(--aui-space-3);
+    border-inline-start: 2px solid var(--aui-border-l3);
+    color: var(--aui-ink-secondary);
+  }
+
+  .aui-md hr {
+    border: 0;
+    border-block-start: var(--aui-border-hairline) solid var(--aui-border-l2);
+    margin: var(--aui-space-2) 0;
+  }
+
+  .aui-md :where(a, code) {
+    overflow-wrap: anywhere;
+  }
+
+  .aui-md a,
+  .aui-md__file-link {
+    color: var(--aui-ink-link);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .aui-md__file-link {
+    display: inline;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .aui-md :not(pre) > code {
+    padding: 1px var(--aui-space-1-5);
+    border-radius: var(--aui-radius-xs);
+    background: var(--aui-surface-layer-2);
+    border: var(--aui-border-hairline) solid var(--aui-border-l1);
+    font: 400 0.9em / 1.35 var(--aui-font-mono);
+  }
+
+  .aui-code-block {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--aui-border-l2);
+    border-radius: var(--aui-radius-md);
+    background: var(--aui-surface-code);
+    overflow: hidden;
+  }
+
+  .aui-code-block__toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--aui-space-2);
+    min-block-size: var(--aui-space-control-md);
+    padding: var(--aui-space-1) var(--aui-space-3);
+    background: var(--aui-surface-code-banner);
+    border-block-end: var(--aui-border-hairline) solid var(--aui-border-l2);
+  }
+
+  .aui-code-block__lang {
+    font: 500 var(--aui-font-ui-xxs-size) / 1.25 var(--aui-font-mono);
+    color: var(--aui-ink-tertiary);
+    text-transform: lowercase;
+  }
+
+  .aui-code-block__actions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--aui-space-1);
+    margin-inline-start: auto;
+  }
+
+  .aui-code-block pre {
+    margin: 0;
+    padding: var(--aui-space-3);
+    overflow-x: auto;
+    color: var(--aui-ink-primary);
+    font: 400 var(--aui-code-font-size) / 1.55 var(--aui-font-mono);
+  }
+
+  .aui-code-block[data-wrap="true"] pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .aui-code-block pre > code {
+    font: inherit;
+    background: transparent;
+    border: 0;
+    padding: 0;
+  }
+
+  .aui-md__table-wrap {
+    inline-size: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--aui-border-l2);
+    border-radius: var(--aui-radius-sm);
+  }
+
+  .aui-md table {
+    inline-size: 100%;
+    border-collapse: collapse;
+    font-size: var(--aui-font-ui-sm-size);
+  }
+
+  .aui-md :is(th, td) {
+    padding: var(--aui-space-1-5) var(--aui-space-2-5);
+    border-block-end: var(--aui-border-hairline) solid var(--aui-border-l2);
+    text-align: start;
+  }
+
+  .aui-md thead th {
+    background: var(--aui-surface-layer-1);
+    font-weight: 600;
+    color: var(--aui-ink-secondary);
+  }
+
+  .aui-md tbody tr:last-child td {
+    border-block-end: 0;
+  }
+
+  .aui-md [data-align="left"] {
+    text-align: left;
+  }
+  .aui-md [data-align="center"] {
+    text-align: center;
+  }
+  .aui-md [data-align="right"] {
+    text-align: right;
+  }
+
+  .aui-md__math-inline {
+    font-family: var(--aui-font-mono);
+    font-size: 0.94em;
+  }
+
+  .aui-md__math-inline[data-display="true"],
+  .aui-md__math-block {
+    display: block;
+    padding: var(--aui-space-2-5) var(--aui-space-3);
+    overflow-x: auto;
+    border-radius: var(--aui-radius-sm);
+    background: var(--aui-surface-layer-1);
+    border: var(--aui-border-hairline) solid var(--aui-border-l2);
+    font-family: var(--aui-font-mono);
+    font-size: var(--aui-code-font-size);
+    text-align: center;
+  }
+}

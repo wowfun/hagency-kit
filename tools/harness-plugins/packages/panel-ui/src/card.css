@@ -1,0 +1,43 @@
+@import "./theme-bridge.css";
+
+.card-shell {
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.75rem;
+}
+
+.card-meta-bar {
+  display: grid;
+  gap: 0.35rem;
+  min-inline-size: 0;
+}
+
+.row-between,
+.row-inline {
+  display: flex;
+  gap: 0.45rem;
+  align-items: center;
+  flex-wrap: wrap;
+  min-inline-size: 0;
+}
+
+.row-between {
+  justify-content: space-between;
+  flex-wrap: nowrap;
+}
+
+.card-meta-bar time {
+  font-size: 12px;
+  color: var(--aui-ink-tertiary);
+}
+
+.card-shell .aui-session {
+  max-block-size: 460px;
+  border: 1px solid var(--aui-border-l2);
+  border-radius: var(--aui-radius-md);
+  overflow: hidden;
+}
+
+.card-shell .aui-stream {
+  max-block-size: 340px;
+}

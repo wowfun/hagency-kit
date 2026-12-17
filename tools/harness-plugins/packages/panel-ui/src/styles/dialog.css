@@ -1,0 +1,58 @@
+@layer aui.tokens, aui.base, aui.components;
+
+@layer aui.components {
+  dialog.aui-dialog {
+    padding: 0;
+    border: 0;
+    border-radius: var(--aui-radius-xl);
+    background: var(--aui-surface-module);
+    color: var(--aui-ink-primary);
+    box-shadow: var(--aui-elevation-panel);
+    max-inline-size: min(680px, calc(100vw - 24px));
+    max-block-size: min(85vh, calc(100dvh - 24px));
+    margin: auto;
+  }
+
+  dialog.aui-dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  dialog.aui-dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog.aui-dialog::backdrop {
+    background: var(--aui-scrim-modal);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  .aui-dialog__header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--aui-space-3);
+    padding: var(--aui-space-3) var(--aui-space-4);
+    border-block-end: var(--aui-border-hairline) solid var(--aui-border-l2);
+  }
+
+  .aui-dialog__title {
+    margin: 0;
+    font-size: var(--aui-font-ui-md-medium-size);
+    font-weight: 600;
+    text-wrap: balance;
+  }
+
+  .aui-dialog__body {
+    padding: var(--aui-space-4);
+    overflow: auto;
+    flex: 1 1 auto;
+  }
+
+  @media (forced-colors: active) {
+    dialog.aui-dialog {
+      border: 1px solid CanvasText;
+    }
+  }
+}

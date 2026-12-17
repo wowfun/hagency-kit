@@ -1,0 +1,154 @@
+@layer aui.tokens, aui.base, aui.components;
+
+@layer aui.components {
+  .aui-popover {
+    z-index: 50;
+    min-inline-size: 180px;
+    max-inline-size: min(360px, var(--aui-available-width, calc(100vw - 16px)));
+    max-block-size: min(
+      420px,
+      var(--aui-available-height, calc(100dvh - 16px))
+    );
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: var(--aui-space-3);
+    border: 0;
+    border-radius: var(--aui-radius-md);
+    background: var(--aui-surface-menu);
+    backdrop-filter: var(--aui-backdrop-menu);
+    -webkit-backdrop-filter: var(--aui-backdrop-menu);
+    color: var(--aui-ink-primary);
+    box-shadow: var(--aui-elevation-prominent);
+  }
+
+  .aui-menu {
+    z-index: 60;
+    inline-size: max-content;
+    min-inline-size: 0;
+    max-inline-size: min(300px, var(--aui-available-width, calc(100vw - 16px)));
+    max-block-size: min(
+      380px,
+      var(--aui-available-height, calc(100dvh - 16px))
+    );
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: var(--aui-space-1);
+    border: 0;
+    border-radius: var(--aui-radius-md);
+    background: var(--aui-surface-menu);
+    backdrop-filter: var(--aui-backdrop-menu);
+    -webkit-backdrop-filter: var(--aui-backdrop-menu);
+    color: var(--aui-ink-primary);
+    box-shadow: var(--aui-elevation-prominent);
+    display: flex;
+    flex-direction: column;
+    gap: var(--aui-space-0-5);
+  }
+
+  /* Coarse-pointer modal bottom-sheet promotion */
+  .aui-sheet-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 59;
+    background: var(--aui-scrim-modal);
+  }
+
+  .aui-menu[data-presentation="sheet"] {
+    position: fixed;
+    inset-inline: 0;
+    inset-block-end: 0;
+    inset-block-start: auto;
+    max-inline-size: 100%;
+    max-block-size: min(76dvh, 520px);
+    padding: var(--aui-space-3) var(--aui-space-3)
+      max(var(--aui-space-4), env(safe-area-inset-bottom, 0px));
+    border-radius: var(--aui-radius-xl) var(--aui-radius-xl) 0 0;
+    background: var(--aui-surface-module);
+    box-shadow: var(--aui-elevation-panel);
+  }
+
+  .aui-menu__item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--aui-space-1-5);
+    inline-size: 100%;
+    min-block-size: var(--aui-space-control-md);
+    padding: var(--aui-space-1-5) var(--aui-space-2);
+    border: 0;
+    border-radius: var(--aui-radius-sm);
+    background: transparent;
+    color: var(--aui-ink-primary);
+    font: var(--aui-font-ui-sm);
+    text-align: start;
+    text-decoration: none;
+    cursor: pointer;
+  }
+
+  .aui-menu[data-presentation="sheet"] .aui-menu__item {
+    min-block-size: var(--aui-space-touch-min);
+    font-size: var(--aui-font-ui-md-size);
+  }
+
+  .aui-menu__item:focus-visible,
+  .aui-menu__item[data-active="true"] {
+    background: var(--aui-interactive-hover);
+  }
+
+  @media (hover: hover) {
+    .aui-menu__item:hover:not(:disabled) {
+      background: var(--aui-interactive-hover);
+    }
+  }
+
+  .aui-menu__item:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .aui-menu__label {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .aui-menu__item:is([aria-checked], [aria-selected]) {
+    gap: var(--aui-space-1);
+    padding-inline-end: var(--aui-space-1-5);
+  }
+
+  .aui-menu__item[aria-checked] > .aui-icon:last-child {
+    flex: none;
+    margin-inline-start: auto;
+  }
+
+  .aui-menu__item[aria-checked="false"] > .aui-icon:last-child {
+    visibility: hidden;
+  }
+
+  .aui-menu__item[aria-checked]:not(:has(> .aui-icon))::after {
+    content: "";
+    flex: none;
+    inline-size: 14px;
+    margin-inline-start: auto;
+    text-align: center;
+  }
+
+  .aui-menu__item[aria-checked="true"]:not(:has(> .aui-icon))::after {
+    content: "✓" / "";
+  }
+
+  .aui-menu__separator {
+    inline-size: 100%;
+    border: 0;
+    border-block-start: var(--aui-border-hairline) solid var(--aui-border-l2);
+    margin: var(--aui-space-1) 0;
+  }
+
+  @media (forced-colors: active) {
+    .aui-popover,
+    .aui-menu {
+      border: 1px solid ButtonBorder;
+      background: Canvas;
+    }
+  }
+}

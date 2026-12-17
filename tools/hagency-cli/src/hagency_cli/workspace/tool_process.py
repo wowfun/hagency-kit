@@ -146,9 +146,8 @@ def process(
     except (OSError, subprocess.TimeoutExpired) as exc:
         fail(f"cannot run {argv[0]}: {exc}")
     if check and result.returncode:
-        fail(
-            f"{shlex.join(argv)} exited {result.returncode}: {(result.stderr or result.stdout).strip()}"
-        )
+        detail = (result.stderr or result.stdout or "").strip()
+        fail(f"{shlex.join(argv)} exited {result.returncode}" + (f": {detail}" if detail else ""))
     return result
 
 

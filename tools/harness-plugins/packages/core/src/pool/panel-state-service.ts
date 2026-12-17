@@ -1,38 +1,39 @@
 import { pathToFileURL } from 'node:url';
 import {
   augmentCatalogWithCustomChoices,
-  resolveEffectiveSessionChoices,
+  resolveAgentAndEffectiveChoices,
   selectCompatibleEffortForModel,
 } from '../catalog/choice-resolver.js';
 import {
   DEFAULT_SUBAGENT_CONFIG,
+  extractRawTierValues,
   loadHarnessPluginConfig,
-  readGlobalConfigWithRevision,
+  projectLayerForScope,
   resolveGlobalHarnessPluginConfigPath,
   writeGlobalHarnessPluginConfigPatch,
-  type GlobalConfigRevisionSnapshot,
   type GlobalPreferencesPatch,
   type LoadedHarnessPluginConfig,
   type SubagentGlobalConfig,
 } from '../config.js';
-import { getEnvCaseInsensitive } from '../process/env.js';
+import { TIER_RANK } from '../permissions/policy.js';
+import { getEnvCaseInsensitive, resolveCallerHomeDir } from '../process/env.js';
+import {
+  authorizeGlobalOperation,
+  type OpaqueCallerPrincipal,
+} from '../pure/principal.js';
 import {
   buildCatalogPartitionKey,
   type CatalogCacheStore,
-  type ConversationDefaultsPatch,
-  type ConversationDefaultsStore,
 } from '../state/panel-stores.js';
 import type {
-  ConversationOverrideState,
-  ConversationPanelSnapshot,
-  GlobalPanelSnapshot,
-  SessionSummary,
+  EffectiveSessionChoices,
+  PreferenceScope,
+  RuntimePreference,
+  ScopePreferencesView,
   SubagentDriver,
   TargetDescriptor,
   TargetModelCatalog,
 } from '../types.js';
-
-const MAX_LIVE_CATALOGS = 64;
 
 export function unknownCatalog(
   driver: string,
@@ -53,7 +54,11 @@ export function unknownCatalog(
 export function resolveCallerScopedConfigPath(
   callerEnv: Readonly<Record<string, string | undefined>> | undefined,
   fallbackConfigPath?: string,
+  explicitCallerEnvProvided = false,
 ): string {
+  if (fallbackConfigPath && !explicitCallerEnvProvided) {
+    return fallbackConfigPath;
+  }
   if (
     callerEnv &&
     (getEnvCaseInsensitive(callerEnv, 'XDG_CONFIG_HOME') !== undefined ||
@@ -65,64 +70,44 @@ export function resolveCallerScopedConfigPath(
   return fallbackConfigPath ?? resolveGlobalHarnessPluginConfigPath(callerEnv);
 }
 
-export function resolveDefaultTargetFromList(
-  driverId: string,
-  configuredDefaultTarget: string | undefined,
-  targets: readonly TargetDescriptor[],
+export function selectDefaultAgentFromList(
+  configuredDefault: string | undefined,
+  agents: readonly TargetDescriptor[],
 ): string {
-  if (driverId === 'codex') {
-    return 'codex';
+  if (configuredDefault && configuredDefault.trim().length > 0) {
+    return configuredDefault.trim();
   }
   return (
-    configuredDefaultTarget ??
-    targets.find((t) => t.isDefault && t.available)?.id ??
-    targets.find((t) => t.available)?.id ??
-    targets.find((t) => t.isDefault)?.id ??
-    targets[0]?.id ??
-    driverId
+    agents.find((a) => a.isDefault && a.available)?.id ??
+    agents.find((a) => a.id === 'dsh' && a.available)?.id ??
+    agents.find((a) => a.id === 'codex' && a.available)?.id ??
+    agents.find((a) => a.available)?.id ??
+    agents[0]?.id ??
+    'codex'
   );
-}
-
-export function matchCatalogTargetDescriptor(
-  driverId: string,
-  targetId: string,
-  targets?: readonly TargetDescriptor[],
-): TargetDescriptor | undefined {
-  if (!targets || targets.length === 0) return undefined;
-  return (
-    targets.find((t) => t.id === targetId) ??
-    (driverId === 'codex' ? (targets.find((t) => t.isDefault) ?? targets[0]) : undefined)
-  );
-}
-
-export interface IdleDefaultsApplyOutcome {
-  readonly applyWarning?: string;
-  readonly retiredSessionIds: readonly string[];
 }
 
 export interface PanelStateServiceDeps {
   readonly drivers: ReadonlyMap<string, SubagentDriver>;
   readonly globalConfigPath?: string;
-  readonly conversationStore: ConversationDefaultsStore;
   readonly catalogCacheStore: CatalogCacheStore;
   requireDriver(driverId: string): SubagentDriver;
-  listConversationSessions(callerOwnerId: string, driverId: string): SessionSummary[];
   assertProbeCapacity(): void;
-  onGlobalConfigUpdated?(config: SubagentGlobalConfig, configPath: string): Promise<void> | void;
-  applyIdleConversationDefaults(
-    callerOwnerId: string,
-    driverId: string,
-    updatedOverrides: ConversationOverrideState | undefined,
-  ): Promise<IdleDefaultsApplyOutcome>;
 }
 
-/**
- * Owns MCP App control-panel snapshots, CAS global preference writes, owner-scoped conversation
- * overrides, and passive/deduplicated model catalog discovery.
- */
+const AGENT_DISCOVERY_CACHE_TTL_MS = 5_000;
+const MAX_AGENT_DISCOVERY_CACHE_ENTRIES = 32;
+
+interface CachedUnifiedAgentsEntry {
+  readonly expiresAt: number;
+  readonly configuredDefault: string | undefined;
+  readonly rawAgents: readonly TargetDescriptor[];
+}
+
 export class PanelStateService {
-  private readonly liveCatalogs = new Map<string, TargetModelCatalog>();
   private readonly inFlightProbes = new Map<string, Promise<TargetModelCatalog>>();
+  private readonly discoveryCache = new Map<string, CachedUnifiedAgentsEntry>();
+  private readonly inFlightDiscoveries = new Map<string, Promise<readonly TargetDescriptor[]>>();
 
   constructor(private readonly deps: PanelStateServiceDeps) {}
 
@@ -130,492 +115,541 @@ export class PanelStateService {
     return this.inFlightProbes.size;
   }
 
-  private buildPartitionKey(
-    driverId: string,
-    targetId: string,
-    targets: readonly TargetDescriptor[] | undefined,
+  invalidateAgentDiscoveryCache(): void {
+    this.discoveryCache.clear();
+  }
+
+  private buildDiscoveryCacheKey(
+    configPath: string,
+    cwd?: string,
+    pluginDataDir?: string,
     callerEnv?: Readonly<Record<string, string>>,
-    matchedDescriptorOverride?: Partial<TargetDescriptor>,
   ): string {
-    const matched =
-      matchedDescriptorOverride ?? matchCatalogTargetDescriptor(driverId, targetId, targets);
-    const configPath = resolveCallerScopedConfigPath(callerEnv, this.deps.globalConfigPath);
-    return buildCatalogPartitionKey({
-      driver: driverId,
-      targetId,
-      binaryPath: matched?.binaryPath,
-      version: matched?.version,
-      runtime: matched?.runtime,
-      homeDir: matched?.homeDir,
-      configPath,
-      callerEnv,
-    });
+    const home = callerEnv ? resolveCallerHomeDir(callerEnv) : '';
+    const pathEnv = getEnvCaseInsensitive(callerEnv, 'PATH') ?? '';
+    return `${configPath}|${pluginDataDir ?? ''}|${cwd ?? ''}|${home}|${pathEnv}`;
   }
 
-  private putLiveCatalog(partitionKey: string, catalog: TargetModelCatalog): void {
-    this.liveCatalogs.delete(partitionKey);
-    this.liveCatalogs.set(partitionKey, catalog);
-    if (this.liveCatalogs.size > MAX_LIVE_CATALOGS) {
-      const oldestKey = this.liveCatalogs.keys().next().value;
-      if (oldestKey) this.liveCatalogs.delete(oldestKey);
-    }
+  private applyConfiguredDefault(
+    rawAgents: readonly TargetDescriptor[],
+    configuredDefault: string | undefined,
+  ): readonly TargetDescriptor[] {
+    const chosenDefault = selectDefaultAgentFromList(configuredDefault, rawAgents);
+    return rawAgents.map((agent) => ({
+      ...agent,
+      catalogKey: buildCatalogPartitionKey({
+        agentId: agent.id,
+        binaryPath: agent.binaryPath,
+        runtime: agent.runtime,
+        homeDir: agent.homeDir,
+      }),
+      isDefault: agent.id === chosenDefault,
+    }));
   }
 
-  recordObservedCatalog(
-    driverId: string,
-    catalog: TargetModelCatalog,
+  async listUnifiedAgents(
+    cwd?: string,
+    pluginDataDir?: string,
     callerEnv?: Readonly<Record<string, string>>,
-    knownTargets?: readonly TargetDescriptor[],
-    descriptorHint?: Partial<TargetDescriptor>,
-  ): void {
-    const partitionKey = this.buildPartitionKey(
-      driverId,
-      catalog.targetId,
-      knownTargets,
+    preloadedMergedConfig?: SubagentGlobalConfig,
+  ): Promise<readonly TargetDescriptor[]> {
+    const configPath = resolveCallerScopedConfigPath(
       callerEnv,
-      descriptorHint,
+      this.deps.globalConfigPath,
+      Boolean(callerEnv),
     );
-    this.putLiveCatalog(partitionKey, catalog);
-    if (!catalog.diagnostic) {
-      void this.deps.catalogCacheStore.set(partitionKey, catalog).catch(() => {});
+    let merged = preloadedMergedConfig;
+    if (!merged) {
+      try {
+        merged = loadHarnessPluginConfig({
+          cwd,
+          pluginDataDir,
+          globalConfigPath: configPath,
+          env: callerEnv,
+        }).merged;
+      } catch {
+        merged = DEFAULT_SUBAGENT_CONFIG;
+      }
     }
-  }
+    const configuredDefault = merged.defaultAgent ?? merged.acp.defaultTarget;
 
-  lookupPassiveOrCachedCatalog(
-    driverId: string,
-    targetId: string,
-    targets: readonly TargetDescriptor[],
-    callerEnv?: Readonly<Record<string, string>>,
-  ): TargetModelCatalog {
-    const partitionKey = this.buildPartitionKey(driverId, targetId, targets, callerEnv);
-    const liveHit = this.liveCatalogs.get(partitionKey);
-    if (liveHit) return liveHit;
+    const cacheKey = this.buildDiscoveryCacheKey(configPath, cwd, pluginDataDir, callerEnv);
+    const now = Date.now();
+    const cached = this.discoveryCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      if (cached.configuredDefault === configuredDefault) {
+        return cached.rawAgents;
+      }
+      return this.applyConfiguredDefault(cached.rawAgents, configuredDefault);
+    }
 
-    const cached = this.deps.catalogCacheStore.get(partitionKey);
-    return cached ?? unknownCatalog(driverId, targetId);
-  }
+    const inFlight = this.inFlightDiscoveries.get(cacheKey);
+    if (inFlight) return inFlight;
 
-  private buildGlobalSnapshotFromState(params: {
-    readonly driver: SubagentDriver;
-    readonly expectedPath: string;
-    readonly configRevision: string;
-    readonly configError?: string;
-    readonly globalCfg: SubagentGlobalConfig;
-    readonly effectiveCfg: SubagentGlobalConfig;
-    readonly targets: readonly TargetDescriptor[];
-    readonly callerEnv?: Readonly<Record<string, string>>;
-    readonly targetId?: string;
-  }): GlobalPanelSnapshot {
-    const {
-      driver,
-      expectedPath,
-      configRevision,
-      configError,
-      globalCfg,
-      effectiveCfg,
-      targets,
-      callerEnv,
-    } = params;
-    const defaultTarget = resolveDefaultTargetFromList(
-      driver.driverId,
-      effectiveCfg.acp.defaultTarget,
-      targets,
-    );
-    const activeTargetId = params.targetId?.trim() || defaultTarget;
+    const discoveryPromise = (async () => {
+      const lists = await Promise.all(
+        [...this.deps.drivers.values()].map(async (drv) => {
+          const items = await drv.listTargets(cwd, pluginDataDir, callerEnv, merged);
+          if (drv.driverId === 'codex') {
+            if (items.length === 0) {
+              return [
+                {
+                  id: 'codex',
+                  driver: 'codex',
+                  label: 'OpenAI Codex',
+                  available: false,
+                  runtime: 'linux' as const,
+                },
+              ];
+            }
+            const primary = items.find((t) => t.isDefault) ?? items[0]!;
+            return [
+              {
+                ...primary,
+                id: 'codex',
+                driver: 'codex',
+                label: primary.label || 'OpenAI Codex',
+              },
+            ];
+          }
+          return items.map((t) => ({ ...t, driver: 'acp' }));
+        }),
+      );
 
-    const targetDefaultEntry =
-      driver.driverId === 'acp' ? globalCfg.acp.targetDefaults[activeTargetId] : undefined;
-    const currentModel =
-      driver.driverId === 'codex' ? globalCfg.codex.defaultModel : targetDefaultEntry?.defaultModel;
-    const currentEffort =
-      driver.driverId === 'codex'
-        ? globalCfg.codex.defaultEffort
-        : targetDefaultEntry?.defaultEffort;
-
-    const baseCatalog = this.lookupPassiveOrCachedCatalog(
-      driver.driverId,
-      activeTargetId,
-      targets,
-      callerEnv,
-    );
-    const catalog = augmentCatalogWithCustomChoices(baseCatalog, currentModel, currentEffort);
-
-    return {
-      scopeMode: 'global',
-      driver: driver.driverId,
-      globalConfigPath: expectedPath,
-      globalConfigFileUri: pathToFileURL(expectedPath).href,
-      configRevision,
-      ...(configError ? { configError } : {}),
-      defaultPermissionTier: globalCfg.defaultPermissionTier,
-      maxPermissionTier: effectiveCfg.maxPermissionTier,
-      globalMaxPermissionTier: globalCfg.maxPermissionTier,
-      retainTranscripts: globalCfg.retainTranscripts,
-      runtime: driver.driverId === 'codex' ? globalCfg.codex.runtime : globalCfg.acp.runtime,
-      ...(driver.driverId === 'acp' && globalCfg.acp.defaultTarget
-        ? { defaultTarget: globalCfg.acp.defaultTarget }
-        : {}),
-      ...(currentModel ? { defaultModel: currentModel } : {}),
-      ...(currentEffort ? { defaultEffort: currentEffort } : {}),
-      ...(driver.driverId === 'acp' && Object.keys(globalCfg.acp.targetDefaults).length > 0
-        ? { targetDefaults: globalCfg.acp.targetDefaults }
-        : {}),
-      targets,
-      activeTargetId,
-      catalog,
-    };
-  }
-
-  async getGlobalPanelState(params: {
-    readonly driver: string;
-    readonly pluginDataDir?: string;
-    readonly callerEnv?: Readonly<Record<string, string>>;
-    readonly targetId?: string;
-  }): Promise<GlobalPanelSnapshot> {
-    const driver = this.deps.requireDriver(params.driver);
-    const expectedPath = resolveCallerScopedConfigPath(params.callerEnv, this.deps.globalConfigPath);
-
-    let configRevision = 'absent';
-    let configError: string | undefined;
-    let globalCfg = DEFAULT_SUBAGENT_CONFIG;
-    let effectiveCfg = DEFAULT_SUBAGENT_CONFIG;
-
-    try {
-      const revSnap = readGlobalConfigWithRevision({
-        globalConfigPath: expectedPath,
-        ...(params.callerEnv ? { env: params.callerEnv } : {}),
+      const decorated = this.applyConfiguredDefault(lists.flat(), configuredDefault);
+      if (this.discoveryCache.size >= MAX_AGENT_DISCOVERY_CACHE_ENTRIES) {
+        const oldestKey = this.discoveryCache.keys().next().value;
+        if (oldestKey !== undefined) this.discoveryCache.delete(oldestKey);
+      }
+      this.discoveryCache.set(cacheKey, {
+        expiresAt: Date.now() + AGENT_DISCOVERY_CACHE_TTL_MS,
+        configuredDefault,
+        rawAgents: decorated,
       });
-      configRevision = revSnap.revision;
-      globalCfg = revSnap.config;
-      effectiveCfg = params.pluginDataDir
-        ? loadHarnessPluginConfig({
-            pluginDataDir: params.pluginDataDir,
-            globalConfigPath: expectedPath,
-            ...(params.callerEnv ? { env: params.callerEnv } : {}),
-          }).merged
-        : globalCfg;
-    } catch (err: unknown) {
-      configError = err instanceof Error ? err.message : String(err);
-    }
-
-    const targets = await driver.listTargets(undefined, params.pluginDataDir, params.callerEnv);
-    return this.buildGlobalSnapshotFromState({
-      driver,
-      expectedPath,
-      configRevision,
-      configError,
-      globalCfg,
-      effectiveCfg,
-      targets,
-      callerEnv: params.callerEnv,
-      targetId: params.targetId,
+      return decorated;
+    })().finally(() => {
+      this.inFlightDiscoveries.delete(cacheKey);
     });
+
+    this.inFlightDiscoveries.set(cacheKey, discoveryPromise);
+    return discoveryPromise;
   }
 
-  async getConversationPanelState(params: {
-    readonly driver: string;
-    readonly callerOwnerId: string;
+  private lookupContextAgents(context?: {
     readonly cwd?: string;
     readonly pluginDataDir?: string;
     readonly callerEnv?: Readonly<Record<string, string>>;
-    readonly targetId?: string;
-    readonly applyOutcome?: IdleDefaultsApplyOutcome;
-  }): Promise<ConversationPanelSnapshot> {
-    if (!params.callerOwnerId || params.callerOwnerId.trim().length === 0) {
-      throw new Error('ownerConversationId is required for conversation panel state.');
-    }
-    const driver = this.deps.requireDriver(params.driver);
-    const expectedPath = resolveCallerScopedConfigPath(params.callerEnv, this.deps.globalConfigPath);
+  }): readonly TargetDescriptor[] | undefined {
+    if (!context) return undefined;
+    const configPath = resolveCallerScopedConfigPath(
+      context.callerEnv,
+      this.deps.globalConfigPath,
+      Boolean(context.callerEnv),
+    );
+    const cacheKey = this.buildDiscoveryCacheKey(
+      configPath,
+      context.cwd,
+      context.pluginDataDir,
+      context.callerEnv,
+    );
+    const hit = this.discoveryCache.get(cacheKey);
+    return hit && hit.expiresAt > Date.now() ? hit.rawAgents : undefined;
+  }
 
-    let configRevision = 'absent';
-    let configError: string | undefined;
-    let globalCfg = DEFAULT_SUBAGENT_CONFIG;
-    let loadedConfig: LoadedHarnessPluginConfig = {
+  private partitionKeyForAgent(
+    agentId: string,
+    agents: readonly TargetDescriptor[] | undefined,
+    context?: {
+      readonly cwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): string {
+    const effectiveAgents = agents ?? this.lookupContextAgents(context);
+    const matched = effectiveAgents?.find((a) => a.id === agentId);
+    return buildCatalogPartitionKey({
+      agentId,
+      binaryPath: matched?.binaryPath,
+      runtime: matched?.runtime,
+      homeDir: matched?.homeDir,
+    });
+  }
+
+  recordObservedCatalog(
+    agentId: string,
+    catalog: TargetModelCatalog,
+    knownAgents?: readonly TargetDescriptor[],
+    context?: {
+      readonly cwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): void {
+    if (
+      catalog.diagnostic ||
+      catalog.origin === 'unknown' ||
+      !catalog.models.some((m) => !m.isCustom)
+    ) {
+      return;
+    }
+    const key = this.partitionKeyForAgent(agentId, knownAgents, context);
+    this.deps.catalogCacheStore.set(key, { ...catalog, catalogKey: key });
+  }
+
+  lookupCachedCatalog(
+    agentId: string,
+    agents?: readonly TargetDescriptor[],
+    context?: {
+      readonly cwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): TargetModelCatalog {
+    const driverId = agentId === 'codex' ? 'codex' : 'acp';
+    const key = this.partitionKeyForAgent(agentId, agents, context);
+    const hit = this.deps.catalogCacheStore.get(key) ?? unknownCatalog(driverId, agentId);
+    return { ...hit, catalogKey: key };
+  }
+
+  async probeCatalog(
+    principal: OpaqueCallerPrincipal,
+    options: {
+      readonly agentId: string;
+      readonly cwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+      readonly force?: boolean;
+    },
+  ): Promise<TargetModelCatalog> {
+    authorizeGlobalOperation(principal, 'app_probe_catalog');
+    const agentId = options.agentId.trim() || 'codex';
+    const driverId = agentId === 'codex' ? 'codex' : 'acp';
+    const driver = this.deps.requireDriver(driverId);
+    const agents = await this.listUnifiedAgents(
+      options.cwd,
+      options.pluginDataDir,
+      options.callerEnv,
+    );
+    const key = this.partitionKeyForAgent(agentId, agents);
+
+    if (!options.force) {
+      const cached = this.deps.catalogCacheStore.get(key);
+      if (
+        cached &&
+        cached.origin !== 'unknown' &&
+        cached.models.some((m) => !m.isCustom)
+      ) {
+        return { ...cached, catalogKey: key };
+      }
+    }
+
+    const probeKey = `${key}|${options.force ? '1' : '0'}`;
+    const existingProbe = this.inFlightProbes.get(probeKey);
+    if (existingProbe) return existingProbe;
+
+    this.deps.assertProbeCapacity();
+    const probePromise = driver
+      .probeCatalog({
+        targetId: agentId,
+        cwd: options.cwd,
+        pluginDataDir: options.pluginDataDir,
+        callerEnv: options.callerEnv,
+        force: options.force,
+      })
+      .then((catalog) => {
+        const tagged = { ...catalog, catalogKey: key };
+        if (
+          !tagged.diagnostic &&
+          tagged.origin !== 'unknown' &&
+          tagged.models.some((m) => !m.isCustom)
+        ) {
+          this.deps.catalogCacheStore.set(key, tagged);
+        }
+        return tagged;
+      })
+      .finally(() => {
+        this.inFlightProbes.delete(probeKey);
+      });
+
+    this.inFlightProbes.set(probeKey, probePromise);
+    return probePromise;
+  }
+
+  async setGlobalPreferences(
+    principal: OpaqueCallerPrincipal,
+    patch: GlobalPreferencesPatch,
+    options: {
+      readonly agentId?: string;
+      readonly cwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    } = {},
+  ): Promise<{
+    readonly globalConfigPath: string;
+    readonly knownAgents?: readonly TargetDescriptor[];
+  }> {
+    authorizeGlobalOperation(principal, 'app_set_global_preferences');
+    const configPath = resolveCallerScopedConfigPath(
+      options.callerEnv,
+      this.deps.globalConfigPath,
+      Boolean(options.callerEnv),
+    );
+    const touchesAgentIds =
+      patch.defaultAgent !== undefined ||
+      patch.acp?.defaultTarget !== undefined ||
+      patch.acp?.targetDefaults !== undefined ||
+      patch.subagent !== undefined;
+    let knownAgents: readonly TargetDescriptor[] | undefined;
+    let allowedAgentIds: Set<string> | undefined;
+    if (touchesAgentIds) {
+      knownAgents = await this.listUnifiedAgents(
+        options.cwd,
+        options.pluginDataDir,
+        options.callerEnv,
+      );
+      allowedAgentIds = new Set(knownAgents.map((a) => a.id));
+      allowedAgentIds.add('codex');
+    }
+
+    const written = await writeGlobalHarnessPluginConfigPatch(patch, {
+      globalConfigPath: configPath,
+      env: options.callerEnv,
+      ...(allowedAgentIds ? { allowedAgentIds } : {}),
+    });
+    this.invalidateAgentDiscoveryCache();
+
+    if (knownAgents) {
+      const nextDefault = written.config.defaultAgent ?? written.config.acp.defaultTarget;
+      const chosenDefault = selectDefaultAgentFromList(nextDefault, knownAgents);
+      knownAgents = knownAgents.map((a) => ({ ...a, isDefault: a.id === chosenDefault }));
+    }
+
+    return {
+      globalConfigPath: configPath,
+      ...(knownAgents ? { knownAgents } : {}),
+    };
+  }
+
+  buildScopePreferencesView(
+    loaded: LoadedHarnessPluginConfig,
+    scope: PreferenceScope,
+    agents: readonly TargetDescriptor[],
+  ): ScopePreferencesView {
+    const rawGlobalTier = extractRawTierValues(loaded.globalLayer, scope);
+    const rawPluginTier = extractRawTierValues(loaded.pluginLayer, scope);
+    const gGlobal = extractRawTierValues(loaded.globalLayer, 'global');
+    const pGlobal = extractRawTierValues(loaded.pluginLayer, 'global');
+    const gProjected = projectLayerForScope(loaded.globalLayer, scope);
+    const wProjected = projectLayerForScope(loaded.workspaceLayer, scope);
+
+    const configuredDefault =
+      scope === 'subagent'
+        ? (rawPluginTier.defaultAgent ??
+          rawGlobalTier.defaultAgent ??
+          pGlobal.defaultAgent ??
+          gGlobal.defaultAgent)
+        : (rawPluginTier.defaultAgent ?? rawGlobalTier.defaultAgent);
+    const effectiveDefaultAgent = selectDefaultAgentFromList(configuredDefault, agents);
+    const isCodex = effectiveDefaultAgent === 'codex';
+
+    const resolved = resolveAgentAndEffectiveChoices({
+      loadedConfig: {
+        ...loaded,
+        workspaceLayer: {},
+      },
+      scope,
+      explicit: { agent: effectiveDefaultAgent },
+      defaultAgentFallback: effectiveDefaultAgent,
+    });
+
+    const trustedTier = resolved.effectiveTier;
+    const wsCandidateTier =
+      (!isCodex
+        ? wProjected.acpTargetDefaults?.[effectiveDefaultAgent]?.defaultPermissionTier
+        : undefined) ?? wProjected.defaultPermissionTier;
+    const workspaceNarrowedPermissionTier =
+      wsCandidateTier !== undefined && TIER_RANK[wsCandidateTier] < TIER_RANK[trustedTier]
+        ? wsCandidateTier
+        : undefined;
+
+    const agentOverridden = Boolean(rawGlobalTier.defaultAgent);
+    const permissionTierOverridden = Boolean(
+      rawGlobalTier.defaultPermissionTier !== undefined ||
+        (!isCodex &&
+          rawGlobalTier.acpTargetDefaults?.[effectiveDefaultAgent]?.defaultPermissionTier !==
+            undefined),
+    );
+    const modelOverridden = isCodex
+      ? Boolean(rawGlobalTier.codexDefaultModel)
+      : Boolean(rawGlobalTier.acpTargetDefaults?.[effectiveDefaultAgent]?.defaultModel);
+    const effortOverridden = isCodex
+      ? Boolean(rawGlobalTier.codexDefaultEffort)
+      : Boolean(rawGlobalTier.acpTargetDefaults?.[effectiveDefaultAgent]?.defaultEffort);
+
+    const defaultModel = resolved.model;
+    const defaultEffort = resolved.effort;
+    const runtime: RuntimePreference = isCodex
+      ? (loaded.globalLayer.codexRuntime ?? loaded.merged.codex.runtime)
+      : (loaded.globalLayer.acpRuntime ?? loaded.merged.acp.runtime);
+
+    return {
+      scope,
+      ...(rawGlobalTier.defaultAgent ? { defaultAgent: rawGlobalTier.defaultAgent } : {}),
+      agentOverridden,
+      effectiveDefaultAgent,
+      defaultPermissionTier: trustedTier,
+      permissionTierOverridden,
+      ...(workspaceNarrowedPermissionTier
+        ? { workspaceNarrowedPermissionTier }
+        : {}),
+      runtime,
+      ...(defaultModel ? { defaultModel } : {}),
+      modelOverridden,
+      ...(defaultEffort ? { defaultEffort } : {}),
+      effortOverridden,
+      ...(gProjected.codexDefaultModel || gProjected.codexDefaultEffort
+        ? {
+            codexDefaults: {
+              ...(gProjected.codexDefaultModel
+                ? { defaultModel: gProjected.codexDefaultModel }
+                : {}),
+              ...(gProjected.codexDefaultEffort
+                ? { defaultEffort: gProjected.codexDefaultEffort }
+                : {}),
+            },
+          }
+        : {}),
+      ...(gProjected.acpTargetDefaults && Object.keys(gProjected.acpTargetDefaults).length > 0
+        ? { targetDefaults: gProjected.acpTargetDefaults }
+        : {}),
+    };
+  }
+
+  async resolveWorkbenchPreferencesBundle(options: {
+    readonly ownerConversationId?: string;
+    readonly agentId?: string;
+    readonly cwd?: string;
+    readonly pluginDataDir?: string;
+    readonly callerEnv?: Readonly<Record<string, string>>;
+    readonly knownAgents?: readonly TargetDescriptor[];
+  }): Promise<{
+    readonly globalConfigPath: string;
+    readonly globalConfigFileUri: string;
+    readonly configError?: string;
+    readonly agents: readonly TargetDescriptor[];
+    readonly activeAgentId: string;
+    readonly catalog: TargetModelCatalog;
+    readonly effectiveGlobal: EffectiveSessionChoices;
+    readonly effectiveSubagent: EffectiveSessionChoices;
+    readonly preferences: {
+      readonly global: ScopePreferencesView;
+      readonly subagent: ScopePreferencesView;
+      readonly general: {
+        readonly retainTranscripts: boolean;
+        readonly acpRuntime: RuntimePreference;
+        readonly codexRuntime: RuntimePreference;
+      };
+    };
+  }> {
+    const configPath = resolveCallerScopedConfigPath(
+      options.callerEnv,
+      this.deps.globalConfigPath,
+      Boolean(options.callerEnv),
+    );
+    let loaded: LoadedHarnessPluginConfig = {
       merged: DEFAULT_SUBAGENT_CONFIG,
-      globalPath: expectedPath,
+      globalPath: configPath,
       globalLayer: {},
       pluginLayer: {},
       workspaceLayer: {},
     };
-
+    let configError: string | undefined;
     try {
-      const revSnap = readGlobalConfigWithRevision({
-        globalConfigPath: expectedPath,
-        ...(params.callerEnv ? { env: params.callerEnv } : {}),
-      });
-      configRevision = revSnap.revision;
-      globalCfg = revSnap.config;
-      loadedConfig = loadHarnessPluginConfig({
-        cwd: params.cwd,
-        pluginDataDir: params.pluginDataDir,
-        globalConfigPath: expectedPath,
-        ...(params.callerEnv ? { env: params.callerEnv } : {}),
+      loaded = loadHarnessPluginConfig({
+        cwd: options.cwd,
+        pluginDataDir: options.pluginDataDir,
+        globalConfigPath: configPath,
+        env: options.callerEnv,
       });
     } catch (err: unknown) {
       configError = err instanceof Error ? err.message : String(err);
     }
 
-    const targets = await driver.listTargets(params.cwd, params.pluginDataDir, params.callerEnv);
-    const globalBase = this.buildGlobalSnapshotFromState({
-      driver,
-      expectedPath,
-      configRevision,
-      configError,
-      globalCfg,
-      effectiveCfg: loadedConfig.merged,
-      targets,
-      callerEnv: params.callerEnv,
-      targetId: params.targetId,
+    const rawAgents =
+      options.knownAgents ??
+      (await this.listUnifiedAgents(
+        options.cwd,
+        options.pluginDataDir,
+        options.callerEnv,
+        loaded.merged,
+      ));
+    const globalScopeView = this.buildScopePreferencesView(loaded, 'global', rawAgents);
+    const subagentScopeView = this.buildScopePreferencesView(loaded, 'subagent', rawAgents);
+    const agents = rawAgents.map((a) => ({
+      ...a,
+      isDefault: a.id === globalScopeView.effectiveDefaultAgent,
+    }));
+
+    const provisionalGlobalAgent =
+      options.agentId?.trim() || globalScopeView.effectiveDefaultAgent;
+    const rawGlobalCatalog = this.lookupCachedCatalog(provisionalGlobalAgent, agents);
+
+    const rawEffectiveGlobal = resolveAgentAndEffectiveChoices({
+      loadedConfig: loaded,
+      scope: 'global',
+      explicit: options.agentId ? { agent: options.agentId } : undefined,
+      catalog: rawGlobalCatalog,
+      defaultAgentFallback: globalScopeView.effectiveDefaultAgent,
+    });
+    const compatGlobalEffort = selectCompatibleEffortForModel(
+      rawGlobalCatalog,
+      rawEffectiveGlobal.model,
+      rawEffectiveGlobal.effort,
+    );
+    const effectiveGlobal = compatGlobalEffort.reset
+      ? {
+          ...rawEffectiveGlobal,
+          ...(compatGlobalEffort.effort
+            ? { effort: compatGlobalEffort.effort }
+            : { effort: undefined }),
+        }
+      : rawEffectiveGlobal;
+
+    const rawSubCatalog = this.lookupCachedCatalog(
+      subagentScopeView.effectiveDefaultAgent,
+      agents,
+    );
+    const effectiveSubagent = resolveAgentAndEffectiveChoices({
+      loadedConfig: loaded,
+      scope: 'subagent',
+      catalog: rawSubCatalog,
+      defaultAgentFallback: subagentScopeView.effectiveDefaultAgent,
     });
 
-    const convOverrides = this.deps.conversationStore.get(params.callerOwnerId, driver.driverId);
-    const discoveredDefaultTarget = resolveDefaultTargetFromList(
-      driver.driverId,
-      loadedConfig.merged.acp.defaultTarget,
-      targets,
-    );
-    const preliminaryEffective = resolveEffectiveSessionChoices({
-      driverId: driver.driverId,
-      loadedConfig,
-      conversationOverrides: convOverrides,
-      defaultTargetFallback: discoveredDefaultTarget,
-    });
-
-    const activeTargetId =
-      params.targetId?.trim() || preliminaryEffective.targetId || discoveredDefaultTarget;
-    const rawCatalog = this.lookupPassiveOrCachedCatalog(
-      driver.driverId,
-      activeTargetId,
-      targets,
-      params.callerEnv,
-    );
-    const effective = resolveEffectiveSessionChoices({
-      driverId: driver.driverId,
-      loadedConfig,
-      conversationOverrides: convOverrides,
-      explicit: params.targetId ? { target: activeTargetId } : undefined,
-      catalog: rawCatalog,
-      defaultTargetFallback: discoveredDefaultTarget,
-    });
     const catalog = augmentCatalogWithCustomChoices(
-      rawCatalog,
-      effective.model,
-      effective.effort,
+      rawGlobalCatalog,
+      effectiveGlobal.model,
+      effectiveGlobal.effort,
     );
-
-    const sessions = this.deps.listConversationSessions(params.callerOwnerId, driver.driverId);
-    const effectiveCwd = params.cwd ?? sessions[0]?.cwd;
 
     return {
-      ...globalBase,
-      scopeMode: 'conversation',
+      globalConfigPath: configPath,
+      globalConfigFileUri: pathToFileURL(configPath).href,
       ...(configError ? { configError } : {}),
-      ownerConversationId: params.callerOwnerId,
-      ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
-      ...(convOverrides ? { conversationOverrides: convOverrides } : {}),
-      activeTargetId,
-      maxPermissionTier: effective.effectiveMaxTier,
-      effective,
+      agents,
+      activeAgentId: effectiveGlobal.agentId,
       catalog,
-      sessions,
-      ...(params.applyOutcome?.applyWarning
-        ? { applyWarning: params.applyOutcome.applyWarning }
-        : {}),
-      ...(params.applyOutcome && params.applyOutcome.retiredSessionIds.length > 0
-        ? { retiredSessionIds: params.applyOutcome.retiredSessionIds }
-        : {}),
-    };
-  }
-
-  async setConversationDefaults(params: {
-    readonly driver: string;
-    readonly callerOwnerId: string;
-    readonly patch: ConversationDefaultsPatch;
-    readonly cwd?: string;
-    readonly pluginDataDir?: string;
-    readonly callerEnv?: Readonly<Record<string, string>>;
-    readonly targetId?: string;
-    readonly changingModel?: boolean;
-  }): Promise<ConversationPanelSnapshot> {
-    if (!params.callerOwnerId || params.callerOwnerId.trim().length === 0) {
-      throw new Error('ownerConversationId is required to update conversation overrides.');
-    }
-    const driver = this.deps.requireDriver(params.driver);
-    let updatedOverrides = await this.deps.conversationStore.patch(
-      params.callerOwnerId,
-      driver.driverId,
-      params.patch,
-    );
-
-    if (params.changingModel && updatedOverrides) {
-      const targets = await driver.listTargets(params.cwd, params.pluginDataDir, params.callerEnv);
-      for (const [tId, override] of Object.entries(updatedOverrides.targetOverrides)) {
-        if (override.model && override.effort) {
-          const cat = this.lookupPassiveOrCachedCatalog(
-            driver.driverId,
-            tId,
-            targets,
-            params.callerEnv,
-          );
-          const compat = selectCompatibleEffortForModel(cat, override.model, override.effort);
-          if (compat.reset) {
-            updatedOverrides = await this.deps.conversationStore.patch(
-              params.callerOwnerId,
-              driver.driverId,
-              {
-                targetOverrides: {
-                  [tId]: {
-                    effort: compat.effort ?? null,
-                  },
-                },
-              },
-            );
-          }
-        }
-      }
-    }
-
-    const applyOutcome = await this.deps.applyIdleConversationDefaults(
-      params.callerOwnerId,
-      driver.driverId,
-      updatedOverrides,
-    );
-
-    return this.getConversationPanelState({
-      driver: params.driver,
-      callerOwnerId: params.callerOwnerId,
-      cwd: params.cwd,
-      pluginDataDir: params.pluginDataDir,
-      callerEnv: params.callerEnv,
-      targetId: params.targetId,
-      applyOutcome,
-    });
-  }
-
-  async setGlobalPreferences(params: {
-    readonly driver: string;
-    readonly expectedRevision: string;
-    readonly patch: GlobalPreferencesPatch;
-    readonly pluginDataDir?: string;
-    readonly callerEnv?: Readonly<Record<string, string>>;
-    readonly targetId?: string;
-  }): Promise<GlobalPanelSnapshot> {
-    const driver = this.deps.requireDriver(params.driver);
-    const expectedPath = resolveCallerScopedConfigPath(params.callerEnv, this.deps.globalConfigPath);
-    let allowedAcpTargetIds: Set<string> | undefined;
-    if (driver.driverId === 'acp' || params.patch.acp !== undefined) {
-      const acpDriver = this.deps.drivers.get('acp');
-      if (acpDriver) {
-        const acpTargets = await acpDriver.listTargets(
-          undefined,
-          params.pluginDataDir,
-          params.callerEnv,
-        );
-        allowedAcpTargetIds = new Set(acpTargets.map((t) => t.id));
-      }
-    }
-
-    const writeResult: GlobalConfigRevisionSnapshot = await writeGlobalHarnessPluginConfigPatch(
-      params.patch,
-      {
-        expectedRevision: params.expectedRevision,
-        globalConfigPath: expectedPath,
-        ...(params.callerEnv ? { env: params.callerEnv } : {}),
-        ...(allowedAcpTargetIds ? { allowedAcpTargetIds } : {}),
+      effectiveGlobal,
+      effectiveSubagent,
+      preferences: {
+        global: globalScopeView,
+        subagent: subagentScopeView,
+        general: {
+          retainTranscripts: loaded.merged.retainTranscripts,
+          acpRuntime: loaded.merged.acp.runtime,
+          codexRuntime: loaded.merged.codex.runtime,
+        },
       },
-    );
-
-    await this.deps.onGlobalConfigUpdated?.(writeResult.config, writeResult.path);
-
-    const effectiveCfg = params.pluginDataDir
-      ? loadHarnessPluginConfig({
-          pluginDataDir: params.pluginDataDir,
-          globalConfigPath: writeResult.path,
-          ...(params.callerEnv ? { env: params.callerEnv } : {}),
-        }).merged
-      : writeResult.config;
-    const targets = await driver.listTargets(undefined, params.pluginDataDir, params.callerEnv);
-
-    return this.buildGlobalSnapshotFromState({
-      driver,
-      expectedPath: writeResult.path,
-      configRevision: writeResult.revision,
-      globalCfg: writeResult.config,
-      effectiveCfg,
-      targets,
-      callerEnv: params.callerEnv,
-      targetId: params.targetId,
-    });
-  }
-
-  async probeCatalog(params: {
-    readonly driver: string;
-    readonly targetId?: string;
-    readonly cwd?: string;
-    readonly pluginDataDir?: string;
-    readonly callerEnv?: Readonly<Record<string, string>>;
-    readonly force?: boolean;
-  }): Promise<TargetModelCatalog> {
-    const driver = this.deps.requireDriver(params.driver);
-    const targets = await driver.listTargets(params.cwd, params.pluginDataDir, params.callerEnv);
-    const effectiveTargetId =
-      params.targetId?.trim() || resolveDefaultTargetFromList(driver.driverId, undefined, targets);
-
-    if (!params.force) {
-      return this.lookupPassiveOrCachedCatalog(
-        driver.driverId,
-        effectiveTargetId,
-        targets,
-        params.callerEnv,
-      );
-    }
-
-    const partitionKey = this.buildPartitionKey(
-      driver.driverId,
-      effectiveTargetId,
-      targets,
-      params.callerEnv,
-    );
-    const existingInFlight = this.inFlightProbes.get(partitionKey);
-    if (existingInFlight) {
-      return existingInFlight;
-    }
-
-    this.deps.assertProbeCapacity();
-
-    const probeTask = (async (): Promise<TargetModelCatalog> => {
-      try {
-        const catalog = await driver.probeCatalog({
-          targetId: effectiveTargetId,
-          cwd: params.cwd,
-          pluginDataDir: params.pluginDataDir,
-          callerEnv: params.callerEnv,
-          force: true,
-        });
-        this.recordObservedCatalog(driver.driverId, catalog, params.callerEnv, targets);
-        return catalog;
-      } catch (err: unknown) {
-        const diag = err instanceof Error ? err.message : String(err);
-        const failedCatalog: TargetModelCatalog = {
-          driver: driver.driverId,
-          targetId: effectiveTargetId,
-          origin: 'probed',
-          fetchedAt: Date.now(),
-          supportsModelSelection: true,
-          supportsEffortSelection: true,
-          models: [],
-          diagnostic: diag,
-        };
-        this.putLiveCatalog(partitionKey, failedCatalog);
-        return failedCatalog;
-      }
-    })().finally(() => {
-      if (this.inFlightProbes.get(partitionKey) === probeTask) {
-        this.inFlightProbes.delete(partitionKey);
-      }
-    });
-
-    this.inFlightProbes.set(partitionKey, probeTask);
-    return probeTask;
+    };
   }
 }

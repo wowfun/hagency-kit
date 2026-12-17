@@ -1,22 +1,30 @@
-import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { resolveEffectiveSessionChoices } from '../catalog/choice-resolver.js';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { join, resolve } from 'node:path';
+import {
+  resolveAgentAndEffectiveChoices,
+  selectCompatibleEffortForModel,
+} from '../catalog/choice-resolver.js';
 import {
   DEFAULT_SUBAGENT_CONFIG,
   loadHarnessPluginConfig,
   type GlobalPreferencesPatch,
-  type SubagentGlobalConfig,
 } from '../config.js';
 import {
   DAEMON_STORE_SCHEMA_VERSION,
   ensureDaemonStateDir,
+  MAX_IPC_LINE_BYTES,
   resolveDaemonPaths,
   type DaemonPaths,
 } from '../daemon/protocol.js';
 import {
-  assertCancelScope,
   assertEffortIdentifier,
   assertOnApprovalRequest,
   assertPermissionTier,
@@ -24,107 +32,200 @@ import {
   assertSessionAliasName,
   assertTurnIntent,
   canonicalizeAllowedRoots,
-  canonicalizePathWithAncestor,
   evaluatePermissionPolicy,
-  TIER_RANK,
   truncateUtf8Safe,
 } from '../permissions/policy.js';
+import {
+  detectHostEnvironment,
+  translatePathForTargetAsync,
+  type HostEnvironment,
+} from '../wsl/interop.js';
+import { captureCallerConfigEnv, captureSanitizedCallerEnv } from '../process/env.js';
 import {
   isChooserGuardRequest,
   isExactUuid,
   parseSessionIdFromStubOrUri,
   slicePreservingSurrogates,
 } from '../pure/contracts.js';
-import { captureCallerConfigEnv, captureSanitizedCallerEnv } from '../process/env.js';
 import {
-  CatalogCacheStore,
-  ConversationDefaultsStore,
-  type ConversationDefaultsPatch,
-} from '../state/panel-stores.js';
+  buildPortableContextHandoff,
+  computeMaxDestinationWireBytes,
+  PromptExceedsDestinationLimitError,
+  stripPortableHandoffEnvelope,
+  type HandoffHistoricalTurn,
+} from '../pure/portable-handoff.js';
 import {
-  compactEventsWithGapMarkers,
-  DEFAULT_TRANSCRIPT_TURNS_LIMIT,
-  isAuthorizedSessionPrincipal,
-  MAX_INLINE_TRANSCRIPT_TURN_OUTPUT_BYTES,
-  MAX_RETAINED_EVENTS_BYTES,
+  assertCallerPrincipal,
+  AuthorizationError,
+  authorizeGlobalOperation,
+  authorizeSessionOperation,
+  buildPrincipalIdempotencyScopeKey,
+  canPrincipalExecuteSessionOp,
+  canPrincipalViewSessionInList,
+  computeSessionAllowedActions,
+  getPrincipalOwnerId,
+  hashCapabilityToken,
+  isWorkerModelPrincipal,
+  resolveEffectiveSideChatAccess,
+  type OpaqueCallerPrincipal,
+  type SessionAuthorizationTarget,
+  type SessionOperation,
+} from '../pure/principal.js';
+import {
+  canonicalizeExistingDirectory,
+  createHostDirectory,
+  listHostDirectory,
+  normalizeWorkspaceIdentityKey,
+  WorkspaceRegistryStore,
+} from '../state/host-directories.js';
+import {
+  isFilesystemRootPath,
+  WorkspaceDiscoveryCache,
+} from '../state/workspace-discovery.js';
+import {
+  NativePrivacyTombstoneStore,
+  type NativePrivacyTombstone,
+} from '../state/native-privacy-tombstones.js';
+import { CatalogCacheStore } from '../state/panel-stores.js';
+import {
   MAX_RETAINED_TURN_OUTPUT_BYTES,
   RetainedTranscriptStore,
-  unlinkSessionRoutingStub,
-  writeSessionRoutingStub,
-  type RetainedSessionRecord,
+  sliceTurnRecordUtf8ByByteOffset,
+  sliceUtf8ByByteOffset,
+  toInlineTranscriptTurnRecord,
+  type PersistedLogicalSessionHeader,
+  type PersistedTurnRecord,
 } from '../state/retained-transcripts.js';
 import type {
   CancelScope,
-  ConversationPanelSnapshot,
+  ContextSeedCommit,
+  ContextSeedPreview,
   DriverOpenSpec,
   DriverSessionHandle,
   DriverSessionSink,
-  EffectiveSessionChoices,
-  ElicitationAnswerValue,
-  ElicitationSchemaField,
-  GlobalPanelSnapshot,
+  DriverTurnAttachment,
   HydratedNativeTurn,
+  ListHostDirectoryResult,
+  ListSlashItemsResult,
+  MessageSegmentPhase,
+  MessageSegmentRole,
+  NativeSessionBinding,
   NativeSessionListPage,
   NativeSessionSummary,
-  OmittedPendingRequestSummary,
   OnApprovalRequest,
   PendingActionRequest,
   PendingActionResolution,
   PermissionTier,
+  PromptAttachmentInput,
+  QueryWorkbenchSessionsResult,
   ReadTranscriptRequestOptions,
   ReadTranscriptResult,
+  RegisteredWorkspaceRecord,
+  ResolvedInteractionRecord,
   ResolvedRuntime,
   RuntimePreference,
+  SearchWorkspaceFilesResult,
+  SeededMainContextPayload,
+  SessionAttachmentSummary,
+  SessionCommandDescriptor,
   SessionEvent,
   SessionEventPayload,
+  SessionLaunchContext,
+  SessionPinnedChoices,
+  SessionRole,
   SessionState,
   SessionSummary,
+  SideChatAccess,
   StopReason,
   SubagentDriver,
   TargetDescriptor,
   TargetModelCatalog,
+  TranscriptBaseline,
   TranscriptTurnRecord,
+  TranscriptTurnSegment,
   TurnIntent,
+  TurnOrigin,
   WaitSnapshot,
+  WorkbenchEntrypoint,
+  WorkbenchPanelSnapshot,
+  WorkbenchWorkspaceGroup,
 } from '../types.js';
 import {
   PanelStateService,
   resolveCallerScopedConfigPath,
-  resolveDefaultTargetFromList,
-  type IdleDefaultsApplyOutcome,
+  selectDefaultAgentFromList,
 } from './panel-state-service.js';
+import {
+  buildBoundedWaitSnapshot,
+  extractElicitationSchemaFields,
+  extractElicitationSchemaLines,
+  formatBoundedActionDetails,
+  makeCompactPreview,
+  MAX_INLINE_OUTPUT_BYTES,
+  MAX_INLINE_OUTPUT_CHARS,
+  MAX_SNAPSHOT_IPC_BYTES,
+  unlinkSubagentRoutingStub,
+  writeSubagentRoutingStub,
+} from './schema-and-routing.js';
 
-export { isChooserGuardRequest };
+export {
+  extractElicitationSchemaFields,
+  extractElicitationSchemaLines,
+  isChooserGuardRequest,
+  MAX_INLINE_OUTPUT_BYTES,
+  MAX_INLINE_OUTPUT_CHARS,
+  MAX_SNAPSHOT_IPC_BYTES,
+};
 
 export const DEFAULT_HOST_WAIT_MS = 90_000;
 export const DEFAULT_UI_FIRST_WAIT_MS = 2_500;
 export const MAX_HOST_WAIT_MS = 150_000;
 export const EPHEMERAL_IDLE_LINGER_MS = 3 * 60_000;
-export const MAX_INLINE_OUTPUT_CHARS = 262_144;
-export const MAX_INLINE_OUTPUT_BYTES = 16 * 1024;
-export const MAX_SNAPSHOT_IPC_BYTES = 24 * 1024;
-export const MAX_DETAILED_PENDING_REQUESTS = 8;
-const MAX_OMITTED_PENDING_DIRECTORY = 48;
-const MAX_STORED_PROMPT_BYTES = 32 * 1024;
-const MAX_LIVE_TURN_HISTORY = 64;
-const MAX_UNRETAINED_LIVE_OUTPUT_TURNS = 8;
-const MAX_UNRETAINED_LIVE_OUTPUT_BYTES = 4 * 1024 * 1024;
 
-const MAX_EVENT_RING_SIZE = 2_000;
-const MAX_EVENT_RING_BYTES = 2 * 1024 * 1024;
-const MAX_SINGLE_DELTA_RING_CHARS = 256 * 1024;
-const MAX_TOOL_OUTPUT_DELTA_RING_CHARS = 8 * 1024;
-const MAX_DETAILS_PREVIEW_CHARS = 4_096;
-const MAX_MULTI_PENDING_DETAILS_BYTES = 1_024;
-const MAX_STORED_RAW_DETAILS_CHARS = 4 * 1024 * 1024;
-const RING_COMPACT_THRESHOLD = 256;
-const DELTA_COALESCE_WINDOW_MS = 50;
-const PREVIEW_MAX_CHARS = 200;
-const LIVE_STREAM_TAIL_CHARS = 512;
-const CLOSED_RETENTION_MS = 60_000;
-const FOCUS_SESSION_TTL_MS = 120_000;
+const MAX_EVENT_RING_SIZE = 1_024;
+const MAX_LIVE_TURN_RECORDS = 64;
+const MAX_RESOLVED_INTERACTIONS = 32;
+const RESOLVED_INTERACTION_TTL_MS = 15 * 60_000;
+const IDEMPOTENCY_CACHE_MAX = 128;
+const IDEMPOTENCY_TTL_MS = 5 * 60_000;
 const WAKE_CLAIM_LEASE_MS = 15_000;
-const MAX_RESOLVED_REQUEST_LEDGER = 256;
+const STALE_DETACHED_WAKE_MS = 24 * 60 * 60_000;
+const FOCUS_HINT_TTL_MS = 120_000;
+const INLINE_TRANSCRIPT_OUTPUT_BYTES = 32 * 1024;
+const MAX_TRANSCRIPT_PAGE_IPC_BYTES = 4 * 1024 * 1024;
+const MAX_SINGLE_TRANSCRIPT_EVENT_SNAPSHOT_BYTES = 256 * 1024;
+const MAX_ACTIVE_TURN_SEGMENTS = 64;
+const MAX_ACTIVE_THOUGHT_SEGMENTS = 32;
+const UNCOLLECTED_EPHEMERAL_RAM_GRACE_MS = 10 * 60_000;
+const MAX_TRANSCRIPT_READ_WAITERS_PER_SESSION = 8;
+const MAX_TRANSCRIPT_READ_WAITERS_GLOBAL = 32;
+const MAX_TRANSCRIPT_READ_WAIT_MS = 2_500;
+const TRANSCRIPT_READ_DELTA_BATCH_MS = 24;
+const MAX_PEER_SEED_MESSAGE_BYTES = 2_400;
+const MAX_PEER_SEED_TOTAL_BYTES = 20_000;
+const MAX_ATTACHMENTS_PER_TURN = 12;
+const MAX_SINGLE_IMAGE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_SINGLE_FILE_ATTACHMENT_BYTES = 32 * 1024 * 1024;
+const MAX_TURN_ATTACHMENTS_BYTES = 24 * 1024 * 1024;
+
+function sanitizeAttachmentFileName(rawName: string): string {
+  const leaf = (rawName.split(/[/\\]/).pop() ?? 'attachment').trim();
+  const cleaned = leaf
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^\.+/, '')
+    .slice(0, 80);
+  return cleaned || 'attachment';
+}
+
+interface StagedSessionAttachment {
+  readonly kind: 'image' | 'file';
+  readonly name: string;
+  readonly mimeType: string;
+  readonly byteLength: number;
+  readonly sha256: string;
+  readonly hostPath: string;
+  readonly dataBase64?: string;
+}
 
 interface Deferred<T> {
   readonly promise: Promise<T>;
@@ -142,360 +243,383 @@ function createDeferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-async function waitOnPromiseBounded(promise: Promise<unknown>, maxMs: number): Promise<void> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    await Promise.race([
-      promise.catch(() => {}),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, maxMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-function summarizeSchemaProperty(
-  fieldId: string,
-  propRaw: unknown,
-  isRequired: boolean,
-): string {
-  const prop =
-    propRaw && typeof propRaw === 'object' && !Array.isArray(propRaw)
-      ? (propRaw as Record<string, unknown>)
-      : {};
-  const rawType =
-    typeof prop.type === 'string'
-      ? prop.type
-      : Array.isArray(prop.type)
-        ? prop.type.join('|')
-        : 'any';
-  const itemType =
-    rawType === 'array' &&
-    prop.items &&
-    typeof prop.items === 'object' &&
-    typeof (prop.items as { type?: unknown }).type === 'string'
-      ? `${String((prop.items as { type: string }).type)}[]`
-      : rawType;
-
-  const constraints: string[] = [itemType, ...(isRequired ? ['required'] : ['optional'])];
-  if (Array.isArray(prop.enum) && prop.enum.length > 0) {
-    constraints.push(`enum=${JSON.stringify(prop.enum)}`);
-  } else if (Array.isArray(prop.oneOf) && prop.oneOf.length > 0) {
-    const choices = prop.oneOf
-      .map((entry: unknown) => {
-        if (!entry || typeof entry !== 'object') return undefined;
-        const rec = entry as Record<string, unknown>;
-        return rec.const !== undefined
-          ? JSON.stringify(rec.const)
-          : typeof rec.title === 'string'
-            ? rec.title
-            : undefined;
-      })
-      .filter((x): x is string => Boolean(x));
-    if (choices.length > 0) {
-      constraints.push(`choices=[${choices.join(', ')}]`);
-    }
-  }
-  if (
-    prop.items &&
-    typeof prop.items === 'object' &&
-    Array.isArray((prop.items as { enum?: unknown }).enum)
-  ) {
-    constraints.push(`itemEnum=${JSON.stringify((prop.items as { enum: unknown[] }).enum)}`);
-  }
-  for (const boundKey of [
-    'minimum',
-    'maximum',
-    'minLength',
-    'maxLength',
-    'pattern',
-    'format',
-    'default',
-  ]) {
-    if (prop[boundKey] !== undefined) {
-      constraints.push(`${boundKey}=${JSON.stringify(prop[boundKey])}`);
-    }
-  }
-
-  const label =
-    typeof prop.title === 'string' && prop.title.trim().length > 0
-      ? prop.title.trim()
-      : typeof prop.description === 'string' && prop.description.trim().length > 0
-        ? prop.description.replace(/\s+/g, ' ').trim().slice(0, 120)
-        : '';
-
-  return `field [${fieldId}] (${constraints.join(', ')})${label ? `: ${label}` : ''}`;
-}
-
-export function extractElicitationSchemaFields(
-  details: Record<string, unknown> | undefined,
-): ElicitationSchemaField[] {
-  if (!details) return [];
-  const candidate = details.requestedSchema ?? details.schema;
-  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return [];
-  const schema = candidate as Record<string, unknown>;
-  const props =
-    schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)
-      ? (schema.properties as Record<string, unknown>)
-      : undefined;
-  if (!props) return [];
-
-  const requiredSet = new Set<string>(
-    Array.isArray(schema.required)
-      ? schema.required.filter((x): x is string => typeof x === 'string')
-      : [],
-  );
-
-  const entries = Object.entries(props);
-  entries.sort(([a], [b]) => Number(requiredSet.has(b)) - Number(requiredSet.has(a)));
-
-  return entries.map(([fieldId, propRaw]): ElicitationSchemaField => {
-    const prop =
-      propRaw && typeof propRaw === 'object' && !Array.isArray(propRaw)
-        ? (propRaw as Record<string, unknown>)
-        : {};
-    const rawType = typeof prop.type === 'string' ? prop.type : '';
-    const isStringArray =
-      rawType === 'array' &&
-      prop.items &&
-      typeof prop.items === 'object' &&
-      (prop.items as { type?: unknown }).type === 'string';
-
-    const type: ElicitationSchemaField['type'] =
-      rawType === 'boolean'
-        ? 'boolean'
-        : rawType === 'integer'
-          ? 'integer'
-          : rawType === 'number'
-            ? 'number'
-            : isStringArray
-              ? 'string_array'
-              : 'string';
-
-    let enumValues: string[] | undefined;
-    if (Array.isArray(prop.enum) && prop.enum.length > 0) {
-      enumValues = prop.enum.map((x) => String(x));
-    } else if (Array.isArray(prop.oneOf) && prop.oneOf.length > 0) {
-      const choices = prop.oneOf
-        .map((entry: unknown) => {
-          if (!entry || typeof entry !== 'object') return undefined;
-          const rec = entry as Record<string, unknown>;
-          return rec.const !== undefined ? String(rec.const) : undefined;
-        })
-        .filter((x): x is string => x !== undefined);
-      if (choices.length > 0) enumValues = choices;
-    }
-
-    let itemEnumValues: string[] | undefined;
-    if (
-      prop.items &&
-      typeof prop.items === 'object' &&
-      Array.isArray((prop.items as { enum?: unknown }).enum)
-    ) {
-      itemEnumValues = (prop.items as { enum: unknown[] }).enum.map((x) => String(x));
-    }
-
-    let defaultValue: ElicitationAnswerValue | undefined;
-    const def = prop.default;
-    if (typeof def === 'string' || typeof def === 'number' || typeof def === 'boolean') {
-      defaultValue = def;
-    } else if (Array.isArray(def) && def.every((x) => typeof x === 'string')) {
-      defaultValue = [...def];
-    }
-
-    const title =
-      typeof prop.title === 'string' && prop.title.trim().length > 0
-        ? prop.title.trim()
-        : undefined;
-    const description =
-      typeof prop.description === 'string' && prop.description.trim().length > 0
-        ? prop.description.replace(/\s+/g, ' ').trim().slice(0, 160)
-        : undefined;
-
-    return {
-      id: fieldId,
-      type,
-      ...(title ? { title } : {}),
-      ...(description ? { description } : {}),
-      required: requiredSet.has(fieldId),
-      ...(enumValues ? { enumValues } : {}),
-      ...(itemEnumValues ? { itemEnumValues } : {}),
-      ...(defaultValue !== undefined ? { defaultValue } : {}),
-    };
-  });
-}
-
-export function extractElicitationSchemaLines(
-  details: Record<string, unknown> | undefined,
-): string[] {
-  if (!details) return [];
-  const candidate = details.requestedSchema ?? details.schema;
-  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return [];
-  const schema = candidate as Record<string, unknown>;
-  const props =
-    schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)
-      ? (schema.properties as Record<string, unknown>)
-      : undefined;
-  if (!props) return [];
-
-  const requiredSet = new Set<string>(
-    Array.isArray(schema.required)
-      ? schema.required.filter((x): x is string => typeof x === 'string')
-      : [],
-  );
-
-  const entries = Object.entries(props);
-  entries.sort(([a], [b]) => Number(requiredSet.has(b)) - Number(requiredSet.has(a)));
-  return entries.map(([fieldId, propRaw]) =>
-    summarizeSchemaProperty(fieldId, propRaw, requiredSet.has(fieldId)),
-  );
-}
-
-function formatBoundedActionDetails(details: Record<string, unknown> | undefined): {
-  readonly schemaSummary?: readonly string[];
-  readonly schemaFields?: readonly ElicitationSchemaField[];
-  readonly detailsPreview?: string;
-  readonly detailsTruncated?: boolean;
-  readonly detailsTotalChars?: number;
-  readonly rawDetailsJson?: string;
-} {
-  if (!details || Object.keys(details).length === 0) {
-    return {};
-  }
-  const schemaSummary = extractElicitationSchemaLines(details);
-  const schemaFields = extractElicitationSchemaFields(details);
-  let serialized = '';
-  try {
-    serialized = JSON.stringify(details, null, 2);
-  } catch {
-    serialized = String(details);
-  }
-  if (!serialized) {
-    return {
-      ...(schemaSummary.length > 0 ? { schemaSummary } : {}),
-      ...(schemaFields.length > 0 ? { schemaFields } : {}),
-    };
-  }
-  const totalChars = serialized.length;
-  const storedRaw =
-    serialized.length <= MAX_STORED_RAW_DETAILS_CHARS
-      ? serialized
-      : slicePreservingSurrogates(serialized, 0, MAX_STORED_RAW_DETAILS_CHARS);
-  const preview =
-    serialized.length <= MAX_DETAILS_PREVIEW_CHARS
-      ? serialized
-      : slicePreservingSurrogates(serialized, 0, MAX_DETAILS_PREVIEW_CHARS);
-  const truncated = preview.length < totalChars;
-  return {
-    ...(schemaSummary.length > 0 ? { schemaSummary } : {}),
-    ...(schemaFields.length > 0 ? { schemaFields } : {}),
-    detailsPreview: preview,
-    ...(truncated ? { detailsTruncated: true } : {}),
-    detailsTotalChars: totalChars,
-    rawDetailsJson: storedRaw,
-  };
-}
-
 interface PendingActionEntry {
   readonly request: PendingActionRequest;
   readonly deferred: Deferred<PendingActionResolution>;
   readonly providerRequestKey?: string;
   readonly rawDetailsJson?: string;
-  readonly verifyPaths?: readonly string[];
 }
 
-interface RingSlot {
-  readonly event: SessionEvent;
-  readonly bytes: number;
+interface ActiveTurnSegmentEntry {
+  readonly segmentId: string;
+  readonly firstSeq: number;
+  lastUpdateSeq: number;
+  role: MessageSegmentRole;
+  text: string;
+  phase?: MessageSegmentPhase;
+  afterTool: boolean;
+  final: boolean;
 }
 
-interface ManagedSession {
+function isPersistedTurnSettled(turn: PersistedTurnRecord): boolean {
+  return !turn.inProgress && (turn.completedAt !== undefined || turn.stopReason !== undefined);
+}
+
+function hasLaunchIdentityChanged(
+  prev: SessionPinnedChoices,
+  next: SessionPinnedChoices,
+): boolean {
+  return (
+    prev.agentId !== next.agentId ||
+    prev.driver !== next.driver ||
+    prev.targetId !== next.targetId ||
+    prev.runtime !== next.runtime
+  );
+}
+
+function isRuntimePreferenceCompatibleWithResolved(
+  requested: RuntimePreference,
+  resolved: ResolvedRuntime | undefined,
+  hostRuntime: ResolvedRuntime,
+): boolean {
+  if (!resolved) return true;
+  if (requested === 'windows') return resolved === 'windows';
+  if (requested === 'wsl') return resolved === 'wsl' || resolved === 'linux';
+  if (requested === 'native') return resolved === hostRuntime;
+  // requested === 'auto': on WSL/Linux/macOS, 'auto' prefers hostRuntime over Windows
+  return hostRuntime === 'windows' ? resolved === 'windows' : resolved !== 'windows';
+}
+
+interface BuiltTurnOutputSegments {
+  readonly outputText: string;
+  readonly outputTotalChars: number;
+  readonly outputByteLength: number;
+  readonly outputTruncated: boolean;
+  readonly segments: readonly TranscriptTurnSegment[];
+  readonly closingSegmentId?: string;
+  readonly synthesizedClosingSegment?: {
+    readonly segmentId: string;
+    readonly text: string;
+  };
+}
+
+function buildTurnOutputFromActiveSegments(
+  segmentsMap: ReadonlyMap<string, ActiveTurnSegmentEntry>,
+  lastWorkSeq: number,
+  fallbackFinalText?: string,
+  options?: {
+    readonly authoritativeFinalAnswer?: string;
+    readonly omittedProgressCount?: number;
+    readonly turnStreamTruncated?: boolean;
+  },
+): BuiltTurnOutputSegments {
+  const rawAssistantEntries = [...segmentsMap.values()].filter(
+    (s) => s.role === 'assistant' && s.text.length > 0,
+  );
+  const authFinal = options?.authoritativeFinalAnswer;
+  const omittedCount = options?.omittedProgressCount ?? 0;
+
+  if (rawAssistantEntries.length === 0) {
+    const rawFallback = authFinal ?? fallbackFinalText ?? '';
+    const prefix =
+      omittedCount > 0
+        ? `[…${omittedCount} earlier progress segment(s) omitted…]\n\n`
+        : '';
+    const full = prefix && rawFallback ? `${prefix}${rawFallback}` : rawFallback || prefix.trim();
+    const bounded = truncateUtf8Safe(full, MAX_RETAINED_TURN_OUTPUT_BYTES);
+    return {
+      outputText: bounded.slice,
+      outputTotalChars: full.length,
+      outputByteLength: bounded.byteLength,
+      outputTruncated: Boolean(bounded.truncated || options?.turnStreamTruncated),
+      segments: [],
+      ...(authFinal && authFinal.length > 0
+        ? {
+            closingSegmentId: 'final-answer',
+            synthesizedClosingSegment: { segmentId: 'final-answer', text: authFinal },
+          }
+        : {}),
+    };
+  }
+
+  const assistantEntries: ActiveTurnSegmentEntry[] = rawAssistantEntries.map((e) => ({ ...e }));
+  let synthesizedClosingSegment:
+    | { readonly segmentId: string; readonly text: string }
+    | undefined;
+
+  if (authFinal && authFinal.length > 0) {
+    const rawJoined = assistantEntries.map((e) => e.text).join('\n\n');
+    const tailEntry = assistantEntries[assistantEntries.length - 1]!;
+    const tailIsPostWork =
+      tailEntry.lastUpdateSeq > lastWorkSeq && tailEntry.phase !== 'commentary';
+
+    if (authFinal !== tailEntry.text && authFinal !== rawJoined) {
+      if (authFinal.length > rawJoined.length && authFinal.startsWith(rawJoined)) {
+        const extra = authFinal.slice(rawJoined.length);
+        tailEntry.text += extra;
+        synthesizedClosingSegment = { segmentId: tailEntry.segmentId, text: tailEntry.text };
+      } else if (tailIsPostWork) {
+        if (authFinal.length > tailEntry.text.length && authFinal.startsWith(tailEntry.text)) {
+          tailEntry.text = authFinal;
+        } else {
+          tailEntry.text = authFinal;
+        }
+        tailEntry.phase = 'final_answer';
+        tailEntry.final = true;
+        synthesizedClosingSegment = { segmentId: tailEntry.segmentId, text: authFinal };
+      } else {
+        const synthSeq = Math.max(lastWorkSeq + 1, tailEntry.lastUpdateSeq + 1);
+        const synthId = 'final-answer';
+        assistantEntries.push({
+          segmentId: synthId,
+          firstSeq: synthSeq,
+          lastUpdateSeq: synthSeq,
+          role: 'assistant',
+          text: authFinal,
+          phase: 'final_answer',
+          afterTool: lastWorkSeq > 0,
+          final: true,
+        });
+        synthesizedClosingSegment = { segmentId: synthId, text: authFinal };
+      }
+    }
+  }
+
+  if (omittedCount > 0) {
+    const first = assistantEntries[0]!;
+    assistantEntries.unshift({
+      segmentId: 'omitted-progress',
+      firstSeq: Math.max(1, first.firstSeq - 1),
+      lastUpdateSeq: Math.max(1, first.firstSeq - 1),
+      role: 'assistant',
+      text: `[…${omittedCount} earlier progress segment(s) omitted…]`,
+      phase: 'commentary',
+      afterTool: false,
+      final: true,
+    });
+  }
+
+  const lastIdx = assistantEntries.length - 1;
+  const lastEntry = assistantEntries[lastIdx]!;
+  const lastIsClosing =
+    lastEntry.lastUpdateSeq > lastWorkSeq ||
+    (lastEntry.phase === 'final_answer' && lastEntry.lastUpdateSeq >= lastWorkSeq);
+
+  const pieces: string[] = [];
+  const descriptors: TranscriptTurnSegment[] = [];
+  let charCursor = 0;
+  let byteCursor = 0;
+  let totalRawChars = 0;
+  let truncated = Boolean(options?.turnStreamTruncated);
+
+  for (let i = 0; i < assistantEntries.length; i += 1) {
+    const entry = assistantEntries[i]!;
+    const sep = i > 0 ? '\n\n' : '';
+    totalRawChars += sep.length + entry.text.length;
+    if (byteCursor >= MAX_RETAINED_TURN_OUTPUT_BYTES) {
+      truncated = true;
+      continue;
+    }
+
+    const remainingCap = MAX_RETAINED_TURN_OUTPUT_BYTES - byteCursor - sep.length;
+    if (remainingCap <= 0) {
+      truncated = true;
+      continue;
+    }
+    if (sep) {
+      pieces.push(sep);
+      charCursor += sep.length;
+      byteCursor += sep.length;
+    }
+    const boundedSeg = truncateUtf8Safe(entry.text, remainingCap);
+    pieces.push(boundedSeg.slice);
+    const isClosing = i === lastIdx && lastIsClosing;
+    descriptors.push({
+      segmentId: entry.segmentId,
+      firstSeq: entry.firstSeq,
+      charOffset: charCursor,
+      charLength: boundedSeg.slice.length,
+      byteOffset: byteCursor,
+      byteLength: boundedSeg.byteLength,
+      afterTool: entry.afterTool,
+      isClosing,
+    });
+    charCursor += boundedSeg.slice.length;
+    byteCursor += boundedSeg.byteLength;
+    if (boundedSeg.truncated) {
+      truncated = true;
+    }
+  }
+
+  return {
+    outputText: pieces.join(''),
+    outputTotalChars: totalRawChars,
+    outputByteLength: byteCursor,
+    outputTruncated: truncated,
+    segments: descriptors,
+    ...(lastIsClosing ? { closingSegmentId: lastEntry.segmentId } : {}),
+    ...(synthesizedClosingSegment ? { synthesizedClosingSegment } : {}),
+  };
+}
+
+function canPrincipalProjectSessionCommands(
+  principal: OpaqueCallerPrincipal,
+  target: SessionAuthorizationTarget,
+): boolean {
+  if (principal.kind === 'file_token_readonly') return false;
+  if (principal.kind === 'mcp_app' && principal.appScope === 'card_scoped') return false;
+  if (principal.kind === 'mcp_app' && principal.appScope === 'session_scoped') {
+    const sendOp: SessionOperation =
+      target.role === 'subagent' ? 'ui_followup_send' : 'side_send';
+    return canPrincipalExecuteSessionOp(principal, target, sendOp);
+  }
+  const sendOp: SessionOperation =
+    target.role === 'subagent'
+      ? principal.kind === 'mcp_model'
+        ? 'subagent_send'
+        : 'ui_followup_send'
+      : 'side_send';
+  return (
+    canPrincipalExecuteSessionOp(principal, target, sendOp) ||
+    canPrincipalExecuteSessionOp(principal, target, 'steer')
+  );
+}
+
+function getActiveTurnBuiltOutput(session: LiveLogicalSession): BuiltTurnOutputSegments {
+  if (!session.activeTurnOutputCache) {
+    session.activeTurnOutputCache = buildTurnOutputFromActiveSegments(
+      session.activeTurnSegments,
+      session.activeTurnLastWorkSeq,
+      undefined,
+      {
+        omittedProgressCount: session.activeTurnOmittedProgressCount,
+        turnStreamTruncated: session.activeTurnStreamTruncated,
+      },
+    );
+  }
+  return session.activeTurnOutputCache;
+}
+
+interface LiveLogicalSession {
   readonly sessionId: string;
-  readonly name: string;
-  readonly driver: SubagentDriver;
-  readonly cwd: string;
-  readonly additionalDirectories: readonly string[];
-  readonly canonicalRoots: readonly string[];
-  permissionTier: PermissionTier;
-  maxPermissionTier: PermissionTier;
-  currentModel?: string;
-  currentEffort?: string;
-  readonly idleTtlMs: number;
-  keepOpen: boolean;
-  retainTranscripts: boolean;
-  activeTurnApprovalPolicy: OnApprovalRequest;
-  currentTurnAutoDeniedCount: number;
-  lastMcpDeliveredTurnId?: string;
-  detachedWakeTurnId?: string;
-  uncollectedPagedOutput: boolean;
-  firstDeliveredAt?: number;
+  readonly createdAt: number;
+  readonly ownerConversationId: string;
+  readonly role: SessionRole;
+  readonly sideChatAccess?: SideChatAccess;
+  readonly name?: string;
+  readonly label?: string;
+  launchContext: SessionLaunchContext;
+  readonly authorizedWorkerIds: Set<string>;
+  readonly reviewLocked: boolean;
   readonly viewToken: string;
   readonly waitToken: string;
-  readonly label?: string;
-  readonly ownerConversationId?: string;
-  readonly authorizedWorkerIds: Set<string>;
-  transcriptFileUri?: string;
-  activeTurnWorkerId?: string;
-  activeTurnId?: string;
-  lastTurnId?: string;
-  readonly pluginDataDir?: string;
-  configEnv: Readonly<Record<string, string>>;
-  targetId: string;
+  waitTokenHash: string;
+
+  seededMainContext?: SeededMainContextPayload;
+  mainContextDismissed?: boolean;
+  attachmentStagingDir?: string;
+
+  pinnedChoices: SessionPinnedChoices;
+  title?: string;
+  pinned?: boolean;
+  archived?: boolean;
+  revision: number;
+
+  activeGeneration: number;
+  nativeBindings: NativeSessionBinding[];
   nativeSessionId: string;
   resolvedRuntime?: ResolvedRuntime;
-  capabilities: { readonly steer: boolean; readonly resume: boolean };
   handle?: DriverSessionHandle;
+  needsHandoffOnNextTurn: boolean;
   startupAbort?: AbortController;
-  startupInterrupted: boolean;
+  transitionChain: Promise<void>;
+  transitionDepth: number;
+  transitionGen: number;
+  deleted?: boolean;
+
+  keepOpen: boolean;
+  retainTranscripts: boolean;
+  idleTtlMs: number;
+  rememberedScopes: Set<string>;
+  pluginDataDir?: string;
+  callerEnv: Readonly<Record<string, string>>;
+  configEnv: Readonly<Record<string, string>>;
+  explicitCallerEnvProvided: boolean;
+  transcriptFileUri?: string;
+
   state: SessionState;
   turnCount: number;
-  ring: Array<RingSlot | undefined>;
-  ringHead: number;
-  eventBytes: number;
-  nextSeq: number;
-  lastObservedSeq: number;
-  lastCoalescedAt: number;
-  readonly pendingRequests: Map<string, PendingActionEntry>;
-  readonly resolvedRequestIds: Set<string>;
-  readonly rememberedScopes: Set<string>;
-  readonly turnHistory: Map<string, TranscriptTurnRecord>;
-  readonly turnOutputs: Map<string, string>;
-  readonly persistedTurnIds: Set<string>;
+  activeTurnId?: string;
+  activeTurnApprovalPolicy: OnApprovalRequest;
   activeTurnAbort?: AbortController;
-  currentTurnSettled: boolean;
-  activeMcpWaiters: number;
-  liveStreamTail: string;
-  currentTurnOutput?: string;
-  currentTurnStopReason?: StopReason;
-  currentTurnDiagnostic?: string;
+  activeTurnAutoDeniedCount: number;
+  activeTurnOutputCache?: BuiltTurnOutputSegments;
+  activeTurnSawTool: boolean;
+  activeTurnLastWorkSeq: number;
+  activeTurnAssistantBytes: number;
+  activeTurnOmittedProgressCount: number;
+  activeTurnStreamTruncated: boolean;
+  activeTurnSegments: Map<string, ActiveTurnSegmentEntry>;
+  activeTurnThoughtFirstSeq: Map<string, number>;
+  activeTurnUnpersistedEvents: SessionEvent[];
+  pendingThought?: {
+    readonly seq: number;
+    readonly timestamp: number;
+    readonly turnId?: string;
+    readonly segmentId: string;
+    phase?: MessageSegmentPhase;
+    chunks: string[];
+    charLen: number;
+  };
+  liveCommands: readonly SessionCommandDescriptor[];
+  commandsRevision: number;
+  lastTurnId?: string;
+  lastTurnSettledAt?: number;
+  lastSettledSubmission?: {
+    readonly scopeKey?: string;
+    readonly submissionId: string;
+    readonly payloadDigest: string;
+    readonly turnId: string;
+  };
+  pendingDelivery?: {
+    readonly turnId: string;
+    readonly expiresAt: number;
+    readonly waitTokenHash: string;
+    readonly detachedWake?: boolean;
+  };
+  activeOwnerWaiterCount: number;
+  hadOwnerWaiterAtSettle?: boolean;
+  lastCollectedTurnId?: string;
+  lastMcpDeliveredTurnId?: string;
+  detachedWakeTurnId?: string;
+  detachedWakeSetAt?: number;
+  wakeClaimExpiresAt?: number;
   lastOutputPreview?: string;
   lastStopReason?: StopReason;
   lastDiagnostic?: string;
-  historyEpoch: number;
-  readonly createdAt: number;
+  deliveryUncertain?: boolean;
+
+  nextSeq: number;
+  evictedBeforeSeq: number;
+  turnsRevision: number;
+  readonly epochId: string;
+  events: SessionEvent[];
+  liveEventsBytes: number;
+  turns: Map<string, PersistedTurnRecord>;
+  pendingRequests: Map<string, PendingActionEntry>;
+  resolvedInteractions: ResolvedInteractionRecord[];
+  stateChangeWaiters: Set<() => void>;
+  transcriptReadWaiters: Set<() => void>;
+  readDeltaBatchTimer?: NodeJS.Timeout;
+  closePromise?: Promise<void>;
   updatedAt: number;
-  lifecycleTail: Promise<void>;
-  persistenceTail: Promise<void>;
-  closePromise?: Promise<SessionSummary>;
-  readonly waiters: Set<() => void>;
 }
 
-export interface RunSessionInput {
-  readonly driver: string;
-  readonly prompt: string;
+export interface RunSubagentInput {
   readonly cwd: string;
+  readonly prompt: string;
+  readonly agent?: string;
   readonly additionalDirectories?: readonly string[];
-  readonly target?: string;
   readonly resumeNativeSessionId?: string;
   readonly runtime?: RuntimePreference;
   readonly permissionTier?: PermissionTier;
@@ -506,8 +630,7 @@ export interface RunSessionInput {
   readonly effort?: string;
   readonly name?: string;
   readonly label?: string;
-  readonly callerOwnerId?: string;
-  readonly workerConversationId?: string;
+  readonly clientRequestId?: string;
   readonly callerEnv?: Readonly<Record<string, string>>;
   readonly pluginDataDir?: string;
   readonly startupTimeoutMs?: number;
@@ -515,50 +638,81 @@ export interface RunSessionInput {
   readonly waitSignal?: AbortSignal;
 }
 
-export interface ResumeSessionInput {
+export interface SendSubagentInput {
   readonly sessionId: string;
   readonly prompt: string;
+  readonly agent?: string;
   readonly permissionTier?: PermissionTier;
-  readonly intent?: TurnIntent;
   readonly onApprovalRequest?: OnApprovalRequest;
   readonly keepOpen?: boolean;
   readonly model?: string;
   readonly effort?: string;
-  readonly origin?: 'parent' | 'worker' | 'user_resume';
-  readonly callerOwnerId?: string;
-  readonly workerConversationId?: string;
-  readonly configEnv?: Readonly<Record<string, string>>;
+  readonly clientRequestId?: string;
   readonly callerEnv?: Readonly<Record<string, string>>;
   readonly pluginDataDir?: string;
-  readonly expectedDriver?: string;
+  readonly includeTranscriptAfterSeq?: number;
   readonly waitMs?: number;
   readonly waitSignal?: AbortSignal;
 }
 
-export interface ListNativeSessionsInput {
-  readonly driver: string;
-  readonly target?: string;
-  readonly cwd?: string;
-  readonly cursor?: string;
-  readonly callerOwnerId?: string;
-  readonly pluginDataDir?: string;
-  readonly callerEnv?: Readonly<Record<string, string>>;
-  readonly signal?: AbortSignal;
-}
-
-export interface ImportNativeSessionInput {
-  readonly driver: string;
-  readonly nativeSessionId: string;
+export interface CreateSideChatInput {
   readonly cwd: string;
-  readonly target?: string;
-  readonly name?: string;
-  readonly label?: string;
+  readonly additionalDirectories?: readonly string[];
+  readonly agent?: string;
   readonly runtime?: RuntimePreference;
   readonly permissionTier?: PermissionTier;
-  readonly callerOwnerId?: string;
-  readonly pluginDataDir?: string;
+  readonly model?: string;
+  readonly effort?: string;
+  readonly title?: string;
+  readonly name?: string;
+  readonly seededMainContext?: SeededMainContextPayload;
   readonly callerEnv?: Readonly<Record<string, string>>;
-  readonly signal?: AbortSignal;
+  readonly pluginDataDir?: string;
+  readonly loadedConfig?: ReturnType<typeof loadHarnessPluginConfig>;
+}
+
+export interface SendSideChatInput {
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly prompt: string;
+  readonly attachments?: readonly PromptAttachmentInput[];
+  readonly contextSeed?: ContextSeedCommit;
+  readonly verifiedMainContextSeed?: {
+    readonly text: string;
+    readonly messageCount: number;
+    readonly byteLength: number;
+  };
+  readonly agent?: string;
+  readonly runtime?: RuntimePreference;
+  readonly permissionTier?: PermissionTier;
+  readonly model?: string;
+  readonly effort?: string;
+  readonly onApprovalRequest?: OnApprovalRequest;
+  readonly clientRequestId?: string;
+  readonly callerEnv?: Readonly<Record<string, string>>;
+  readonly pluginDataDir?: string;
+  readonly includeTranscriptAfterSeq?: number;
+  readonly waitMs?: number;
+  readonly waitSignal?: AbortSignal;
+}
+
+export interface UpdateSessionChoicesInput {
+  readonly sessionId: string;
+  readonly expectedRevision?: number;
+  readonly agent?: string;
+  readonly runtime?: RuntimePreference;
+  readonly permissionTier?: PermissionTier;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  readonly callerEnv?: Readonly<Record<string, string>>;
+  readonly pluginDataDir?: string;
+}
+
+export interface UpdateSessionMetadataPatch {
+  readonly title?: string | null;
+  readonly pinned?: boolean;
+  readonly archived?: boolean;
+  readonly dismissMainContext?: boolean;
 }
 
 export interface RespondSessionInput {
@@ -566,11 +720,59 @@ export interface RespondSessionInput {
   readonly requestId?: string;
   readonly requestIds?: readonly string[];
   readonly resolution: PendingActionResolution;
-  readonly origin?: 'mcp' | 'ui';
-  readonly callerOwnerId?: string;
-  readonly expectedDriver?: string;
+  readonly includeTranscriptAfterSeq?: number;
   readonly waitMs?: number;
   readonly waitSignal?: AbortSignal;
+}
+
+export interface ListNativeSessionsInput {
+  readonly agent?: string;
+  readonly cwd?: string;
+  readonly cursor?: string;
+  readonly includeDeleted?: boolean;
+  readonly pluginDataDir?: string;
+  readonly callerEnv?: Readonly<Record<string, string>>;
+  readonly signal?: AbortSignal;
+}
+
+export interface ImportNativeSessionInput {
+  readonly role?: SessionRole;
+  readonly agent: string;
+  readonly nativeSessionId: string;
+  readonly cwd: string;
+  readonly name?: string;
+  readonly label?: string;
+  readonly title?: string;
+  readonly includeDeleted?: boolean;
+  readonly runtime?: RuntimePreference;
+  readonly permissionTier?: PermissionTier;
+  readonly pluginDataDir?: string;
+  readonly callerEnv?: Readonly<Record<string, string>>;
+  readonly signal?: AbortSignal;
+}
+
+export interface QueryWorkbenchSessionsInput {
+  readonly cwd?: string;
+  readonly cursor?: string;
+  readonly limit?: number;
+  readonly includeSubagents?: boolean;
+  readonly includeArchived?: boolean;
+  readonly searchQuery?: string;
+  readonly focusSessionId?: string;
+  readonly defaultWorkspaceCwd?: string;
+  readonly pluginDataDir?: string;
+}
+
+export interface GetWorkbenchStateInput {
+  readonly entrypoint?: WorkbenchEntrypoint;
+  readonly defaultWorkspaceCwd?: string;
+  readonly agentId?: string;
+  readonly includeSubagents?: boolean;
+  readonly focusSessionId?: string;
+  readonly mainContextPreview?: ContextSeedPreview;
+  readonly pluginDataDir?: string;
+  readonly callerEnv?: Readonly<Record<string, string>>;
+  readonly knownAgents?: readonly TargetDescriptor[];
 }
 
 export interface PeekSessionResult {
@@ -590,6 +792,7 @@ export interface PeekSessionResult {
 export interface SessionPoolOptions {
   readonly drivers: ReadonlyMap<string, SubagentDriver>;
   readonly stateDir?: string;
+  readonly persistDir?: string;
   readonly daemonPaths?: DaemonPaths;
   readonly globalConfigPath?: string;
   readonly onIdleEmpty?: () => void;
@@ -598,340 +801,289 @@ export interface SessionPoolOptions {
   readonly ephemeralIdleLingerMs?: number;
   readonly daemonIdleTtlMs?: number;
   readonly maxActiveSessions?: number;
+  readonly disableExternalDiscoveryCli?: boolean;
 }
 
-function estimateEventBytes(payload: SessionEventPayload): number {
-  switch (payload.type) {
-    case 'text_delta':
-    case 'thought_delta':
-    case 'status_note':
-      return payload.text.length * 2 + 48;
-    case 'turn_completed':
-      return (
-        payload.finalText.length * 2 +
-        (payload.diagnostic ? payload.diagnostic.length * 2 : 0) +
-        80
-      );
-    case 'tool_call':
-      return (
-        payload.title.length * 2 +
-        (payload.outputDelta ? payload.outputDelta.length * 2 : 0) +
-        (payload.outputSnapshot ? payload.outputSnapshot.length * 2 : 0) +
-        (payload.locations ? payload.locations.reduce((n, s) => n + s.length * 2, 0) : 0) +
-        96
-      );
-    case 'action_required':
-      return (payload.requestId.length + payload.kind.length + payload.title.length) * 2 + 64;
-    case 'plan_updated':
-      return (
-        payload.entries.reduce((n, e) => n + e.content.length * 2 + e.status.length + 16, 0) + 64
-      );
-    default:
-      return 96;
+function validateCanonicalDirectory(dirPath: string, fieldName: string): string {
+  const trimmed = dirPath.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    throw new Error(`Invalid ${fieldName}: directory path must be non-empty.`);
   }
+  const resolved = resolve(trimmed);
+  if (!existsSync(resolved)) {
+    throw new Error(`Directory for ${fieldName} does not exist: "${resolved}"`);
+  }
+  const [canonical] = canonicalizeAllowedRoots(resolved, []);
+  return canonical ?? resolved;
 }
 
-function capDeltaPayloadForRing(payload: SessionEventPayload): SessionEventPayload {
-  if (
-    payload.type === 'text_delta' ||
-    payload.type === 'thought_delta' ||
-    payload.type === 'status_note'
-  ) {
-    if (payload.text.length <= MAX_SINGLE_DELTA_RING_CHARS) {
-      return payload;
-    }
-    return {
-      ...payload,
-      text: `${slicePreservingSurrogates(payload.text, 0, MAX_SINGLE_DELTA_RING_CHARS)}... [truncated in event ring]`,
-    };
-  }
-  if (payload.type === 'tool_call') {
-    let nextPayload = payload;
-    if (
-      nextPayload.outputDelta !== undefined &&
-      nextPayload.outputDelta.length > MAX_TOOL_OUTPUT_DELTA_RING_CHARS
-    ) {
-      const tail = slicePreservingSurrogates(
-        nextPayload.outputDelta,
-        nextPayload.outputDelta.length - MAX_TOOL_OUTPUT_DELTA_RING_CHARS,
-        MAX_TOOL_OUTPUT_DELTA_RING_CHARS,
-      );
-      nextPayload = { ...nextPayload, outputDelta: `... [truncated] ${tail}` };
-    }
-    if (
-      nextPayload.outputSnapshot !== undefined &&
-      nextPayload.outputSnapshot.length > MAX_TOOL_OUTPUT_DELTA_RING_CHARS
-    ) {
-      const tail = slicePreservingSurrogates(
-        nextPayload.outputSnapshot,
-        nextPayload.outputSnapshot.length - MAX_TOOL_OUTPUT_DELTA_RING_CHARS,
-        MAX_TOOL_OUTPUT_DELTA_RING_CHARS,
-      );
-      nextPayload = { ...nextPayload, outputSnapshot: `... [truncated] ${tail}` };
-    }
-    return nextPayload;
-  }
-  return payload;
-}
-
-function makePreview(text: string | undefined): string | undefined {
-  if (!text) return undefined;
-  let out = '';
-  let pendingSpace = false;
-  const len = text.length;
-
-  for (let i = 0; i < len; i++) {
-    const c = text.charCodeAt(i);
-    const isWs =
-      c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12 || c === 0x00a0;
-    if (isWs) {
-      if (out.length > 0) {
-        pendingSpace = true;
-      }
-      continue;
-    }
-
-    if (pendingSpace) {
-      if (out.length >= PREVIEW_MAX_CHARS) {
-        return `${slicePreservingSurrogates(out, 0, PREVIEW_MAX_CHARS)}...`;
-      }
-      out += ' ';
-      pendingSpace = false;
-    }
-
-    if (isHighSurrogate(c) && i + 1 < len && isLowSurrogate(text.charCodeAt(i + 1))) {
-      if (out.length + 2 > PREVIEW_MAX_CHARS) {
-        return `${slicePreservingSurrogates(out, 0, PREVIEW_MAX_CHARS)}...`;
-      }
-      out += text.slice(i, i + 2);
-      i += 1;
-    } else {
-      if (out.length >= PREVIEW_MAX_CHARS) {
-        return `${slicePreservingSurrogates(out, 0, PREVIEW_MAX_CHARS)}...`;
-      }
-      out += text[i]!;
-    }
-  }
-
-  return out.length > 0 ? out : undefined;
-}
-
-function validateResolutionForPendingRequest(
-  request: PendingActionRequest,
-  resolution: PendingActionResolution,
-): void {
-  if (resolution.outcome === 'cancelled') {
-    return;
-  }
-
-  switch (request.kind) {
-    case 'permission': {
-      if (resolution.outcome === 'answers') {
-        throw new Error(
-          `Pending request "${request.requestId}" is a permission prompt; pass decision="approved", "denied", "selected", or "cancelled" instead of "answers".`,
-        );
-      }
-      const offered = request.options ?? [];
-      if (resolution.outcome === 'selected') {
-        if (offered.length === 0) {
-          throw new Error(
-            `Pending permission request "${request.requestId}" does not offer selectable options; use decision="approved" or "denied".`,
-          );
-        }
-        if (!offered.some((o) => o.optionId === resolution.optionId)) {
-          throw new Error(
-            `Invalid optionId "${resolution.optionId}" for request "${request.requestId}". Offered options: ${offered
-              .map((o) => o.optionId)
-              .join(', ')}.`,
-          );
-        }
-      } else if (resolution.outcome === 'approved') {
-        if (isChooserGuardRequest(request)) {
-          throw new Error(
-            `Pending permission request "${request.requestId}" requires explicit option selection (offered: ${offered
-              .map((o) => `${o.optionId}[${o.kind}]`)
-              .join(', ')}); pass decision="selected" with optionId or decision="denied".`,
-          );
-        }
-        if (offered.length > 0) {
-          const hasAllowOnce = offered.some((o) => o.kind === 'allow_once');
-          if (!hasAllowOnce) {
-            throw new Error(
-              `Pending permission request "${request.requestId}" has no one-shot allow option (offered: ${offered
-                .map((o) => `${o.optionId}[${o.kind}]`)
-                .join(', ')}); pass decision="selected" with an explicit optionId or decision="denied".`,
-            );
-          }
-        }
-      }
-      return;
-    }
-
-    case 'user_input': {
-      if (resolution.outcome !== 'answers' && resolution.outcome !== 'denied') {
-        throw new Error(
-          `Pending request "${request.requestId}" is a user_input question; pass decision="answers" with answers={...}, "denied", or "cancelled".`,
-        );
-      }
-      return;
-    }
-
-    case 'elicitation': {
-      if (resolution.outcome === 'selected') {
-        const offered = request.options ?? [];
-        if (!offered.some((o) => o.optionId === resolution.optionId)) {
-          throw new Error(
-            `Pending elicitation "${request.requestId}" does not offer optionId "${resolution.optionId}"; pass decision="answers", "approved", "denied", or "cancelled".`,
-          );
-        }
-      }
-      return;
-    }
-  }
-}
-
-function findFirstSlotIndexAfterSeq(
-  ring: ReadonlyArray<RingSlot | undefined>,
-  head: number,
-  afterSeq: number,
-): number {
-  let lo = head;
-  let hi = ring.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    const slot = ring[mid];
-    if (!slot || slot.event.seq <= afterSeq) {
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-  return lo;
-}
-
-function compactPendingRequestForMultiSnapshot(req: PendingActionRequest): PendingActionRequest {
-  const truncatedTitle = truncateUtf8Safe(req.title, 256);
-  const truncatedDetails =
-    req.detailsPreview !== undefined
-      ? truncateUtf8Safe(req.detailsPreview, MAX_MULTI_PENDING_DETAILS_BYTES)
-      : undefined;
-  const boundedSchema =
-    req.schemaSummary && req.schemaSummary.length > 0
-      ? req.schemaSummary.slice(0, 8).map((line) => truncateUtf8Safe(line, 180).slice)
-      : undefined;
-
-  const boundedFields =
-    req.schemaFields && req.schemaFields.length > 0 ? req.schemaFields.slice(0, 8) : undefined;
-
+function normalizeLaunchContext(
+  cwd: string,
+  additionalDirectories?: readonly string[],
+): SessionLaunchContext {
+  const canonicalCwd = validateCanonicalDirectory(cwd, 'cwd');
+  const extras = (additionalDirectories ?? [])
+    .filter((d) => typeof d === 'string' && d.trim().length > 0)
+    .map((d, idx) => validateCanonicalDirectory(d, `additionalDirectories[${idx}]`));
   return {
-    ...req,
-    title: truncatedTitle.truncated ? `${truncatedTitle.slice}...` : truncatedTitle.slice,
-    ...(boundedSchema ? { schemaSummary: boundedSchema } : {}),
-    ...(boundedFields ? { schemaFields: boundedFields } : {}),
-    ...(truncatedDetails !== undefined
-      ? {
-          detailsPreview: truncatedDetails.slice,
-          ...(req.detailsTruncated || truncatedDetails.truncated
-            ? { detailsTruncated: true }
-            : {}),
-        }
-      : {}),
+    cwd: canonicalCwd,
+    additionalDirectories: [...new Set(extras)],
   };
 }
 
+function hashIdempotencyPayload(payload: unknown): string {
+  return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
+}
+
+function stripInjectedContextPrefixes(rawPrompt: string): string {
+  const withoutHandoff = stripPortableHandoffEnvelope(rawPrompt);
+  return withoutHandoff
+    .replace(/^<main_conversation_context>[\s\S]*?<\/main_conversation_context>\s*/i, '')
+    .replace(/^<peer_session_context>[\s\S]*?<\/peer_session_context>\s*/i, '')
+    .trim();
+}
+
+function buildFormattedPeerContextAtSeq(
+  turns: readonly PersistedTurnRecord[],
+  throughSeq: number,
+): {
+  readonly text: string;
+  readonly digest: string;
+  readonly messageCount: number;
+  readonly byteLength: number;
+} {
+  const eligible = turns
+    .filter(
+      (t) =>
+        isPersistedTurnSettled(t) &&
+        (t.completedSeq ?? t.startedSeq ?? t.turnNumber) <= throughSeq,
+    )
+    .sort((a, b) => a.turnNumber - b.turnNumber);
+
+  const collectedReversed: Array<{ readonly role: 'User' | 'Assistant'; readonly text: string }> =
+    [];
+  let totalBytes = 0;
+
+  for (let i = eligible.length - 1; i >= 0; i -= 1) {
+    const turn = eligible[i]!;
+    const cleanReply = turn.outputText.trim();
+    if (cleanReply) {
+      const boundedReply = truncateUtf8Safe(cleanReply, MAX_PEER_SEED_MESSAGE_BYTES);
+      const replyEntry = boundedReply.truncated ? `${boundedReply.slice}…` : boundedReply.slice;
+      const entryBytes = Buffer.byteLength(replyEntry, 'utf8') + 16;
+      if (collectedReversed.length > 0 && totalBytes + entryBytes > MAX_PEER_SEED_TOTAL_BYTES) {
+        break;
+      }
+      collectedReversed.push({ role: 'Assistant', text: replyEntry });
+      totalBytes += entryBytes;
+    }
+
+    const cleanPrompt = stripInjectedContextPrefixes(turn.promptText);
+    if (cleanPrompt) {
+      const boundedPrompt = truncateUtf8Safe(cleanPrompt, MAX_PEER_SEED_MESSAGE_BYTES);
+      const promptEntry = boundedPrompt.truncated
+        ? `${boundedPrompt.slice}…`
+        : boundedPrompt.slice;
+      const entryBytes = Buffer.byteLength(promptEntry, 'utf8') + 12;
+      if (collectedReversed.length > 0 && totalBytes + entryBytes > MAX_PEER_SEED_TOTAL_BYTES) {
+        break;
+      }
+      collectedReversed.push({ role: 'User', text: promptEntry });
+      totalBytes += entryBytes;
+    }
+
+    if (collectedReversed.length >= 24) break;
+  }
+
+  if (collectedReversed.length === 0) {
+    return {
+      text: '',
+      digest: createHash('sha256').update('', 'utf8').digest('hex'),
+      messageCount: 0,
+      byteLength: 0,
+    };
+  }
+
+  const chronological = collectedReversed.reverse();
+  const formatted = chronological.map((m) => `[${m.role}]:\n${m.text}`).join('\n\n');
+  return {
+    text: formatted,
+    digest: createHash('sha256').update(formatted, 'utf8').digest('hex'),
+    messageCount: chronological.length,
+    byteLength: Buffer.byteLength(formatted, 'utf8'),
+  };
+}
+
+interface WorkbenchKeysetCursor {
+  readonly p: 0 | 1;
+  readonly u: number;
+  readonly id: string;
+}
+
+function encodeWorkbenchKeysetCursor(s: SessionSummary): string {
+  const payload: WorkbenchKeysetCursor = {
+    p: s.pinned ? 1 : 0,
+    u: s.updatedAt,
+    id: s.sessionId,
+  };
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+function decodeWorkbenchKeysetCursor(raw: string | undefined): WorkbenchKeysetCursor | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw.trim(), 'base64url').toString('utf8')) as Partial<WorkbenchKeysetCursor>;
+    if (
+      (parsed.p === 0 || parsed.p === 1) &&
+      typeof parsed.u === 'number' &&
+      Number.isFinite(parsed.u) &&
+      typeof parsed.id === 'string' &&
+      parsed.id.length > 0
+    ) {
+      return { p: parsed.p, u: parsed.u, id: parsed.id };
+    }
+  } catch {}
+  return undefined;
+}
+
+interface ReservedNativeOpening {
+  readonly sessionId: string;
+  readonly name?: string;
+  readonly role: SessionRole;
+  readonly sideChatAccess?: SideChatAccess;
+  readonly ownerConversationId: string;
+  readonly authorizedWorkerIds: readonly string[];
+}
+
+interface BoundNativeLookupEntry {
+  readonly sessionId: string;
+  readonly name?: string;
+  readonly role: SessionRole;
+  readonly sideChatAccess?: SideChatAccess;
+  readonly ownerConversationId: string;
+  readonly authorizedWorkerIds: readonly string[];
+  readonly tombstoned: boolean;
+  readonly historyHydrated: boolean;
+}
+
 export class SessionPool {
+  readonly daemonInstanceId = randomUUID();
   private readonly drivers: ReadonlyMap<string, SubagentDriver>;
-  private readonly sessions = new Map<string, ManagedSession>();
-  private readonly aliasTables = new Map<string, Map<string, string>>();
-  private readonly aliasCounters = new Map<string, number>();
-  private readonly lastFocusedSessionByOwnerDriver = new Map<
-    string,
-    { readonly sessionId: string; readonly focusedAt: number }
-  >();
-  private readonly wakeClaimLeases = new Map<
-    string,
-    { readonly turnId: string; readonly expiresAt: number }
-  >();
-  private readonly inFlightAuxAborts = new Set<AbortController>();
-  private pendingSessionStarts = 0;
-  private readonly ephemeralStateDir?: string;
-  private readonly stateDir: string;
+  private readonly paths: DaemonPaths;
+  private readonly hostEnv: HostEnvironment = detectHostEnvironment();
   private readonly retainedStore: RetainedTranscriptStore;
-  private readonly conversationStore: ConversationDefaultsStore;
-  private readonly catalogCacheStore: CatalogCacheStore;
-  private readonly panelStateService: PanelStateService;
-  private readonly reaperTimer: NodeJS.Timeout;
+  private readonly tombstoneStore: NativePrivacyTombstoneStore;
+  private readonly workspaceRegistry = new WorkspaceRegistryStore();
+  private readonly discoveryCache: WorkspaceDiscoveryCache;
+  private readonly catalogCacheStore = new CatalogCacheStore();
+  readonly panelService: PanelStateService;
+
+  private readonly liveSessions = new Map<string, LiveLogicalSession>();
+  private readonly reservedNativeOpenings = new Map<string, ReservedNativeOpening>();
+  private readonly inFlightSubmissions = new Map<
+    string,
+    {
+      readonly payloadDigest: string;
+      readonly promise: Promise<WaitSnapshot>;
+    }
+  >();
+  private readonly recentEphemeralSettlements = new Map<
+    string,
+    {
+      readonly expiresAt: number;
+      readonly payloadDigest: string;
+      readonly sessionId: string;
+      readonly turnId: string;
+      readonly retainTranscripts: boolean;
+    }
+  >();
+  private readonly focusedSessionByOwner = new Map<
+    string,
+    { readonly sessionId: string; readonly expiresAt: number }
+  >();
+
+  private stateRevision = 1;
+  private totalTranscriptReadWaiters = 0;
+  private readonly maxActiveSessions: number;
+  private readonly defaultSessionIdleTtlMs: number;
   private readonly ephemeralIdleLingerMs: number;
   private readonly daemonIdleTtlMs: number;
-  private readonly poolMaxActiveSessions: number;
   private lastActivityAt = Date.now();
-  private disposed = false;
+  private reaperTimer?: NodeJS.Timeout;
+  private reapInFlight = false;
+  private closed = false;
   private disposePromise?: Promise<void>;
 
   constructor(private readonly options: SessionPoolOptions) {
     this.drivers = options.drivers;
-    if (options.daemonPaths || options.stateDir) {
-      const paths = ensureDaemonStateDir(
-        options.daemonPaths ?? resolveDaemonPaths(options.stateDir),
-      );
-      this.stateDir = paths.stateDir;
-      this.retainedStore = new RetainedTranscriptStore(paths.transcriptsDir);
-      this.conversationStore = new ConversationDefaultsStore(paths.conversationDefaultsFile);
-      this.catalogCacheStore = new CatalogCacheStore(paths.catalogCacheFile);
+    const basePaths = ensureDaemonStateDir(
+      options.daemonPaths ?? resolveDaemonPaths(options.stateDir),
+    );
+    if (options.persistDir) {
+      const absPersist = resolve(options.persistDir);
+      mkdirSync(absPersist, { recursive: true, mode: 0o700 });
+      this.paths = {
+        ...basePaths,
+        persistDir: absPersist,
+        transcriptsDir: join(absPersist, `transcripts-s${DAEMON_STORE_SCHEMA_VERSION}`),
+      };
     } else {
-      const tmp = mkdtempSync(join(tmpdir(), 'hagency-pool-state-'));
-      this.ephemeralStateDir = tmp;
-      this.stateDir = tmp;
-      this.retainedStore = new RetainedTranscriptStore(
-        join(tmp, `transcripts-s${DAEMON_STORE_SCHEMA_VERSION}`),
-      );
-      this.conversationStore = new ConversationDefaultsStore(
-        join(tmp, `conversation-defaults-s${DAEMON_STORE_SCHEMA_VERSION}.json`),
-      );
-      this.catalogCacheStore = new CatalogCacheStore(
-        join(tmp, `catalog-cache-s${DAEMON_STORE_SCHEMA_VERSION}.json`),
-      );
+      this.paths = basePaths;
     }
-
-    this.panelStateService = new PanelStateService({
-      drivers: this.drivers,
-      ...(options.globalConfigPath ? { globalConfigPath: options.globalConfigPath } : {}),
-      conversationStore: this.conversationStore,
-      catalogCacheStore: this.catalogCacheStore,
-      requireDriver: (id) => this.requireDriver(id),
-      listConversationSessions: (ownerId, driverId) => this.listSessions(true, ownerId, driverId),
-      assertProbeCapacity: () => {
-        if (
-          this.reservedSessionSlots + this.panelStateService.activeProbeCount >=
-            this.poolMaxActiveSessions ||
-          this.panelStateService.activeProbeCount >= 4
-        ) {
-          throw new Error(
-            `SessionPool capacity reached (${this.poolMaxActiveSessions} active slots). Cancel an active session with cancel or wait for in-flight catalog probes to finish.`,
-          );
-        }
+    this.tombstoneStore = new NativePrivacyTombstoneStore(this.paths.persistDir);
+    this.discoveryCache = new WorkspaceDiscoveryCache({
+      ...(options.disableExternalDiscoveryCli ? { disableExternalCli: true } : {}),
+    });
+    this.retainedStore = new RetainedTranscriptStore(this.paths.transcriptsDir, {
+      isProtectedSession: (id) => this.liveSessions.has(id),
+      withEvictionBatch: (fn) => this.tombstoneStore.withBatch(fn),
+      onBeforeEvictHeader: (header) => {
+        this.recordPrivacyTombstonesForSession(header, 'evicted_retained');
       },
-      onGlobalConfigUpdated: async (updatedCfg, updatedPath) => {
-        if (updatedCfg.retainTranscripts === false) {
-          for (const s of this.sessions.values()) {
-            const sessCfgPath = resolveCallerScopedConfigPath(
-              s.configEnv,
-              this.options.globalConfigPath,
-            );
-            if (sessCfgPath === updatedPath) {
-              s.retainTranscripts = false;
-            }
+      onRemoveSessionFiles: (id) => {
+        this.removeSessionAttachmentDir(id);
+      },
+    });
+    // Crash reconciliation: only touch session/attachment directories that still exist on disk
+    for (const deletedId of this.tombstoneStore.listDeletedSessionIds()) {
+      if (existsSync(join(this.paths.transcriptsDir, deletedId))) {
+        this.retainedStore.deleteSession(deletedId);
+      }
+      if (existsSync(join(this.paths.stateDir, 'attachments', deletedId))) {
+        this.removeSessionAttachmentDir(deletedId);
+      }
+    }
+    const attachmentsRoot = join(this.paths.stateDir, 'attachments');
+    if (existsSync(attachmentsRoot)) {
+      try {
+        for (const entry of readdirSync(attachmentsRoot, { withFileTypes: true })) {
+          if (entry.isDirectory() && !this.retainedStore.getHeader(entry.name)) {
+            this.removeSessionAttachmentDir(entry.name);
           }
         }
-      },
-      applyIdleConversationDefaults: (ownerId, driverId, updatedOverrides) =>
-        this.applyIdleConversationDefaults(ownerId, driverId, updatedOverrides),
-    });
-
+      } catch {}
+    }
+    this.maxActiveSessions = Math.max(
+      1,
+      options.maxActiveSessions ?? DEFAULT_SUBAGENT_CONFIG.maxActiveSessions,
+    );
+    this.defaultSessionIdleTtlMs =
+      options.sessionIdleTtlMs ?? DEFAULT_SUBAGENT_CONFIG.sessionIdleTtlMs;
     this.ephemeralIdleLingerMs = options.ephemeralIdleLingerMs ?? EPHEMERAL_IDLE_LINGER_MS;
     this.daemonIdleTtlMs = options.daemonIdleTtlMs ?? DEFAULT_SUBAGENT_CONFIG.daemonIdleTtlMs;
-    this.poolMaxActiveSessions =
-      options.maxActiveSessions ?? DEFAULT_SUBAGENT_CONFIG.maxActiveSessions;
+
+    this.panelService = new PanelStateService({
+      drivers: this.drivers,
+      globalConfigPath: options.globalConfigPath,
+      catalogCacheStore: this.catalogCacheStore,
+      requireDriver: (id) => this.requireDriver(id),
+      assertProbeCapacity: () => {
+        if (this.activeHandleCount() + this.panelService.activeProbeCount >= this.maxActiveSessions + 4) {
+          throw new Error('Daemon probe capacity busy; retry shortly.');
+        }
+      },
+    });
+
     const intervalMs = options.reaperIntervalMs ?? 15_000;
     this.reaperTimer = setInterval(() => {
       void this.reapIdleSessions();
@@ -939,5186 +1091,7095 @@ export class SessionPool {
     this.reaperTimer.unref?.();
   }
 
+  private requireDriver(driverId: string): SubagentDriver {
+    const drv = this.drivers.get(driverId);
+    if (!drv) {
+      throw new Error(`Driver "${driverId}" is not registered in SessionPool.`);
+    }
+    return drv;
+  }
+
   get activeSessionCount(): number {
+    return this.activeHandleCount();
+  }
+
+  get currentStateRevision(): number {
+    return this.stateRevision;
+  }
+
+  private bumpStateRevision(): number {
+    this.stateRevision += 1;
+    return this.stateRevision;
+  }
+
+  private assertNotClosed(): void {
+    if (this.closed) {
+      throw new Error('SessionPool is shutting down and rejecting new operations.');
+    }
+  }
+
+  private activeHandleCount(excludeSessionId?: string): number {
     let count = 0;
-    for (const s of this.sessions.values()) {
-      if (
-        s.state === 'starting' ||
-        s.state === 'closing' ||
-        (s.handle !== undefined && s.state !== 'closed')
-      ) {
+    for (const s of this.liveSessions.values()) {
+      if (excludeSessionId && s.sessionId === excludeSessionId) continue;
+      if (s.handle || s.state === 'starting' || s.startupAbort !== undefined) {
         count += 1;
       }
     }
     return count;
   }
 
-  private get reservedSessionSlots(): number {
-    return this.activeSessionCount + this.pendingSessionStarts;
+  private makeSessionEpochId(sessionId: string): string {
+    return `ep-${this.daemonInstanceId.slice(0, 8)}-${sessionId.slice(0, 8)}`;
   }
 
-  private isTerminalSession(session: ManagedSession): boolean {
-    return session.state === 'closed' || (session.state === 'failed' && session.handle === undefined);
-  }
-
-  private isFailedSession(session: ManagedSession): boolean {
-    return (
-      session.state === 'failed' ||
-      (session.state === 'closed' && session.lastStopReason === 'error')
-    );
-  }
-
-  private servesSessionFromRam(session: ManagedSession): boolean {
-    return (
-      !this.isTerminalSession(session) ||
-      session.turnCount === 0 ||
-      session.turnHistory.size > 0 ||
-      !session.retainTranscripts
-    );
-  }
-
-  private isLatestTurnDeliveredToMcp(session: ManagedSession): boolean {
-    return session.lastTurnId === undefined || session.lastMcpDeliveredTurnId === session.lastTurnId;
-  }
-
-  private hasActiveWakeLease(sessionId: string, turnId: string | undefined): boolean {
-    if (!turnId) return false;
-    const lease = this.wakeClaimLeases.get(sessionId);
-    if (!lease) return false;
-    if (Date.now() >= lease.expiresAt) {
-      this.wakeClaimLeases.delete(sessionId);
-      return false;
-    }
-    return lease.turnId === turnId;
-  }
-
-  private isLiveSessionWakeVisible(session: ManagedSession): boolean {
-    const candidate = session.detachedWakeTurnId;
-    if (!candidate || candidate !== session.lastTurnId) return false;
-    if (session.lastMcpDeliveredTurnId === candidate) return false;
-    return !this.hasActiveWakeLease(session.sessionId, candidate);
-  }
-
-  private pruneExpiredFocusAndWakeLeases(now = Date.now()): void {
-    for (const [k, v] of this.lastFocusedSessionByOwnerDriver.entries()) {
-      if (now - v.focusedAt > FOCUS_SESSION_TTL_MS) {
-        this.lastFocusedSessionByOwnerDriver.delete(k);
-      }
-    }
-    for (const [sid, lease] of this.wakeClaimLeases.entries()) {
-      if (now >= lease.expiresAt) {
-        this.wakeClaimLeases.delete(sid);
-      }
-    }
-  }
-
-  private hasPendingUnretainedOutput(session: ManagedSession): boolean {
-    return (
-      !session.retainTranscripts &&
-      session.turnCount > 0 &&
-      (!this.isLatestTurnDeliveredToMcp(session) || session.uncollectedPagedOutput)
-    );
-  }
-
-  touch(): void {
-    this.lastActivityAt = Date.now();
-  }
-
-  private aliasScopeKey(ownerConversationId: string | undefined, driverId: string): string {
-    return `${ownerConversationId ?? '__unowned__'}::${driverId}`;
-  }
-
-  private cleanupAliasesForSessionIds(sessionIds: Iterable<string>): void {
-    const targets = new Set(sessionIds);
-    if (targets.size === 0) return;
-    for (const [scopeKey, table] of [...this.aliasTables.entries()]) {
-      for (const [alias, mappedId] of [...table.entries()]) {
-        if (
-          targets.has(mappedId) &&
-          !this.sessions.has(mappedId) &&
-          !this.retainedStore.readSessionRecord(mappedId, { enforceTtl: true })
-        ) {
-          table.delete(alias);
-        }
-      }
-      if (table.size === 0) {
-        this.aliasTables.delete(scopeKey);
-        this.aliasCounters.delete(scopeKey);
-      }
-    }
-  }
-
-  private resolveCurrentRetainTranscripts(session: ManagedSession): boolean {
-    if (!session.retainTranscripts) return false;
-    try {
-      const cfgPath = resolveCallerScopedConfigPath(
-        session.configEnv,
-        this.options.globalConfigPath,
-      );
-      const loaded = loadHarnessPluginConfig({
-        cwd: session.cwd,
-        pluginDataDir: session.pluginDataDir,
-        globalConfigPath: cfgPath,
-        ...(Object.keys(session.configEnv).length > 0 ? { env: session.configEnv } : {}),
-      });
-      return loaded.merged.retainTranscripts;
-    } catch {
-      return session.retainTranscripts;
-    }
-  }
-
-  private ensureAliasScopeTable(
-    ownerConversationId: string | undefined,
-    driverId: string,
-  ): { readonly scopeKey: string; readonly table: Map<string, string>; readonly prefix: string } {
-    const scopeKey = this.aliasScopeKey(ownerConversationId, driverId);
-    const prefix = driverId.replace(/[^a-z0-9-]/gi, '').toLowerCase() || 'agent';
-    let table = this.aliasTables.get(scopeKey);
-    if (!table) {
-      table = new Map();
-      this.aliasTables.set(scopeKey, table);
-      const autoRe = new RegExp(`^${prefix}-(\\d+)$`);
-      let maxSeen = this.aliasCounters.get(scopeKey) ?? 0;
-      for (const retainedName of this.retainedStore.listRetainedNames(ownerConversationId, driverId)) {
-        const m = autoRe.exec(retainedName);
-        if (m?.[1]) {
-          const num = Number(m[1]);
-          if (Number.isSafeInteger(num) && num > maxSeen) {
-            maxSeen = num;
-          }
-        }
-      }
-      if (maxSeen > 0) {
-        this.aliasCounters.set(scopeKey, maxSeen);
-      }
-    }
-    return { scopeKey, table, prefix };
-  }
-
-  private allocateSessionAlias(
-    ownerConversationId: string | undefined,
-    driverId: string,
-    sessionId: string,
-    requestedName?: string,
-  ): string {
-    const { scopeKey, table, prefix } = this.ensureAliasScopeTable(ownerConversationId, driverId);
-
-    if (requestedName !== undefined) {
-      const valid = assertSessionAliasName(requestedName, 'name');
-      const existingId = table.get(valid);
-      if (existingId && existingId !== sessionId) {
-        const existingSession = this.sessions.get(existingId);
-        if (
-          existingSession &&
-          existingSession.state !== 'closed' &&
-          existingSession.state !== 'failed'
-        ) {
-          throw new Error(
-            `Session alias "${valid}" is already in use by active session ${existingId}; choose another name or cancel it first.`,
-          );
-        }
-      }
-      table.set(valid, sessionId);
-      return valid;
-    }
-
-    const retainedTaken = new Set(
-      this.retainedStore.listRetainedNames(ownerConversationId, driverId),
-    );
-    let counter = (this.aliasCounters.get(scopeKey) ?? 0) + 1;
-    while (true) {
-      const candidate = `${prefix}-${counter}`;
-      const existingId = table.get(candidate);
-      const existingSession = existingId ? this.sessions.get(existingId) : undefined;
-      const activeClash =
-        existingSession &&
-        existingSession.state !== 'closed' &&
-        existingSession.state !== 'failed';
-      const retainedClash = retainedTaken.has(candidate) && existingId !== sessionId;
-      if (!activeClash && !retainedClash) {
-        this.aliasCounters.set(scopeKey, counter);
-        table.set(candidate, sessionId);
-        return candidate;
-      }
-      counter += 1;
-    }
-  }
-
-  private rehydrateSessionAlias(
-    ownerConversationId: string | undefined,
-    driverId: string,
-    sessionId: string,
-    storedName?: string,
-  ): string {
-    if (storedName !== undefined) {
+  private runSessionTransition<T>(
+    session: LiveLogicalSession,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    if (session.transitionDepth === 0) {
+      session.transitionDepth = 1;
+      let resultPromise: Promise<T>;
       try {
-        return this.allocateSessionAlias(ownerConversationId, driverId, sessionId, storedName);
-      } catch {
-        // If a newer active session explicitly reused `storedName`, keep UUID resume working with a fresh auto alias
+        resultPromise = fn();
+      } catch (syncErr) {
+        session.transitionDepth = 0;
+        return Promise.reject(syncErr);
       }
+      session.transitionChain = resultPromise.then(
+        () => {},
+        () => {},
+      );
+      return resultPromise.finally(() => {
+        session.transitionDepth = Math.max(0, session.transitionDepth - 1);
+      });
     }
-    return this.allocateSessionAlias(ownerConversationId, driverId, sessionId, undefined);
-  }
-
-  private releaseSessionAlias(
-    ownerConversationId: string | undefined,
-    driverId: string,
-    sessionId: string,
-    aliasName: string,
-  ): void {
-    const scopeKey = this.aliasScopeKey(ownerConversationId, driverId);
-    const table = this.aliasTables.get(scopeKey);
-    if (table?.get(aliasName) === sessionId) {
-      table.delete(aliasName);
-    }
-  }
-
-  private queueClearConversationWake(sessionId: string): void {
-    const live = this.sessions.get(sessionId);
-    if (live) {
-      live.persistenceTail = live.persistenceTail
-        .then(() => this.retainedStore.clearConversationWake(sessionId))
-        .catch(() => {});
-      return;
-    }
-    void this.retainedStore.clearConversationWake(sessionId).catch(() => {});
-  }
-
-  private findNativeSessionHolder(params: {
-    readonly driver: string;
-    readonly targetId?: string;
-    readonly nativeSessionId: string;
-    readonly excludeSessionId?: string;
-  }):
-    | {
-        readonly sessionId: string;
-        readonly name?: string;
-        readonly ownerConversationId?: string;
-      }
-    | undefined {
-    const targetNative = params.nativeSessionId.trim();
-    if (!targetNative) return undefined;
-    const excludeSet = new Set<string>(params.excludeSessionId ? [params.excludeSessionId] : []);
-    for (const s of this.sessions.values()) {
-      if (excludeSet.has(s.sessionId)) continue;
-      if (s.driver.driverId !== params.driver || s.nativeSessionId !== targetNative) continue;
-      if (params.targetId && s.targetId !== params.targetId) continue;
-      return {
-        sessionId: s.sessionId,
-        name: s.name,
-        ...(s.ownerConversationId ? { ownerConversationId: s.ownerConversationId } : {}),
-      };
-    }
-    return this.retainedStore.findAnyBoundNativeSession({
-      driver: params.driver,
-      targetId: params.targetId,
-      nativeSessionId: targetNative,
-      excludeSessionIds: excludeSet,
+    session.transitionDepth += 1;
+    const prev = session.transitionChain;
+    let release!: () => void;
+    session.transitionChain = new Promise<void>((res) => {
+      release = res;
+    });
+    return prev.then(fn).finally(() => {
+      session.transitionDepth = Math.max(0, session.transitionDepth - 1);
+      release();
     });
   }
 
-  private assertNativeSessionAvailableForRun(params: {
-    readonly driver: string;
-    readonly targetId?: string;
-    readonly nativeSessionId: string;
-    readonly callerOwnerId?: string;
-    readonly excludeSessionId?: string;
-  }): void {
-    const holder = this.findNativeSessionHolder(params);
-    if (!holder) return;
-    if (holder.ownerConversationId === params.callerOwnerId) {
-      const ref = holder.name ?? holder.sessionId;
-      throw new Error(
-        `Native session "${params.nativeSessionId}" is already bound in this conversation as session ${holder.sessionId}${
-          holder.name ? ` [${holder.name}]` : ''
-        }; call send(sessionId="${ref}") instead.`,
-      );
-    }
-    throw new Error(
-      `Native session "${params.nativeSessionId}" is already bound to another conversation and cannot be attached here.`,
+  private recordPrivacyTombstonesForSession(
+    session: LiveLogicalSession | PersistedLogicalSessionHeader,
+    kind: NativePrivacyTombstone['kind'],
+    onlyBindings?: readonly NativeSessionBinding[],
+  ): void {
+    const effectiveSideAccess = resolveEffectiveSideChatAccess(
+      session.role,
+      session.sideChatAccess,
     );
+    const bindings = onlyBindings ?? session.nativeBindings;
+    const directNativeId = onlyBindings ? undefined : session.nativeSessionId;
+    if (!directNativeId && !bindings.some((b) => Boolean(b.nativeSessionId))) {
+      return;
+    }
+    this.tombstoneStore.recordSessionTombstones({
+      sessionId: session.sessionId,
+      role: session.role,
+      ...(effectiveSideAccess ? { sideChatAccess: effectiveSideAccess } : {}),
+      ...(session.role === 'subagent' ? { delegationOwnerId: session.ownerConversationId } : {}),
+      ...(session.role === 'side_chat' && effectiveSideAccess === 'local_cli'
+        ? { cliWorkspaceScopeId: session.ownerConversationId }
+        : {}),
+      driver: session.pinnedChoices.driver,
+      targetId: session.pinnedChoices.targetId,
+      ...(directNativeId ? { nativeSessionId: directNativeId } : {}),
+      nativeBindings: bindings,
+      kind,
+    });
   }
 
-  resolveSessionIdentifier(
-    idOrAlias: string,
-    callerOwnerId?: string,
-    expectedDriver?: string,
-  ): string {
-    const trimmed = idOrAlias.trim();
-    if (!trimmed) return trimmed;
-    if (this.sessions.has(trimmed)) return trimmed;
+  private reserveNativeOpening(
+    driverId: string,
+    targetId: string,
+    nativeSessionId: string,
+    meta: ReservedNativeOpening,
+  ): () => void {
+    const key = `${driverId}\0${targetId}\0${nativeSessionId}`;
+    this.reservedNativeOpenings.set(key, meta);
+    return () => {
+      if (this.reservedNativeOpenings.get(key) === meta) {
+        this.reservedNativeOpenings.delete(key);
+      }
+    };
+  }
 
-    const fromStub = parseSessionIdFromStubOrUri(trimmed);
-    if (fromStub && (this.sessions.has(fromStub) || this.retainedStore.readSessionRecord(fromStub))) {
-      return fromStub;
+  private async reclaimIdleHandleToColdState(
+    session: LiveLogicalSession,
+    reason: string,
+  ): Promise<void> {
+    await this.retireDriverHandleOnly(session, reason);
+    if (session.state === 'idle') {
+      session.state = 'closed';
+      this.flushSessionCheckpoint(session);
+      this.bumpStateRevision();
+    }
+  }
+
+  private async ensureHandleCapacity(forRole: SessionRole, forSessionId?: string): Promise<void> {
+    if (this.activeHandleCount(forSessionId) < this.maxActiveSessions) return;
+
+    const now = Date.now();
+    // 1. Reclaim delivered ephemeral subagent idle handles first (never requires_action!)
+    const ephemeralCandidates = [...this.liveSessions.values()]
+      .filter(
+        (s) =>
+          s.sessionId !== forSessionId &&
+          s.role === 'subagent' &&
+          s.state === 'idle' &&
+          s.pendingRequests.size === 0 &&
+          s.handle &&
+          !s.keepOpen &&
+          (!s.lastTurnId || s.lastMcpDeliveredTurnId === s.lastTurnId || s.lastCollectedTurnId === s.lastTurnId),
+      )
+      .sort((a, b) => a.updatedAt - b.updatedAt);
+
+    if (ephemeralCandidates.length > 0) {
+      await this.reclaimIdleHandleToColdState(ephemeralCandidates[0]!, 'capacity_reclaim');
+      if (this.activeHandleCount(forSessionId) < this.maxActiveSessions) return;
     }
 
-    if (expectedDriver) {
-      const table = this.aliasTables.get(this.aliasScopeKey(callerOwnerId, expectedDriver));
-      const mapped = table?.get(trimmed);
-      if (mapped) return mapped;
-    } else {
-      for (const driverId of this.drivers.keys()) {
-        const table = this.aliasTables.get(this.aliasScopeKey(callerOwnerId, driverId));
-        const mapped = table?.get(trimmed);
-        if (mapped) return mapped;
+    // 2. Fair warm-slot reclamation: cap idle warm `side_chat` handles under contention
+    const idleSideChats = [...this.liveSessions.values()]
+      .filter(
+        (s) =>
+          s.sessionId !== forSessionId &&
+          s.role === 'side_chat' &&
+          s.state === 'idle' &&
+          s.pendingRequests.size === 0 &&
+          s.handle,
+      )
+      .sort((a, b) => a.updatedAt - b.updatedAt);
+    const maxWarmSideChatsUnderContention =
+      forRole === 'subagent' ? Math.max(0, Math.floor(this.maxActiveSessions / 2)) : 0;
+
+    if (idleSideChats.length > maxWarmSideChatsUnderContention && idleSideChats[0]) {
+      await this.reclaimIdleHandleToColdState(idleSideChats[0], 'fair_warm_slot_reclaim');
+      if (this.activeHandleCount(forSessionId) < this.maxActiveSessions) return;
+    }
+
+    // 3. Reclaim any expired idle handle
+    for (const s of [...this.liveSessions.values()].sort((a, b) => a.updatedAt - b.updatedAt)) {
+      if (s.sessionId === forSessionId) continue;
+      const ttl = s.keepOpen ? s.idleTtlMs : Math.min(s.idleTtlMs, this.ephemeralIdleLingerMs);
+      if (s.state === 'idle' && s.pendingRequests.size === 0 && s.handle && now - s.updatedAt >= ttl) {
+        await this.reclaimIdleHandleToColdState(s, 'idle_ttl');
+        if (this.activeHandleCount(forSessionId) < this.maxActiveSessions) return;
       }
     }
 
-    const retainedByName = this.retainedStore.resolveAuthorizedSessionIdByName(
-      trimmed,
-      callerOwnerId,
-      expectedDriver,
-    );
-    if (retainedByName) return retainedByName;
-
-    return fromStub ?? trimmed;
+    if (this.activeHandleCount(forSessionId) >= this.maxActiveSessions) {
+      throw new Error(
+        `SessionPool capacity reached (${this.maxActiveSessions} active sessions). Close finished sessions or increase maxActiveSessions.`,
+      );
+    }
   }
 
-  async listTargets(
+  private toAuthTarget(session: LiveLogicalSession | PersistedLogicalSessionHeader): SessionAuthorizationTarget {
+    if ('waitToken' in session) {
+      return {
+        sessionId: session.sessionId,
+        ownerConversationId: session.ownerConversationId,
+        ...(session.role === 'subagent' ? { delegationOwnerId: session.ownerConversationId } : {}),
+        role: session.role,
+        ...(session.sideChatAccess ? { sideChatAccess: session.sideChatAccess } : {}),
+        authorizedWorkerIds: session.authorizedWorkerIds,
+        viewToken: session.viewToken,
+        waitToken: session.waitToken,
+        ...(session.waitTokenHash ? { waitTokenHash: session.waitTokenHash } : {}),
+      };
+    }
+    const header = session as PersistedLogicalSessionHeader;
+    const effectiveSideAccess = resolveEffectiveSideChatAccess(
+      header.role,
+      header.sideChatAccess,
+    );
+    return {
+      sessionId: header.sessionId,
+      ownerConversationId: header.ownerConversationId,
+      ...(header.role === 'subagent' ? { delegationOwnerId: header.ownerConversationId } : {}),
+      role: header.role,
+      ...(effectiveSideAccess ? { sideChatAccess: effectiveSideAccess } : {}),
+      authorizedWorkerIds: header.authorizedWorkerIds,
+      ...(header.viewToken ? { viewToken: header.viewToken } : {}),
+      ...(header.pendingDelivery?.waitTokenHash
+        ? { waitTokenHash: header.pendingDelivery.waitTokenHash }
+        : {}),
+    };
+  }
+
+  private resolveSessionIdOrAlias(
+    rawIdOrAlias: string,
+    ownerConversationId: string | undefined,
+    expectedRole?: SessionRole,
+  ): string {
+    const parsedFromUri = parseSessionIdFromStubOrUri(rawIdOrAlias);
+    const candidate = (parsedFromUri ?? rawIdOrAlias).trim();
+    if (this.liveSessions.has(candidate) || isExactUuid(candidate)) {
+      return candidate;
+    }
+    if (ownerConversationId) {
+      const rolesToSearch: readonly SessionRole[] = expectedRole
+        ? [expectedRole]
+        : ['subagent', 'side_chat'];
+      for (const role of rolesToSearch) {
+        for (const live of this.liveSessions.values()) {
+          if (
+            live.ownerConversationId === ownerConversationId &&
+            live.role === role &&
+            live.name === candidate
+          ) {
+            return live.sessionId;
+          }
+        }
+        const retained = this.retainedStore.findByAlias(ownerConversationId, role, candidate);
+        if (retained) return retained.sessionId;
+      }
+    }
+    return candidate;
+  }
+
+  private assertAliasAvailable(
+    ownerConversationId: string,
+    role: SessionRole,
+    aliasName: string,
+    excludeSessionId?: string,
+  ): void {
+    for (const live of this.liveSessions.values()) {
+      if (
+        live.sessionId !== excludeSessionId &&
+        live.ownerConversationId === ownerConversationId &&
+        live.role === role &&
+        live.name === aliasName &&
+        live.state !== 'closed'
+      ) {
+        throw new Error(
+          `Session alias "${aliasName}" is already in use for role "${role}" in this conversation (sessionId=${live.sessionId}).`,
+        );
+      }
+    }
+  }
+
+  private buildBoundNativeIndex(
     driverId: string,
+    targetId: string,
+  ): Map<string, BoundNativeLookupEntry> {
+    const index = new Map<string, BoundNativeLookupEntry>();
+    const prefix = `${driverId}\0${targetId}\0`;
+    for (const [key, res] of this.reservedNativeOpenings.entries()) {
+      if (key.startsWith(prefix)) {
+        const nativeId = key.slice(prefix.length);
+        index.set(nativeId, {
+          sessionId: res.sessionId,
+          ...(res.name ? { name: res.name } : {}),
+          role: res.role,
+          ...(res.sideChatAccess ? { sideChatAccess: res.sideChatAccess } : {}),
+          ownerConversationId: res.ownerConversationId,
+          authorizedWorkerIds: res.authorizedWorkerIds,
+          tombstoned: false,
+          historyHydrated: false,
+        });
+      }
+    }
+    for (const live of this.liveSessions.values()) {
+      if (live.deleted) continue;
+      for (const b of live.nativeBindings) {
+        if (b.driver === driverId && b.targetId === targetId && b.nativeSessionId) {
+          index.set(b.nativeSessionId, {
+            sessionId: live.sessionId,
+            ...(live.name ? { name: live.name } : {}),
+            role: live.role,
+            ...(live.sideChatAccess ? { sideChatAccess: live.sideChatAccess } : {}),
+            ownerConversationId: live.ownerConversationId,
+            authorizedWorkerIds: [...live.authorizedWorkerIds],
+            tombstoned: b.tombstone === 'delivery_uncertain' || Boolean(live.deliveryUncertain),
+            historyHydrated: live.turnCount > 0,
+          });
+        }
+      }
+      if (
+        live.pinnedChoices.driver === driverId &&
+        live.pinnedChoices.targetId === targetId &&
+        live.nativeSessionId &&
+        !index.has(live.nativeSessionId)
+      ) {
+        index.set(live.nativeSessionId, {
+          sessionId: live.sessionId,
+          ...(live.name ? { name: live.name } : {}),
+          role: live.role,
+          ...(live.sideChatAccess ? { sideChatAccess: live.sideChatAccess } : {}),
+          ownerConversationId: live.ownerConversationId,
+          authorizedWorkerIds: [...live.authorizedWorkerIds],
+          tombstoned: Boolean(live.deliveryUncertain),
+          historyHydrated: live.turnCount > 0,
+        });
+      }
+    }
+    for (const header of this.retainedStore.listHeaders()) {
+      const effectiveSideAccess = resolveEffectiveSideChatAccess(
+        header.role,
+        header.sideChatAccess,
+      );
+      for (const b of header.nativeBindings) {
+        if (
+          b.driver === driverId &&
+          b.targetId === targetId &&
+          b.nativeSessionId &&
+          !index.has(b.nativeSessionId)
+        ) {
+          index.set(b.nativeSessionId, {
+            sessionId: header.sessionId,
+            ...(header.name ? { name: header.name } : {}),
+            role: header.role,
+            ...(effectiveSideAccess ? { sideChatAccess: effectiveSideAccess } : {}),
+            ownerConversationId: header.ownerConversationId,
+            authorizedWorkerIds: header.authorizedWorkerIds,
+            tombstoned: b.tombstone === 'delivery_uncertain' || Boolean(header.deliveryUncertain),
+            historyHydrated: header.turnCount > 0,
+          });
+        }
+      }
+      if (
+        header.pinnedChoices.driver === driverId &&
+        header.pinnedChoices.targetId === targetId &&
+        header.nativeSessionId &&
+        !index.has(header.nativeSessionId)
+      ) {
+        index.set(header.nativeSessionId, {
+          sessionId: header.sessionId,
+          ...(header.name ? { name: header.name } : {}),
+          role: header.role,
+          ...(effectiveSideAccess ? { sideChatAccess: effectiveSideAccess } : {}),
+          ownerConversationId: header.ownerConversationId,
+          authorizedWorkerIds: header.authorizedWorkerIds,
+          tombstoned: Boolean(header.deliveryUncertain),
+          historyHydrated: header.turnCount > 0,
+        });
+      }
+    }
+    return index;
+  }
+
+  findAnyBoundNativeSession(
+    driverId: string,
+    targetId: string,
+    nativeSessionId: string,
+  ): BoundNativeLookupEntry | undefined {
+    if (!nativeSessionId) return undefined;
+    const reserved = this.reservedNativeOpenings.get(`${driverId}\0${targetId}\0${nativeSessionId}`);
+    if (reserved) {
+      return {
+        sessionId: reserved.sessionId,
+        ...(reserved.name ? { name: reserved.name } : {}),
+        role: reserved.role,
+        ...(reserved.sideChatAccess ? { sideChatAccess: reserved.sideChatAccess } : {}),
+        ownerConversationId: reserved.ownerConversationId,
+        authorizedWorkerIds: reserved.authorizedWorkerIds,
+        tombstoned: false,
+        historyHydrated: false,
+      };
+    }
+    for (const live of this.liveSessions.values()) {
+      if (live.deleted) continue;
+      const matchedBinding = live.nativeBindings.find(
+        (b) => b.driver === driverId && b.targetId === targetId && b.nativeSessionId === nativeSessionId,
+      );
+      const matchesDirect =
+        live.pinnedChoices.driver === driverId &&
+        live.pinnedChoices.targetId === targetId &&
+        live.nativeSessionId === nativeSessionId;
+      if (matchedBinding || matchesDirect) {
+        return {
+          sessionId: live.sessionId,
+          ...(live.name ? { name: live.name } : {}),
+          role: live.role,
+          ...(live.sideChatAccess ? { sideChatAccess: live.sideChatAccess } : {}),
+          ownerConversationId: live.ownerConversationId,
+          authorizedWorkerIds: [...live.authorizedWorkerIds],
+          tombstoned:
+            matchedBinding?.tombstone === 'delivery_uncertain' || Boolean(live.deliveryUncertain),
+          historyHydrated: live.turnCount > 0,
+        };
+      }
+    }
+    for (const header of this.retainedStore.listHeaders()) {
+      const matchedBinding = header.nativeBindings.find(
+        (b) => b.driver === driverId && b.targetId === targetId && b.nativeSessionId === nativeSessionId,
+      );
+      const matchesDirect =
+        header.pinnedChoices.driver === driverId &&
+        header.pinnedChoices.targetId === targetId &&
+        header.nativeSessionId === nativeSessionId;
+      if (matchedBinding || matchesDirect) {
+        const effectiveSideAccess = resolveEffectiveSideChatAccess(
+          header.role,
+          header.sideChatAccess,
+        );
+        return {
+          sessionId: header.sessionId,
+          ...(header.name ? { name: header.name } : {}),
+          role: header.role,
+          ...(effectiveSideAccess ? { sideChatAccess: effectiveSideAccess } : {}),
+          ownerConversationId: header.ownerConversationId,
+          authorizedWorkerIds: header.authorizedWorkerIds,
+          tombstoned:
+            matchedBinding?.tombstone === 'delivery_uncertain' || Boolean(header.deliveryUncertain),
+          historyHydrated: header.turnCount > 0,
+        };
+      }
+    }
+    return undefined;
+  }
+
+  private notifyTranscriptReadersImmediate(session: LiveLogicalSession): void {
+    if (session.readDeltaBatchTimer) {
+      clearTimeout(session.readDeltaBatchTimer);
+      session.readDeltaBatchTimer = undefined;
+    }
+    if (session.transcriptReadWaiters.size === 0) return;
+    for (const wake of [...session.transcriptReadWaiters]) {
+      wake();
+    }
+  }
+
+  private scheduleTranscriptReadersBatchWake(session: LiveLogicalSession): void {
+    if (session.transcriptReadWaiters.size === 0 || session.readDeltaBatchTimer) return;
+    session.readDeltaBatchTimer = setTimeout(() => {
+      session.readDeltaBatchTimer = undefined;
+      for (const wake of [...session.transcriptReadWaiters]) {
+        wake();
+      }
+    }, TRANSCRIPT_READ_DELTA_BATCH_MS);
+    session.readDeltaBatchTimer.unref?.();
+  }
+
+  getTranscriptReadWaiterCounts(sessionId?: string): {
+    readonly total: number;
+    readonly session: number;
+  } {
+    const live = sessionId ? this.liveSessions.get(sessionId) : undefined;
+    return {
+      total: this.totalTranscriptReadWaiters,
+      session: live?.transcriptReadWaiters.size ?? 0,
+    };
+  }
+
+  private notifyWaiters(session: LiveLogicalSession): void {
+    for (const wake of [...session.stateChangeWaiters]) {
+      wake();
+    }
+    this.notifyTranscriptReadersImmediate(session);
+  }
+
+  private flushPendingThoughtEvent(session: LiveLogicalSession): void {
+    const pt = session.pendingThought;
+    if (!pt) return;
+    session.pendingThought = undefined;
+    if (!session.retainTranscripts) return;
+    const text = pt.chunks.length === 1 ? pt.chunks[0]! : pt.chunks.join('');
+    if (text.length === 0) return;
+    session.activeTurnUnpersistedEvents.push({
+      seq: pt.seq,
+      timestamp: pt.timestamp,
+      ...(pt.turnId ? { turnId: pt.turnId } : {}),
+      payload: {
+        type: 'message_segment',
+        segmentId: pt.segmentId,
+        role: 'thought',
+        mode: 'replace',
+        text,
+        ...(pt.phase ? { phase: pt.phase } : {}),
+        final: true,
+      },
+    });
+  }
+
+  private estimateLiveEventBytes(ev: SessionEvent): number {
+    const p = ev.payload;
+    switch (p.type) {
+      case 'message_segment':
+        return 192 + p.text.length * 2;
+      case 'tool_call':
+        return (
+          256 +
+          (p.title?.length ?? 0) * 2 +
+          (p.inputText?.length ?? 0) * 2 +
+          (p.outputSnapshot?.length ?? 0) * 2 +
+          (p.outputDelta?.length ?? 0) * 2
+        );
+      case 'status_note':
+        return 160 + p.text.length * 2;
+      default:
+        return 256;
+    }
+  }
+
+  private mergeInProgressToolCallInDurableList(
+    list: SessionEvent[],
+    turnId: string | undefined,
+    incoming: Extract<SessionEventPayload, { readonly type: 'tool_call' }>,
+  ): Extract<SessionEventPayload, { readonly type: 'tool_call' }> {
+    if (
+      incoming.status !== 'in_progress' ||
+      !incoming.toolCallId ||
+      incoming.toolCallId === 'unknown'
+    ) {
+      return incoming;
+    }
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const prevEv = list[i]!;
+      if (prevEv.turnId !== turnId) {
+        if (turnId !== undefined) break;
+        continue;
+      }
+      if (
+        prevEv.payload.type === 'tool_call' &&
+        prevEv.payload.toolCallId === incoming.toolCallId &&
+        prevEv.payload.status === 'in_progress'
+      ) {
+        const prev = prevEv.payload;
+        const merged: Extract<SessionEventPayload, { readonly type: 'tool_call' }> = {
+          ...prev,
+          ...incoming,
+          title: incoming.title || prev.title,
+          ...(incoming.locations?.length
+            ? { locations: incoming.locations }
+            : prev.locations
+              ? { locations: prev.locations }
+              : {}),
+          ...(incoming.inputText !== undefined
+            ? { inputText: incoming.inputText }
+            : prev.inputText !== undefined
+              ? { inputText: prev.inputText }
+              : {}),
+          ...(incoming.presentation !== undefined
+            ? { presentation: incoming.presentation }
+            : prev.presentation !== undefined
+              ? { presentation: prev.presentation }
+              : {}),
+          ...(incoming.outputSnapshot !== undefined
+            ? { outputSnapshot: incoming.outputSnapshot }
+            : prev.outputSnapshot !== undefined
+              ? { outputSnapshot: prev.outputSnapshot }
+              : {}),
+        };
+        list.splice(i, 1);
+        return merged;
+      }
+    }
+    return incoming;
+  }
+
+  private pushEvent(
+    session: LiveLogicalSession,
+    rawPayload: SessionEventPayload,
+    turnId = session.activeTurnId,
+  ): SessionEvent {
+    const event: SessionEvent = {
+      seq: session.nextSeq++,
+      timestamp: Date.now(),
+      ...(turnId ? { turnId } : {}),
+      payload: rawPayload,
+    };
+    const evBytes = this.estimateLiveEventBytes(event);
+    session.events.push(event);
+    session.liveEventsBytes += evBytes;
+    const maxLiveRingBytes = 2 * 1024 * 1024;
+    if (
+      session.events.length > MAX_EVENT_RING_SIZE ||
+      (session.liveEventsBytes > maxLiveRingBytes && session.events.length > 1)
+    ) {
+      let dropCount =
+        session.events.length > MAX_EVENT_RING_SIZE ? Math.floor(MAX_EVENT_RING_SIZE / 4) : 0;
+      let droppedBytes = 0;
+      for (let i = 0; i < dropCount; i += 1) {
+        droppedBytes += this.estimateLiveEventBytes(session.events[i]!);
+      }
+      while (
+        dropCount < session.events.length - 1 &&
+        session.liveEventsBytes - droppedBytes > maxLiveRingBytes
+      ) {
+        droppedBytes += this.estimateLiveEventBytes(session.events[dropCount]!);
+        dropCount += 1;
+      }
+      if (dropCount > 0) {
+        const firstKeptSeq = session.events[dropCount]?.seq ?? event.seq;
+        session.evictedBeforeSeq = Math.max(session.evictedBeforeSeq, firstKeptSeq);
+        const gapEvent: SessionEvent = {
+          seq: firstKeptSeq - 1,
+          timestamp: event.timestamp,
+          payload: {
+            type: 'gap',
+            omittedEvents: dropCount,
+            beforeSeq: firstKeptSeq,
+          },
+        };
+        const gapBytes = this.estimateLiveEventBytes(gapEvent);
+        session.events.splice(0, dropCount, gapEvent);
+        session.liveEventsBytes = Math.max(0, session.liveEventsBytes - droppedBytes + gapBytes);
+      }
+    }
+    let payload = rawPayload;
+    if (session.retainTranscripts && payload.type === 'tool_call') {
+      payload = this.mergeInProgressToolCallInDurableList(
+        session.activeTurnUnpersistedEvents,
+        turnId,
+        payload,
+      );
+    }
+    if (session.retainTranscripts) {
+      if (payload.type === 'message_segment' && payload.role === 'thought') {
+        const pt = session.pendingThought;
+        if (pt && pt.turnId === event.turnId && pt.segmentId === payload.segmentId) {
+          if (payload.phase) pt.phase = payload.phase;
+          if (payload.mode === 'replace') {
+            const piece = slicePreservingSurrogates(payload.text, 0, 32_768);
+            pt.chunks = [piece];
+            pt.charLen = piece.length;
+          } else {
+            const rem = 32_768 - pt.charLen;
+            if (rem > 0) {
+              const piece =
+                payload.text.length <= rem
+                  ? payload.text
+                  : slicePreservingSurrogates(payload.text, 0, rem);
+              pt.chunks.push(piece);
+              pt.charLen += piece.length;
+            }
+          }
+        } else {
+          this.flushPendingThoughtEvent(session);
+          const existingThoughtSeq = session.activeTurnThoughtFirstSeq.get(payload.segmentId);
+          const piece =
+            payload.text.length <= 32_768
+              ? payload.text
+              : slicePreservingSurrogates(payload.text, 0, 32_768);
+          session.pendingThought = {
+            seq: existingThoughtSeq ?? event.seq,
+            timestamp: event.timestamp,
+            ...(event.turnId ? { turnId: event.turnId } : {}),
+            segmentId: payload.segmentId,
+            ...(payload.phase ? { phase: payload.phase } : {}),
+            chunks: [piece],
+            charLen: piece.length,
+          };
+        }
+      } else if (!(payload.type === 'message_segment' && payload.role === 'assistant')) {
+        this.flushPendingThoughtEvent(session);
+        session.activeTurnUnpersistedEvents.push(event);
+      }
+    }
+    session.updatedAt = event.timestamp;
+    this.lastActivityAt = event.timestamp;
+    this.bumpStateRevision();
+    if (
+      payload.type === 'message_segment' ||
+      (payload.type === 'tool_call' && payload.status === 'in_progress')
+    ) {
+      this.scheduleTranscriptReadersBatchWake(session);
+    } else {
+      this.notifyTranscriptReadersImmediate(session);
+    }
+    return event;
+  }
+
+  private buildPersistedHeader(
+    session: LiveLogicalSession,
+    terminalState: 'closed' | 'failed' = session.state === 'failed' ? 'failed' : 'closed',
+  ): PersistedLogicalSessionHeader {
+    return {
+      schemaVersion: DAEMON_STORE_SCHEMA_VERSION,
+      sessionId: session.sessionId,
+      ownerConversationId: session.ownerConversationId,
+      authorizedWorkerIds: [...session.authorizedWorkerIds],
+      role: session.role,
+      ...(session.sideChatAccess ? { sideChatAccess: session.sideChatAccess } : {}),
+      ...(session.name ? { name: session.name } : {}),
+      ...(session.label ? { label: session.label } : {}),
+      ...(session.title ? { title: session.title } : {}),
+      ...(session.pinned ? { pinned: true } : {}),
+      ...(session.archived ? { archived: true } : {}),
+      revision: session.revision,
+      launchContext: session.launchContext,
+      reviewLocked: session.reviewLocked,
+      pinnedChoices: session.pinnedChoices,
+      ...(session.resolvedRuntime ? { resolvedRuntime: session.resolvedRuntime } : {}),
+      activeGeneration: session.activeGeneration,
+      nativeBindings: [...session.nativeBindings],
+      nativeSessionId: session.nativeSessionId,
+      ...(session.transcriptFileUri ? { transcriptFileUri: session.transcriptFileUri } : {}),
+      ...(session.role === 'subagent' ? { viewToken: session.viewToken } : {}),
+      state: terminalState,
+      ...(session.activeTurnId ? { inProgress: true } : {}),
+      turnCount: session.turnCount,
+      latestSeq: session.nextSeq - 1,
+      ...(session.lastTurnId ? { lastTurnId: session.lastTurnId } : {}),
+      ...(session.lastSettledSubmission
+        ? { lastSettledSubmission: session.lastSettledSubmission }
+        : {}),
+      ...(session.pendingDelivery ? { pendingDelivery: session.pendingDelivery } : {}),
+      ...(session.lastOutputPreview ? { lastOutputPreview: session.lastOutputPreview } : {}),
+      ...(session.lastStopReason ? { lastStopReason: session.lastStopReason } : {}),
+      ...(session.lastDiagnostic ? { lastDiagnostic: session.lastDiagnostic } : {}),
+      ...(session.deliveryUncertain ? { deliveryUncertain: true } : {}),
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+    };
+  }
+
+  private flushSessionCheckpoint(
+    session: LiveLogicalSession,
+    turnsToFlush?: PersistedTurnRecord | readonly PersistedTurnRecord[],
+  ): void {
+    this.flushPendingThoughtEvent(session);
+    if (!session.retainTranscripts) {
+      session.activeTurnUnpersistedEvents = [];
+      return;
+    }
+    // Zero-turn unbound drafts/sessions never write `session.json` or `log.jsonl` to disk!
+    if (session.turnCount === 0 && !session.nativeSessionId) {
+      return;
+    }
+    const entries: Array<
+      | { readonly kind: 'turn'; readonly turn: PersistedTurnRecord }
+      | { readonly kind: 'events'; readonly events: readonly SessionEvent[] }
+    > = [];
+    if (turnsToFlush) {
+      const list = Array.isArray(turnsToFlush)
+        ? turnsToFlush
+        : [turnsToFlush as PersistedTurnRecord];
+      for (const turn of list) {
+        entries.push({ kind: 'turn', turn });
+      }
+    }
+    const hadUnpersistedEvents = session.activeTurnUnpersistedEvents.length > 0;
+    if (hadUnpersistedEvents) {
+      entries.push({ kind: 'events', events: [...session.activeTurnUnpersistedEvents] });
+    }
+    // Append durable log.jsonl entries BEFORE replacing session.json, and clear pending array ONLY on success!
+    if (entries.length > 0) {
+      this.retainedStore.appendLogEntries(session.sessionId, entries);
+      if (hadUnpersistedEvents) {
+        session.activeTurnUnpersistedEvents = [];
+      }
+    }
+    this.retainedStore.writeSessionHeader(this.buildPersistedHeader(session));
+  }
+
+  private toSummary(
+    session: LiveLogicalSession,
+    forPrincipal?: OpaqueCallerPrincipal,
+  ): SessionSummary {
+    const drv = this.drivers.get(session.pinnedChoices.driver);
+    const latestBinding = session.nativeBindings.at(-1);
+    const canColdReopen =
+      session.role === 'side_chat' ||
+      Boolean(
+        drv?.supportsColdResume &&
+          session.nativeSessionId &&
+          !latestBinding?.tombstone &&
+          (session.state === 'closed' || session.turnCount >= 1),
+      );
+    const canSendNow =
+      ((session.state === 'idle' || session.state === 'failed') &&
+        Boolean(session.handle?.capabilities.resume)) ||
+      ((session.state === 'closed' || session.state === 'failed') && canColdReopen);
+
+    const staleWake = Boolean(
+      session.role === 'subagent' &&
+        session.detachedWakeTurnId &&
+        session.lastMcpDeliveredTurnId !== session.detachedWakeTurnId &&
+        session.detachedWakeSetAt !== undefined &&
+        Date.now() - session.detachedWakeSetAt >= STALE_DETACHED_WAKE_MS,
+    );
+
+    const baseSummary: SessionSummary = {
+      sessionId: session.sessionId,
+      role: session.role,
+      ...(session.sideChatAccess ? { sideChatAccess: session.sideChatAccess } : {}),
+      ...(session.name ? { name: session.name } : {}),
+      ...(session.title ? { title: session.title } : {}),
+      ...(session.label ? { label: session.label } : {}),
+      ...(session.pinned ? { pinned: true } : {}),
+      ...(session.archived ? { archived: true } : {}),
+      revision: session.revision,
+      stateRevision: this.stateRevision,
+      epochId: session.epochId,
+      agentId: session.pinnedChoices.agentId,
+      driver: session.pinnedChoices.driver,
+      targetId: session.pinnedChoices.targetId,
+      nativeSessionId: session.nativeSessionId,
+      activeGeneration: session.activeGeneration,
+      nativeBindings: [...session.nativeBindings],
+      ...(session.resolvedRuntime ? { resolvedRuntime: session.resolvedRuntime } : {}),
+      cwd: session.launchContext.cwd,
+      ...(session.launchContext.additionalDirectories.length > 0
+        ? { additionalDirectories: session.launchContext.additionalDirectories }
+        : {}),
+      reviewLocked: session.reviewLocked,
+      permissionTier: session.reviewLocked
+        ? 'read-only'
+        : session.pinnedChoices.requestedPermissionTier,
+      ...(session.pinnedChoices.model ? { model: session.pinnedChoices.model } : {}),
+      ...(session.pinnedChoices.effort ? { effort: session.pinnedChoices.effort } : {}),
+      ownerConversationId: session.ownerConversationId,
+      ...(session.role === 'subagent'
+        ? { delegationOwnerId: session.ownerConversationId }
+        : { originConversationId: session.ownerConversationId }),
+      ...(session.activeTurnId ? { activeTurnId: session.activeTurnId } : {}),
+      ...(session.lastTurnId ? { lastTurnId: session.lastTurnId } : {}),
+      ...(session.transcriptFileUri ? { transcriptFileUri: session.transcriptFileUri } : {}),
+      state: session.state,
+      canSend: canSendNow,
+      capabilities: {
+        steer: session.state === 'running' && Boolean(session.handle?.capabilities.steer),
+        resume: canSendNow,
+      },
+      turnCount: session.turnCount,
+      latestSeq: session.nextSeq - 1,
+      pendingRequestCount: session.pendingRequests.size,
+      ...(session.turnCount === 0 && !session.mainContextDismissed && session.seededMainContext
+        ? {
+            seededMainContext: {
+              messageCount: session.seededMainContext.messageCount,
+              charCount: session.seededMainContext.charCount,
+              capturedAt: session.seededMainContext.capturedAt,
+            },
+          }
+        : {}),
+      ...(session.lastOutputPreview ? { lastOutputPreview: session.lastOutputPreview } : {}),
+      ...(session.lastStopReason ? { lastStopReason: session.lastStopReason } : {}),
+      ...(session.lastDiagnostic ? { lastDiagnostic: session.lastDiagnostic } : {}),
+      ...(session.deliveryUncertain ? { deliveryUncertain: true } : {}),
+      ...(staleWake ? { staleWake: true } : {}),
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+    };
+
+    if (!forPrincipal) return baseSummary;
+    return {
+      ...baseSummary,
+      allowedActions: computeSessionAllowedActions(
+        forPrincipal,
+        this.toAuthTarget(session),
+        baseSummary,
+      ),
+    };
+  }
+
+  private normalizeRecoveredColdTurn(turn: PersistedTurnRecord): PersistedTurnRecord {
+    if (isPersistedTurnSettled(turn)) return turn;
+    return {
+      ...turn,
+      inProgress: undefined,
+      stopReason: 'error',
+      deliveryUncertain: true,
+      diagnostic: turn.diagnostic ?? 'Turn interrupted by daemon restart before completion.',
+    };
+  }
+
+  private toRetainedSummary(
+    header: PersistedLogicalSessionHeader,
+    forPrincipal?: OpaqueCallerPrincipal,
+  ): SessionSummary {
+    const drv = this.drivers.get(header.pinnedChoices.driver);
+    const staleWake = Boolean(
+      header.role === 'subagent' &&
+        header.pendingDelivery?.detachedWake &&
+        header.pendingDelivery.expiresAt <= Date.now(),
+    );
+    const baseSummary: SessionSummary = {
+      ...this.retainedStore.toSessionSummary(header, Boolean(drv?.supportsColdResume)),
+      ...(header.inProgress
+        ? {
+            state: 'failed' as const,
+            lastStopReason: 'error' as const,
+            deliveryUncertain: true,
+            lastDiagnostic:
+              header.lastDiagnostic ?? 'Turn interrupted by daemon restart before completion.',
+          }
+        : {}),
+      ...(staleWake ? { staleWake: true } : {}),
+      stateRevision: this.stateRevision,
+      epochId: this.makeSessionEpochId(header.sessionId),
+    };
+    if (!forPrincipal) return baseSummary;
+    return {
+      ...baseSummary,
+      allowedActions: computeSessionAllowedActions(
+        forPrincipal,
+        this.toAuthTarget(header),
+        baseSummary,
+      ),
+    };
+  }
+
+  private hydrateRetainedIntoLiveSession(
+    header: PersistedLogicalSessionHeader,
+    callerEnv?: Readonly<Record<string, string>>,
+    pluginDataDir?: string,
+  ): LiveLogicalSession {
+    // Re-canonicalize and re-validate persisted launchContext before cold reopen
+    const verifiedLaunch = normalizeLaunchContext(
+      header.launchContext.cwd,
+      header.launchContext.additionalDirectories,
+    );
+    const turnsMap = new Map<string, PersistedTurnRecord>();
+    let sawInterruptedTurn = Boolean(header.inProgress);
+    let latestRecoveredTurnId = header.lastTurnId;
+    for (const rawTurn of this.retainedStore.readTurns(header.sessionId)) {
+      if (!isPersistedTurnSettled(rawTurn)) {
+        sawInterruptedTurn = true;
+      }
+      const normalized = this.normalizeRecoveredColdTurn(rawTurn);
+      turnsMap.set(normalized.turnId, normalized);
+      latestRecoveredTurnId = normalized.turnId;
+    }
+    const storedEvents = [...this.retainedStore.readEvents(header.sessionId)];
+    const maxSeq = storedEvents.reduce((m, e) => Math.max(m, e.seq), header.latestSeq);
+
+    const sanitizedEnv = captureSanitizedCallerEnv(callerEnv ?? process.env);
+    const existingAttachmentDir = join(this.paths.stateDir, 'attachments', header.sessionId);
+    const waitToken = randomBytes(24).toString('base64url');
+    const pendingDelivery = header.pendingDelivery;
+    const resolvedWaitTokenHash = pendingDelivery?.waitTokenHash ?? hashCapabilityToken(waitToken);
+    const unackedTurnId = pendingDelivery?.turnId;
+    const isLastTurnAlreadyDelivered =
+      Boolean(latestRecoveredTurnId) && unackedTurnId !== latestRecoveredTurnId;
+
+    const live: LiveLogicalSession = {
+      sessionId: header.sessionId,
+      createdAt: header.createdAt,
+      ownerConversationId: header.ownerConversationId,
+      role: header.role,
+      ...(header.role === 'side_chat'
+        ? { sideChatAccess: header.sideChatAccess === 'ui_private' ? 'ui_private' : 'local_cli' }
+        : {}),
+      ...(header.name ? { name: header.name } : {}),
+      ...(header.label ? { label: header.label } : {}),
+      launchContext: verifiedLaunch,
+      ...(existsSync(existingAttachmentDir) ? { attachmentStagingDir: existingAttachmentDir } : {}),
+      authorizedWorkerIds: new Set(header.authorizedWorkerIds),
+      reviewLocked: header.reviewLocked,
+      viewToken: header.viewToken ?? randomBytes(24).toString('base64url'),
+      waitToken,
+      waitTokenHash: resolvedWaitTokenHash,
+      pinnedChoices: header.pinnedChoices,
+      ...(header.title ? { title: header.title } : {}),
+      ...(header.pinned ? { pinned: true } : {}),
+      ...(header.archived ? { archived: true } : {}),
+      revision: header.revision,
+      activeGeneration: header.activeGeneration,
+      nativeBindings: [...header.nativeBindings],
+      nativeSessionId: header.nativeSessionId,
+      ...(header.resolvedRuntime ? { resolvedRuntime: header.resolvedRuntime } : {}),
+      needsHandoffOnNextTurn: false,
+      transitionChain: Promise.resolve(),
+      transitionDepth: 0,
+      transitionGen: 0,
+      keepOpen: true,
+      retainTranscripts: true,
+      idleTtlMs: this.defaultSessionIdleTtlMs,
+      rememberedScopes: new Set(),
+      ...(pluginDataDir ? { pluginDataDir } : {}),
+      callerEnv: sanitizedEnv,
+      configEnv: captureCallerConfigEnv(sanitizedEnv),
+      explicitCallerEnvProvided: Boolean(callerEnv),
+      ...(header.transcriptFileUri ? { transcriptFileUri: header.transcriptFileUri } : {}),
+      state: sawInterruptedTurn ? 'failed' : header.state,
+      turnCount: header.turnCount,
+      activeTurnApprovalPolicy: 'ask',
+      activeTurnAutoDeniedCount: 0,
+      activeTurnSawTool: false,
+      activeTurnLastWorkSeq: 0,
+      activeTurnAssistantBytes: 0,
+      activeTurnOmittedProgressCount: 0,
+      activeTurnStreamTruncated: false,
+      activeTurnSegments: new Map(),
+      activeTurnThoughtFirstSeq: new Map(),
+      activeTurnUnpersistedEvents: [],
+      liveCommands: [],
+      commandsRevision: 0,
+      ...(latestRecoveredTurnId ? { lastTurnId: latestRecoveredTurnId } : {}),
+      ...(isLastTurnAlreadyDelivered && latestRecoveredTurnId
+        ? {
+            lastCollectedTurnId: latestRecoveredTurnId,
+            lastMcpDeliveredTurnId: latestRecoveredTurnId,
+          }
+        : {}),
+      ...(pendingDelivery
+        ? {
+            pendingDelivery: {
+              turnId: pendingDelivery.turnId,
+              expiresAt: pendingDelivery.expiresAt,
+              waitTokenHash: resolvedWaitTokenHash,
+              ...(pendingDelivery.detachedWake ? { detachedWake: true } : {}),
+            },
+            ...(pendingDelivery.detachedWake
+              ? {
+                  detachedWakeTurnId: pendingDelivery.turnId,
+                  detachedWakeSetAt: Math.max(
+                    header.createdAt,
+                    pendingDelivery.expiresAt - STALE_DETACHED_WAKE_MS,
+                  ),
+                }
+              : {}),
+          }
+        : {}),
+      activeOwnerWaiterCount: 0,
+      ...(header.lastSettledSubmission
+        ? { lastSettledSubmission: header.lastSettledSubmission }
+        : {}),
+      ...(header.lastOutputPreview ? { lastOutputPreview: header.lastOutputPreview } : {}),
+      lastStopReason: sawInterruptedTurn ? 'error' : header.lastStopReason,
+      lastDiagnostic: sawInterruptedTurn
+        ? (header.lastDiagnostic ?? 'Turn interrupted by daemon restart before completion.')
+        : header.lastDiagnostic,
+      ...((header.deliveryUncertain || sawInterruptedTurn) ? { deliveryUncertain: true } : {}),
+      nextSeq: maxSeq + 1,
+      evictedBeforeSeq: 0,
+      turnsRevision: 1,
+      epochId: this.makeSessionEpochId(header.sessionId),
+      events: storedEvents,
+      liveEventsBytes: storedEvents.reduce((sum, ev) => sum + this.estimateLiveEventBytes(ev), 0),
+      turns: turnsMap,
+      pendingRequests: new Map(),
+      resolvedInteractions: [],
+      stateChangeWaiters: new Set(),
+      transcriptReadWaiters: new Set(),
+      updatedAt: header.updatedAt,
+    };
+    this.liveSessions.set(live.sessionId, live);
+    return live;
+  }
+
+  private collectHistoricalTurnsForHandoff(session: LiveLogicalSession): HandoffHistoricalTurn[] {
+    const out: HandoffHistoricalTurn[] = [];
+    const ordered = [...session.turns.values()].sort((a, b) => a.turnNumber - b.turnNumber);
+    for (const memTurn of ordered) {
+      if (isPersistedTurnSettled(memTurn)) {
+        out.push({
+          turnNumber: memTurn.turnNumber,
+          agentId: memTurn.agentId,
+          promptText: memTurn.promptText,
+          outputText: memTurn.outputText,
+          available: true,
+        });
+      }
+    }
+    return out;
+  }
+
+  private makeGenerationFencedSink(
+    session: LiveLogicalSession,
+    generation: number,
+  ): DriverSessionSink {
+    const canonicalRoots = canonicalizeAllowedRoots(
+      session.launchContext.cwd,
+      session.launchContext.additionalDirectories,
+    );
+
+    return {
+      emit: (payload) => {
+        if (this.closed || session.activeGeneration !== generation) return;
+        const ev = this.pushEvent(session, payload);
+        if (payload.type === 'tool_call') {
+          session.activeTurnSawTool = true;
+          session.activeTurnLastWorkSeq = ev.seq;
+          session.activeTurnOutputCache = undefined;
+          return;
+        }
+        if (payload.type === 'message_segment') {
+          if (payload.role === 'thought') {
+            const priorAssistant = session.activeTurnSegments.get(payload.segmentId);
+            if (priorAssistant) {
+              session.activeTurnSegments.delete(payload.segmentId);
+              session.activeTurnAssistantBytes = Math.max(
+                0,
+                session.activeTurnAssistantBytes - Buffer.byteLength(priorAssistant.text, 'utf8'),
+              );
+              session.activeTurnOutputCache = undefined;
+            }
+            session.activeTurnLastWorkSeq = ev.seq;
+            if (!session.activeTurnThoughtFirstSeq.has(payload.segmentId)) {
+              if (session.activeTurnThoughtFirstSeq.size >= MAX_ACTIVE_THOUGHT_SEGMENTS) {
+                const oldestKey = session.activeTurnThoughtFirstSeq.keys().next().value;
+                if (oldestKey !== undefined) session.activeTurnThoughtFirstSeq.delete(oldestKey);
+              }
+              session.activeTurnThoughtFirstSeq.set(payload.segmentId, ev.seq);
+            }
+            return;
+          }
+
+          const existing = session.activeTurnSegments.get(payload.segmentId);
+          if (existing) {
+            const oldBytes = Buffer.byteLength(existing.text, 'utf8');
+            existing.lastUpdateSeq = ev.seq;
+            if (payload.phase !== undefined) existing.phase = payload.phase;
+            if (payload.final) existing.final = true;
+            const otherBytes = Math.max(0, session.activeTurnAssistantBytes - oldBytes);
+            const allowedForThis = Math.max(0, MAX_RETAINED_TURN_OUTPUT_BYTES - otherBytes);
+            if (payload.mode === 'replace') {
+              const bounded = truncateUtf8Safe(payload.text, allowedForThis);
+              existing.text = bounded.slice;
+              session.activeTurnAssistantBytes = otherBytes + bounded.byteLength;
+              if (bounded.truncated) session.activeTurnStreamTruncated = true;
+            } else {
+              const rem = Math.max(0, allowedForThis - oldBytes);
+              if (rem > 0) {
+                const bounded = truncateUtf8Safe(payload.text, rem);
+                existing.text += bounded.slice;
+                session.activeTurnAssistantBytes = otherBytes + oldBytes + bounded.byteLength;
+                if (bounded.truncated) session.activeTurnStreamTruncated = true;
+              } else if (payload.text.length > 0) {
+                session.activeTurnStreamTruncated = true;
+              }
+            }
+          } else {
+            if (session.activeTurnSegments.size >= MAX_ACTIVE_TURN_SEGMENTS) {
+              const oldestEntry = session.activeTurnSegments.entries().next().value;
+              if (oldestEntry) {
+                const [oldestKey, oldestVal] = oldestEntry;
+                session.activeTurnSegments.delete(oldestKey);
+                session.activeTurnAssistantBytes = Math.max(
+                  0,
+                  session.activeTurnAssistantBytes - Buffer.byteLength(oldestVal.text, 'utf8'),
+                );
+                session.activeTurnOmittedProgressCount += 1;
+              }
+            }
+            const remainingTurnCap = Math.max(
+              0,
+              MAX_RETAINED_TURN_OUTPUT_BYTES - session.activeTurnAssistantBytes,
+            );
+            const bounded = truncateUtf8Safe(payload.text, remainingTurnCap);
+            if (bounded.truncated) session.activeTurnStreamTruncated = true;
+            session.activeTurnAssistantBytes += bounded.byteLength;
+            session.activeTurnSegments.set(payload.segmentId, {
+              segmentId: payload.segmentId,
+              firstSeq: ev.seq,
+              lastUpdateSeq: ev.seq,
+              role: 'assistant',
+              text: bounded.slice,
+              ...(payload.phase ? { phase: payload.phase } : {}),
+              afterTool: session.activeTurnSawTool,
+              final: Boolean(payload.final),
+            });
+          }
+          session.activeTurnOutputCache = undefined;
+        }
+      },
+      onCommandsObserved: (commands) => {
+        if (this.closed || session.activeGeneration !== generation) return;
+        session.liveCommands = commands;
+        session.commandsRevision += 1;
+        this.bumpStateRevision();
+        this.notifyTranscriptReadersImmediate(session);
+      },
+      evaluateAccess: ({ operation, paths, allowEmptyPaths, scopeKey }) => {
+        if (session.activeGeneration !== generation) return 'escalate';
+        const currentEffectiveTier = session.reviewLocked
+          ? 'read-only'
+          : session.pinnedChoices.requestedPermissionTier;
+        if (
+          scopeKey &&
+          session.activeTurnApprovalPolicy === 'ask' &&
+          currentEffectiveTier !== 'read-only' &&
+          session.rememberedScopes.has(scopeKey)
+        ) {
+          return 'allow';
+        }
+        const allowStagedAttachmentsRead =
+          operation === 'read' &&
+          Boolean(session.attachmentStagingDir && existsSync(session.attachmentStagingDir));
+        const effectiveAdditionalDirs = allowStagedAttachmentsRead
+          ? [...session.launchContext.additionalDirectories, session.attachmentStagingDir!]
+          : session.launchContext.additionalDirectories;
+        const decision = evaluatePermissionPolicy({
+          tier: currentEffectiveTier,
+          operation,
+          paths,
+          allowEmptyPaths,
+          cwd: session.launchContext.cwd,
+          additionalDirectories: effectiveAdditionalDirs,
+          ...(allowStagedAttachmentsRead ? {} : { canonicalRoots }),
+        });
+        return decision === 'allow' ? 'allow' : 'escalate';
+      },
+      requestAction: async (rawReq) => {
+        if (this.closed || session.activeGeneration !== generation) {
+          return { outcome: 'cancelled' };
+        }
+        if (session.activeTurnApprovalPolicy === 'deny') {
+          session.activeTurnAutoDeniedCount += 1;
+          this.pushEvent(session, {
+            type: 'status_note',
+            tone: 'warn',
+            text: `[auto-denied ${rawReq.kind}] ${rawReq.title}`,
+          });
+          if (rawReq.kind === 'elicitation') return { outcome: 'cancelled' };
+          if (rawReq.kind === 'user_input') return { outcome: 'answers', answers: {} };
+          const rejectOnce = rawReq.options?.find((o) => o.kind === 'reject_once');
+          if (rejectOnce) return { outcome: 'selected', optionId: rejectOnce.optionId };
+          return { outcome: 'denied' };
+        }
+
+        const chooserGuard = isChooserGuardRequest(rawReq);
+        const currentEffectiveTier = session.reviewLocked
+          ? 'read-only'
+          : session.pinnedChoices.requestedPermissionTier;
+        if (
+          !chooserGuard &&
+          rawReq.kind === 'permission' &&
+          rawReq.scopeKey &&
+          !session.reviewLocked &&
+          currentEffectiveTier !== 'read-only' &&
+          session.rememberedScopes.has(rawReq.scopeKey)
+        ) {
+          const allowOnce = rawReq.options?.find((o) => o.kind === 'allow_once');
+          return allowOnce
+            ? { outcome: 'selected', optionId: allowOnce.optionId }
+            : { outcome: 'approved' };
+        }
+
+        const requestId = `req-${randomUUID().slice(0, 12)}`;
+        const detailsSource: Record<string, unknown> | undefined =
+          rawReq.details ??
+          (rawReq.options || rawReq.questions
+            ? {
+                title: rawReq.title,
+                ...(rawReq.options ? { options: rawReq.options } : {}),
+                ...(rawReq.questions ? { questions: rawReq.questions } : {}),
+              }
+            : undefined);
+        const boundedDetails = formatBoundedActionDetails(detailsSource);
+        const request: PendingActionRequest = {
+          requestId,
+          sessionId: session.sessionId,
+          ...(session.activeTurnId ? { turnId: session.activeTurnId } : {}),
+          kind: rawReq.kind,
+          title: rawReq.title,
+          ...(rawReq.toolKind ? { toolKind: rawReq.toolKind } : {}),
+          ...(rawReq.operation ? { operation: rawReq.operation } : {}),
+          ...(rawReq.scopeKey ? { scopeKey: rawReq.scopeKey } : {}),
+          ...(chooserGuard ? { requiresExplicitSelection: true } : {}),
+          ...(rawReq.locations ? { locations: rawReq.locations } : {}),
+          ...(boundedDetails.schemaSummary ? { schemaSummary: boundedDetails.schemaSummary } : {}),
+          ...(boundedDetails.schemaFields ? { schemaFields: boundedDetails.schemaFields } : {}),
+          ...(boundedDetails.detailsPreview ? { detailsPreview: boundedDetails.detailsPreview } : {}),
+          ...(boundedDetails.detailsTruncated ? { detailsTruncated: true } : {}),
+          ...(boundedDetails.detailsTotalChars !== undefined
+            ? { detailsTotalChars: boundedDetails.detailsTotalChars }
+            : {}),
+          ...(rawReq.questions ? { questions: rawReq.questions } : {}),
+          ...(rawReq.options ? { options: rawReq.options } : {}),
+          createdAt: Date.now(),
+        };
+
+        const deferred = createDeferred<PendingActionResolution>();
+        session.pendingRequests.set(requestId, {
+          request,
+          deferred,
+          ...(rawReq.providerRequestKey ? { providerRequestKey: rawReq.providerRequestKey } : {}),
+          ...(boundedDetails.rawDetailsJson
+            ? { rawDetailsJson: boundedDetails.rawDetailsJson }
+            : {}),
+        });
+        session.state = 'requires_action';
+        this.pushEvent(session, {
+          type: 'action_required',
+          requestId,
+          kind: request.kind,
+          title: request.title,
+        });
+        this.flushSessionCheckpoint(
+          session,
+          session.activeTurnId ? session.turns.get(session.activeTurnId) : undefined,
+        );
+        this.notifyWaiters(session);
+
+        return deferred.promise;
+      },
+      revokeActionByProviderKey: (providerKey, reason = 'resolved by harness') => {
+        if (session.activeGeneration !== generation) return false;
+        for (const [reqId, entry] of session.pendingRequests.entries()) {
+          if (entry.providerRequestKey === providerKey) {
+            session.pendingRequests.delete(reqId);
+            entry.deferred.resolve({ outcome: 'cancelled' });
+            this.recordResolvedInteraction(session, {
+              requestId: reqId,
+              ...(entry.request.turnId ? { turnId: entry.request.turnId } : {}),
+              outcome: 'cancelled',
+              settledAt: Date.now(),
+            });
+            this.pushEvent(session, {
+              type: 'action_revoked',
+              requestId: reqId,
+              reason,
+            });
+            if (session.pendingRequests.size === 0 && session.activeTurnId) {
+              session.state = 'running';
+            }
+            this.notifyWaiters(session);
+            return true;
+          }
+        }
+        return false;
+      },
+      onClosed: (diagnostic) => {
+        if (this.closed || session.activeGeneration !== generation) return;
+        session.handle = undefined;
+        if (!session.activeTurnId && session.state === 'idle') {
+          this.notifyWaiters(session);
+        } else if (diagnostic) {
+          session.lastDiagnostic = diagnostic;
+        }
+      },
+    };
+  }
+
+  private recordResolvedInteraction(
+    session: LiveLogicalSession,
+    record: ResolvedInteractionRecord,
+  ): void {
+    const cutoff = record.settledAt - RESOLVED_INTERACTION_TTL_MS;
+    session.resolvedInteractions = session.resolvedInteractions.filter(
+      (item) => item.settledAt >= cutoff && item.requestId !== record.requestId,
+    );
+    session.resolvedInteractions.push(record);
+    if (session.resolvedInteractions.length > MAX_RESOLVED_INTERACTIONS) {
+      session.resolvedInteractions.splice(
+        0,
+        session.resolvedInteractions.length - MAX_RESOLVED_INTERACTIONS,
+      );
+    }
+  }
+
+  private applyHydratedHistoryWithinBindingRange(
+    session: LiveLogicalSession,
+    binding: NativeSessionBinding,
+    hydratedTurns: readonly HydratedNativeTurn[],
+    totalTurnCount?: number,
+  ): PersistedTurnRecord[] {
+    if (binding.provenance !== 'native' || hydratedTurns.length === 0) return [];
+    const hydratedRecords: PersistedTurnRecord[] = [];
+    const skippedPrefix =
+      totalTurnCount !== undefined && totalTurnCount > hydratedTurns.length
+        ? totalTurnCount - hydratedTurns.length
+        : 0;
+    const baseTurn = binding.turnRange.firstTurn + skippedPrefix;
+    for (let idx = 0; idx < hydratedTurns.length; idx += 1) {
+      const turnNum = baseTurn + idx;
+      if (binding.turnRange.lastTurn !== undefined && turnNum > binding.turnRange.lastTurn) {
+        break;
+      }
+      const turnId = `turn-${turnNum}`;
+      const ht = hydratedTurns[idx]!;
+      const cleanPrompt = stripPortableHandoffEnvelope(ht.promptText);
+      const outBytes = Buffer.byteLength(ht.outputText, 'utf8');
+      const preview = makeCompactPreview(ht.outputText);
+      const existing = session.turns.get(turnId);
+      const hasMeasuredExisting =
+        existing?.timingProvenance === 'measured' &&
+        existing.startedAt !== undefined &&
+        existing.completedAt !== undefined &&
+        existing.completedAt >= existing.startedAt;
+      const record: PersistedTurnRecord = {
+        turnId,
+        turnNumber: turnNum,
+        origin: existing?.origin ?? (session.role === 'side_chat' ? 'user_side' : 'parent'),
+        agentId: binding.agentId,
+        promptText: cleanPrompt || existing?.promptText || '',
+        permissionTier: session.reviewLocked
+          ? 'read-only'
+          : session.pinnedChoices.requestedPermissionTier,
+        ...(session.pinnedChoices.model ? { model: session.pinnedChoices.model } : {}),
+        ...(session.pinnedChoices.effort ? { effort: session.pinnedChoices.effort } : {}),
+        ...(hasMeasuredExisting
+          ? {
+              startedAt: existing!.startedAt,
+              completedAt: existing!.completedAt,
+              timingProvenance: 'measured' as const,
+            }
+          : { timingProvenance: 'unmeasured' as const }),
+        stopReason: ht.stopReason ?? 'completed',
+        ...(ht.diagnostic ? { diagnostic: ht.diagnostic } : {}),
+        ...(preview ? { outputPreview: preview } : {}),
+        segmentsComplete: false,
+        outputText: ht.outputText,
+        outputTotalChars: ht.outputText.length,
+        outputByteLength: outBytes,
+        outputTruncated: false,
+      };
+      session.turns.set(turnId, record);
+      hydratedRecords.push(record);
+      session.turnsRevision += 1;
+      if (turnNum > session.turnCount) {
+        session.turnCount = turnNum;
+      }
+      session.lastTurnId = turnId;
+      if (preview) session.lastOutputPreview = preview;
+      session.lastStopReason = record.stopReason;
+
+      if (!existing) {
+        this.pushEvent(
+          session,
+          {
+            type: 'turn_started',
+            turnId,
+            origin: record.origin,
+            promptPreview: makeCompactPreview(record.promptText),
+          },
+          turnId,
+        );
+        for (const evPayload of ht.events) {
+          if (
+            !(evPayload.type === 'message_segment' && evPayload.role === 'assistant') &&
+            evPayload.type !== 'turn_completed'
+          ) {
+            if (
+              evPayload.type === 'tool_call' &&
+              evPayload.status !== 'completed' &&
+              evPayload.status !== 'failed'
+            ) {
+              this.pushEvent(session, { ...evPayload, status: 'completed' }, turnId);
+            } else {
+              this.pushEvent(session, evPayload, turnId);
+            }
+          }
+        }
+        this.pushEvent(
+          session,
+          {
+            type: 'turn_completed',
+            turnId,
+            stopReason: record.stopReason ?? 'completed',
+            ...(preview ? { outputPreview: preview } : {}),
+            ...(record.diagnostic ? { diagnostic: record.diagnostic } : {}),
+          },
+          turnId,
+        );
+      }
+    }
+    this.pruneInMemoryTurns(session);
+    return hydratedRecords;
+  }
+
+  private async openNextDriverGeneration(params: {
+    readonly session: LiveLogicalSession;
+    readonly provenance: 'native' | 'fresh_handoff';
+    readonly resumeNativeSessionId?: string;
+    readonly hydrateHistory?: boolean;
+    readonly startupTimeoutMs?: number;
+    readonly loadedConfig?: ReturnType<typeof loadHarnessPluginConfig>;
+    readonly signal?: AbortSignal;
+  }): Promise<DriverSessionHandle> {
+    const {
+      session,
+      provenance,
+      resumeNativeSessionId,
+      hydrateHistory,
+      startupTimeoutMs,
+      loadedConfig,
+      signal,
+    } = params;
+    this.assertNotClosed();
+    if (session.deleted || session.state === 'closing' || session.closePromise) {
+      throw new Error(`Session "${session.sessionId}" is closing or deleted and cannot open a driver.`);
+    }
+    // Re-validate launchContext before spawning any driver process
+    normalizeLaunchContext(
+      session.launchContext.cwd,
+      session.launchContext.additionalDirectories,
+    );
+
+    await this.ensureHandleCapacity(session.role, session.sessionId);
+
+    const nextGen = session.activeGeneration + 1;
+    session.activeGeneration = nextGen;
+    if (session.liveCommands.length > 0) {
+      session.liveCommands = [];
+      session.commandsRevision += 1;
+    }
+
+    const prevTail = session.nativeBindings.at(-1);
+    const coalescedWithTail = Boolean(
+      provenance === 'native' &&
+        resumeNativeSessionId &&
+        prevTail &&
+        !prevTail.tombstone &&
+        prevTail.provenance === 'native' &&
+        prevTail.driver === session.pinnedChoices.driver &&
+        prevTail.targetId === session.pinnedChoices.targetId &&
+        prevTail.agentId === session.pinnedChoices.agentId &&
+        prevTail.nativeSessionId === resumeNativeSessionId,
+    );
+    const priorTailSnapshot = coalescedWithTail ? prevTail : undefined;
+
+    const binding: NativeSessionBinding = {
+      generation: nextGen,
+      provenance,
+      agentId: session.pinnedChoices.agentId,
+      driver: session.pinnedChoices.driver,
+      targetId: session.pinnedChoices.targetId,
+      ...(resumeNativeSessionId ? { nativeSessionId: resumeNativeSessionId } : {}),
+      turnRange: {
+        firstTurn:
+          provenance === 'native' && resumeNativeSessionId && session.turnCount === 0
+            ? 1
+            : coalescedWithTail
+              ? (prevTail!.turnRange.firstTurn ?? session.turnCount + 1)
+              : session.turnCount + 1,
+        ...(coalescedWithTail && prevTail?.turnRange.lastTurn !== undefined
+          ? { lastTurn: prevTail.turnRange.lastTurn }
+          : {}),
+      },
+    };
+    if (coalescedWithTail) {
+      session.nativeBindings[session.nativeBindings.length - 1] = binding;
+    } else {
+      session.nativeBindings.push(binding);
+    }
+    session.revision += 1;
+
+    const driver = this.requireDriver(session.pinnedChoices.driver);
+    const effectiveTier = session.reviewLocked
+      ? 'read-only'
+      : session.pinnedChoices.requestedPermissionTier;
+    const sink = this.makeGenerationFencedSink(session, nextGen);
+    const startupAbort = new AbortController();
+    session.startupAbort = startupAbort;
+    const onCallerAbort = () => startupAbort.abort();
+    signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+    let hydratedFromDriver: readonly HydratedNativeTurn[] | undefined;
+    let hydratedTotalTurns: number | undefined;
+    let openedHandle: DriverSessionHandle | undefined;
+    try {
+      const loadedCfg =
+        loadedConfig ??
+        loadHarnessPluginConfig({
+          cwd: session.launchContext.cwd,
+          pluginDataDir: session.pluginDataDir,
+          globalConfigPath: resolveCallerScopedConfigPath(
+            session.configEnv,
+            this.options.globalConfigPath,
+            session.explicitCallerEnvProvided,
+          ),
+          env: session.configEnv,
+        });
+
+      const spec: DriverOpenSpec = {
+        sessionId: session.sessionId,
+        cwd: session.launchContext.cwd,
+        additionalDirectories: session.launchContext.additionalDirectories,
+        permissionTier: effectiveTier,
+        runtimePreference: session.pinnedChoices.runtime,
+        target: session.pinnedChoices.targetId,
+        ...(provenance === 'native' && resumeNativeSessionId
+          ? { resumeNativeSessionId, hydrateHistory: Boolean(hydrateHistory) }
+          : {}),
+        ...(session.pinnedChoices.model ? { model: session.pinnedChoices.model } : {}),
+        ...(session.pinnedChoices.effort ? { effort: session.pinnedChoices.effort } : {}),
+        ...(session.pluginDataDir ? { pluginDataDir: session.pluginDataDir } : {}),
+        callerEnv: session.callerEnv,
+        ...(startupTimeoutMs ? { startupTimeoutMs } : {}),
+        config: loadedCfg.merged,
+        onCatalogObserved: (cat) => {
+          if (session.activeGeneration === nextGen) {
+            this.panelService.recordObservedCatalog(
+              session.pinnedChoices.agentId,
+              cat,
+              undefined,
+              {
+                cwd: session.launchContext.cwd,
+                pluginDataDir: session.pluginDataDir,
+                callerEnv: session.callerEnv,
+              },
+            );
+          }
+        },
+        onHistoryHydrated: (turns, totalCount) => {
+          if (provenance === 'native' && session.activeGeneration === nextGen) {
+            hydratedFromDriver = turns;
+            hydratedTotalTurns = totalCount;
+          }
+        },
+      };
+
+      session.state = 'starting';
+      const handle = await driver.openSession(spec, sink, startupAbort.signal);
+      openedHandle = handle;
+
+      if (session.activeGeneration !== nextGen || session.deleted || session.closePromise) {
+        openedHandle = undefined;
+        await handle.close().catch(() => {});
+        throw new Error('Generation superseded during driver startup.');
+      }
+
+      session.handle = handle;
+      session.nativeSessionId = handle.nativeSessionId;
+      session.resolvedRuntime = handle.resolvedRuntime;
+      if (handle.currentModel && !session.pinnedChoices.model) {
+        session.pinnedChoices = { ...session.pinnedChoices, model: handle.currentModel };
+      }
+      if (handle.currentEffort && !session.pinnedChoices.effort) {
+        session.pinnedChoices = { ...session.pinnedChoices, effort: handle.currentEffort };
+      }
+
+      const bindingIdx = session.nativeBindings.findIndex((b) => b.generation === nextGen);
+      const updatedBinding: NativeSessionBinding = {
+        ...binding,
+        nativeSessionId: handle.nativeSessionId,
+        resolvedRuntime: handle.resolvedRuntime,
+      };
+      if (bindingIdx >= 0) {
+        session.nativeBindings[bindingIdx] = updatedBinding;
+      }
+
+      // Record durable native ownership immediately when transcript bodies are disabled!
+      if (!session.retainTranscripts && handle.nativeSessionId) {
+        this.recordPrivacyTombstonesForSession(session, 'retention_disabled', [updatedBinding]);
+      }
+
+      let hydratedRecords: PersistedTurnRecord[] | undefined;
+      if (hydratedFromDriver && hydratedFromDriver.length > 0) {
+        hydratedRecords = this.applyHydratedHistoryWithinBindingRange(
+          session,
+          updatedBinding,
+          hydratedFromDriver,
+          hydratedTotalTurns,
+        );
+        const idxAfter = session.nativeBindings.findIndex((b) => b.generation === nextGen);
+        if (idxAfter >= 0 && session.turnCount >= updatedBinding.turnRange.firstTurn) {
+          session.nativeBindings[idxAfter] = {
+            ...updatedBinding,
+            turnRange: {
+              firstTurn: updatedBinding.turnRange.firstTurn,
+              lastTurn: session.turnCount,
+            },
+          };
+        }
+      }
+
+      session.needsHandoffOnNextTurn = provenance === 'fresh_handoff' && session.turnCount > 0;
+      session.state = 'idle';
+      // Persist `log.jsonl` + `session.json` immediately on first binding before exposing handle!
+      this.flushSessionCheckpoint(
+        session,
+        hydratedRecords && hydratedRecords.length > 0 ? hydratedRecords : undefined,
+      );
+      this.bumpStateRevision();
+      return handle;
+    } catch (err) {
+      session.activeGeneration += 1;
+      if (openedHandle) {
+        if (session.handle === openedHandle) {
+          session.handle = undefined;
+        }
+        if (!session.retainTranscripts && openedHandle.nativeSessionId) {
+          try {
+            this.recordPrivacyTombstonesForSession(session, 'retention_disabled', [
+              {
+                ...binding,
+                nativeSessionId: openedHandle.nativeSessionId,
+                resolvedRuntime: openedHandle.resolvedRuntime,
+              },
+            ]);
+          } catch {}
+        }
+        await openedHandle.close().catch(() => {});
+      }
+      const idx = session.nativeBindings.findIndex((b) => b.generation === nextGen);
+      if (idx >= 0) {
+        if (priorTailSnapshot) {
+          session.nativeBindings[idx] = priorTailSnapshot;
+        } else if (!session.nativeBindings[idx]?.nativeSessionId) {
+          session.nativeBindings.splice(idx, 1);
+        }
+      }
+      if (session.turnCount === 0) {
+        session.state = 'failed';
+      } else {
+        session.state = 'closed';
+      }
+      session.lastDiagnostic = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      signal?.removeEventListener('abort', onCallerAbort);
+      if (session.startupAbort === startupAbort) {
+        session.startupAbort = undefined;
+      }
+    }
+  }
+
+  private async retireDriverHandleOnly(
+    session: LiveLogicalSession,
+    _reason: string,
+  ): Promise<void> {
+    const handle = session.handle;
+    session.handle = undefined;
+    session.activeGeneration += 1;
+    if (session.liveCommands.length > 0) {
+      session.liveCommands = [];
+      session.commandsRevision += 1;
+    }
+    if (handle) {
+      await handle.close().catch(() => {});
+    }
+  }
+
+  private markBindingDeliveryUncertain(session: LiveLogicalSession, generation: number): void {
+    const idx = session.nativeBindings.findIndex((b) => b.generation === generation);
+    let affectedBinding: NativeSessionBinding | undefined;
+    if (idx >= 0) {
+      affectedBinding = {
+        ...session.nativeBindings[idx]!,
+        tombstone: 'delivery_uncertain',
+      };
+      session.nativeBindings[idx] = affectedBinding;
+    } else if (session.nativeSessionId) {
+      affectedBinding = {
+        generation,
+        provenance: 'native',
+        agentId: session.pinnedChoices.agentId,
+        driver: session.pinnedChoices.driver,
+        targetId: session.pinnedChoices.targetId,
+        nativeSessionId: session.nativeSessionId,
+        turnRange: { firstTurn: Math.max(1, session.turnCount) },
+        tombstone: 'delivery_uncertain',
+      };
+    }
+    session.deliveryUncertain = true;
+    session.revision += 1;
+    if (affectedBinding?.nativeSessionId) {
+      this.recordPrivacyTombstonesForSession(session, 'delivery_uncertain', [affectedBinding]);
+    }
+  }
+
+  private async prepareHandleAndPromptForTurn(params: {
+    readonly session: LiveLogicalSession;
+    readonly userPrompt: string;
+    readonly nextPinnedChoices: SessionPinnedChoices;
+    readonly explicitEffortProvided?: boolean;
+    readonly resumeNativeSessionIdOnFirstOpen?: string;
+    readonly startupTimeoutMs?: number;
+    readonly loadedConfig?: ReturnType<typeof loadHarnessPluginConfig>;
+    readonly extraWireReserveBytes?: number;
+  }): Promise<{
+    readonly handle: DriverSessionHandle;
+    readonly wirePrompt: string;
+    readonly generation: number;
+    readonly maxWireBytes: number;
+  }> {
+    const {
+      session,
+      userPrompt,
+      nextPinnedChoices,
+      resumeNativeSessionIdOnFirstOpen,
+      startupTimeoutMs,
+      loadedConfig,
+      extraWireReserveBytes = 0,
+    } = params;
+
+    const targetDriver = this.requireDriver(nextPinnedChoices.driver);
+    const catalog = this.panelService.lookupCachedCatalog(nextPinnedChoices.agentId, undefined, {
+      cwd: session.launchContext.cwd,
+      pluginDataDir: session.pluginDataDir,
+      callerEnv: session.callerEnv,
+    });
+    const modelWindowTokens = nextPinnedChoices.model
+      ? catalog.models.find((m) => m.id === nextPinnedChoices.model)?.contextWindowTokens
+      : undefined;
+    const maxWireBytes = computeMaxDestinationWireBytes({
+      maxIpcLineBytes: MAX_IPC_LINE_BYTES,
+      driverMaxPromptBytes: targetDriver.maxPromptBytes,
+      modelContextWindowTokens: modelWindowTokens,
+    });
+    const effectiveMaxPromptWireBytes = Math.max(1, maxWireBytes - Math.max(0, extraWireReserveBytes));
+
+    const agentChanged = nextPinnedChoices.agentId !== session.pinnedChoices.agentId;
+    const launchChanged = hasLaunchIdentityChanged(session.pinnedChoices, nextPinnedChoices);
+    const runtimeChanged = nextPinnedChoices.runtime !== session.pinnedChoices.runtime;
+    const latestBinding = session.nativeBindings.at(-1);
+    const runtimeCompatibleWithBinding =
+      !runtimeChanged ||
+      isRuntimePreferenceCompatibleWithResolved(
+        nextPinnedChoices.runtime,
+        latestBinding?.resolvedRuntime ?? session.resolvedRuntime,
+        this.hostEnv.hostRuntime,
+      );
+    const canNativeColdResume =
+      !agentChanged &&
+      runtimeCompatibleWithBinding &&
+      !session.needsHandoffOnNextTurn &&
+      Boolean(
+        targetDriver.supportsColdResume &&
+          latestBinding?.nativeSessionId &&
+          !latestBinding.tombstone &&
+          latestBinding.agentId === nextPinnedChoices.agentId,
+      );
+
+    const willRequireFreshHandoff =
+      session.turnCount > 0 &&
+      (agentChanged ||
+        (launchChanged && !canNativeColdResume) ||
+        session.needsHandoffOnNextTurn ||
+        (!session.handle && !canNativeColdResume));
+
+    // Destination Limit Check BEFORE retiring any existing warm handle!
+    let preparedHandoffPrompt: string | undefined;
+    if (willRequireFreshHandoff) {
+      const built = buildPortableContextHandoff({
+        turns: this.collectHistoricalTurnsForHandoff(session),
+        totalLogicalTurns: session.turnCount,
+        activeUserPrompt: userPrompt,
+        maxWireBytes: effectiveMaxPromptWireBytes,
+        retainTranscripts: session.retainTranscripts,
+      });
+      preparedHandoffPrompt = built.wirePrompt;
+    } else {
+      const rawBytes = Buffer.byteLength(userPrompt, 'utf8');
+      if (rawBytes > effectiveMaxPromptWireBytes) {
+        throw new PromptExceedsDestinationLimitError(rawBytes, effectiveMaxPromptWireBytes);
+      }
+    }
+
+    // Check if existing warm handle can stay or must be retired
+    const nextEffectiveTier = session.reviewLocked
+      ? 'read-only'
+      : nextPinnedChoices.requestedPermissionTier;
+
+    if (session.handle && launchChanged) {
+      await this.retireDriverHandleOnly(
+        session,
+        agentChanged ? 'cross_agent_switch' : 'launch_runtime_switch',
+      );
+      if (session.turnCount > 0 && !canNativeColdResume) {
+        session.needsHandoffOnNextTurn = true;
+      }
+    } else if (session.handle && nextEffectiveTier !== session.handle.effectivePermissionTier) {
+      let mustRetireForTier = false;
+      if (session.handle.validateTierChange) {
+        try {
+          session.handle.validateTierChange(nextEffectiveTier);
+        } catch (tierErr) {
+          if (session.role === 'side_chat') {
+            mustRetireForTier = true;
+          } else {
+            throw tierErr;
+          }
+        }
+      }
+      if (mustRetireForTier) {
+        await this.retireDriverHandleOnly(session, 'tier_isolation_reopen');
+      }
+    }
+
+    const choicesChanged =
+      launchChanged ||
+      session.pinnedChoices.model !== nextPinnedChoices.model ||
+      session.pinnedChoices.effort !== nextPinnedChoices.effort ||
+      session.pinnedChoices.requestedPermissionTier !== nextPinnedChoices.requestedPermissionTier;
+    session.pinnedChoices = nextPinnedChoices;
+    if (choicesChanged) {
+      session.revision += 1;
+    }
+
+    if (session.handle) {
+      let wirePrompt = userPrompt;
+      if (session.needsHandoffOnNextTurn && session.turnCount > 0) {
+        wirePrompt =
+          preparedHandoffPrompt ??
+          buildPortableContextHandoff({
+            turns: this.collectHistoricalTurnsForHandoff(session),
+            totalLogicalTurns: session.turnCount,
+            activeUserPrompt: userPrompt,
+            maxWireBytes: effectiveMaxPromptWireBytes,
+            retainTranscripts: session.retainTranscripts,
+          }).wirePrompt;
+        session.needsHandoffOnNextTurn = false;
+      }
+      return {
+        handle: session.handle,
+        wirePrompt,
+        generation: session.activeGeneration,
+        maxWireBytes,
+      };
+    }
+
+    // Cold open or cross-agent / cross-runtime fresh open
+    if (session.turnCount === 0 && resumeNativeSessionIdOnFirstOpen) {
+      const handle = await this.openNextDriverGeneration({
+        session,
+        provenance: 'native',
+        resumeNativeSessionId: resumeNativeSessionIdOnFirstOpen,
+        hydrateHistory: true,
+        startupTimeoutMs,
+        loadedConfig,
+      });
+      return { handle, wirePrompt: userPrompt, generation: session.activeGeneration, maxWireBytes };
+    }
+
+    if (canNativeColdResume && latestBinding?.nativeSessionId) {
+      const missingLocalTurns =
+        session.turnCount > 0 &&
+        session.turns.size < Math.min(session.turnCount, MAX_LIVE_TURN_RECORDS);
+      const handle = await this.openNextDriverGeneration({
+        session,
+        provenance: 'native',
+        resumeNativeSessionId: latestBinding.nativeSessionId,
+        hydrateHistory: missingLocalTurns,
+        startupTimeoutMs,
+        loadedConfig,
+      });
+      return { handle, wirePrompt: userPrompt, generation: session.activeGeneration, maxWireBytes };
+    }
+
+    const provenance = session.turnCount > 0 ? 'fresh_handoff' : 'native';
+    const handle = await this.openNextDriverGeneration({
+      session,
+      provenance,
+      startupTimeoutMs,
+      loadedConfig,
+    });
+    session.needsHandoffOnNextTurn = false;
+    const wirePrompt =
+      provenance === 'fresh_handoff'
+        ? (preparedHandoffPrompt ??
+          buildPortableContextHandoff({
+            turns: this.collectHistoricalTurnsForHandoff(session),
+            totalLogicalTurns: session.turnCount,
+            activeUserPrompt: userPrompt,
+            maxWireBytes: effectiveMaxPromptWireBytes,
+            retainTranscripts: session.retainTranscripts,
+          }).wirePrompt)
+        : userPrompt;
+    return { handle, wirePrompt, generation: session.activeGeneration, maxWireBytes };
+  }
+
+  private prepareNormalizedAttachments(
+    attachments: readonly PromptAttachmentInput[],
+  ): Array<{
+    readonly kind: 'image' | 'file';
+    readonly name: string;
+    readonly safeName: string;
+    readonly mimeType: string;
+    readonly byteLength: number;
+    readonly sha256: string;
+    readonly buffer: Buffer;
+    readonly dataBase64: string;
+  }> {
+    if (attachments.length > MAX_ATTACHMENTS_PER_TURN) {
+      throw new Error(
+        `Too many attachments (${attachments.length}; max ${MAX_ATTACHMENTS_PER_TURN} per turn).`,
+      );
+    }
+    let totalBytes = 0;
+    const out: Array<{
+      readonly kind: 'image' | 'file';
+      readonly name: string;
+      readonly safeName: string;
+      readonly mimeType: string;
+      readonly byteLength: number;
+      readonly sha256: string;
+      readonly buffer: Buffer;
+      readonly dataBase64: string;
+    }> = [];
+
+    for (const att of attachments) {
+      const safeName = sanitizeAttachmentFileName(att.name || 'attachment');
+      const mimeType = (att.mimeType || 'application/octet-stream').trim().toLowerCase();
+      const kind: 'image' | 'file' =
+        att.kind === 'file'
+          ? 'file'
+          : att.kind === 'image'
+            ? 'image'
+            : /^image\/(?:png|jpeg|webp|gif)$/i.test(mimeType)
+              ? 'image'
+              : 'file';
+      const maxSingle =
+        kind === 'image' ? MAX_SINGLE_IMAGE_ATTACHMENT_BYTES : MAX_SINGLE_FILE_ATTACHMENT_BYTES;
+
+      if (typeof att.dataBase64 !== 'string' || att.dataBase64.length === 0) {
+        throw new Error(`Attachment "${att.name}" is missing dataBase64 payload.`);
+      }
+      const cleanBase64 = att.dataBase64.replace(/\s+/g, '');
+      const buf = Buffer.from(cleanBase64, 'base64');
+      if (buf.byteLength <= 0 || buf.byteLength > maxSingle) {
+        throw new Error(
+          `Attachment "${att.name}" size (${buf.byteLength} B) exceeds limit (${maxSingle} B).`,
+        );
+      }
+      totalBytes += buf.byteLength;
+      if (totalBytes > MAX_TURN_ATTACHMENTS_BYTES) {
+        throw new Error(
+          `Combined attachments exceed ${Math.round(MAX_TURN_ATTACHMENTS_BYTES / (1024 * 1024))} MiB per-turn limit.`,
+        );
+      }
+      const sha256 = createHash('sha256').update(buf).digest('hex');
+      if (att.sha256 && /^[a-f0-9]{64}$/i.test(att.sha256) && att.sha256.toLowerCase() !== sha256) {
+        throw new Error(`Attachment "${att.name}" SHA-256 mismatch against decoded payload.`);
+      }
+      out.push({
+        kind,
+        name: att.name || safeName,
+        safeName,
+        mimeType,
+        byteLength: buf.byteLength,
+        sha256,
+        buffer: buf,
+        dataBase64: cleanBase64,
+      });
+    }
+    return out;
+  }
+
+  private stagePreparedAttachmentsForSession(
+    sessionId: string,
+    prepared: ReadonlyArray<ReturnType<SessionPool['prepareNormalizedAttachments']>[number]>,
+  ): {
+    readonly staged: StagedSessionAttachment[];
+    readonly newlyWrittenPaths: string[];
+  } {
+    const sessionDir = join(this.paths.stateDir, 'attachments', sessionId);
+    mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+    const staged: StagedSessionAttachment[] = [];
+    const newlyWrittenPaths: string[] = [];
+
+    for (const att of prepared) {
+      const destPath = join(sessionDir, `${att.sha256.slice(0, 16)}-${att.safeName}`);
+      if (!existsSync(destPath)) {
+        writeFileSync(destPath, att.buffer, { mode: 0o444 });
+        newlyWrittenPaths.push(destPath);
+        if (process.platform !== 'win32') {
+          try {
+            chmodSync(destPath, 0o444);
+          } catch {}
+        }
+      }
+      staged.push({
+        kind: att.kind,
+        name: att.name,
+        mimeType: att.mimeType,
+        byteLength: att.byteLength,
+        sha256: att.sha256,
+        hostPath: destPath,
+        ...(att.kind === 'image' ? { dataBase64: att.dataBase64 } : {}),
+      });
+    }
+    return { staged, newlyWrittenPaths };
+  }
+
+  private removeSessionAttachmentDir(sessionId: string): void {
+    try {
+      rmSync(join(this.paths.stateDir, 'attachments', sessionId), {
+        recursive: true,
+        force: true,
+      });
+    } catch {}
+  }
+
+  private dispatchTurnExecution(params: {
+    readonly session: LiveLogicalSession;
+    readonly handle: DriverSessionHandle;
+    readonly generation: number;
+    readonly turnId: string;
+    readonly turnNumber: number;
+    readonly origin: TurnOrigin;
+    readonly userPrompt: string;
+    readonly wirePrompt: string;
+    readonly attachments?: readonly SessionAttachmentSummary[];
+    readonly driverAttachments?: readonly DriverTurnAttachment[];
+    readonly effectiveTier: PermissionTier;
+    readonly onApprovalRequest: OnApprovalRequest;
+    readonly omitEffortInTurnOptions?: boolean;
+    readonly submissionRecord?: {
+      readonly scopeKey: string;
+      readonly submissionId: string;
+      readonly payloadDigest: string;
+    };
+  }): void {
+    const {
+      session,
+      handle,
+      generation,
+      turnId,
+      turnNumber,
+      origin,
+      userPrompt,
+      wirePrompt,
+      attachments,
+      driverAttachments,
+      effectiveTier,
+      onApprovalRequest,
+      omitEffortInTurnOptions,
+      submissionRecord,
+    } = params;
+
+    const startedAt = Date.now();
+    const turnAbort = new AbortController();
+    const prevTurnCount = session.turnCount;
+    const prevState = session.state;
+    const prevEventsLen = session.events.length;
+    const prevUnpersistedLen = session.activeTurnUnpersistedEvents.length;
+    const prevNextSeq = session.nextSeq;
+
+    session.turnCount = turnNumber;
+    session.activeTurnId = turnId;
+    session.activeTurnApprovalPolicy = onApprovalRequest;
+    session.activeTurnAbort = turnAbort;
+    session.activeTurnAutoDeniedCount = 0;
+    session.activeTurnOutputCache = undefined;
+    session.activeTurnSawTool = false;
+    session.activeTurnLastWorkSeq = 0;
+    session.activeTurnAssistantBytes = 0;
+    session.activeTurnOmittedProgressCount = 0;
+    session.activeTurnStreamTruncated = false;
+    session.activeTurnSegments.clear();
+    session.activeTurnThoughtFirstSeq.clear();
+    session.deliveryUncertain = undefined;
+    session.state = 'running';
+
+    const previewSource =
+      userPrompt.trim() ||
+      (attachments?.[0] ? `[Attached ${attachments[0].kind}: ${attachments[0].name}]` : '');
+    const startedEv = this.pushEvent(
+      session,
+      {
+        type: 'turn_started',
+        turnId,
+        origin,
+        promptPreview: makeCompactPreview(previewSource),
+        startedAt,
+      },
+      turnId,
+    );
+
+    const initialRecord: PersistedTurnRecord = {
+      turnId,
+      turnNumber,
+      origin,
+      inProgress: true,
+      agentId: session.pinnedChoices.agentId,
+      promptText: userPrompt,
+      ...(attachments?.length ? { attachments } : {}),
+      permissionTier: effectiveTier,
+      ...(session.pinnedChoices.model ? { model: session.pinnedChoices.model } : {}),
+      ...(session.pinnedChoices.effort ? { effort: session.pinnedChoices.effort } : {}),
+      startedAt,
+      timingProvenance: 'measured',
+      startedSeq: startedEv.seq,
+      segments: [],
+      segmentsComplete: true,
+      outputText: '',
+      outputTotalChars: 0,
+      outputByteLength: 0,
+      outputTruncated: false,
+    };
+
+    try {
+      session.turns.set(turnId, initialRecord);
+      session.turnsRevision += 1;
+      this.pruneInMemoryTurns(session);
+      this.flushSessionCheckpoint(session, initialRecord);
+    } catch (checkpointErr) {
+      session.turns.delete(turnId);
+      session.turnsRevision += 1;
+      session.turnCount = prevTurnCount;
+      session.activeTurnId = undefined;
+      session.activeTurnAbort = undefined;
+      session.events.length = prevEventsLen;
+      session.liveEventsBytes = session.events.reduce(
+        (sum, ev) => sum + this.estimateLiveEventBytes(ev),
+        0,
+      );
+      session.activeTurnUnpersistedEvents.length = prevUnpersistedLen;
+      session.nextSeq = prevNextSeq;
+      session.state = prevState;
+      throw checkpointErr;
+    }
+
+    this.bumpStateRevision();
+    this.notifyWaiters(session);
+
+    void handle
+      .startTurn(wirePrompt, effectiveTier, turnAbort.signal, {
+        ...(session.pinnedChoices.model ? { model: session.pinnedChoices.model } : {}),
+        ...(!omitEffortInTurnOptions && session.pinnedChoices.effort
+          ? { effort: session.pinnedChoices.effort }
+          : {}),
+        ...(driverAttachments?.length ? { attachments: driverAttachments } : {}),
+      })
+      .then(async (result) => {
+        if (session.activeTurnId !== turnId) return;
+        if (result.handleClosed && session.handle === handle) {
+          session.handle = undefined;
+        }
+        if (!result.handleClosed && session.handle === handle) {
+          if (omitEffortInTurnOptions || (!session.pinnedChoices.effort && handle.currentEffort)) {
+            session.pinnedChoices = {
+              ...session.pinnedChoices,
+              ...(handle.currentEffort ? { effort: handle.currentEffort } : { effort: undefined }),
+            };
+          }
+        }
+        const rawText = result.finalText || getActiveTurnBuiltOutput(session).outputText;
+        const preview = makeCompactPreview(rawText);
+        const completedAt = Date.now();
+        const isAmbiguousCrash =
+          result.stopReason === 'error' &&
+          Boolean(result.handleClosed || session.handle !== handle) &&
+          !turnAbort.signal.aborted;
+
+        if (isAmbiguousCrash) {
+          this.markBindingDeliveryUncertain(session, generation);
+          await this.retireDriverHandleOnly(session, 'ambiguous_post_write_disconnect');
+        } else {
+          const bIdx = session.nativeBindings.findIndex((b) => b.generation === generation);
+          if (bIdx >= 0) {
+            const cur = session.nativeBindings[bIdx]!;
+            session.nativeBindings[bIdx] = {
+              ...cur,
+              turnRange: {
+                firstTurn: cur.turnRange.firstTurn,
+                lastTurn: turnNumber,
+              },
+            };
+          }
+        }
+
+        this.settleActiveTurn(session, {
+          turnId,
+          turnNumber,
+          origin,
+          userPrompt,
+          effectiveTier,
+          startedAt,
+          completedAt,
+          outputText: rawText,
+          ...(result.finalText ? { authoritativeFinalAnswer: result.finalText } : {}),
+          outputPreview: preview,
+          stopReason: result.stopReason,
+          diagnostic: result.diagnostic,
+          deliveryUncertain: isAmbiguousCrash || undefined,
+          handleClosed: Boolean(result.handleClosed || isAmbiguousCrash),
+          submissionRecord,
+        });
+      })
+      .catch(async (err: unknown) => {
+        if (session.activeTurnId !== turnId) return;
+        const wasCancelled = turnAbort.signal.aborted;
+        const errMeta = err as { promptDispatched?: boolean; handleClosed?: boolean } | null;
+        const promptMayHaveDispatched = errMeta?.promptDispatched !== false;
+        const diag = err instanceof Error ? err.message : String(err);
+        const rawText = getActiveTurnBuiltOutput(session).outputText;
+        const preview = makeCompactPreview(rawText);
+        const isAmbiguousDisconnect = promptMayHaveDispatched && !wasCancelled;
+        const shouldCloseHandle =
+          wasCancelled ||
+          isAmbiguousDisconnect ||
+          Boolean(errMeta?.handleClosed) ||
+          session.handle !== handle;
+
+        if (isAmbiguousDisconnect) {
+          this.markBindingDeliveryUncertain(session, generation);
+        }
+        if (shouldCloseHandle) {
+          await this.retireDriverHandleOnly(
+            session,
+            wasCancelled ? 'turn_cancelled_exception' : 'ambiguous_turn_exception',
+          );
+        }
+
+        this.settleActiveTurn(session, {
+          turnId,
+          turnNumber,
+          origin,
+          userPrompt,
+          effectiveTier,
+          startedAt,
+          completedAt: Date.now(),
+          outputText: rawText,
+          outputPreview: preview,
+          stopReason: wasCancelled ? 'cancelled' : 'error',
+          diagnostic: diag,
+          deliveryUncertain: isAmbiguousDisconnect || undefined,
+          handleClosed: shouldCloseHandle,
+          submissionRecord,
+        });
+      });
+  }
+
+  private settleActiveTurn(
+    session: LiveLogicalSession,
+    settled: {
+      readonly turnId: string;
+      readonly turnNumber: number;
+      readonly origin: TurnOrigin;
+      readonly userPrompt: string;
+      readonly effectiveTier: PermissionTier;
+      readonly startedAt: number;
+      readonly completedAt: number;
+      readonly outputText: string;
+      readonly authoritativeFinalAnswer?: string;
+      readonly outputPreview?: string;
+      readonly stopReason: StopReason;
+      readonly diagnostic?: string;
+      readonly deliveryUncertain?: boolean;
+      readonly handleClosed: boolean;
+      readonly submissionRecord?: {
+        readonly scopeKey: string;
+        readonly submissionId: string;
+        readonly payloadDigest: string;
+      };
+    },
+  ): void {
+    // Cancel any leftover pending requests for this turn
+    for (const [reqId, pending] of session.pendingRequests.entries()) {
+      session.pendingRequests.delete(reqId);
+      pending.deferred.resolve({ outcome: 'cancelled' });
+      this.pushEvent(
+        session,
+        { type: 'action_revoked', requestId: reqId, reason: 'turn settled' },
+        settled.turnId,
+      );
+    }
+
+    const builtSegments = buildTurnOutputFromActiveSegments(
+      session.activeTurnSegments,
+      session.activeTurnLastWorkSeq,
+      settled.outputText,
+      {
+        authoritativeFinalAnswer: settled.authoritativeFinalAnswer,
+        omittedProgressCount: session.activeTurnOmittedProgressCount,
+        turnStreamTruncated: session.activeTurnStreamTruncated,
+      },
+    );
+    if (builtSegments.synthesizedClosingSegment) {
+      this.pushEvent(
+        session,
+        {
+          type: 'message_segment',
+          segmentId: builtSegments.synthesizedClosingSegment.segmentId,
+          role: 'assistant',
+          mode: 'replace',
+          text: builtSegments.synthesizedClosingSegment.text,
+          phase: 'final_answer',
+          final: true,
+        },
+        settled.turnId,
+      );
+    }
+    const effectivePreview =
+      makeCompactPreview(builtSegments.outputText) ?? settled.outputPreview;
+
+    const completedEv = this.pushEvent(
+      session,
+      {
+        type: 'turn_completed',
+        turnId: settled.turnId,
+        stopReason: settled.stopReason,
+        startedAt: settled.startedAt,
+        completedAt: settled.completedAt,
+        ...(settled.deliveryUncertain ? { deliveryUncertain: true } : {}),
+        ...(builtSegments.closingSegmentId
+          ? { closingSegmentId: builtSegments.closingSegmentId }
+          : {}),
+        ...(effectivePreview ? { outputPreview: effectivePreview } : {}),
+        ...(settled.diagnostic ? { diagnostic: settled.diagnostic } : {}),
+      },
+      settled.turnId,
+    );
+
+    const existingTurn = session.turns.get(settled.turnId);
+    const finalRecord: PersistedTurnRecord = {
+      turnId: settled.turnId,
+      turnNumber: settled.turnNumber,
+      origin: settled.origin,
+      agentId: session.pinnedChoices.agentId,
+      promptText: settled.userPrompt,
+      ...(existingTurn?.attachments?.length ? { attachments: existingTurn.attachments } : {}),
+      permissionTier: settled.effectiveTier,
+      ...(session.pinnedChoices.model ? { model: session.pinnedChoices.model } : {}),
+      ...(session.pinnedChoices.effort ? { effort: session.pinnedChoices.effort } : {}),
+      startedAt: settled.startedAt,
+      ...(existingTurn?.startedSeq !== undefined ? { startedSeq: existingTurn.startedSeq } : {}),
+      completedAt: settled.completedAt,
+      timingProvenance:
+        settled.completedAt >= settled.startedAt ? 'measured' : 'unmeasured',
+      completedSeq: completedEv.seq,
+      stopReason: settled.stopReason,
+      ...(settled.diagnostic ? { diagnostic: settled.diagnostic } : {}),
+      ...(session.activeTurnAutoDeniedCount > 0
+        ? { autoDeniedCount: session.activeTurnAutoDeniedCount }
+        : {}),
+      ...(settled.deliveryUncertain ? { deliveryUncertain: true } : {}),
+      ...(builtSegments.closingSegmentId
+        ? { closingSegmentId: builtSegments.closingSegmentId }
+        : {}),
+      segments: builtSegments.segments,
+      segmentsComplete: true,
+      ...(effectivePreview ? { outputPreview: effectivePreview } : {}),
+      outputText: builtSegments.outputText,
+      outputTotalChars: builtSegments.outputTotalChars,
+      outputByteLength: builtSegments.outputByteLength,
+      outputTruncated: builtSegments.outputTruncated,
+    };
+
+    session.turns.set(settled.turnId, finalRecord);
+    session.turnsRevision += 1;
+    this.pruneInMemoryTurns(session);
+
+    session.activeTurnId = undefined;
+    session.activeTurnAbort = undefined;
+    session.activeTurnOutputCache = undefined;
+    session.activeTurnSawTool = false;
+    session.activeTurnLastWorkSeq = 0;
+    session.activeTurnAssistantBytes = 0;
+    session.activeTurnOmittedProgressCount = 0;
+    session.activeTurnStreamTruncated = false;
+    session.activeTurnSegments.clear();
+    session.activeTurnThoughtFirstSeq.clear();
+    session.lastTurnId = settled.turnId;
+    session.lastTurnSettledAt = settled.completedAt;
+    if (settled.submissionRecord) {
+      session.lastSettledSubmission = {
+        scopeKey: settled.submissionRecord.scopeKey,
+        submissionId: settled.submissionRecord.submissionId,
+        payloadDigest: settled.submissionRecord.payloadDigest,
+        turnId: settled.turnId,
+      };
+      const epKey = `${settled.submissionRecord.scopeKey}\0${settled.submissionRecord.submissionId}`;
+      if (this.recentEphemeralSettlements.size >= 256) {
+        const now = settled.completedAt;
+        for (const [k, v] of this.recentEphemeralSettlements.entries()) {
+          if (v.expiresAt <= now) this.recentEphemeralSettlements.delete(k);
+        }
+        if (this.recentEphemeralSettlements.size >= 256) {
+          const oldest = this.recentEphemeralSettlements.keys().next().value;
+          if (oldest !== undefined) this.recentEphemeralSettlements.delete(oldest);
+        }
+      }
+      this.recentEphemeralSettlements.set(epKey, {
+        expiresAt: settled.completedAt + IDEMPOTENCY_TTL_MS,
+        payloadDigest: settled.submissionRecord.payloadDigest,
+        sessionId: session.sessionId,
+        turnId: settled.turnId,
+        retainTranscripts: session.retainTranscripts,
+      });
+    }
+    session.lastOutputPreview = effectivePreview;
+    session.lastStopReason = settled.stopReason;
+    session.lastDiagnostic = settled.diagnostic;
+
+    if (settled.stopReason === 'error') {
+      session.state = 'failed';
+    } else if (settled.handleClosed || !session.handle) {
+      session.state = 'closed';
+    } else {
+      session.state = 'idle';
+    }
+
+    if (session.role === 'subagent' && settled.stopReason !== 'cancelled') {
+      session.hadOwnerWaiterAtSettle = session.activeOwnerWaiterCount > 0;
+      session.detachedWakeTurnId = settled.turnId;
+      session.detachedWakeSetAt = settled.completedAt;
+      session.pendingDelivery = {
+        turnId: settled.turnId,
+        expiresAt: settled.completedAt + STALE_DETACHED_WAKE_MS,
+        waitTokenHash: session.waitTokenHash,
+        detachedWake: true,
+      };
+    }
+
+    this.flushSessionCheckpoint(session, finalRecord);
+    this.bumpStateRevision();
+    this.notifyWaiters(session);
+  }
+
+  private pruneInMemoryTurns(session: LiveLogicalSession): void {
+    if (session.turns.size <= MAX_LIVE_TURN_RECORDS) return;
+    const ordered = [...session.turns.values()].sort((a, b) => a.turnNumber - b.turnNumber);
+    let pruned = false;
+    while (ordered.length > MAX_LIVE_TURN_RECORDS) {
+      const victim = ordered.shift()!;
+      session.turns.delete(victim.turnId);
+      pruned = true;
+    }
+    if (pruned) session.turnsRevision += 1;
+  }
+
+  private acknowledgeTurnDeliveredToOwner(
+    session: LiveLogicalSession,
+    turnId: string,
+  ): void {
+    let changed = false;
+    if (session.lastMcpDeliveredTurnId !== turnId) {
+      session.lastMcpDeliveredTurnId = turnId;
+      changed = true;
+    }
+    session.lastCollectedTurnId = turnId;
+    if (session.detachedWakeTurnId === turnId) {
+      session.detachedWakeTurnId = undefined;
+      session.detachedWakeSetAt = undefined;
+      session.wakeClaimExpiresAt = undefined;
+      changed = true;
+    }
+    if (session.pendingDelivery?.turnId === turnId) {
+      session.pendingDelivery = undefined;
+      changed = true;
+    }
+    if (changed) {
+      this.flushSessionCheckpoint(session);
+      this.bumpStateRevision();
+    }
+  }
+
+  private async waitForSessionConvergence(
+    session: LiveLogicalSession,
+    targetTurnId: string | undefined,
+    waitMs: number,
+    signal: AbortSignal | undefined,
+    includeWaitToken: boolean,
+    markCollectedOnFullInline: boolean,
+    options?: {
+      readonly ackOwnerDeliveryOnFullInline?: boolean;
+      readonly trackAsOwnerWaiter?: boolean;
+    },
+  ): Promise<WaitSnapshot> {
+    const boundedWaitMs = Math.max(0, Math.min(MAX_HOST_WAIT_MS, Math.floor(waitMs)));
+    const deadline = Date.now() + boundedWaitMs;
+    const ackOwner = options?.ackOwnerDeliveryOnFullInline ?? markCollectedOnFullInline;
+    const trackOwner = options?.trackAsOwnerWaiter ?? markCollectedOnFullInline;
+
+    if (trackOwner) {
+      session.activeOwnerWaiterCount += 1;
+    }
+
+    try {
+      while (true) {
+        let turnRecord: PersistedTurnRecord | undefined;
+        if (targetTurnId) {
+          turnRecord =
+            session.turns.get(targetTurnId) ??
+            (session.retainTranscripts
+              ? this.retainedStore.getTurn(session.sessionId, targetTurnId)
+              : undefined);
+          if (turnRecord && session.activeTurnId !== targetTurnId && !isPersistedTurnSettled(turnRecord)) {
+            turnRecord = this.normalizeRecoveredColdTurn(turnRecord);
+            session.turns.set(turnRecord.turnId, turnRecord);
+          }
+          if (!turnRecord && session.activeTurnId !== targetTurnId) {
+            throw new Error(
+              `TURN_NOT_FOUND: Turn "${targetTurnId}" was not found on session "${session.sessionId}".`,
+            );
+          }
+        } else {
+          turnRecord = session.activeTurnId
+            ? session.turns.get(session.activeTurnId)
+            : session.lastTurnId
+              ? (session.turns.get(session.lastTurnId) ??
+                (session.retainTranscripts
+                  ? this.retainedStore.getTurn(session.sessionId, session.lastTurnId)
+                  : undefined))
+              : undefined;
+          if (
+            turnRecord &&
+            session.activeTurnId !== turnRecord.turnId &&
+            !isPersistedTurnSettled(turnRecord)
+          ) {
+            turnRecord = this.normalizeRecoveredColdTurn(turnRecord);
+            session.turns.set(turnRecord.turnId, turnRecord);
+          }
+        }
+
+        const isTargetTurnSettled =
+          Boolean(turnRecord && isPersistedTurnSettled(turnRecord)) &&
+          session.activeTurnId !== turnRecord?.turnId;
+
+        if (isTargetTurnSettled && turnRecord) {
+          const snap = buildBoundedWaitSnapshot({
+            status: 'settled',
+            session: this.toSummary(session),
+            turnId: turnRecord.turnId,
+            cursor: session.nextSeq - 1,
+            output: turnRecord.outputText,
+            outputTotalChars: turnRecord.outputTotalChars,
+            outputTruncated: turnRecord.outputTruncated,
+            stopReason: turnRecord.stopReason,
+            diagnostic: turnRecord.diagnostic,
+            autoDeniedCount: turnRecord.autoDeniedCount,
+            deliveryUncertain: turnRecord.deliveryUncertain,
+          });
+          if (!signal?.aborted && !snap.outputTruncated) {
+            if (markCollectedOnFullInline) {
+              session.lastCollectedTurnId = turnRecord.turnId;
+            }
+            if (ackOwner) {
+              this.acknowledgeTurnDeliveredToOwner(session, turnRecord.turnId);
+            }
+          }
+          return snap;
+        }
+
+        if (session.state === 'requires_action' && session.pendingRequests.size > 0) {
+          return buildBoundedWaitSnapshot({
+            status: 'requires_action',
+            session: this.toSummary(session),
+            turnId: session.activeTurnId,
+            cursor: session.nextSeq - 1,
+            pendingRequests: [...session.pendingRequests.values()].map((e) => e.request),
+          });
+        }
+
+        if (
+          session.state === 'idle' ||
+          session.state === 'closed' ||
+          session.state === 'failed'
+        ) {
+          const fallbackStopReason: StopReason =
+            turnRecord?.stopReason ??
+            session.lastStopReason ??
+            (session.state === 'failed' ? 'error' : 'completed');
+          const snap = buildBoundedWaitSnapshot({
+            status: 'settled',
+            session: this.toSummary(session),
+            turnId: turnRecord?.turnId ?? session.lastTurnId,
+            cursor: session.nextSeq - 1,
+            output: turnRecord?.outputText,
+            outputTotalChars: turnRecord?.outputTotalChars,
+            outputTruncated: turnRecord?.outputTruncated,
+            stopReason: fallbackStopReason,
+            diagnostic: turnRecord?.diagnostic ?? session.lastDiagnostic,
+            autoDeniedCount: turnRecord?.autoDeniedCount,
+            deliveryUncertain: turnRecord?.deliveryUncertain ?? session.deliveryUncertain,
+          });
+          const resolvedTurnId = turnRecord?.turnId ?? session.lastTurnId;
+          if (resolvedTurnId && !signal?.aborted && !snap.outputTruncated) {
+            if (markCollectedOnFullInline) {
+              session.lastCollectedTurnId = resolvedTurnId;
+            }
+            if (ackOwner) {
+              this.acknowledgeTurnDeliveredToOwner(session, resolvedTurnId);
+            }
+          }
+          return snap;
+        }
+
+        const remaining = deadline - Date.now();
+        if (remaining <= 0 || signal?.aborted) {
+          return buildBoundedWaitSnapshot({
+            status: 'running',
+            session: this.toSummary(session),
+            turnId: session.activeTurnId,
+            cursor: session.nextSeq - 1,
+            ...(includeWaitToken && session.role === 'subagent'
+              ? { waitToken: session.waitToken }
+              : {}),
+          });
+        }
+
+        await new Promise<void>((resolveWait) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            session.stateChangeWaiters.delete(finish);
+            signal?.removeEventListener('abort', finish);
+            resolveWait();
+          };
+          const timer = setTimeout(finish, remaining);
+          session.stateChangeWaiters.add(finish);
+          signal?.addEventListener('abort', finish, { once: true });
+        });
+      }
+    } finally {
+      if (trackOwner) {
+        session.activeOwnerWaiterCount = Math.max(0, session.activeOwnerWaiterCount - 1);
+      }
+    }
+  }
+
+  private buildSettledSubmissionSnapshot(
+    principal: OpaqueCallerPrincipal,
+    sessionOrHeader: LiveLogicalSession | PersistedLogicalSessionHeader,
+    turnRecord: PersistedTurnRecord,
+  ): WaitSnapshot {
+    const normalized = 'waitToken' in sessionOrHeader ? turnRecord : this.normalizeRecoveredColdTurn(turnRecord);
+    const summary =
+      'waitToken' in sessionOrHeader
+        ? this.toSummary(sessionOrHeader, principal)
+        : this.toRetainedSummary(sessionOrHeader, principal);
+    const cursor =
+      'waitToken' in sessionOrHeader ? sessionOrHeader.nextSeq - 1 : sessionOrHeader.latestSeq;
+    return buildBoundedWaitSnapshot({
+      status: 'settled',
+      session: summary,
+      turnId: normalized.turnId,
+      cursor,
+      output: normalized.outputText,
+      outputTotalChars: normalized.outputTotalChars,
+      outputTruncated: normalized.outputTruncated,
+      stopReason: normalized.stopReason,
+      diagnostic: normalized.diagnostic,
+      autoDeniedCount: normalized.autoDeniedCount,
+      deliveryUncertain: normalized.deliveryUncertain,
+    });
+  }
+
+  private runWithAuthenticatedIdempotency(params: {
+    readonly principal: OpaqueCallerPrincipal;
+    readonly operation: string;
+    readonly targetKey: string;
+    readonly clientRequestId: string | undefined;
+    readonly payloadDigest: string | (() => string);
+    readonly existingSession?: LiveLogicalSession;
+    readonly compute: (submissionRecord?: {
+      readonly scopeKey: string;
+      readonly submissionId: string;
+      readonly payloadDigest: string;
+    }) => Promise<WaitSnapshot>;
+  }): Promise<WaitSnapshot> {
+    const trimmed = params.clientRequestId?.trim();
+    if (!trimmed) return params.compute(undefined);
+
+    const resolvedDigest =
+      typeof params.payloadDigest === 'function' ? params.payloadDigest() : params.payloadDigest;
+    const scopeKey = buildPrincipalIdempotencyScopeKey(params.principal);
+    const cacheKey = `${scopeKey}\0${params.operation}\0${params.targetKey}\0${trimmed}`;
+
+    const inFlight = this.inFlightSubmissions.get(cacheKey);
+    if (inFlight) {
+      if (inFlight.payloadDigest !== resolvedDigest) {
+        return Promise.reject(
+          new Error(
+            `CONFLICT_IDEMPOTENCY_PAYLOAD_MISMATCH: Idempotency key "${trimmed}" reused with a different request payload.`,
+          ),
+        );
+      }
+      return inFlight.promise;
+    }
+
+    const matchesSettled = (sub: LiveLogicalSession['lastSettledSubmission']): boolean =>
+      Boolean(
+        sub &&
+          sub.submissionId === trimmed &&
+          (sub.scopeKey === undefined || sub.scopeKey === scopeKey),
+      );
+
+    // 1. Check explicit existingSession or any live session matching `(scopeKey, submissionId)`
+    const liveCandidates = params.existingSession
+      ? [params.existingSession]
+      : [...this.liveSessions.values()];
+    for (const cand of liveCandidates) {
+      if (!matchesSettled(cand.lastSettledSubmission)) continue;
+      const lastSettled = cand.lastSettledSubmission!;
+      if (lastSettled.payloadDigest !== resolvedDigest) {
+        return Promise.reject(
+          new Error(
+            `CONFLICT_IDEMPOTENCY_PAYLOAD_MISMATCH: Idempotency key "${trimmed}" was already settled with a different request payload.`,
+          ),
+        );
+      }
+      const turnRecord =
+        cand.turns.get(lastSettled.turnId) ??
+        (cand.retainTranscripts
+          ? this.retainedStore.getTurn(cand.sessionId, lastSettled.turnId)
+          : undefined);
+      if (turnRecord && isPersistedTurnSettled(turnRecord)) {
+        return Promise.resolve(
+          this.buildSettledSubmissionSnapshot(params.principal, cand, turnRecord),
+        );
+      }
+    }
+
+    // 2. Check durable retained headers (recovers first-turn retries across daemon restarts!)
+    if (!params.existingSession) {
+      const retainedHeader = this.retainedStore.findBySettledSubmission(scopeKey, trimmed);
+      if (retainedHeader?.lastSettledSubmission) {
+        if (retainedHeader.lastSettledSubmission.payloadDigest !== resolvedDigest) {
+          return Promise.reject(
+            new Error(
+              `CONFLICT_IDEMPOTENCY_PAYLOAD_MISMATCH: Idempotency key "${trimmed}" was already settled with a different request payload.`,
+            ),
+          );
+        }
+        const turnRecord = this.retainedStore.getTurn(
+          retainedHeader.sessionId,
+          retainedHeader.lastSettledSubmission.turnId,
+        );
+        if (turnRecord) {
+          return Promise.resolve(
+            this.buildSettledSubmissionSnapshot(params.principal, retainedHeader, turnRecord),
+          );
+        }
+      }
+    }
+
+    // 3. Check recent retention-disabled settlement ring within retry window
+    const epKey = `${scopeKey}\0${trimmed}`;
+    const epHit = this.recentEphemeralSettlements.get(epKey);
+    if (epHit) {
+      if (epHit.expiresAt > Date.now()) {
+        if (epHit.payloadDigest !== resolvedDigest) {
+          return Promise.reject(
+            new Error(
+              `CONFLICT_IDEMPOTENCY_PAYLOAD_MISMATCH: Idempotency key "${trimmed}" was already settled with a different request payload.`,
+            ),
+          );
+        }
+        if (!epHit.retainTranscripts) {
+          return Promise.reject(
+            new Error(
+              `DELIVERY_UNCERTAIN_EPHEMERAL_RETRY: Submission "${trimmed}" already executed on retention-disabled session "${epHit.sessionId}" (${epHit.turnId}), and its transient result was already evicted.`,
+            ),
+          );
+        }
+      } else {
+        this.recentEphemeralSettlements.delete(epKey);
+      }
+    }
+
+    const promise = params.compute({
+      scopeKey,
+      submissionId: trimmed,
+      payloadDigest: resolvedDigest,
+    });
+    const tracked = promise.finally(() => {
+      if (this.inFlightSubmissions.get(cacheKey)?.promise === tracked) {
+        this.inFlightSubmissions.delete(cacheKey);
+      }
+    });
+    this.inFlightSubmissions.set(cacheKey, {
+      payloadDigest: resolvedDigest,
+      promise: tracked,
+    });
+    return tracked;
+  }
+
+  private assertNativeSessionResumeAllowed(
+    principal: OpaqueCallerPrincipal,
+    driverId: string,
+    targetId: string,
+    nativeSessionId: string,
+    requestedRole: SessionRole,
+    allowDeletedReimport = false,
+  ): void {
+    const bound = this.findAnyBoundNativeSession(driverId, targetId, nativeSessionId);
+    const tombstone = this.tombstoneStore.get(driverId, targetId, nativeSessionId);
+    const saturated = this.tombstoneStore.isTargetSaturated(driverId, targetId);
+
+    if (bound?.tombstoned || tombstone?.kind === 'delivery_uncertain') {
+      if (principal.kind === 'mcp_model') {
+        throw new AuthorizationError(
+          'AUTH_DENIED',
+          `Native session "${nativeSessionId}" is marked delivery_uncertain or unauthorized.`,
+        );
+      }
+      throw new Error(
+        `Native session "${nativeSessionId}" is marked delivery_uncertain and cannot be resumed or imported.`,
+      );
+    }
+
+    if (principal.kind === 'mcp_model') {
+      if (tombstone?.role === 'side_chat' || bound?.role === 'side_chat') {
+        throw new AuthorizationError(
+          'AUTH_DENIED',
+          `Native session "${nativeSessionId}" is not accessible to model principals.`,
+        );
+      }
+      if (bound) {
+        if (
+          bound.ownerConversationId !== principal.ownerConversationId ||
+          (isWorkerModelPrincipal(principal) &&
+            !bound.authorizedWorkerIds.includes(principal.workerConversationId))
+        ) {
+          throw new AuthorizationError(
+            'AUTH_OWNER_MISMATCH',
+            `Native session "${nativeSessionId}" is bound to another conversation.`,
+          );
+        }
+        throw new Error(
+          `Native session "${nativeSessionId}" is already bound to session "${bound.sessionId}"; call send(sessionId="${bound.sessionId}") instead.`,
+        );
+      }
+      if (tombstone && tombstone.role === 'subagent') {
+        if (
+          tombstone.delegationOwnerId !== principal.ownerConversationId ||
+          isWorkerModelPrincipal(principal)
+        ) {
+          throw new AuthorizationError(
+            'AUTH_OWNER_MISMATCH',
+            `Native session "${nativeSessionId}" belongs to another conversation.`,
+          );
+        }
+      } else if (saturated) {
+        throw new AuthorizationError(
+          'AUTH_POLICY_VIOLATION',
+          `Native target "${targetId}" privacy tombstone index is saturated; unbound native session resume is blocked for model principals.`,
+        );
+      }
+      return;
+    }
+
+    if (bound) {
+      if (requestedRole === 'side_chat' && bound.role === 'subagent') {
+        throw new AuthorizationError(
+          'AUTH_OWNER_MISMATCH',
+          `Native session "${nativeSessionId}" is already bound to a delegated subagent.`,
+        );
+      }
+      if (
+        principal.kind === 'mcp_app' &&
+        bound.role === 'side_chat' &&
+        bound.sideChatAccess !== 'ui_private'
+      ) {
+        throw new AuthorizationError(
+          'AUTH_OWNER_MISMATCH',
+          `Native session "${nativeSessionId}" belongs to a local CLI session.`,
+        );
+      }
+      if (
+        principal.kind === 'direct_cli' &&
+        bound.role === 'side_chat' &&
+        ((bound.sideChatAccess === 'ui_private' && !principal.allowUiPrivateAccess) ||
+          (bound.sideChatAccess !== 'ui_private' &&
+            bound.ownerConversationId !== principal.cliWorkspaceScopeId))
+      ) {
+        throw new AuthorizationError(
+          'AUTH_OWNER_MISMATCH',
+          `Native session "${nativeSessionId}" belongs to another scope.`,
+        );
+      }
+      throw new Error(
+        `Native session "${nativeSessionId}" is already bound to session "${bound.sessionId}".`,
+      );
+    }
+
+    if (tombstone) {
+      if (tombstone.role === 'subagent') {
+        throw new AuthorizationError(
+          'AUTH_OWNER_MISMATCH',
+          `Native session "${nativeSessionId}" was created by a delegated subagent.`,
+        );
+      }
+      if (principal.kind === 'mcp_app' && tombstone.sideChatAccess !== 'ui_private') {
+        throw new AuthorizationError(
+          'AUTH_OWNER_MISMATCH',
+          `Native session "${nativeSessionId}" belongs to a local CLI session.`,
+        );
+      }
+      if (
+        principal.kind === 'direct_cli' &&
+        ((tombstone.sideChatAccess === 'ui_private' && !principal.allowUiPrivateAccess) ||
+          (tombstone.sideChatAccess !== 'ui_private' &&
+            tombstone.cliWorkspaceScopeId &&
+            tombstone.cliWorkspaceScopeId !== principal.cliWorkspaceScopeId))
+      ) {
+        throw new AuthorizationError(
+          'AUTH_OWNER_MISMATCH',
+          `Native session "${nativeSessionId}" belongs to another scope.`,
+        );
+      }
+      if (tombstone.kind === 'deleted_by_user' && !allowDeletedReimport) {
+        throw new Error(
+          `Native session "${nativeSessionId}" was previously deleted; enable "Include deleted native records" to re-import it.`,
+        );
+      }
+    }
+  }
+
+  // =========================================================================
+  // Public Pool API (Every Entry Point Enforces `OpaqueCallerPrincipal`)
+  // =========================================================================
+
+  async listAgents(
+    principal: OpaqueCallerPrincipal,
     cwd?: string,
     pluginDataDir?: string,
     callerEnv?: Readonly<Record<string, string>>,
   ): Promise<readonly TargetDescriptor[]> {
-    this.touch();
-    const driver = this.requireDriver(driverId);
-    return driver.listTargets(cwd, pluginDataDir, callerEnv);
+    if (principal.kind === 'mcp_app' || principal.kind === 'file_token_readonly') {
+      authorizeGlobalOperation(
+        principal,
+        principal.kind === 'file_token_readonly'
+          ? 'app_probe_catalog'
+          : 'app_get_workbench_state',
+      );
+    } else {
+      authorizeGlobalOperation(principal, 'inspect_agents');
+    }
+    return this.panelService.listUnifiedAgents(cwd, pluginDataDir, callerEnv);
   }
 
-  listSessions(
-    includeClosed = false,
-    callerOwnerId?: string,
-    driverFilter?: string,
-  ): SessionSummary[] {
-    this.touch();
-    const list: SessionSummary[] = [];
+  listSessionsPaginated(
+    principal: OpaqueCallerPrincipal,
+    options: {
+      readonly role?: SessionRole;
+      readonly includeClosed?: boolean;
+      readonly includeArchived?: boolean;
+      readonly offset?: number;
+      readonly limit?: number;
+    } = {},
+  ): {
+    readonly sessions: readonly SessionSummary[];
+    readonly hasMore: boolean;
+    readonly nextOffset?: number;
+  } {
+    const requestedRole: SessionRole =
+      options.role ?? (principal.kind === 'direct_cli' ? 'side_chat' : 'subagent');
+    authorizeGlobalOperation(
+      principal,
+      requestedRole === 'side_chat' ? 'list_side_chats' : 'list_subagents',
+    );
+
+    const includeClosed = options.includeClosed ?? true;
+    const includeArchived = options.includeArchived ?? false;
     const seenIds = new Set<string>();
-    for (const session of this.sessions.values()) {
-      if (!includeClosed && session.state === 'closed') continue;
-      if (driverFilter && session.driver.driverId !== driverFilter) continue;
-      if (
-        !isAuthorizedSessionPrincipal({
-          ownerConversationId: session.ownerConversationId,
-          authorizedWorkerIds: session.authorizedWorkerIds,
-          callerOwnerId,
-        })
-      ) {
-        continue;
+    const candidates: Array<
+      | { readonly kind: 'live'; readonly pinned: boolean; readonly updatedAt: number; readonly live: LiveLogicalSession }
+      | { readonly kind: 'retained'; readonly pinned: boolean; readonly updatedAt: number; readonly header: PersistedLogicalSessionHeader }
+    > = [];
+
+    for (const live of this.liveSessions.values()) {
+      if (!includeClosed && (live.state === 'closed' || live.state === 'failed')) continue;
+      if (!includeArchived && live.archived) continue;
+      if (canPrincipalViewSessionInList(principal, this.toAuthTarget(live), requestedRole)) {
+        seenIds.add(live.sessionId);
+        candidates.push({
+          kind: 'live',
+          pinned: Boolean(live.pinned),
+          updatedAt: live.updatedAt,
+          live,
+        });
       }
-      seenIds.add(session.sessionId);
-      list.push(this.toSummary(session));
     }
 
     if (includeClosed) {
-      const retained = this.retainedStore.listAuthorizedRetainedSummaries(
-        callerOwnerId,
-        driverFilter,
-        seenIds,
-      );
-      list.push(...retained);
-    }
-
-    return list.sort((a, b) => b.updatedAt - a.updatedAt);
-  }
-
-  hasHydratedSessionHistory(sessionId: string): boolean {
-    const live = this.sessions.get(sessionId);
-    if (live && this.servesSessionFromRam(live)) {
-      return live.turnHistory.size > 0 && live.ring.length > live.ringHead;
-    }
-    return this.retainedStore.hasSessionEvents(sessionId);
-  }
-
-  async listNativeSessions(input: ListNativeSessionsInput): Promise<NativeSessionListPage> {
-    if (this.disposed) {
-      throw new Error('SessionPool is shutting down and cannot list native sessions.');
-    }
-    this.touch();
-    const driver = this.requireDriver(input.driver);
-    if (!driver.listNativeSessions) {
-      throw new Error(`Driver "${driver.driverId}" does not support native session listing.`);
-    }
-    if (this.reservedSessionSlots >= this.poolMaxActiveSessions) {
-      await this.reclaimAndAssertCapacitySlot();
-    }
-    const explicitCwd = input.cwd?.trim() ? input.cwd.trim() : undefined;
-    const callerConfigPath = resolveCallerScopedConfigPath(
-      input.callerEnv,
-      this.options.globalConfigPath,
-    );
-    const loadedConfig = loadHarnessPluginConfig({
-      cwd: explicitCwd,
-      pluginDataDir: input.pluginDataDir,
-      globalConfigPath: callerConfigPath,
-      ...(input.callerEnv ? { env: input.callerEnv } : {}),
-    });
-    const convOverrides = input.callerOwnerId
-      ? this.conversationStore.get(input.callerOwnerId, driver.driverId)
-      : undefined;
-    const resolvedTarget =
-      input.target?.trim() ||
-      convOverrides?.defaultTarget ||
-      loadedConfig.merged.acp.defaultTarget ||
-      undefined;
-
-    const listAbort = new AbortController();
-    const onCallerAbort = () => listAbort.abort(input.signal?.reason);
-    input.signal?.addEventListener('abort', onCallerAbort, { once: true });
-    if (input.signal?.aborted) listAbort.abort(input.signal.reason);
-    this.inFlightAuxAborts.add(listAbort);
-    this.pendingSessionStarts += 1;
-
-    let page: Awaited<ReturnType<NonNullable<SubagentDriver['listNativeSessions']>>>;
-    try {
-      page = await driver.listNativeSessions({
-        ...(resolvedTarget ? { targetId: resolvedTarget } : {}),
-        ...(explicitCwd ? { cwd: explicitCwd } : {}),
-        ...(input.cursor !== undefined && input.cursor.length > 0 ? { cursor: input.cursor } : {}),
-        ...(input.pluginDataDir ? { pluginDataDir: input.pluginDataDir } : {}),
-        ...(input.callerEnv ? { callerEnv: input.callerEnv } : {}),
-        config: loadedConfig.merged,
-        signal: listAbort.signal,
-      });
-    } finally {
-      input.signal?.removeEventListener('abort', onCallerAbort);
-      this.inFlightAuxAborts.delete(listAbort);
-      this.pendingSessionStarts = Math.max(0, this.pendingSessionStarts - 1);
-    }
-
-    const callerSessions = this.listSessions(true, input.callerOwnerId, driver.driverId);
-    const boundByNativeKey = new Map<string, SessionSummary>();
-    for (const s of callerSessions) {
-      if (!s.nativeSessionId) continue;
-      const key = `${s.targetId}::${s.nativeSessionId}`;
-      if (!boundByNativeKey.has(key)) {
-        boundByNativeKey.set(key, s);
-      }
-    }
-
-    const sessions: NativeSessionSummary[] = page.sessions.map((item) => {
-      const bound = boundByNativeKey.get(`${item.targetId}::${item.nativeSessionId}`);
-      if (bound) {
-        return {
-          ...item,
-          boundSessionId: bound.sessionId,
-          ...(bound.name ? { boundSessionName: bound.name } : {}),
-          historyHydrated: this.hasHydratedSessionHistory(bound.sessionId),
-        };
-      }
-      const otherHolder = this.findNativeSessionHolder({
-        driver: driver.driverId,
-        targetId: item.targetId,
-        nativeSessionId: item.nativeSessionId,
-      });
-      if (otherHolder) {
-        return {
-          ...item,
-          boundElsewhere: true,
-        };
-      }
-      return item;
-    });
-
-    return {
-      driver: driver.driverId,
-      targetId: page.targetId,
-      ...(page.cwd ? { cwd: page.cwd } : {}),
-      sessions,
-      ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
-    };
-  }
-
-  private applyHydratedHistoryToSession(
-    session: ManagedSession,
-    hydratedTurns: readonly HydratedNativeTurn[],
-    totalTurnCount?: number,
-  ): void {
-    if (hydratedTurns.length === 0) return;
-
-    const effectiveTotalTurns = Math.max(
-      hydratedTurns.length,
-      totalTurnCount !== undefined && Number.isSafeInteger(totalTurnCount)
-        ? totalTurnCount
-        : hydratedTurns.length,
-    );
-    const slice =
-      hydratedTurns.length > MAX_LIVE_TURN_HISTORY
-        ? hydratedTurns.slice(-MAX_LIVE_TURN_HISTORY)
-        : hydratedTurns;
-    const baseTurnOffset = effectiveTotalTurns - slice.length;
-
-    const preserveUndelivered =
-      !session.retainTranscripts &&
-      this.hasPendingUnretainedOutput(session) &&
-      session.lastTurnId !== undefined
-        ? {
-            turnId: session.lastTurnId,
-            output: session.turnOutputs.get(session.lastTurnId) ?? session.currentTurnOutput,
-          }
-        : undefined;
-
-    session.turnHistory.clear();
-    session.turnOutputs.clear();
-    session.persistedTurnIds.clear();
-    session.ring = [];
-    session.ringHead = 0;
-    session.eventBytes = 0;
-    session.nextSeq = Math.max(1, session.nextSeq);
-    session.historyEpoch += 1;
-    session.lastDiagnostic = undefined;
-
-    const now = Date.now();
-    const baseTs = Math.min(session.createdAt, now - slice.length * 1_000);
-    const persistedTurnsToWrite: Array<{
-      meta: Omit<TranscriptTurnRecord, 'outputText'>;
-      outputText: string;
-    }> = [];
-    const allEvents: SessionEvent[] = [];
-
-    for (let idx = 0; idx < slice.length; idx++) {
-      const ht = slice[idx]!;
-      const turnNumber = baseTurnOffset + idx + 1;
-      const turnId = `turn-${turnNumber}`;
-      const origin: TranscriptTurnRecord['origin'] = turnNumber === 1 ? 'parent' : 'user_resume';
-      const boundedPrompt = truncateUtf8Safe(
-        ht.promptText || '(Prompt)',
-        MAX_STORED_PROMPT_BYTES,
-      ).slice;
-      const promptPreview = truncateUtf8Safe(
-        boundedPrompt.replace(/\s+/g, ' ').trim(),
-        180,
-      ).slice;
-      const fullOut = ht.outputText ?? '';
-      const boundedOut = truncateUtf8Safe(fullOut, MAX_RETAINED_TURN_OUTPUT_BYTES);
-      const outputPreview =
-        boundedOut.slice.length > 0
-          ? truncateUtf8Safe(boundedOut.slice.replace(/\s+/g, ' ').trim(), 240).slice
-          : undefined;
-      const stopReason: StopReason = ht.stopReason ?? 'completed';
-      const startedAt = baseTs + idx * 1_000;
-      const completedAt = startedAt + 500;
-
-      allEvents.push({
-        seq: session.nextSeq++,
-        timestamp: startedAt,
-        turnId,
-        payload: {
-          type: 'turn_started',
-          turnId,
-          origin,
-          ...(promptPreview ? { promptPreview } : {}),
-        },
-      });
-      for (const evPayload of ht.events) {
-        allEvents.push({
-          seq: session.nextSeq++,
-          timestamp: startedAt + 250,
-          turnId,
-          payload: capDeltaPayloadForRing(evPayload),
-        });
-      }
-      allEvents.push({
-        seq: session.nextSeq++,
-        timestamp: completedAt,
-        turnId,
-        payload: {
-          type: 'turn_completed',
-          turnId,
-          stopReason,
-          finalText: '',
-          ...(ht.diagnostic ? { diagnostic: ht.diagnostic } : {}),
-        },
-      });
-
-      const meta: Omit<TranscriptTurnRecord, 'outputText'> = {
-        turnId,
-        turnNumber,
-        origin,
-        promptText: boundedPrompt,
-        permissionTier: session.permissionTier,
-        ...(session.currentModel ? { model: session.currentModel } : {}),
-        ...(session.currentEffort ? { effort: session.currentEffort } : {}),
-        startedAt,
-        completedAt,
-        stopReason,
-        ...(ht.diagnostic ? { diagnostic: ht.diagnostic } : {}),
-        ...(outputPreview ? { outputPreview } : {}),
-        outputTotalChars: boundedOut.slice.length,
-        ...(boundedOut.truncated ? { outputTruncated: true } : {}),
-      };
-      session.turnHistory.set(turnId, meta);
-      if (idx >= slice.length - 2) {
-        session.turnOutputs.set(turnId, boundedOut.slice);
-      }
-      persistedTurnsToWrite.push({ meta, outputText: boundedOut.slice });
-    }
-
-    if (preserveUndelivered?.output !== undefined) {
-      session.turnOutputs.set(preserveUndelivered.turnId, preserveUndelivered.output);
-    }
-
-    const compacted = compactEventsWithGapMarkers(allEvents, MAX_RETAINED_EVENTS_BYTES);
-    for (const ev of compacted) {
-      const bytes = estimateEventBytes(ev.payload);
-      session.ring.push({ event: ev, bytes });
-      session.eventBytes += bytes;
-    }
-
-    session.turnCount = effectiveTotalTurns;
-    const lastMeta = persistedTurnsToWrite[persistedTurnsToWrite.length - 1]?.meta;
-    session.lastTurnId = lastMeta?.turnId ?? `turn-${effectiveTotalTurns}`;
-    session.lastStopReason = lastMeta?.stopReason ?? 'completed';
-    session.lastOutputPreview = lastMeta?.outputPreview;
-    session.lastDiagnostic = lastMeta?.diagnostic;
-    session.lastObservedSeq = session.nextSeq - 1;
-    if (!preserveUndelivered) {
-      session.lastMcpDeliveredTurnId = session.lastTurnId;
-    }
-
-    if (session.retainTranscripts) {
-      session.persistenceTail = session.persistenceTail
-        .then(async () => {
-          await this.retainedStore.clearSessionTurns(session.sessionId);
-          for (const item of persistedTurnsToWrite) {
-            await this.retainedStore.saveTurnCompleted(
-              session.sessionId,
-              item.meta,
-              item.outputText,
-            );
-            session.persistedTurnIds.add(item.meta.turnId);
-          }
-          await this.retainedStore.saveCompactedEvents(session.sessionId, compacted);
-          await this.persistRetainedSessionSnapshot(
-            session,
-            session.state === 'closed' ? session.updatedAt : undefined,
-          );
-        })
-        .catch(() => {});
-    }
-  }
-
-  async importNativeSession(input: ImportNativeSessionInput): Promise<SessionSummary> {
-    if (this.disposed) {
-      throw new Error('SessionPool is shutting down and cannot import sessions.');
-    }
-    this.touch();
-    const nativeId = input.nativeSessionId?.trim();
-    if (!nativeId) {
-      throw new Error('nativeSessionId must be a non-empty string.');
-    }
-    const cwd = input.cwd?.trim();
-    if (!cwd) {
-      throw new Error('cwd must be a non-empty path.');
-    }
-    const driver = this.requireDriver(input.driver);
-    if (!driver.supportsColdResume) {
-      throw new Error(`Driver "${driver.driverId}" does not support importing native sessions.`);
-    }
-
-    const explicitTarget = input.target?.trim() || undefined;
-    const foreignHolder = this.findNativeSessionHolder({
-      driver: driver.driverId,
-      targetId: explicitTarget,
-      nativeSessionId: nativeId,
-    });
-    if (foreignHolder && foreignHolder.ownerConversationId !== input.callerOwnerId) {
-      throw new Error(
-        `Native session "${nativeId}" is already bound to another conversation and cannot be imported here.`,
-      );
-    }
-
-    const existing = this.listSessions(true, input.callerOwnerId, driver.driverId).find(
-      (s) => s.nativeSessionId === nativeId && (!explicitTarget || s.targetId === explicitTarget),
-    );
-    if (existing) {
-      const liveExisting = this.sessions.get(existing.sessionId);
-      if (liveExisting?.state === 'starting') {
-        throw new Error(
-          `Session ${existing.sessionId} is currently starting or hydrating; wait and retry.`,
-        );
-      }
-      if (
-        this.hasHydratedSessionHistory(existing.sessionId) ||
-        existing.state === 'running' ||
-        existing.state === 'requires_action' ||
-        Boolean(liveExisting?.handle)
-      ) {
-        return existing;
-      }
-
-      if (this.reservedSessionSlots >= this.poolMaxActiveSessions) {
-        await this.reclaimAndAssertCapacitySlot();
-      }
-
-      // Repair missing native history in-place while preserving existing sessionId & alias
-      const resumeStub: ResumeSessionInput = {
-        sessionId: existing.sessionId,
-        prompt: '(hydrate)',
-        ...(input.callerOwnerId ? { callerOwnerId: input.callerOwnerId } : {}),
-        ...(input.pluginDataDir ? { pluginDataDir: input.pluginDataDir } : {}),
-        ...(input.callerEnv ? { callerEnv: input.callerEnv } : {}),
-        expectedDriver: driver.driverId,
-      };
-      const session =
-        this.sessions.get(existing.sessionId) ??
-        (() => {
-          const auth = this.retainedStore.readAuthorizedSessionRecord({
-            sessionId: existing.sessionId,
-            callerOwnerId: input.callerOwnerId,
-            expectedDriver: driver.driverId,
+      for (const header of this.retainedStore.listHeaders()) {
+        if (seenIds.has(header.sessionId)) continue;
+        if (!includeArchived && header.archived) continue;
+        if (canPrincipalViewSessionInList(principal, this.toAuthTarget(header), requestedRole)) {
+          candidates.push({
+            kind: 'retained',
+            pinned: Boolean(header.pinned),
+            updatedAt: header.updatedAt,
+            header,
           });
-          if (auth.status === 'expired') {
-            throw new Error(`Session "${existing.sessionId}" expired before history repair.`);
-          }
-          return this.hydrateManagedSessionFromRetained(auth.record, driver, resumeStub);
-        })();
-
-      if (session.state === 'starting' || session.state === 'running' || Boolean(session.handle)) {
-        throw new Error(
-          `Session ${session.sessionId} is currently busy (${session.state}); wait and retry.`,
-        );
-      }
-
-      const previousState = session.state;
-      const repairAbort = new AbortController();
-      const onCallerAbort = () => repairAbort.abort(input.signal?.reason);
-      input.signal?.addEventListener('abort', onCallerAbort, { once: true });
-      if (input.signal?.aborted) repairAbort.abort(input.signal.reason);
-
-      session.startupAbort = repairAbort;
-      session.startupInterrupted = false;
-      session.state = 'starting';
-      session.updatedAt = Date.now();
-      this.sessions.set(session.sessionId, session);
-
-      const callerEnv = {
-        ...captureSanitizedCallerEnv(process.env),
-        ...session.configEnv,
-        ...(input.callerEnv ?? {}),
-      };
-      const callerConfigPath = resolveCallerScopedConfigPath(
-        callerEnv,
-        this.options.globalConfigPath,
-      );
-      const loadedConfig = loadHarnessPluginConfig({
-        cwd: session.cwd,
-        pluginDataDir: input.pluginDataDir ?? session.pluginDataDir,
-        globalConfigPath: callerConfigPath,
-        env: callerEnv,
-      });
-      const convOverrides = session.ownerConversationId
-        ? this.conversationStore.get(session.ownerConversationId, driver.driverId)
-        : undefined;
-      const effective = resolveEffectiveSessionChoices({
-        driverId: driver.driverId,
-        loadedConfig,
-        conversationOverrides: convOverrides,
-        explicit: { target: session.targetId },
-        defaultTargetFallback: session.targetId,
-      });
-      const openDefaults = driver.resolveOpenDefaults?.(loadedConfig.merged, session.targetId);
-      const runtimePreference = assertRuntimePreference(
-        session.resolvedRuntime ?? effective.runtime ?? openDefaults?.runtime ?? 'auto',
-        'runtime',
-      );
-
-      let openedHandle: DriverSessionHandle | undefined;
-      try {
-        openedHandle = await driver.openSession(
-          {
-            sessionId: session.sessionId,
-            cwd: session.cwd,
-            additionalDirectories: session.additionalDirectories,
-            permissionTier: session.permissionTier,
-            maxPermissionTier: effective.effectiveMaxTier,
-            runtimePreference,
-            config: loadedConfig.merged,
-            ...(session.targetId && session.targetId !== driver.driverId
-              ? { target: session.targetId }
-              : {}),
-            resumeNativeSessionId: session.nativeSessionId,
-            hydrateHistory: true,
-            ...(session.currentModel ? { model: session.currentModel } : {}),
-            ...(session.currentEffort ? { effort: session.currentEffort } : {}),
-            ...(input.pluginDataDir ?? session.pluginDataDir
-              ? { pluginDataDir: input.pluginDataDir ?? session.pluginDataDir }
-              : {}),
-            callerEnv,
-            onHistoryHydrated: (turns, totalTurnCount) => {
-              this.applyHydratedHistoryToSession(session, turns, totalTurnCount);
-            },
-          },
-          this.createSink(session),
-          repairAbort.signal,
-        );
-        session.targetId = openedHandle.targetId;
-        session.nativeSessionId = openedHandle.nativeSessionId;
-        session.resolvedRuntime = openedHandle.resolvedRuntime;
-        if (openedHandle.currentModel) session.currentModel = openedHandle.currentModel;
-        if (openedHandle.currentEffort) session.currentEffort = openedHandle.currentEffort;
-      } catch (err: unknown) {
-        session.startupAbort = undefined;
-        if (!session.handle && session.state === 'starting') {
-          session.state = previousState;
-          session.updatedAt = Date.now();
-          this.notifyWaiters(session);
         }
-        throw err;
-      } finally {
-        input.signal?.removeEventListener('abort', onCallerAbort);
-        await openedHandle?.close().catch(() => {});
       }
-
-      session.startupAbort = undefined;
-      if (!session.handle && session.state === 'starting') {
-        session.state = 'closed';
-        session.currentTurnSettled = true;
-        session.updatedAt = Date.now();
-        this.notifyWaiters(session);
-        await session.persistenceTail;
-        await this.persistRetainedSessionSnapshot(session, session.updatedAt);
-        const summary = this.toSummary(session);
-        if (!session.handle && session.state === 'closed' && !this.hasPendingUnretainedOutput(session)) {
-          this.sessions.delete(session.sessionId);
-        }
-        return summary;
-      }
-      return this.toSummary(session);
     }
 
-    if (this.reservedSessionSlots >= this.poolMaxActiveSessions) {
-      await this.reclaimAndAssertCapacitySlot();
-    }
-
-    const effectiveCallerEnv = {
-      ...captureSanitizedCallerEnv(process.env),
-      ...(input.callerEnv ?? {}),
-    };
-    const callerConfigPath = resolveCallerScopedConfigPath(
-      effectiveCallerEnv,
-      this.options.globalConfigPath,
-    );
-    const loadedConfig = loadHarnessPluginConfig({
-      cwd,
-      pluginDataDir: input.pluginDataDir,
-      globalConfigPath: callerConfigPath,
-      env: effectiveCallerEnv,
-    });
-    const convOverrides = input.callerOwnerId
-      ? this.conversationStore.get(input.callerOwnerId, driver.driverId)
-      : undefined;
-    const effective = resolveEffectiveSessionChoices({
-      driverId: driver.driverId,
-      loadedConfig,
-      conversationOverrides: convOverrides,
-      explicit: {
-        ...(explicitTarget ? { target: explicitTarget } : {}),
-        ...(input.runtime ? { runtime: input.runtime } : {}),
-        ...(input.permissionTier ? { permissionTier: input.permissionTier } : {}),
-      },
-      defaultTargetFallback:
-        explicitTarget ?? loadedConfig.merged.acp.defaultTarget ?? driver.driverId,
-    });
-    const resolvedTargetId = effective.targetId ?? driver.driverId;
-    const targetHolder = this.findNativeSessionHolder({
-      driver: driver.driverId,
-      targetId: resolvedTargetId,
-      nativeSessionId: nativeId,
-    });
-    if (targetHolder && targetHolder.ownerConversationId !== input.callerOwnerId) {
-      throw new Error(
-        `Native session "${nativeId}" is already bound to another conversation and cannot be imported here.`,
-      );
-    }
-    if (targetHolder && targetHolder.ownerConversationId === input.callerOwnerId) {
-      return this.importNativeSession({ ...input, target: resolvedTargetId });
-    }
-
-    const openDefaults = driver.resolveOpenDefaults?.(loadedConfig.merged, resolvedTargetId);
-    const runtimePreference = assertRuntimePreference(
-      effective.runtime ?? openDefaults?.runtime ?? 'auto',
-      'runtime',
-    );
-    const effectiveModel = effective.model ?? openDefaults?.model;
-    const effectiveEffort = effective.effort ?? openDefaults?.effort;
-
-    let canonicalRoots: readonly string[] = [];
-    try {
-      canonicalRoots = canonicalizeAllowedRoots(cwd, []);
-    } catch {
-      canonicalRoots = [];
-    }
-
-    const sessionId = randomUUID();
-    const viewToken = randomBytes(16).toString('hex');
-    const waitToken = randomBytes(16).toString('hex');
-    const aliasName = this.allocateSessionAlias(
-      input.callerOwnerId,
-      driver.driverId,
-      sessionId,
-      input.name,
-    );
-    let transcriptFileUri: string | undefined;
-    try {
-      transcriptFileUri = writeSessionRoutingStub({
-        baseDir: input.pluginDataDir || this.stateDir,
-        sessionId,
-        driver: driver.driverId,
-        viewToken,
-      }).fileUri;
-    } catch {
-      transcriptFileUri = undefined;
-    }
-
-    const startupAbort = new AbortController();
-    const onImportAbort = () => startupAbort.abort(input.signal?.reason);
-    input.signal?.addEventListener('abort', onImportAbort, { once: true });
-    if (input.signal?.aborted) startupAbort.abort(input.signal.reason);
-
-    const now = Date.now();
-    const session: ManagedSession = {
-      sessionId,
-      name: aliasName,
-      driver,
-      cwd,
-      additionalDirectories: [],
-      canonicalRoots,
-      permissionTier: effective.effectiveTier,
-      maxPermissionTier: effective.effectiveMaxTier,
-      ...(effectiveModel ? { currentModel: effectiveModel } : {}),
-      ...(effectiveEffort ? { currentEffort: effectiveEffort } : {}),
-      idleTtlMs: this.options.sessionIdleTtlMs ?? loadedConfig.merged.sessionIdleTtlMs,
-      keepOpen: true,
-      retainTranscripts: true,
-      activeTurnApprovalPolicy: 'ask',
-      currentTurnAutoDeniedCount: 0,
-      uncollectedPagedOutput: false,
-      viewToken,
-      waitToken,
-      ...(input.label ? { label: input.label } : {}),
-      ...(input.callerOwnerId ? { ownerConversationId: input.callerOwnerId } : {}),
-      authorizedWorkerIds: new Set(),
-      ...(transcriptFileUri ? { transcriptFileUri } : {}),
-      ...(input.pluginDataDir ? { pluginDataDir: input.pluginDataDir } : {}),
-      configEnv: captureCallerConfigEnv(effectiveCallerEnv),
-      targetId: resolvedTargetId,
-      nativeSessionId: nativeId,
-      capabilities: { steer: false, resume: false },
-      startupAbort,
-      startupInterrupted: false,
-      state: 'starting',
-      turnCount: 0,
-      ring: [],
-      ringHead: 0,
-      eventBytes: 0,
-      nextSeq: 1,
-      lastObservedSeq: 0,
-      lastCoalescedAt: 0,
-      pendingRequests: new Map(),
-      resolvedRequestIds: new Set(),
-      rememberedScopes: new Set(),
-      turnHistory: new Map(),
-      turnOutputs: new Map(),
-      persistedTurnIds: new Set(),
-      currentTurnSettled: true,
-      activeMcpWaiters: 0,
-      liveStreamTail: '',
-      historyEpoch: 0,
-      createdAt: now,
-      updatedAt: now,
-      lifecycleTail: Promise.resolve(),
-      persistenceTail: Promise.resolve(),
-      waiters: new Set(),
-    };
-    this.sessions.set(sessionId, session);
-
-    let openedHandle: DriverSessionHandle | undefined;
-    try {
-      openedHandle = await driver.openSession(
-        {
-          sessionId,
-          cwd,
-          additionalDirectories: [],
-          permissionTier: session.permissionTier,
-          maxPermissionTier: session.maxPermissionTier,
-          runtimePreference,
-          config: loadedConfig.merged,
-          ...(resolvedTargetId && resolvedTargetId !== driver.driverId
-            ? { target: resolvedTargetId }
-            : {}),
-          resumeNativeSessionId: nativeId,
-          hydrateHistory: true,
-          ...(effectiveModel ? { model: effectiveModel } : {}),
-          ...(effectiveEffort ? { effort: effectiveEffort } : {}),
-          ...(input.pluginDataDir ? { pluginDataDir: input.pluginDataDir } : {}),
-          callerEnv: effectiveCallerEnv,
-          onCatalogObserved: (catalog) => {
-            this.panelStateService.recordObservedCatalog(
-              driver.driverId,
-              catalog,
-              effectiveCallerEnv,
-            );
-          },
-          onHistoryHydrated: (turns, totalTurnCount) => {
-            this.applyHydratedHistoryToSession(session, turns, totalTurnCount);
-          },
-        },
-        this.createSink(session),
-        startupAbort.signal,
-      );
-      session.targetId = openedHandle.targetId;
-      session.nativeSessionId = openedHandle.nativeSessionId;
-      session.resolvedRuntime = openedHandle.resolvedRuntime;
-      session.permissionTier = openedHandle.effectivePermissionTier;
-      if (openedHandle.currentModel) session.currentModel = openedHandle.currentModel;
-      if (openedHandle.currentEffort) session.currentEffort = openedHandle.currentEffort;
-    } catch (err: unknown) {
-      session.startupAbort = undefined;
-      this.sessions.delete(sessionId);
-      this.releaseSessionAlias(input.callerOwnerId, driver.driverId, sessionId, aliasName);
-      await session.persistenceTail.catch(() => {});
-      unlinkSessionRoutingStub(transcriptFileUri);
-      await this.retainedStore.deleteSession(sessionId, transcriptFileUri).catch(() => {});
-      throw err;
-    } finally {
-      input.signal?.removeEventListener('abort', onImportAbort);
-      await openedHandle?.close().catch(() => {});
-    }
-
-    session.startupAbort = undefined;
-    if (session.startupInterrupted || startupAbort.signal.aborted || this.disposed) {
-      this.sessions.delete(sessionId);
-      this.releaseSessionAlias(input.callerOwnerId, driver.driverId, sessionId, aliasName);
-      await session.persistenceTail.catch(() => {});
-      unlinkSessionRoutingStub(transcriptFileUri);
-      await this.retainedStore.deleteSession(sessionId, transcriptFileUri).catch(() => {});
-      throw new Error(`Import of native session "${nativeId}" was cancelled.`);
-    }
-
-    if (session.ring.length === 0) {
-      const noteEv: SessionEvent = {
-        seq: session.nextSeq++,
-        timestamp: Date.now(),
-        payload: {
-          type: 'status_note',
-          tone: 'info',
-          text: `Attached native session ${session.nativeSessionId} (no prior history replayed by target).`,
-        },
-      };
-      session.ring.push({ event: noteEv, bytes: estimateEventBytes(noteEv.payload) });
-      await this.retainedStore.saveCompactedEvents(sessionId, [noteEv]);
-    }
-
-    session.handle = undefined;
-    session.state = 'closed';
-    session.updatedAt = Date.now();
-    this.notifyWaiters(session);
-    await session.persistenceTail;
-    await this.persistRetainedSessionSnapshot(session, session.updatedAt);
-    const summary = this.toSummary(session);
-    this.sessions.delete(sessionId);
-    return summary;
-  }
-
-  focusTranscriptSession(
-    driver: string,
-    sessionId: string,
-    callerOwnerId?: string,
-  ): { readonly ok: boolean; readonly sessionId: string } {
-    this.touch();
-    if (!callerOwnerId || !callerOwnerId.trim()) {
-      throw new Error('focusTranscriptSession requires a verified callerOwnerId.');
-    }
-    const owner = callerOwnerId.trim();
-    this.pruneExpiredFocusAndWakeLeases();
-    const resolvedId = this.resolveSessionIdentifier(sessionId, owner, driver);
-    const live = this.sessions.get(resolvedId);
-    if (live && this.servesSessionFromRam(live)) {
-      this.requireAuthorizedSession(resolvedId, owner, driver);
-    } else {
-      this.retainedStore.readAuthorizedSessionRecord({
-        sessionId: resolvedId,
-        callerOwnerId: owner,
-        expectedDriver: driver,
-      });
-    }
-    this.lastFocusedSessionByOwnerDriver.set(`${driver}::${owner}`, {
-      sessionId: resolvedId,
-      focusedAt: Date.now(),
-    });
-    return { ok: true, sessionId: resolvedId };
-  }
-
-  resolveTranscriptViewerBootstrap(params: {
-    readonly driver: string;
-    readonly callerOwnerId?: string;
-    readonly requestedSessionId?: string;
-    readonly viewToken?: string;
-  }): {
-    readonly sessionId?: string;
-    readonly viewToken?: string;
-    readonly recentSessions: readonly SessionSummary[];
-  } {
-    this.touch();
-    if (params.callerOwnerId === undefined) {
-      if (!params.requestedSessionId || !params.viewToken) {
-        return { recentSessions: [] };
-      }
-      const resolved = this.resolveSessionIdentifier(
-        params.requestedSessionId,
-        undefined,
-        params.driver,
-      );
-      const live = this.sessions.get(resolved);
-      if (live && this.servesSessionFromRam(live)) {
-        const authLive = this.requireAuthorizedSession(resolved, undefined, params.driver, {
-          capabilityToken: params.viewToken,
-          capabilityKind: 'view',
-        });
-        return {
-          sessionId: authLive.sessionId,
-          viewToken: authLive.viewToken,
-          recentSessions: [],
-        };
-      }
-      const authRetained = this.retainedStore.readAuthorizedSessionRecord({
-        sessionId: resolved,
-        expectedDriver: params.driver,
-        capabilityToken: params.viewToken,
-        capabilityKind: 'view',
-      });
-      if (authRetained.status === 'expired') {
-        return { sessionId: resolved, recentSessions: [] };
-      }
-      return {
-        sessionId: authRetained.record.sessionId,
-        ...(authRetained.record.viewToken ? { viewToken: authRetained.record.viewToken } : {}),
-        recentSessions: [],
-      };
-    }
-
-    const recentSessions = this.listSessions(true, params.callerOwnerId, params.driver).slice(
-      0,
-      16,
+    candidates.sort(
+      (a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt,
     );
 
-    const resolveViewTokenForAuthorized = (targetId: string): string | undefined => {
-      const live = this.sessions.get(targetId);
-      if (live && this.servesSessionFromRam(live)) {
-        this.requireAuthorizedSession(targetId, params.callerOwnerId, params.driver);
-        return live.viewToken;
-      }
-      const rec = this.retainedStore.readAuthorizedSessionRecord({
-        sessionId: targetId,
-        callerOwnerId: params.callerOwnerId,
-        expectedDriver: params.driver,
-      });
-      return rec.status === 'retained' ? rec.record.viewToken : undefined;
-    };
-
-    if (params.requestedSessionId) {
-      const resolved = this.resolveSessionIdentifier(
-        params.requestedSessionId,
-        params.callerOwnerId,
-        params.driver,
-      );
-      const token = resolveViewTokenForAuthorized(resolved);
-      return {
-        sessionId: resolved,
-        ...(token ? { viewToken: token } : {}),
-        recentSessions,
-      };
-    }
-
-    const focusedKey = `${params.driver}::${params.callerOwnerId}`;
-    const focused = this.lastFocusedSessionByOwnerDriver.get(focusedKey);
-    if (focused && Date.now() - focused.focusedAt > FOCUS_SESSION_TTL_MS) {
-      this.lastFocusedSessionByOwnerDriver.delete(focusedKey);
-    } else if (focused && recentSessions.some((s) => s.sessionId === focused.sessionId)) {
-      const token = resolveViewTokenForAuthorized(focused.sessionId);
-      return {
-        sessionId: focused.sessionId,
-        ...(token ? { viewToken: token } : {}),
-        recentSessions,
-      };
-    }
-
-    const firstId = recentSessions[0]?.sessionId;
-    const firstToken = firstId ? resolveViewTokenForAuthorized(firstId) : undefined;
+    const offset = Math.max(0, Math.floor(options.offset ?? 0));
+    const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 100)));
+    const pageCandidates = candidates.slice(offset, offset + limit);
+    const slice = pageCandidates.map((c) =>
+      c.kind === 'live'
+        ? this.toSummary(c.live, principal)
+        : this.toRetainedSummary(c.header, principal),
+    );
+    const hasMore = offset + slice.length < candidates.length;
     return {
-      ...(firstId ? { sessionId: firstId } : {}),
-      ...(firstToken ? { viewToken: firstToken } : {}),
-      recentSessions,
+      sessions: slice,
+      hasMore,
+      ...(hasMore ? { nextOffset: offset + slice.length } : {}),
     };
   }
 
-  resolveAuthorizedPromptRoots(
-    sessionId: string,
-    callerOwnerId?: string,
-    expectedDriver?: string,
-  ): {
-    readonly sessionId: string;
-    readonly cwd: string;
-    readonly additionalDirectories: readonly string[];
-  } {
-    this.touch();
-    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
-    if (this.sessions.has(resolvedId)) {
-      const session = this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver);
-      return {
-        sessionId: session.sessionId,
-        cwd: session.cwd,
-        additionalDirectories: session.additionalDirectories,
-      };
-    }
-    const retained = this.retainedStore.readAuthorizedSessionRecord({
-      sessionId: resolvedId,
-      callerOwnerId,
-      expectedDriver,
-    });
-    if (retained.status === 'expired') {
-      throw new Error(`Session "${resolvedId}" not found (it may have expired or been evicted).`);
-    }
-    return {
-      sessionId: retained.record.sessionId,
-      cwd: retained.record.cwd,
-      additionalDirectories: retained.record.additionalDirectories ?? [],
-    };
+  listSessions(
+    principal: OpaqueCallerPrincipal,
+    options: { readonly role?: SessionRole; readonly includeClosed?: boolean } = {},
+  ): readonly SessionSummary[] {
+    return this.listSessionsPaginated(principal, {
+      ...options,
+      includeArchived: true,
+    }).sessions;
   }
 
-  /**
-   * Model-safe status, final-answer output pager, and pending-request detail pager.
-   * Never returns `thought_delta`, `tool_call`, or `text_delta` events; serves retained turns across `close()`.
-   */
-  peek(
-    sessionId: string,
-    _afterSeq = 0,
-    _limit = 0,
-    callerOwnerId?: string,
-    expectedDriver?: string,
-    outputOffset?: number,
-    outputLimit?: number,
-    requestId?: string,
-    detailsOffset?: number,
-    detailsLimit?: number,
-    turnId?: string,
-    options?: {
-      readonly origin?: 'mcp' | 'ui';
-      readonly waitToken?: string;
-      readonly viewToken?: string;
-    },
-  ): PeekSessionResult {
-    this.touch();
-    const origin = options?.origin ?? 'mcp';
-    const capabilityKind: 'wait' | 'view' | undefined =
-      requestId !== undefined
-        ? options?.waitToken
-          ? 'wait'
-          : undefined
-        : origin === 'ui'
-          ? options?.viewToken
-            ? 'view'
-            : undefined
-          : options?.waitToken
-            ? 'wait'
-            : undefined;
-    const capabilityToken =
-      capabilityKind === 'wait'
-        ? options?.waitToken
-        : capabilityKind === 'view'
-          ? options?.viewToken
-          : undefined;
-    const authCap =
-      capabilityKind && capabilityToken ? { capabilityKind, capabilityToken } : undefined;
-    if (callerOwnerId === undefined && (options?.waitToken || options?.viewToken) && !authCap) {
-      throw new Error('Invalid capability token scope for peek request.');
+  async runSubagent(
+    principal: OpaqueCallerPrincipal,
+    input: RunSubagentInput,
+  ): Promise<WaitSnapshot> {
+    authorizeGlobalOperation(principal, 'create_subagent');
+    this.assertNotClosed();
+    if (principal.kind !== 'mcp_model') {
+      throw new AuthorizationError('AUTH_DENIED', 'runSubagent requires mcp_model principal.');
     }
 
-    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
-    const liveSession = this.sessions.get(resolvedId);
-
-    if (liveSession && this.servesSessionFromRam(liveSession)) {
-      const session = this.requireAuthorizedSession(
-        resolvedId,
-        callerOwnerId,
-        expectedDriver,
-        authCap,
-      );
-      const cursor = session.nextSeq - 1;
-      const effectiveTurnId = turnId ?? session.lastTurnId ?? session.activeTurnId;
-
-      if (turnId !== undefined) {
-        const existsLive =
-          session.activeTurnId === turnId || session.turnHistory.has(turnId);
-        const existsDisk =
-          !existsLive && session.retainTranscripts
-            ? Boolean(this.retainedStore.readTurnMeta(session.sessionId, turnId))
-            : false;
-        if (!existsLive && !existsDisk) {
-          throw new Error(
-            `Turn "${turnId}" not found on session ${resolvedId} (latest turn: ${
-              session.lastTurnId ?? 'none'
-            }).`,
-          );
-        }
-      }
-
-      let outputFields: {
-        outputSlice?: string;
-        outputOffset?: number;
-        outputTotalChars?: number;
-        outputHasMore?: boolean;
-      } = {};
-      if (outputOffset !== undefined && effectiveTurnId) {
-        const full =
-          session.turnOutputs.get(effectiveTurnId) ??
-          (session.retainTranscripts
-            ? this.retainedStore.readTurnOutput(session.sessionId, effectiveTurnId)
-            : undefined) ??
-          (turnId === undefined && effectiveTurnId === session.lastTurnId
-            ? session.currentTurnOutput
-            : undefined);
-        if (full !== undefined) {
-          outputFields = this.sliceOutputForPeek(full, outputOffset, outputLimit);
-        }
-      }
-
-      if (
-        outputOffset !== undefined &&
-        origin === 'mcp' &&
-        session.currentTurnSettled &&
-        effectiveTurnId === session.lastTurnId
-      ) {
-        this.markTurnDeliveredToMcp(session);
-        if (!outputFields.outputHasMore) {
-          session.uncollectedPagedOutput = false;
-          session.firstDeliveredAt = Date.now();
-        }
-      }
-
-      let detailsFields: {
-        detailsSlice?: string;
-        detailsOffset?: number;
-        detailsTotalChars?: number;
-        detailsHasMore?: boolean;
-      } = {};
-      if (requestId !== undefined) {
-        const pendingEntry = session.pendingRequests.get(requestId);
-        if (!pendingEntry) {
-          throw new Error(
-            `No pending action request "${requestId}" found on session ${resolvedId} (pending: ${session.pendingRequests.size}).`,
-          );
-        }
-        const fullDetails = pendingEntry.rawDetailsJson ?? '';
-        detailsFields = this.sliceDetailsForPeek(fullDetails, detailsOffset, detailsLimit);
-      }
-
-      return {
-        session: this.toSummary(session),
-        ...(effectiveTurnId ? { turnId: effectiveTurnId } : {}),
-        cursor,
-        ...outputFields,
-        ...detailsFields,
-      };
-    }
-
-    // Serve from RetainedTranscriptStore (or transient closed RAM copy if unretained) without scanning all turns/events
-    if (liveSession && this.isTerminalSession(liveSession) && !liveSession.retainTranscripts) {
-      this.requireAuthorizedSession(
-        resolvedId,
-        callerOwnerId,
-        expectedDriver,
-        authCap,
-      );
-      if (requestId !== undefined) {
-        throw new Error(
-          `No pending action request "${requestId}" found on closed session ${resolvedId} (pending: 0).`,
-        );
-      }
-      throw new Error(
-        `Session "${resolvedId}" was closed with retainTranscripts=false; retained turn outputs are unavailable after delivery expiry.`,
-      );
-    }
-
-    const auth = this.retainedStore.readAuthorizedSessionRecord({
-      sessionId: resolvedId,
-      callerOwnerId,
-      expectedDriver,
-      ...(authCap ? authCap : {}),
-    });
-    if (auth.status === 'expired') {
-      throw new Error(
-        `Session "${resolvedId}" transcript has expired or been evicted from retention.`,
-      );
-    }
-    if (requestId !== undefined) {
-      throw new Error(
-        `No pending action request "${requestId}" found on closed session ${resolvedId} (pending: 0).`,
-      );
-    }
-
-    const effectiveTurnId = turnId ?? auth.record.lastTurnId;
-    if (turnId !== undefined && !this.retainedStore.readTurnMeta(resolvedId, turnId)) {
-      throw new Error(
-        `Turn "${turnId}" not found on session ${resolvedId} (latest turn: ${
-          auth.record.lastTurnId ?? 'none'
-        }).`,
-      );
-    }
-
-    let outputFields: {
-      outputSlice?: string;
-      outputOffset?: number;
-      outputTotalChars?: number;
-      outputHasMore?: boolean;
-    } = {};
-    if (outputOffset !== undefined && effectiveTurnId) {
-      if (origin === 'mcp' && effectiveTurnId === auth.record.lastTurnId) {
-        this.wakeClaimLeases.delete(resolvedId);
-        this.queueClearConversationWake(resolvedId);
-      }
-      const full = this.retainedStore.readTurnOutput(resolvedId, effectiveTurnId);
-      if (full !== undefined) {
-        outputFields = this.sliceOutputForPeek(full, outputOffset, outputLimit);
-      }
-    }
-
-    return {
-      session: auth.session,
-      ...(effectiveTurnId ? { turnId: effectiveTurnId } : {}),
-      cursor: auth.record.latestSeq,
-      ...outputFields,
-    };
-  }
-
-  /**
-   * Owner-authorized live & retained transcript stream (`app_read_transcript`),
-   * strictly bounded per response (`<= 64 KiB` inline output per turn, paged turns)
-   * so multi-turn transcripts never approach IPC frame limits.
-   */
-  readTranscript(
-    params: {
-      readonly sessionId: string;
-      readonly afterSeq?: number;
-      readonly callerOwnerId?: string;
-      readonly expectedDriver?: string;
-      readonly viewToken?: string;
-    } & ReadTranscriptRequestOptions,
-  ): ReadTranscriptResult {
-    this.touch();
-    const resolvedId = this.resolveSessionIdentifier(
-      params.sessionId,
-      params.callerOwnerId,
-      params.expectedDriver,
-    );
-    const afterSeq = Math.max(0, Math.floor(params.afterSeq ?? 0));
-    const live = this.sessions.get(resolvedId);
-    const viewCap = params.viewToken
-      ? ({ capabilityKind: 'view', capabilityToken: params.viewToken } as const)
-      : undefined;
-
-    if (live && this.servesSessionFromRam(live)) {
-      const session = this.requireAuthorizedSession(
-        resolvedId,
-        params.callerOwnerId,
-        params.expectedDriver,
-        viewCap,
-      );
-      const transcriptStatus: ReadTranscriptResult['status'] = this.isTerminalSession(session)
-        ? 'retained'
-        : 'live';
-      const cursor = session.nextSeq - 1;
-      const isCardScope = params.scope === 'card';
-      const sortedMeta = [...session.turnHistory.values()].sort(
-        (a, b) => a.turnNumber - b.turnNumber,
-      );
-      const totalTurns = sortedMeta.length;
-      const lastTurn = sortedMeta[sortedMeta.length - 1];
-      const targetCardTurnId =
-        params.focusTurnId ??
-        params.includeOutputForTurnId ??
-        session.activeTurnId ??
-        session.lastTurnId;
-
-      const buildBoundedLiveTurn = (
-        t: TranscriptTurnRecord,
-        includeBody: boolean,
-      ): TranscriptTurnRecord => {
-        const rawOut =
-          session.turnOutputs.get(t.turnId) ??
-          (session.retainTranscripts
-            ? this.retainedStore.readTurnOutput(session.sessionId, t.turnId)
-            : undefined) ??
-          t.outputText;
-        if (!includeBody || rawOut === undefined) {
-          const { outputText: _drop, ...metaOnly } = t;
-          return {
-            ...metaOnly,
-            ...(rawOut !== undefined && metaOnly.outputTotalChars === undefined
-              ? { outputTotalChars: rawOut.length }
-              : {}),
-          };
-        }
-        const bounded = truncateUtf8Safe(rawOut, MAX_INLINE_TRANSCRIPT_TURN_OUTPUT_BYTES);
-        return {
-          ...t,
-          outputText: bounded.slice,
-          outputTotalChars: rawOut.length,
-          ...(t.outputTruncated || bounded.truncated ? { outputTruncated: true } : {}),
-        };
-      };
-
-      const isOwnerVerifiedView = params.callerOwnerId !== undefined || !session.ownerConversationId;
-      const pendingRequests = [...session.pendingRequests.values()]
-        .slice(0, MAX_DETAILED_PENDING_REQUESTS)
-        .map((e) => {
-          if (isOwnerVerifiedView) return e.request;
-          const {
-            questions: _q,
-            schemaSummary: _ss,
-            schemaFields: _sf,
-            detailsPreview: _dp,
-            detailsTruncated: _dt,
-            detailsTotalChars: _dtc,
-            details: _d,
-            ...redacted
-          } = e.request;
-          return redacted;
-        });
-
-      if (isCardScope) {
-        const cardTurnMeta = targetCardTurnId
-          ? (session.turnHistory.get(targetCardTurnId) ??
-            (session.retainTranscripts
-              ? this.retainedStore.readSingleTurnRecord(session.sessionId, targetCardTurnId)
-              : undefined))
-          : lastTurn;
-        const turnsVersion = `live-card:${session.turnCount}:${cardTurnMeta?.completedAt ?? 0}:${
-          session.currentTurnSettled ? 1 : 0
-        }:${session.historyEpoch}:${targetCardTurnId ?? ''}`;
-        const turnsOmitted = params.knownTurnsVersion === turnsVersion;
-        const turns =
-          !turnsOmitted && cardTurnMeta ? [buildBoundedLiveTurn(cardTurnMeta, true)] : [];
-        return {
-          status: transcriptStatus,
-          session: this.toSummary(session),
-          cursor,
-          events: [],
-          turns,
-          totalTurns,
-          turnsVersion,
-          ...(turnsOmitted ? { turnsOmitted: true } : {}),
-          pendingRequests,
-          ...(this.isLiveSessionWakeVisible(session) ? { needsConversationWake: true } : {}),
-        };
-      }
-
-      const firstLiveSeq = session.ring[session.ringHead]?.event.seq;
-      const gapBeforeSeq =
-        afterSeq > 0 && firstLiveSeq !== undefined && firstLiveSeq > afterSeq + 1
-          ? firstLiveSeq
-          : undefined;
-      const startIdx = findFirstSlotIndexAfterSeq(session.ring, session.ringHead, afterSeq);
-      const events: SessionEvent[] = [];
-      for (let i = startIdx; i < session.ring.length; i++) {
-        const slot = session.ring[i];
-        if (slot) events.push(slot.event);
-      }
-      if (cursor > session.lastObservedSeq) {
-        session.lastObservedSeq = cursor;
-      }
-
-      const limit = Math.max(1, Math.min(params.turnsLimit ?? DEFAULT_TRANSCRIPT_TURNS_LIMIT, 64));
-      let selectedMeta = sortedMeta.length > limit ? sortedMeta.slice(-limit) : sortedMeta;
-      if (params.focusTurnId && !selectedMeta.some((t) => t.turnId === params.focusTurnId)) {
-        const focused = sortedMeta.find((t) => t.turnId === params.focusTurnId);
-        if (focused) {
-          selectedMeta = [focused, ...selectedMeta.slice(-(limit - 1))].sort(
-            (a, b) => a.turnNumber - b.turnNumber,
-          );
-        }
-      }
-
-      const extraOutputId = params.includeOutputForTurnId ?? '';
-      const turnsVersion = `live:${session.turnCount}:${lastTurn?.completedAt ?? 0}:${
-        session.currentTurnSettled ? 1 : 0
-      }:${session.historyEpoch}:${limit}:${extraOutputId}`;
-      const turnsOmitted = params.knownTurnsVersion === turnsVersion && !extraOutputId;
-      const inlineBodyIds = new Set<string>([
-        ...(lastTurn ? [lastTurn.turnId] : []),
-        ...(params.focusTurnId ? [params.focusTurnId] : []),
-        ...(params.includeOutputForTurnId ? [params.includeOutputForTurnId] : []),
-      ]);
-      const turns: TranscriptTurnRecord[] = turnsOmitted
-        ? []
-        : selectedMeta.map((t) => buildBoundedLiveTurn(t, inlineBodyIds.has(t.turnId)));
-
-      return {
-        status: transcriptStatus,
-        session: this.toSummary(session),
-        cursor,
-        ...(gapBeforeSeq !== undefined ? { gapBeforeSeq } : {}),
-        events,
-        turns,
-        totalTurns,
-        ...(totalTurns > selectedMeta.length ? { turnsHasMore: true } : {}),
-        turnsVersion,
-        ...(turnsOmitted ? { turnsOmitted: true } : {}),
-        pendingRequests,
-        ...(this.isLiveSessionWakeVisible(session) ? { needsConversationWake: true } : {}),
-      };
-    }
-
-    if (live && this.isTerminalSession(live) && !live.retainTranscripts) {
-      this.requireAuthorizedSession(
-        resolvedId,
-        params.callerOwnerId,
-        params.expectedDriver,
-        viewCap,
-      );
-      return {
-        status: 'expired',
-        cursor: 0,
-        events: [],
-        turns: [],
-        pendingRequests: [],
-      };
-    }
-
-    const retainedRes = this.retainedStore.readAuthorizedRetainedTranscript({
-      sessionId: resolvedId,
-      afterSeq,
-      callerOwnerId: params.callerOwnerId,
-      expectedDriver: params.expectedDriver,
-      ...(params.viewToken ? { viewToken: params.viewToken } : {}),
-      ...(params.scope ? { scope: params.scope } : {}),
-      ...(params.focusTurnId ? { focusTurnId: params.focusTurnId } : {}),
-      ...(params.turnsLimit !== undefined ? { turnsLimit: params.turnsLimit } : {}),
-      ...(params.includeOutputForTurnId
-        ? { includeOutputForTurnId: params.includeOutputForTurnId }
-        : {}),
-      ...(params.knownTurnsVersion ? { knownTurnsVersion: params.knownTurnsVersion } : {}),
-    });
-    if (
-      retainedRes.needsConversationWake &&
-      this.hasActiveWakeLease(resolvedId, retainedRes.session?.lastTurnId)
-    ) {
-      const { needsConversationWake: _hideDuringLease, ...restRetained } = retainedRes;
-      return restRetained;
-    }
-    return retainedRes;
-  }
-
-  async acknowledgeConversationWake(
-    sessionId: string,
-    callerOwnerId?: string,
-    expectedDriver?: string,
-    options?: { readonly turnId?: string; readonly lease?: boolean; readonly release?: boolean },
-  ): Promise<{ readonly ok: boolean; readonly claimed: boolean; readonly turnId?: string }> {
-    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
-    const live = this.sessions.get(resolvedId);
-    let targetTurnId: string | undefined;
-    let hasPendingWake = false;
-
-    if (live && this.servesSessionFromRam(live)) {
-      this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver);
-      targetTurnId = live.lastTurnId;
-      hasPendingWake =
-        Boolean(live.detachedWakeTurnId) &&
-        live.detachedWakeTurnId === targetTurnId &&
-        live.lastMcpDeliveredTurnId !== targetTurnId;
-    } else {
-      const auth = this.retainedStore.readAuthorizedSessionRecord({
-        sessionId: resolvedId,
-        callerOwnerId,
-        expectedDriver,
-      });
-      if (auth.status === 'retained') {
-        targetTurnId = auth.record.lastTurnId;
-        hasPendingWake = Boolean(auth.record.needsConversationWake && targetTurnId);
-      }
-    }
-
-    if (options?.release) {
-      const activeLease = this.wakeClaimLeases.get(resolvedId);
-      if (activeLease && (!options.turnId || activeLease.turnId === options.turnId)) {
-        this.wakeClaimLeases.delete(resolvedId);
-      }
-      return { ok: true, claimed: false, ...(targetTurnId ? { turnId: targetTurnId } : {}) };
-    }
-
-    if (!hasPendingWake || !targetTurnId) {
-      return { ok: true, claimed: false, ...(targetTurnId ? { turnId: targetTurnId } : {}) };
-    }
-    if (options?.turnId && options.turnId !== targetTurnId) {
-      return { ok: true, claimed: false, turnId: targetTurnId };
-    }
-
-    if (options?.lease) {
-      if (this.hasActiveWakeLease(resolvedId, targetTurnId)) {
-        return { ok: true, claimed: false, turnId: targetTurnId };
-      }
-      this.wakeClaimLeases.set(resolvedId, {
-        turnId: targetTurnId,
-        expiresAt: Date.now() + WAKE_CLAIM_LEASE_MS,
-      });
-      return { ok: true, claimed: true, turnId: targetTurnId };
-    }
-
-    this.wakeClaimLeases.delete(resolvedId);
-    if (live) {
-      live.detachedWakeTurnId = undefined;
-      if (live.retainTranscripts) {
-        const clearStep = live.persistenceTail
-          .catch(() => {})
-          .then(async () => {
-            await this.retainedStore.clearConversationWake(resolvedId).catch(() => {});
-          });
-        live.persistenceTail = clearStep;
-        await clearStep;
-      }
-    } else {
-      await this.retainedStore.clearConversationWake(resolvedId).catch(() => {});
-    }
-    return { ok: true, claimed: true, turnId: targetTurnId };
-  }
-
-  private clearSessionDetachedWake(session: ManagedSession): void {
-    this.wakeClaimLeases.delete(session.sessionId);
-    if (session.detachedWakeTurnId !== undefined) {
-      session.detachedWakeTurnId = undefined;
-      if (session.retainTranscripts) {
-        session.persistenceTail = session.persistenceTail
-          .catch(() => {})
-          .then(async () => {
-            await this.retainedStore.clearConversationWake(session.sessionId).catch(() => {});
-          });
-      }
-    }
-  }
-
-  private markTurnDeliveredToMcp(session: ManagedSession): void {
-    if (session.lastTurnId && session.lastMcpDeliveredTurnId !== session.lastTurnId) {
-      session.lastMcpDeliveredTurnId = session.lastTurnId;
-      session.firstDeliveredAt = Date.now();
-    }
-    this.clearSessionDetachedWake(session);
-  }
-
-  private markSnapshotDeliveredToMcp(session: ManagedSession, snap: WaitSnapshot): void {
-    this.markTurnDeliveredToMcp(session);
-    if (!session.retainTranscripts && snap.outputTruncated) {
-      session.uncollectedPagedOutput = true;
-    } else if (snap.status === 'settled' && !snap.outputTruncated) {
-      session.uncollectedPagedOutput = false;
-    }
-  }
-
-  private sliceOutputForPeek(
-    full: string,
-    outputOffset: number,
-    outputLimit?: number,
-  ): {
-    outputSlice: string;
-    outputOffset: number;
-    outputTotalChars: number;
-    outputHasMore: boolean;
-  } {
-    let actualOffset = Math.max(0, Math.floor(outputOffset));
-    if (
-      actualOffset > 0 &&
-      actualOffset < full.length &&
-      isLowSurrogate(full.charCodeAt(actualOffset)) &&
-      isHighSurrogate(full.charCodeAt(actualOffset - 1))
-    ) {
-      actualOffset += 1;
-    }
-    const safeLimit = Math.max(
-      1,
-      Math.min(
-        outputLimit !== undefined ? Math.floor(outputLimit) : MAX_INLINE_OUTPUT_CHARS,
-        MAX_INLINE_OUTPUT_CHARS,
-      ),
-    );
-    const chunk = slicePreservingSurrogates(full, actualOffset, safeLimit);
-    return {
-      outputSlice: chunk,
-      outputOffset: actualOffset,
-      outputTotalChars: full.length,
-      outputHasMore: actualOffset + chunk.length < full.length,
-    };
-  }
-
-  private sliceDetailsForPeek(
-    fullDetails: string,
-    detailsOffset?: number,
-    detailsLimit?: number,
-  ): {
-    detailsSlice: string;
-    detailsOffset: number;
-    detailsTotalChars: number;
-    detailsHasMore: boolean;
-  } {
-    let actualDetailsOffset = Math.max(0, Math.floor(detailsOffset ?? 0));
-    if (
-      actualDetailsOffset > 0 &&
-      actualDetailsOffset < fullDetails.length &&
-      isLowSurrogate(fullDetails.charCodeAt(actualDetailsOffset)) &&
-      isHighSurrogate(fullDetails.charCodeAt(actualDetailsOffset - 1))
-    ) {
-      actualDetailsOffset += 1;
-    }
-    const safeDetailsLimit = Math.max(
-      1,
-      Math.min(
-        detailsLimit !== undefined ? Math.floor(detailsLimit) : 16_384,
-        MAX_INLINE_OUTPUT_CHARS,
-      ),
-    );
-    const detailsChunk = slicePreservingSurrogates(
-      fullDetails,
-      actualDetailsOffset,
-      safeDetailsLimit,
-    );
-    return {
-      detailsSlice: detailsChunk,
-      detailsOffset: actualDetailsOffset,
-      detailsTotalChars: fullDetails.length,
-      detailsHasMore: actualDetailsOffset + detailsChunk.length < fullDetails.length,
-    };
-  }
-
-  async run(input: RunSessionInput): Promise<WaitSnapshot> {
-    if (this.disposed) {
-      throw new Error('SessionPool is shutting down and cannot accept new sessions.');
-    }
-    this.touch();
-    if (!input.prompt || input.prompt.trim().length === 0) {
-      throw new Error('Prompt must not be empty');
-    }
-    if (!input.cwd || input.cwd.trim().length === 0) {
-      throw new Error('cwd must be a non-empty path');
-    }
-
-    const driver = this.requireDriver(input.driver);
-    if (input.resumeNativeSessionId && !driver.supportsColdResume) {
-      throw new Error(`Driver "${driver.driverId}" does not support resumeNativeSessionId.`);
-    }
-    const callerConfigPath = resolveCallerScopedConfigPath(
-      input.callerEnv,
-      this.options.globalConfigPath,
-    );
-    const loadedConfig = loadHarnessPluginConfig({
-      cwd: input.cwd,
-      pluginDataDir: input.pluginDataDir,
-      globalConfigPath: callerConfigPath,
-      ...(input.callerEnv ? { env: input.callerEnv } : {}),
-    });
-    const config = loadedConfig.merged;
-
-    if (this.reservedSessionSlots >= this.poolMaxActiveSessions) {
-      await this.reclaimAndAssertCapacitySlot();
-    }
-
-    const convOverrides = input.callerOwnerId
-      ? this.conversationStore.get(input.callerOwnerId, driver.driverId)
-      : undefined;
-
-    this.pendingSessionStarts += 1;
-    let sessionId: string;
-    let session: ManagedSession;
-    let sink: DriverSessionSink;
-    let openSpec: DriverOpenSpec;
-    let onApprovalRequest: OnApprovalRequest;
-    try {
-      let discoveredTargets: readonly TargetDescriptor[] | undefined;
-      let discoveredDefaultTarget = driver.driverId === 'codex' ? 'codex' : undefined;
-      if (
-        driver.driverId === 'acp' &&
-        !input.target &&
-        !convOverrides?.defaultTarget &&
-        !loadedConfig.workspaceLayer.acpDefaultTarget &&
-        !loadedConfig.pluginLayer.acpDefaultTarget &&
-        !loadedConfig.globalLayer.acpDefaultTarget
-      ) {
-        discoveredTargets = await driver.listTargets(
-          input.cwd,
-          input.pluginDataDir,
-          input.callerEnv,
-        );
-        discoveredDefaultTarget = resolveDefaultTargetFromList(
-          driver.driverId,
-          undefined,
-          discoveredTargets,
-        );
-      }
-
-      if (this.disposed) {
-        throw new Error('SessionPool is shutting down and cannot accept new sessions.');
-      }
-
-      const intent = input.intent !== undefined ? assertTurnIntent(input.intent) : undefined;
-      onApprovalRequest =
-        input.onApprovalRequest !== undefined
-          ? assertOnApprovalRequest(input.onApprovalRequest)
-          : 'ask';
-      const keepOpen = input.keepOpen === true;
-      const effective = resolveEffectiveSessionChoices({
-        driverId: driver.driverId,
-        loadedConfig,
-        conversationOverrides: convOverrides,
-        explicit: {
-          ...(input.target ? { target: input.target } : {}),
-          ...(input.runtime ? { runtime: input.runtime } : {}),
-          ...(input.permissionTier ? { permissionTier: input.permissionTier } : {}),
-          ...(input.model ? { model: input.model } : {}),
-          ...(input.effort ? { effort: input.effort } : {}),
-          ...(intent ? { intent } : {}),
-        },
-        defaultTargetFallback: discoveredDefaultTarget ?? input.target ?? driver.driverId,
-      });
-
-      const resolvedTargetId = effective.targetId ?? driver.driverId;
-      const resumeNativeId = input.resumeNativeSessionId?.trim() || undefined;
-      if (resumeNativeId) {
-        this.assertNativeSessionAvailableForRun({
-          driver: driver.driverId,
-          targetId: resolvedTargetId,
-          nativeSessionId: resumeNativeId,
-          callerOwnerId: input.callerOwnerId,
-        });
-      }
-      const openDefaults = driver.resolveOpenDefaults?.(config, resolvedTargetId);
-      const permissionTier = effective.effectiveTier;
-      const runtimePreference = assertRuntimePreference(
-        effective.runtime ?? openDefaults?.runtime ?? 'auto',
-        'runtime',
-      );
-      const effectiveModel = effective.model ?? openDefaults?.model;
-      const effectiveEffort = effective.effort ?? openDefaults?.effort;
-
-      const extraDirs = input.additionalDirectories ?? [];
-      let canonicalRoots: readonly string[] = [];
-      try {
-        canonicalRoots = canonicalizeAllowedRoots(input.cwd, extraDirs);
-      } catch {
-        canonicalRoots = [];
-      }
-
-      sessionId = randomUUID();
-      const viewToken = randomBytes(16).toString('hex');
-      const waitToken = randomBytes(16).toString('hex');
-      const aliasName = this.allocateSessionAlias(
-        input.callerOwnerId,
-        driver.driverId,
-        sessionId,
-        input.name,
-      );
-
-      let transcriptFileUri: string | undefined;
-      try {
-        const stub = writeSessionRoutingStub({
-          baseDir: input.pluginDataDir || this.stateDir,
-          sessionId,
-          driver: driver.driverId,
-          viewToken,
-        });
-        transcriptFileUri = stub.fileUri;
-      } catch {
-        transcriptFileUri = undefined;
-      }
-
-      const now = Date.now();
-      const startupAbort = new AbortController();
-
-      session = {
-        sessionId,
-        name: aliasName,
-        driver,
+    const runDigest = () =>
+      hashIdempotencyPayload({
         cwd: input.cwd,
-        additionalDirectories: extraDirs,
-        canonicalRoots,
-        permissionTier,
-        maxPermissionTier: effective.effectiveMaxTier,
-        ...(effectiveModel ? { currentModel: effectiveModel } : {}),
-        ...(effectiveEffort ? { currentEffort: effectiveEffort } : {}),
-        idleTtlMs: this.options.sessionIdleTtlMs ?? config.sessionIdleTtlMs,
-        keepOpen,
-        retainTranscripts: config.retainTranscripts,
-        activeTurnApprovalPolicy: onApprovalRequest,
-        currentTurnAutoDeniedCount: 0,
-        uncollectedPagedOutput: false,
-        viewToken,
-        waitToken,
-        ...(input.label ? { label: input.label } : {}),
-        ...(input.callerOwnerId ? { ownerConversationId: input.callerOwnerId } : {}),
-        authorizedWorkerIds: new Set(
-          input.workerConversationId ? [input.workerConversationId] : [],
-        ),
-        ...(transcriptFileUri ? { transcriptFileUri } : {}),
-        ...(input.workerConversationId ? { activeTurnWorkerId: input.workerConversationId } : {}),
-        ...(resumeNativeId ? {} : { activeTurnId: 'turn-1' }),
-        ...(input.pluginDataDir ? { pluginDataDir: input.pluginDataDir } : {}),
-        configEnv: captureCallerConfigEnv(input.callerEnv),
-        targetId: resolvedTargetId,
-        nativeSessionId: resumeNativeId ?? '',
-        capabilities: { steer: false, resume: false },
-        startupAbort,
-        startupInterrupted: false,
-        state: 'starting',
-        turnCount: 0,
-        ring: [],
-        ringHead: 0,
-        eventBytes: 0,
-        nextSeq: 1,
-        lastObservedSeq: 0,
-        lastCoalescedAt: 0,
-        pendingRequests: new Map(),
-        resolvedRequestIds: new Set(),
-        rememberedScopes: new Set(),
-        turnHistory: new Map(),
-        turnOutputs: new Map(),
-        persistedTurnIds: new Set(),
-        currentTurnSettled: false,
-        activeMcpWaiters: 0,
-        liveStreamTail: '',
-        historyEpoch: 0,
-        createdAt: now,
-        updatedAt: now,
-        lifecycleTail: Promise.resolve(),
-        persistenceTail: Promise.resolve(),
-        waiters: new Set(),
-      };
-
-      this.sessions.set(sessionId, session);
-      if (session.retainTranscripts) {
-        void this.persistRetainedSessionSnapshot(session).catch(() => {});
-      }
-
-      sink = this.createSink(session);
-      openSpec = {
-        sessionId,
-        cwd: session.cwd,
-        additionalDirectories: session.additionalDirectories,
-        permissionTier: session.permissionTier,
-        maxPermissionTier: session.maxPermissionTier,
-        runtimePreference,
-        config,
-        ...(resolvedTargetId && resolvedTargetId !== driver.driverId
-          ? { target: resolvedTargetId }
-          : input.target
-            ? { target: input.target }
-            : {}),
-        ...(input.resumeNativeSessionId
-          ? {
-              resumeNativeSessionId: input.resumeNativeSessionId.trim(),
-              hydrateHistory: true,
-              onHistoryHydrated: (turns: readonly HydratedNativeTurn[], totalTurnCount?: number) => {
-                this.applyHydratedHistoryToSession(session, turns, totalTurnCount);
-              },
-            }
-          : {}),
-        ...(effectiveModel ? { model: effectiveModel } : {}),
-        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
-        ...(input.pluginDataDir ? { pluginDataDir: input.pluginDataDir } : {}),
-        ...(input.callerEnv ? { callerEnv: input.callerEnv } : {}),
-        ...(input.startupTimeoutMs ? { startupTimeoutMs: input.startupTimeoutMs } : {}),
-        onCatalogObserved: (catalog) => {
-          this.panelStateService.recordObservedCatalog(
-            driver.driverId,
-            catalog,
-            input.callerEnv,
-            discoveredTargets,
-            session.resolvedRuntime ? { runtime: session.resolvedRuntime } : undefined,
-          );
-        },
-      };
-    } finally {
-      this.pendingSessionStarts = Math.max(0, this.pendingSessionStarts - 1);
-    }
-
-    const startSeq = 0;
-    const boundedWait = Math.max(
-      0,
-      Math.min(input.waitMs ?? DEFAULT_HOST_WAIT_MS, MAX_HOST_WAIT_MS),
-    );
-
-    let startupFailed = false;
-    const startupTask = (async (): Promise<void> => {
-      const openAbortSignal = session.startupAbort?.signal;
-      let openedHandle: DriverSessionHandle | undefined;
-      try {
-        openedHandle = await driver.openSession(openSpec, sink, openAbortSignal);
-      } catch (err: unknown) {
-        startupFailed = true;
-        session.startupAbort = undefined;
-        session.activeTurnWorkerId = undefined;
-        session.activeTurnId = undefined;
-        this.releaseSessionAlias(
-          session.ownerConversationId,
-          session.driver.driverId,
-          session.sessionId,
-          session.name,
-        );
-        if (session.state === 'closing' || session.state === 'closed') {
-          return;
-        }
-        if (session.startupInterrupted || openAbortSignal?.aborted) {
-          session.state = 'closed';
-          session.lastStopReason = 'cancelled';
-          session.currentTurnSettled = true;
-          session.currentTurnStopReason = 'cancelled';
-          session.updatedAt = Date.now();
-          this.notifyWaiters(session);
-          await session.persistenceTail.catch(() => {});
-          await this.retainedStore
-            .deleteSession(session.sessionId, session.transcriptFileUri)
-            .catch(() => {});
-          return;
-        }
-        session.state = 'failed';
-        session.lastStopReason = 'error';
-        session.lastDiagnostic = err instanceof Error ? err.message : String(err);
-        session.currentTurnSettled = true;
-        session.currentTurnStopReason = 'error';
-        session.currentTurnDiagnostic = session.lastDiagnostic;
-        session.updatedAt = Date.now();
-        this.notifyWaiters(session);
-        await session.persistenceTail.catch(() => {});
-        await this.retainedStore
-          .deleteSession(session.sessionId, session.transcriptFileUri)
-          .catch(() => {});
-        return;
-      }
-
-      session.startupAbort = undefined;
-      if (input.resumeNativeSessionId) {
-        try {
-          this.assertNativeSessionAvailableForRun({
-            driver: driver.driverId,
-            targetId: openedHandle.targetId,
-            nativeSessionId: openedHandle.nativeSessionId,
-            callerOwnerId: input.callerOwnerId,
-            excludeSessionId: session.sessionId,
-          });
-        } catch (conflictErr: unknown) {
-          startupFailed = true;
-          await openedHandle.close().catch(() => {});
-          this.releaseSessionAlias(
-            session.ownerConversationId,
-            session.driver.driverId,
-            session.sessionId,
-            session.name,
-          );
-          session.state = 'failed';
-          session.lastStopReason = 'error';
-          session.lastDiagnostic =
-            conflictErr instanceof Error ? conflictErr.message : String(conflictErr);
-          session.currentTurnSettled = true;
-          session.currentTurnStopReason = 'error';
-          session.currentTurnDiagnostic = session.lastDiagnostic;
-          session.updatedAt = Date.now();
-          this.notifyWaiters(session);
-          await session.persistenceTail.catch(() => {});
-          await this.retainedStore
-            .deleteSession(session.sessionId, session.transcriptFileUri)
-            .catch(() => {});
-          return;
-        }
-      }
-      session.targetId = openedHandle.targetId;
-      session.nativeSessionId = openedHandle.nativeSessionId;
-      session.resolvedRuntime = openedHandle.resolvedRuntime;
-      if (openedHandle.currentModel) {
-        session.currentModel = openedHandle.currentModel;
-      }
-      if (openedHandle.currentEffort) {
-        session.currentEffort = openedHandle.currentEffort;
-      }
-
-      if (
-        session.state === 'closing' ||
-        session.state === 'closed' ||
-        session.startupInterrupted ||
-        openAbortSignal?.aborted
-      ) {
-        session.activeTurnWorkerId = undefined;
-        session.activeTurnId = undefined;
-        await openedHandle.close().catch(() => {});
-        if (session.state !== 'closed') {
-          session.state = 'closed';
-          session.lastStopReason = 'cancelled';
-          session.currentTurnSettled = true;
-          session.currentTurnStopReason = 'cancelled';
-          session.updatedAt = Date.now();
-          this.notifyWaiters(session);
-        }
-        await this.retainedStore
-          .deleteSession(session.sessionId, session.transcriptFileUri)
-          .catch(() => {});
-        return;
-      }
-
-      session.handle = openedHandle;
-      session.capabilities = openedHandle.capabilities;
-      session.permissionTier = openedHandle.effectivePermissionTier;
-      this.enqueueTurn(session, {
         prompt: input.prompt,
-        requestedTier: session.permissionTier,
-        onApprovalRequest,
-        origin: input.workerConversationId ? 'worker' : 'parent',
-        workerConversationId: input.workerConversationId,
-        model: session.currentModel,
-        effort: session.currentEffort,
+        agent: input.agent ?? null,
+        additionalDirectories: input.additionalDirectories ?? null,
+        resumeNativeSessionId: input.resumeNativeSessionId ?? null,
+        runtime: input.runtime ?? null,
+        permissionTier: input.permissionTier ?? null,
+        intent: input.intent ?? null,
+        onApprovalRequest: input.onApprovalRequest ?? null,
+        keepOpen: input.keepOpen ?? null,
+        model: input.model ?? null,
+        effort: input.effort ?? null,
+        name: input.name ?? null,
       });
-    })();
 
-    session.lifecycleTail = startupTask.catch(() => {});
-
-    if (boundedWait === 0) {
-      return this.buildSnapshot(session, startSeq, undefined, true);
-    }
-
-    const snapshot = await this.wait(
-      sessionId,
-      boundedWait,
-      startSeq,
-      input.callerOwnerId,
-      input.driver,
-      input.waitSignal,
-      undefined,
-      'mcp',
-    );
-
-    if ((startupFailed || session.turnCount === 0) && session.state === 'failed') {
-      const diag = session.lastDiagnostic ?? 'Subagent startup failed';
-      this.sessions.delete(sessionId);
-      this.releaseSessionAlias(
-        session.ownerConversationId,
-        session.driver.driverId,
-        session.sessionId,
-        session.name,
-      );
-      await session.persistenceTail.catch(() => {});
-      await this.retainedStore
-        .deleteSession(sessionId, session.transcriptFileUri)
-        .catch(() => {});
-      throw new Error(diag);
-    }
-
-    return snapshot;
-  }
-
-  private async reclaimAndAssertCapacitySlot(): Promise<void> {
-    if (this.reservedSessionSlots >= this.poolMaxActiveSessions) {
-      const reclaimCandidate = [...this.sessions.values()]
-        .filter(
-          (s) =>
-            s.state === 'idle' &&
-            !s.keepOpen &&
-            this.isLatestTurnDeliveredToMcp(s) &&
-            !s.uncollectedPagedOutput,
-        )
-        .sort((a, b) => a.updatedAt - b.updatedAt)[0];
-      if (reclaimCandidate) {
-        await this.finalizeClose(reclaimCandidate).catch(() => {});
-      }
-    }
-    if (this.reservedSessionSlots >= this.poolMaxActiveSessions) {
-      throw new Error(
-        `SessionPool capacity reached (${this.poolMaxActiveSessions} active sessions). Cancel an idle session with cancel before starting another.`,
-      );
-    }
-  }
-
-  private hydrateManagedSessionFromRetained(
-    rec: RetainedSessionRecord,
-    driver: SubagentDriver,
-    input: ResumeSessionInput,
-  ): ManagedSession {
-    const extraDirs = rec.additionalDirectories ? [...rec.additionalDirectories] : [];
-    let canonicalRoots: readonly string[] = [];
-    try {
-      canonicalRoots = canonicalizeAllowedRoots(rec.cwd, extraDirs);
-    } catch {
-      canonicalRoots = [];
-    }
-
-    const aliasName = this.rehydrateSessionAlias(
-      rec.ownerConversationId,
-      driver.driverId,
-      rec.sessionId,
-      rec.name,
-    );
-    const viewToken = rec.viewToken ?? randomBytes(16).toString('hex');
-    const waitToken = rec.waitToken ?? randomBytes(16).toString('hex');
-
-    let transcriptFileUri = rec.transcriptFileUri;
-    if (!transcriptFileUri) {
-      try {
-        transcriptFileUri = writeSessionRoutingStub({
-          baseDir: input.pluginDataDir || this.stateDir,
-          sessionId: rec.sessionId,
-          driver: driver.driverId,
-          viewToken,
-        }).fileUri;
-      } catch {
-        transcriptFileUri = undefined;
-      }
-    }
-
-    const turnHistory = new Map<string, TranscriptTurnRecord>();
-    const turnOutputs = new Map<string, string>();
-    const persistedTurnIds = new Set<string>();
-    const pagedTurns = this.retainedStore.readTurns(rec.sessionId, { turnsLimit: 64 });
-    for (const t of pagedTurns.turns) {
-      const { outputText, ...metaOnly } = t;
-      turnHistory.set(t.turnId, metaOnly);
-      persistedTurnIds.add(t.turnId);
-      if (outputText !== undefined && !t.outputTruncated) {
-        turnOutputs.set(t.turnId, outputText);
-      }
-    }
-
-    const storedEvents = this.retainedStore.readEvents(rec.sessionId, 0).events;
-    const ring: Array<RingSlot | undefined> = [];
-    let eventBytes = 0;
-    let maxSeq = rec.latestSeq;
-    for (const ev of storedEvents) {
-      const bytes = estimateEventBytes(ev.payload);
-      ring.push({ event: ev, bytes });
-      eventBytes += bytes;
-      if (ev.seq > maxSeq) maxSeq = ev.seq;
-    }
-
-    const session: ManagedSession = {
-      sessionId: rec.sessionId,
-      name: aliasName,
-      driver,
-      cwd: rec.cwd,
-      additionalDirectories: extraDirs,
-      canonicalRoots,
-      permissionTier: rec.permissionTier,
-      maxPermissionTier: rec.permissionTier,
-      ...(rec.model ? { currentModel: rec.model } : {}),
-      ...(rec.effort ? { currentEffort: rec.effort } : {}),
-      idleTtlMs: this.options.sessionIdleTtlMs ?? DEFAULT_SUBAGENT_CONFIG.sessionIdleTtlMs,
-      keepOpen: true,
-      retainTranscripts: true,
-      activeTurnApprovalPolicy: 'ask',
-      currentTurnAutoDeniedCount: 0,
-      ...(rec.needsConversationWake
-        ? { detachedWakeTurnId: rec.lastTurnId }
-        : rec.lastTurnId
-          ? { lastMcpDeliveredTurnId: rec.lastTurnId }
-          : {}),
-      uncollectedPagedOutput: false,
-      viewToken,
-      waitToken,
-      ...(rec.label ? { label: rec.label } : {}),
-      ...(rec.ownerConversationId ? { ownerConversationId: rec.ownerConversationId } : {}),
-      authorizedWorkerIds: new Set(rec.authorizedWorkerIds ?? []),
-      ...(transcriptFileUri ? { transcriptFileUri } : {}),
-      ...(rec.lastTurnId ? { lastTurnId: rec.lastTurnId } : {}),
-      ...(input.pluginDataDir ? { pluginDataDir: input.pluginDataDir } : {}),
-      configEnv: captureCallerConfigEnv(input.configEnv ?? input.callerEnv),
-      targetId: rec.targetId,
-      nativeSessionId: rec.nativeSessionId,
-      ...(rec.resolvedRuntime ? { resolvedRuntime: rec.resolvedRuntime } : {}),
-      capabilities: { steer: false, resume: false },
-      startupInterrupted: false,
-      state: 'closed',
-      turnCount: rec.turnCount,
-      ring,
-      ringHead: 0,
-      eventBytes,
-      nextSeq: maxSeq + 1,
-      lastObservedSeq: maxSeq,
-      lastCoalescedAt: 0,
-      pendingRequests: new Map(),
-      resolvedRequestIds: new Set(),
-      rememberedScopes: new Set(),
-      turnHistory,
-      turnOutputs,
-      persistedTurnIds,
-      currentTurnSettled: true,
-      activeMcpWaiters: 0,
-      liveStreamTail: '',
-      ...(rec.lastOutputPreview ? { lastOutputPreview: rec.lastOutputPreview } : {}),
-      ...(rec.lastStopReason ? { lastStopReason: rec.lastStopReason } : {}),
-      ...(rec.lastDiagnostic ? { lastDiagnostic: rec.lastDiagnostic } : {}),
-      historyEpoch: rec.historyEpoch ?? 0,
-      createdAt: rec.createdAt,
-      updatedAt: rec.updatedAt,
-      lifecycleTail: Promise.resolve(),
-      persistenceTail: Promise.resolve(),
-      waiters: new Set(),
-    };
-    this.sessions.set(rec.sessionId, session);
-    return session;
-  }
-
-  private async reopenClosedSessionHandle(
-    session: ManagedSession,
-    input: ResumeSessionInput,
-    effective: EffectiveSessionChoices,
-    config: SubagentGlobalConfig,
-    desiredTier: PermissionTier,
-    desiredModel: string | undefined,
-    desiredEffort: string | undefined,
-  ): Promise<void> {
-    if (this.reservedSessionSlots >= this.poolMaxActiveSessions) {
-      await this.reclaimAndAssertCapacitySlot();
-    }
-    const startupAbort = new AbortController();
-    session.startupAbort = startupAbort;
-    session.startupInterrupted = false;
-    session.closePromise = undefined;
-    session.state = 'starting';
-    session.updatedAt = Date.now();
-
-    const openDefaults = session.driver.resolveOpenDefaults?.(config, session.targetId);
-    const runtimePreference = assertRuntimePreference(
-      session.resolvedRuntime ?? effective.runtime ?? openDefaults?.runtime ?? 'auto',
-      'runtime',
-    );
-    const effectivePluginDataDir = input.pluginDataDir ?? session.pluginDataDir;
-    const effectiveCallerEnv: Record<string, string> = {
-      ...captureSanitizedCallerEnv(process.env),
-      ...session.configEnv,
-      ...(input.callerEnv ?? {}),
-    };
-
-    if (session.retainTranscripts) {
-      if (session.turnHistory.size === 0) {
-        const pagedTurns = this.retainedStore.readTurns(session.sessionId, { turnsLimit: 64 });
-        for (const t of pagedTurns.turns) {
-          const { outputText, ...metaOnly } = t;
-          session.turnHistory.set(t.turnId, metaOnly);
-          session.persistedTurnIds.add(t.turnId);
-          if (outputText !== undefined && !t.outputTruncated) {
-            session.turnOutputs.set(t.turnId, outputText);
-          }
+    return this.runWithAuthenticatedIdempotency({
+      principal,
+      operation: 'runSubagent',
+      targetKey: `new:${input.cwd}`,
+      clientRequestId: input.clientRequestId,
+      payloadDigest: runDigest,
+      compute: async (submissionRecord) => {
+        const launchContext = normalizeLaunchContext(input.cwd, input.additionalDirectories);
+        const aliasName = input.name ? assertSessionAliasName(input.name, 'name') : undefined;
+        if (aliasName) {
+          this.assertAliasAvailable(principal.ownerConversationId, 'subagent', aliasName);
         }
-      }
-      if (session.ring.length <= session.ringHead) {
-        const storedEvents = this.retainedStore.readEvents(session.sessionId, 0).events;
-        session.ring = [];
-        session.ringHead = 0;
-        session.eventBytes = 0;
-        for (const ev of storedEvents) {
-          const bytes = estimateEventBytes(ev.payload);
-          session.ring.push({ event: ev, bytes });
-          session.eventBytes += bytes;
-          if (ev.seq >= session.nextSeq) {
-            session.nextSeq = ev.seq + 1;
-          }
+
+        const sanitizedEnv = captureSanitizedCallerEnv(input.callerEnv ?? process.env);
+        const configEnv = captureCallerConfigEnv(sanitizedEnv);
+        const configPath = resolveCallerScopedConfigPath(
+          configEnv,
+          this.options.globalConfigPath,
+          Boolean(input.callerEnv),
+        );
+        const loadedCfg = loadHarnessPluginConfig({
+          cwd: launchContext.cwd,
+          pluginDataDir: input.pluginDataDir,
+          globalConfigPath: configPath,
+          env: configEnv,
+        });
+
+        const knownAgentHint =
+          input.agent?.trim() ||
+          loadedCfg.merged.subagent?.defaultAgent ||
+          loadedCfg.merged.subagent?.acpDefaultTarget ||
+          loadedCfg.merged.defaultAgent ||
+          loadedCfg.merged.acp.defaultTarget;
+        const agents = knownAgentHint
+          ? undefined
+          : await this.panelService.listUnifiedAgents(
+              launchContext.cwd,
+              input.pluginDataDir,
+              sanitizedEnv,
+            );
+        const fallbackAgent = knownAgentHint
+          ? knownAgentHint
+          : selectDefaultAgentFromList(undefined, agents ?? []);
+        const intent = input.intent ? assertTurnIntent(input.intent) : 'task';
+        const reviewLocked = intent === 'review';
+
+        const effective = resolveAgentAndEffectiveChoices({
+          loadedConfig: loadedCfg,
+          role: 'subagent',
+          explicit: {
+            ...(input.agent ? { agent: input.agent } : {}),
+            ...(input.runtime ? { runtime: input.runtime } : {}),
+            ...(input.permissionTier ? { permissionTier: input.permissionTier } : {}),
+            ...(input.model ? { model: input.model } : {}),
+            ...(input.effort ? { effort: input.effort } : {}),
+            intent,
+            reviewLocked,
+          },
+          catalog: this.panelService.lookupCachedCatalog(
+            input.agent?.trim() || fallbackAgent,
+            agents,
+          ),
+          defaultAgentFallback: fallbackAgent,
+        });
+
+        const sessionId = randomUUID();
+        const viewToken = randomBytes(24).toString('base64url');
+        const waitToken = randomBytes(24).toString('base64url');
+        const waitTokenHash = hashCapabilityToken(waitToken);
+        const now = Date.now();
+        const workerIds = new Set<string>();
+        if (isWorkerModelPrincipal(principal)) {
+          workerIds.add(principal.workerConversationId);
         }
-      }
-    }
 
-    const needsHistoryHydration =
-      session.turnHistory.size === 0 ||
-      (session.ring.length <= session.ringHead &&
-        !this.retainedStore.hasSessionEvents(session.sessionId));
-
-    const openSpec: DriverOpenSpec = {
-      sessionId: session.sessionId,
-      cwd: session.cwd,
-      additionalDirectories: session.additionalDirectories,
-      permissionTier: desiredTier,
-      maxPermissionTier: session.maxPermissionTier,
-      runtimePreference,
-      config,
-      ...(session.targetId && session.targetId !== session.driver.driverId
-        ? { target: session.targetId }
-        : {}),
-      resumeNativeSessionId: session.nativeSessionId,
-      ...(needsHistoryHydration
-        ? {
-            hydrateHistory: true,
-            onHistoryHydrated: (turns: readonly HydratedNativeTurn[], totalTurnCount?: number) => {
-              this.applyHydratedHistoryToSession(session, turns, totalTurnCount);
+        let releaseNativeReservation: (() => void) | undefined;
+        if (input.resumeNativeSessionId) {
+          if (effective.driverId !== 'acp') {
+            throw new Error('resumeNativeSessionId is supported on ACP extra agents only.');
+          }
+          this.assertNativeSessionResumeAllowed(
+            principal,
+            effective.driverId,
+            effective.targetId,
+            input.resumeNativeSessionId,
+            'subagent',
+          );
+          releaseNativeReservation = this.reserveNativeOpening(
+            effective.driverId,
+            effective.targetId,
+            input.resumeNativeSessionId,
+            {
+              sessionId,
+              ...(aliasName ? { name: aliasName } : {}),
+              role: 'subagent',
+              ownerConversationId: principal.ownerConversationId,
+              authorizedWorkerIds: [...workerIds],
             },
+          );
+        }
+
+        const pinnedChoices: SessionPinnedChoices = {
+          agentId: effective.agentId,
+          driver: effective.driverId,
+          targetId: effective.targetId,
+          runtime: effective.runtime,
+          ...(effective.model ? { model: effective.model } : {}),
+          ...(effective.effort ? { effort: effective.effort } : {}),
+          requestedPermissionTier: reviewLocked
+            ? 'read-only'
+            : (effective.requestedTier ?? effective.effectiveTier),
+        };
+
+        const transcriptFileUri = loadedCfg.merged.retainTranscripts
+          ? writeSubagentRoutingStub({
+              role: 'subagent',
+              sessionId,
+              agentId: effective.agentId,
+              viewToken,
+              pluginDataDir: input.pluginDataDir,
+              stateDir: this.paths.stateDir,
+            })
+          : undefined;
+
+        const session: LiveLogicalSession = {
+          sessionId,
+          createdAt: now,
+          ownerConversationId: principal.ownerConversationId,
+          role: 'subagent',
+          ...(aliasName ? { name: aliasName } : {}),
+          ...(input.label ? { label: input.label.trim().slice(0, 128) } : {}),
+          ...(input.label ? { title: input.label.trim().slice(0, 256) } : {}),
+          launchContext,
+          authorizedWorkerIds: workerIds,
+          reviewLocked,
+          viewToken,
+          waitToken,
+          waitTokenHash,
+          pinnedChoices,
+          revision: 1,
+          activeGeneration: 0,
+          nativeBindings: [],
+          nativeSessionId: '',
+          needsHandoffOnNextTurn: false,
+          transitionChain: Promise.resolve(),
+          transitionDepth: 0,
+          transitionGen: 0,
+          keepOpen: Boolean(input.keepOpen),
+          retainTranscripts: loadedCfg.merged.retainTranscripts,
+          idleTtlMs: loadedCfg.merged.sessionIdleTtlMs,
+          rememberedScopes: new Set(),
+          ...(input.pluginDataDir ? { pluginDataDir: input.pluginDataDir } : {}),
+          callerEnv: sanitizedEnv,
+          configEnv,
+          explicitCallerEnvProvided: Boolean(input.callerEnv),
+          ...(transcriptFileUri ? { transcriptFileUri } : {}),
+          state: 'starting',
+          turnCount: 0,
+          activeTurnApprovalPolicy: input.onApprovalRequest
+            ? assertOnApprovalRequest(input.onApprovalRequest)
+            : 'ask',
+          activeTurnAutoDeniedCount: 0,
+          activeTurnSawTool: false,
+          activeTurnLastWorkSeq: 0,
+          activeTurnAssistantBytes: 0,
+          activeTurnOmittedProgressCount: 0,
+          activeTurnStreamTruncated: false,
+          activeTurnSegments: new Map(),
+          activeTurnThoughtFirstSeq: new Map(),
+          activeTurnUnpersistedEvents: [],
+          liveCommands: [],
+          commandsRevision: 0,
+          activeOwnerWaiterCount: 0,
+          nextSeq: 1,
+          evictedBeforeSeq: 0,
+          turnsRevision: 1,
+          epochId: this.makeSessionEpochId(sessionId),
+          events: [],
+          liveEventsBytes: 0,
+          turns: new Map(),
+          pendingRequests: new Map(),
+          resolvedInteractions: [],
+          stateChangeWaiters: new Set(),
+          transcriptReadWaiters: new Set(),
+          updatedAt: now,
+        };
+
+        this.liveSessions.set(sessionId, session);
+
+        try {
+          let handle: DriverSessionHandle;
+          let wirePrompt: string;
+          let generation: number;
+          try {
+            const prepared = await this.prepareHandleAndPromptForTurn({
+              session,
+              userPrompt: input.prompt,
+              nextPinnedChoices: pinnedChoices,
+              resumeNativeSessionIdOnFirstOpen: input.resumeNativeSessionId,
+              startupTimeoutMs: input.startupTimeoutMs,
+              loadedConfig: loadedCfg,
+            });
+            handle = prepared.handle;
+            wirePrompt = prepared.wirePrompt;
+            generation = prepared.generation;
+          } finally {
+            releaseNativeReservation?.();
+            releaseNativeReservation = undefined;
           }
-        : {}),
-      ...(desiredModel ? { model: desiredModel } : {}),
-      ...(desiredEffort ? { effort: desiredEffort } : {}),
-      ...(effectivePluginDataDir ? { pluginDataDir: effectivePluginDataDir } : {}),
-      ...(effectiveCallerEnv ? { callerEnv: effectiveCallerEnv } : {}),
-      onCatalogObserved: (catalog) => {
-        this.panelStateService.recordObservedCatalog(
-          session.driver.driverId,
-          catalog,
-          effectiveCallerEnv,
-          undefined,
-          session.resolvedRuntime ? { runtime: session.resolvedRuntime } : undefined,
+
+          const turnNumber = session.turnCount + 1;
+          const turnId = `turn-${turnNumber}`;
+          const origin: TurnOrigin = isWorkerModelPrincipal(principal) ? 'worker' : 'parent';
+          this.dispatchTurnExecution({
+            session,
+            handle,
+            generation,
+            turnId,
+            turnNumber,
+            origin,
+            userPrompt: input.prompt,
+            wirePrompt,
+            effectiveTier: reviewLocked ? 'read-only' : effective.effectiveTier,
+            onApprovalRequest: session.activeTurnApprovalPolicy,
+            submissionRecord,
+          });
+
+          const defaultWait = principal.uiNegotiated
+            ? DEFAULT_UI_FIRST_WAIT_MS
+            : DEFAULT_HOST_WAIT_MS;
+          return await this.waitForSessionConvergence(
+            session,
+            turnId,
+            input.waitMs ?? defaultWait,
+            input.waitSignal,
+            true,
+            true,
+          );
+        } catch (err) {
+          releaseNativeReservation?.();
+          await this.retireDriverHandleOnly(session, 'failed_subagent_startup');
+          this.liveSessions.delete(sessionId);
+          unlinkSubagentRoutingStub(transcriptFileUri);
+          this.bumpStateRevision();
+          throw err;
+        }
+      },
+    });
+  }
+
+  async sendSubagent(
+    principal: OpaqueCallerPrincipal,
+    input: SendSubagentInput,
+  ): Promise<WaitSnapshot> {
+    if (principal.kind !== 'mcp_model' && principal.kind !== 'mcp_app') {
+      throw new AuthorizationError(
+        'AUTH_DENIED',
+        'sendSubagent requires mcp_model or owning mcp_app principal.',
+      );
+    }
+
+    // Authorize session access BEFORE checking idempotency cache!
+    const session = this.getOrHydrateAuthorizedSession(
+      principal,
+      input.sessionId,
+      'subagent',
+      principal.kind === 'mcp_app' ? 'ui_followup_send' : 'subagent_send',
+      input.callerEnv,
+      input.pluginDataDir,
+    );
+
+    const sendDigest = () =>
+      hashIdempotencyPayload({
+        sessionId: session.sessionId,
+        prompt: input.prompt,
+        agent: input.agent ?? null,
+        permissionTier: input.permissionTier ?? null,
+        onApprovalRequest: input.onApprovalRequest ?? null,
+        keepOpen: input.keepOpen ?? null,
+        model: input.model ?? null,
+        effort: input.effort ?? null,
+      });
+
+    const snap = await this.runWithAuthenticatedIdempotency({
+      principal,
+      operation: 'sendSubagent',
+      targetKey: session.sessionId,
+      clientRequestId: input.clientRequestId,
+      payloadDigest: sendDigest,
+      existingSession: session,
+      compute: async (submissionRecord) => {
+        const turnId = await this.runSessionTransition(session, async () => {
+          if (session.deleted) {
+            throw new Error(`Session "${session.sessionId}" has been deleted.`);
+          }
+          if (session.state === 'closing' || session.closePromise) {
+            throw new Error(`Session "${session.sessionId}" is currently closing.`);
+          }
+          if (session.state === 'running' || session.state === 'starting') {
+            throw new Error(
+              `Session "${session.sessionId}" is currently running (${session.activeTurnId ?? 'starting'}); call steer, wait, or cancel.`,
+            );
+          }
+          if (session.state === 'requires_action') {
+            const ids = [...session.pendingRequests.keys()].join(', ');
+            throw new Error(
+              `Session "${session.sessionId}" is paused on requires_action (${ids}); call respond or cancel.`,
+            );
+          }
+
+          const startGen = ++session.transitionGen;
+          const priorState = session.state;
+          session.state = 'starting';
+          this.bumpStateRevision();
+
+          try {
+            const sanitizedEnv = captureSanitizedCallerEnv(input.callerEnv ?? session.callerEnv);
+            const configEnv = captureCallerConfigEnv(sanitizedEnv);
+            session.callerEnv = sanitizedEnv;
+            session.configEnv = configEnv;
+            if (input.callerEnv) session.explicitCallerEnvProvided = true;
+            if (input.pluginDataDir) session.pluginDataDir = input.pluginDataDir;
+
+            const loadedCfg = loadHarnessPluginConfig({
+              cwd: session.launchContext.cwd,
+              pluginDataDir: session.pluginDataDir,
+              globalConfigPath: resolveCallerScopedConfigPath(
+                configEnv,
+                this.options.globalConfigPath,
+                session.explicitCallerEnvProvided,
+              ),
+              env: configEnv,
+            });
+            session.retainTranscripts = loadedCfg.merged.retainTranscripts;
+            if (!session.retainTranscripts) {
+              this.recordPrivacyTombstonesForSession(session, 'retention_disabled');
+            }
+            session.idleTtlMs = loadedCfg.merged.sessionIdleTtlMs;
+            if (input.keepOpen !== undefined) {
+              session.keepOpen = input.keepOpen;
+            } else if (principal.kind === 'mcp_model') {
+              session.keepOpen = true;
+            }
+
+            // `mcp_app` follow-ups on `subagent` keep choices strictly locked to `session.pinnedChoices`!
+            const requestedAgentInput =
+              principal.kind === 'mcp_model' ? input.agent?.trim() : undefined;
+            const nextAgentId = requestedAgentInput || session.pinnedChoices.agentId;
+            const agentSwitched = nextAgentId !== session.pinnedChoices.agentId;
+            const knownAgents = await this.panelService.listUnifiedAgents(
+              session.launchContext.cwd,
+              session.pluginDataDir,
+              sanitizedEnv,
+              loadedCfg.merged,
+            );
+            const catalog = this.panelService.lookupCachedCatalog(nextAgentId, knownAgents, {
+              cwd: session.launchContext.cwd,
+              pluginDataDir: session.pluginDataDir,
+              callerEnv: sanitizedEnv,
+            });
+
+            let nextPinnedChoices: SessionPinnedChoices;
+            let effectiveTier: PermissionTier;
+            const prevModel = session.pinnedChoices.model;
+            const explicitEffortProvided =
+              principal.kind === 'mcp_model' &&
+              Boolean(input.effort && input.effort.trim().length > 0);
+
+            if (principal.kind === 'mcp_model' && agentSwitched) {
+              const explicitModel =
+                input.model && input.model.trim().length > 0 ? input.model.trim() : undefined;
+              const explicitEffort = explicitEffortProvided
+                ? assertEffortIdentifier(input.effort, 'effort')
+                : undefined;
+              const explicitTier =
+                input.permissionTier !== undefined && !session.reviewLocked
+                  ? assertPermissionTier(input.permissionTier, 'permissionTier')
+                  : undefined;
+
+              const resolvedForNextAgent = resolveAgentAndEffectiveChoices({
+                loadedConfig: loadedCfg,
+                role: 'subagent',
+                explicit: {
+                  agent: nextAgentId,
+                  permissionTier: session.reviewLocked
+                    ? 'read-only'
+                    : (explicitTier ?? session.pinnedChoices.requestedPermissionTier),
+                  ...(explicitModel ? { model: explicitModel } : {}),
+                  ...(explicitEffort ? { effort: explicitEffort } : {}),
+                  reviewLocked: session.reviewLocked,
+                },
+                catalog,
+              });
+
+              const nextModel = resolvedForNextAgent.model;
+              const compatEffort = selectCompatibleEffortForModel(
+                catalog,
+                nextModel,
+                resolvedForNextAgent.effort,
+              );
+              const nextEffort = compatEffort.reset
+                ? compatEffort.effort
+                : resolvedForNextAgent.effort;
+              const nextRequestedTier = session.reviewLocked
+                ? 'read-only'
+                : (resolvedForNextAgent.requestedTier ?? resolvedForNextAgent.effectiveTier);
+              effectiveTier = nextRequestedTier;
+
+              nextPinnedChoices = {
+                agentId: resolvedForNextAgent.agentId,
+                driver: resolvedForNextAgent.driverId,
+                targetId: resolvedForNextAgent.targetId,
+                runtime: resolvedForNextAgent.runtime,
+                ...(nextModel ? { model: nextModel } : {}),
+                ...(nextEffort ? { effort: nextEffort } : {}),
+                requestedPermissionTier: nextRequestedTier,
+              };
+            } else {
+              let nextModel = session.pinnedChoices.model;
+              let nextEffort = session.pinnedChoices.effort;
+              let nextRequestedTier = session.pinnedChoices.requestedPermissionTier;
+
+              if (principal.kind === 'mcp_model') {
+                if (input.model && input.model.trim().length > 0) {
+                  const candidateModel = input.model.trim();
+                  const modelChanged = candidateModel !== nextModel;
+                  nextModel = candidateModel;
+                  if (modelChanged && !explicitEffortProvided) {
+                    const modelDesc = catalog.models.find((m) => m.id === nextModel);
+                    if (modelDesc && modelDesc.efforts.length > 0) {
+                      nextEffort = modelDesc.efforts.some((e) => e.id === nextEffort)
+                        ? nextEffort
+                        : modelDesc.defaultEffort;
+                    } else {
+                      nextEffort = undefined;
+                    }
+                  }
+                }
+                if (explicitEffortProvided) {
+                  nextEffort = assertEffortIdentifier(input.effort, 'effort');
+                }
+                if (input.permissionTier !== undefined && !session.reviewLocked) {
+                  nextRequestedTier = assertPermissionTier(input.permissionTier, 'permissionTier');
+                }
+              }
+
+              if (session.reviewLocked) {
+                nextRequestedTier = 'read-only';
+              }
+              effectiveTier = nextRequestedTier;
+              nextPinnedChoices = {
+                ...session.pinnedChoices,
+                ...(nextModel ? { model: nextModel } : { model: undefined }),
+                ...(nextEffort ? { effort: nextEffort } : { effort: undefined }),
+                requestedPermissionTier: nextRequestedTier,
+              };
+            }
+
+            const modelChangedSameAgent = !agentSwitched && nextPinnedChoices.model !== prevModel;
+            const { handle, wirePrompt, generation } = await this.prepareHandleAndPromptForTurn({
+              session,
+              userPrompt: input.prompt,
+              nextPinnedChoices,
+              explicitEffortProvided,
+              loadedConfig: loadedCfg,
+            });
+            if (session.deleted || session.transitionGen !== startGen) {
+              await this.retireDriverHandleOnly(session, 'superseded_transition');
+              throw new Error(`Session "${session.sessionId}" transition was superseded or deleted.`);
+            }
+            if (agentSwitched && session.retainTranscripts) {
+              session.transcriptFileUri = writeSubagentRoutingStub({
+                role: 'subagent',
+                sessionId: session.sessionId,
+                agentId: nextPinnedChoices.agentId,
+                viewToken: session.viewToken,
+                pluginDataDir: session.pluginDataDir,
+                stateDir: this.paths.stateDir,
+              });
+            }
+
+            const turnNumber = session.turnCount + 1;
+            const nextTurnId = `turn-${turnNumber}`;
+            const origin: TurnOrigin =
+              principal.kind === 'mcp_app'
+                ? 'user_resume'
+                : isWorkerModelPrincipal(principal)
+                  ? 'worker'
+                  : 'parent';
+            const approvalPolicy: OnApprovalRequest =
+              principal.kind === 'mcp_model' && input.onApprovalRequest
+                ? assertOnApprovalRequest(input.onApprovalRequest)
+                : 'ask';
+
+            this.dispatchTurnExecution({
+              session,
+              handle,
+              generation,
+              turnId: nextTurnId,
+              turnNumber,
+              origin,
+              userPrompt: input.prompt,
+              wirePrompt,
+              effectiveTier,
+              onApprovalRequest: approvalPolicy,
+              omitEffortInTurnOptions: modelChangedSameAgent && !explicitEffortProvided,
+              submissionRecord,
+            });
+            return nextTurnId;
+          } catch (err) {
+            if (session.state === 'starting') {
+              session.state = session.handle ? 'idle' : priorState;
+              this.bumpStateRevision();
+            }
+            throw err;
+          }
+        });
+
+        const defaultWait =
+          principal.kind === 'mcp_app'
+            ? 0
+            : principal.uiNegotiated
+              ? DEFAULT_UI_FIRST_WAIT_MS
+              : DEFAULT_HOST_WAIT_MS;
+        return await this.waitForSessionConvergence(
+          session,
+          turnId,
+          input.waitMs ?? defaultWait,
+          input.waitSignal,
+          principal.kind === 'mcp_model',
+          principal.kind === 'mcp_model',
         );
       },
-    };
-
-    let openedHandle: DriverSessionHandle;
-    try {
-      openedHandle = await session.driver.openSession(
-        openSpec,
-        this.createSink(session),
-        startupAbort.signal,
-      );
-    } catch (err: unknown) {
-      session.startupAbort = undefined;
-      session.handle = undefined;
-      session.state = 'closed';
-      session.updatedAt = Date.now();
-      this.notifyWaiters(session);
-      throw err;
+    });
+    if (input.includeTranscriptAfterSeq !== undefined) {
+      const scope =
+        principal.kind === 'mcp_app' && principal.appScope === 'card_scoped' ? 'card' : 'full';
+      return {
+        ...snap,
+        transcript: this.readTranscript(
+          principal,
+          snap.session.sessionId,
+          input.includeTranscriptAfterSeq,
+          { scope },
+        ),
+      };
     }
-
-    session.startupAbort = undefined;
-    const postOpenState = (session as { state: SessionState }).state;
-    if (
-      session.startupInterrupted ||
-      startupAbort.signal.aborted ||
-      postOpenState === 'closing' ||
-      postOpenState === 'closed'
-    ) {
-      await openedHandle.close().catch(() => {});
-      session.handle = undefined;
-      session.state = 'closed';
-      session.updatedAt = Date.now();
-      this.notifyWaiters(session);
-      throw new Error(`Session ${session.sessionId} reopen was interrupted.`);
-    }
-
-    session.handle = openedHandle;
-    session.capabilities = openedHandle.capabilities;
-    session.targetId = openedHandle.targetId;
-    session.nativeSessionId = openedHandle.nativeSessionId;
-    session.resolvedRuntime = openedHandle.resolvedRuntime;
-    session.permissionTier = openedHandle.effectivePermissionTier;
-    if (openedHandle.currentModel) {
-      session.currentModel = openedHandle.currentModel;
-    }
-    if (openedHandle.currentEffort) {
-      session.currentEffort = openedHandle.currentEffort;
-    }
-    session.state = 'idle';
-    session.updatedAt = Date.now();
+    return snap;
   }
 
-  async resume(input: ResumeSessionInput): Promise<WaitSnapshot> {
-    if (this.disposed) {
-      throw new Error('SessionPool is shutting down and cannot resume sessions.');
-    }
-    this.touch();
-    if (!input.prompt || input.prompt.trim().length === 0) {
-      throw new Error('Prompt must not be empty');
-    }
-
-    const resolvedId = this.resolveSessionIdentifier(
-      input.sessionId,
-      input.callerOwnerId,
-      input.expectedDriver,
-    );
-
-    let session: ManagedSession;
-    if (this.sessions.has(resolvedId)) {
-      session = this.requireAuthorizedSession(
-        resolvedId,
-        input.callerOwnerId,
-        input.expectedDriver,
-      );
+  async createSideChatSession(
+    principal: OpaqueCallerPrincipal,
+    input: CreateSideChatInput,
+  ): Promise<SessionSummary> {
+    authorizeGlobalOperation(principal, 'create_side_chat');
+    let ownerConversationId: string;
+    let sideChatAccess: SideChatAccess;
+    if (principal.kind === 'mcp_app') {
+      ownerConversationId = principal.verifiedOwnerConversationId ?? 'ui-global';
+      sideChatAccess = 'ui_private';
+    } else if (principal.kind === 'direct_cli') {
+      ownerConversationId = principal.cliWorkspaceScopeId;
+      sideChatAccess = principal.allowUiPrivateAccess ? 'ui_private' : 'local_cli';
     } else {
-      const retainedAuth = this.retainedStore.readAuthorizedSessionRecord({
-        sessionId: resolvedId,
-        callerOwnerId: input.callerOwnerId,
-        expectedDriver: input.expectedDriver,
+      throw new AuthorizationError('AUTH_DENIED', 'Principal cannot create side_chat sessions.');
+    }
+
+    const launchContext = normalizeLaunchContext(input.cwd, input.additionalDirectories);
+    const aliasName = input.name ? assertSessionAliasName(input.name, 'name') : undefined;
+    if (aliasName) {
+      this.assertAliasAvailable(ownerConversationId, 'side_chat', aliasName);
+    }
+
+    const sanitizedEnv = captureSanitizedCallerEnv(input.callerEnv ?? process.env);
+    const configEnv = captureCallerConfigEnv(sanitizedEnv);
+    const loadedCfg =
+      input.loadedConfig ??
+      loadHarnessPluginConfig({
+        cwd: launchContext.cwd,
+        pluginDataDir: input.pluginDataDir,
+        globalConfigPath: resolveCallerScopedConfigPath(
+          configEnv,
+          this.options.globalConfigPath,
+          Boolean(input.callerEnv),
+        ),
+        env: configEnv,
       });
-      if (retainedAuth.status === 'expired') {
-        throw new Error(`Session "${resolvedId}" not found (it may have expired or been evicted).`);
-      }
-      const retainedDriver = this.requireDriver(retainedAuth.record.driver);
-      const canRecoverFailedRetained =
-        Boolean(retainedDriver.supportsColdResume) &&
-        Boolean(retainedAuth.record.nativeSessionId) &&
-        retainedAuth.record.turnCount >= 1;
-      if (
-        (retainedAuth.record.state === 'failed' ||
-          retainedAuth.record.lastStopReason === 'error') &&
-        !canRecoverFailedRetained
-      ) {
-        throw new Error(
-          `Session ${resolvedId} has failed${
-            retainedAuth.record.lastDiagnostic ? ` (${retainedAuth.record.lastDiagnostic})` : ''
-          } and cannot accept follow-up turns. Start a new session with run.`,
+    const knownAgentHint =
+      input.agent?.trim() ||
+      loadedCfg.merged.defaultAgent ||
+      loadedCfg.merged.acp.defaultTarget;
+    const agents = knownAgentHint
+      ? undefined
+      : await this.panelService.listUnifiedAgents(
+          launchContext.cwd,
+          input.pluginDataDir,
+          sanitizedEnv,
         );
-      }
-      if (!retainedDriver.supportsColdResume || !retainedAuth.record.nativeSessionId) {
-        throw new Error(`Session ${resolvedId} is already closed. Start a new session with run.`);
-      }
-      session = this.hydrateManagedSessionFromRetained(retainedAuth.record, retainedDriver, input);
-    }
-
-    if (session.state === 'closing') {
-      throw new Error(`Session ${resolvedId} is already closed. Start a new session with run.`);
-    }
-    if (session.state === 'failed') {
-      if (
-        !session.driver.supportsColdResume ||
-        !session.nativeSessionId ||
-        session.turnCount < 1
-      ) {
-        throw new Error(
-          `Session ${resolvedId} has failed${
-            session.lastDiagnostic ? ` (${session.lastDiagnostic})` : ''
-          } and cannot accept follow-up turns. Start a new session with run.`,
-        );
-      }
-      const staleHandle = session.handle;
-      session.handle = undefined;
-      if (staleHandle) {
-        await staleHandle.close().catch(() => {});
-      }
-    }
-    if (session.state === 'starting') {
-      throw new Error(
-        `Session ${resolvedId} is currently starting or hydrating; wait or cancel first.`,
-      );
-    }
-    if (session.state === 'running') {
-      throw new Error(
-        `Session ${resolvedId} is currently running. Use steer to inject instructions mid-turn, or wait/cancel first.`,
-      );
-    }
-    if (session.state === 'requires_action') {
-      const firstId = session.pendingRequests.keys().next().value;
-      throw new Error(
-        `Session ${resolvedId} is waiting for action (${String(firstId)}). Call respond or cancel first.`,
-      );
-    }
-
-    const needsColdReopen =
-      session.state === 'closed' || session.state === 'failed' || !session.handle;
-    if (needsColdReopen) {
-      if (!session.driver.supportsColdResume || !session.nativeSessionId) {
-        throw new Error(`Session ${resolvedId} is already closed. Start a new session with run.`);
-      }
-    } else if (session.state !== 'idle') {
-      throw new Error(`Session ${resolvedId} cannot accept send from state "${session.state}".`);
-    } else if (!session.handle || !session.handle.capabilities.resume) {
-      throw new Error(`Session ${resolvedId} does not support multi-turn send.`);
-    }
-
-    if (input.configEnv || input.callerEnv) {
-      session.configEnv = captureCallerConfigEnv(input.configEnv ?? input.callerEnv);
-    }
-    const resumeConfigPath = resolveCallerScopedConfigPath(
-      session.configEnv,
-      this.options.globalConfigPath,
-    );
-    const loadedConfig = loadHarnessPluginConfig({
-      cwd: session.cwd,
-      pluginDataDir: input.pluginDataDir ?? session.pluginDataDir,
-      globalConfigPath: resumeConfigPath,
-      ...(Object.keys(session.configEnv).length > 0 ? { env: session.configEnv } : {}),
-    });
-    const convOverrides = session.ownerConversationId
-      ? this.conversationStore.get(session.ownerConversationId, session.driver.driverId)
-      : undefined;
-    const intent = input.intent !== undefined ? assertTurnIntent(input.intent) : undefined;
-    const effective = resolveEffectiveSessionChoices({
-      driverId: session.driver.driverId,
-      loadedConfig,
-      conversationOverrides: convOverrides,
+    const fallbackAgent = knownAgentHint
+      ? knownAgentHint
+      : selectDefaultAgentFromList(undefined, agents ?? []);
+    const effective = resolveAgentAndEffectiveChoices({
+      loadedConfig: loadedCfg,
+      role: 'side_chat',
       explicit: {
-        target: session.targetId,
+        ...(input.agent ? { agent: input.agent } : {}),
+        ...(input.runtime ? { runtime: input.runtime } : {}),
         ...(input.permissionTier ? { permissionTier: input.permissionTier } : {}),
         ...(input.model ? { model: input.model } : {}),
         ...(input.effort ? { effort: input.effort } : {}),
-        ...(intent ? { intent } : {}),
       },
-      defaultTargetFallback: session.targetId,
+      catalog: this.panelService.lookupCachedCatalog(
+        input.agent?.trim() || fallbackAgent,
+        agents,
+      ),
+      defaultAgentFallback: fallbackAgent,
     });
 
-    const prevMaxTier = session.maxPermissionTier;
-    session.maxPermissionTier = effective.effectiveMaxTier;
+    const sessionId = randomUUID();
+    const waitToken = randomBytes(24).toString('base64url');
+    const now = Date.now();
+    const session: LiveLogicalSession = {
+      sessionId,
+      createdAt: now,
+      ownerConversationId,
+      role: 'side_chat',
+      sideChatAccess,
+      ...(aliasName ? { name: aliasName } : {}),
+      ...(input.title ? { title: input.title.trim().slice(0, 256) } : {}),
+      ...(input.seededMainContext ? { seededMainContext: input.seededMainContext } : {}),
+      launchContext,
+      authorizedWorkerIds: new Set(),
+      reviewLocked: false,
+      viewToken: randomBytes(24).toString('base64url'),
+      waitToken,
+      waitTokenHash: hashCapabilityToken(waitToken),
+      pinnedChoices: {
+        agentId: effective.agentId,
+        driver: effective.driverId,
+        targetId: effective.targetId,
+        runtime: effective.runtime,
+        ...(effective.model ? { model: effective.model } : {}),
+        ...(effective.effort ? { effort: effective.effort } : {}),
+        requestedPermissionTier: effective.requestedTier ?? effective.effectiveTier,
+      },
+      revision: 1,
+      activeGeneration: 0,
+      nativeBindings: [],
+      nativeSessionId: '',
+      needsHandoffOnNextTurn: false,
+      transitionChain: Promise.resolve(),
+      transitionDepth: 0,
+      transitionGen: 0,
+      keepOpen: true,
+      retainTranscripts: loadedCfg.merged.retainTranscripts,
+      idleTtlMs: loadedCfg.merged.sessionIdleTtlMs,
+      rememberedScopes: new Set(),
+      ...(input.pluginDataDir ? { pluginDataDir: input.pluginDataDir } : {}),
+      callerEnv: sanitizedEnv,
+      configEnv,
+      explicitCallerEnvProvided: Boolean(input.callerEnv),
+      state: 'idle',
+      turnCount: 0,
+      activeTurnApprovalPolicy: 'ask',
+      activeTurnAutoDeniedCount: 0,
+      activeTurnSawTool: false,
+      activeTurnLastWorkSeq: 0,
+      activeTurnAssistantBytes: 0,
+      activeTurnOmittedProgressCount: 0,
+      activeTurnStreamTruncated: false,
+      activeTurnSegments: new Map(),
+      activeTurnThoughtFirstSeq: new Map(),
+      activeTurnUnpersistedEvents: [],
+      liveCommands: [],
+      commandsRevision: 0,
+      activeOwnerWaiterCount: 0,
+      nextSeq: 1,
+      evictedBeforeSeq: 0,
+      turnsRevision: 1,
+      epochId: this.makeSessionEpochId(sessionId),
+      events: [],
+      liveEventsBytes: 0,
+      turns: new Map(),
+      pendingRequests: new Map(),
+      resolvedInteractions: [],
+      stateChangeWaiters: new Set(),
+      transcriptReadWaiters: new Set(),
+      updatedAt: now,
+    };
+    this.liveSessions.set(sessionId, session);
+    // Note: 0-turn unbound sessions remain strictly in memory (`flushSessionCheckpoint` skips disk writes)
+    this.flushSessionCheckpoint(session);
+    this.setFocusedSession(ownerConversationId, sessionId);
+    this.bumpStateRevision();
+    return this.toSummary(session, principal);
+  }
 
-    const nextTier =
-      intent === 'review'
-        ? 'read-only'
-        : input.permissionTier !== undefined || convOverrides?.permissionTier !== undefined
-          ? effective.effectiveTier
-          : TIER_RANK[session.permissionTier] <= TIER_RANK[session.maxPermissionTier]
-            ? session.permissionTier
-            : session.maxPermissionTier;
-
-    const nextModel = input.model ?? effective.model ?? session.currentModel;
-    const isModelSwitchWithoutExplicitEffort =
-      nextModel !== session.currentModel && input.effort === undefined;
-    const nextEffort =
-      input.effort !== undefined
-        ? assertEffortIdentifier(input.effort, 'effort')
-        : isModelSwitchWithoutExplicitEffort
-          ? effective.effort
-          : effective.effort ?? session.currentEffort;
-
-    if (needsColdReopen) {
-      await this.reopenClosedSessionHandle(
-        session,
-        input,
-        effective,
-        loadedConfig.merged,
-        nextTier,
-        nextModel,
-        nextEffort,
-      );
-      if (!session.handle || !session.handle.capabilities.resume) {
-        throw new Error(`Session ${resolvedId} does not support multi-turn send.`);
-      }
-    } else if (nextTier !== session.permissionTier) {
-      try {
-        session.handle?.validateTierChange?.(nextTier);
-      } catch (err: unknown) {
-        if (
-          TIER_RANK[session.maxPermissionTier] < TIER_RANK[prevMaxTier] &&
-          TIER_RANK[session.maxPermissionTier] < TIER_RANK[session.permissionTier]
-        ) {
-          await this.close(
-            session.sessionId,
-            session.ownerConversationId,
-            session.driver.driverId,
-          );
-          throw new Error(
-            `Session ${session.sessionId} was closed because maxPermissionTier was tightened to "${session.maxPermissionTier}" and the active handle cannot downgrade in-place: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          );
-        }
-        throw err;
-      }
-      if (TIER_RANK[nextTier] < TIER_RANK[session.permissionTier]) {
-        session.rememberedScopes.clear();
-      }
+  previewPeerSessionContext(
+    principal: OpaqueCallerPrincipal,
+    rawSourceSessionId: string,
+  ): ContextSeedPreview {
+    const ownerId = getPrincipalOwnerId(principal);
+    const sourceSessionId = this.resolveSessionIdOrAlias(rawSourceSessionId, ownerId);
+    const live = this.liveSessions.get(sourceSessionId);
+    if (live) {
+      authorizeSessionOperation(principal, this.toAuthTarget(live), 'read_transcript');
+      const throughSeq = live.nextSeq - 1;
+      const computed = buildFormattedPeerContextAtSeq([...live.turns.values()], throughSeq);
+      return {
+        source: 'peer_session',
+        sourceSessionId: live.sessionId,
+        sourceLabel: live.title ?? live.label ?? live.name ?? live.pinnedChoices.agentId,
+        workspaceCwd: live.launchContext.cwd,
+        throughSeq,
+        digest: computed.digest,
+        messageCount: computed.messageCount,
+        byteLength: computed.byteLength,
+      };
     }
 
-    const onApprovalRequest =
-      input.onApprovalRequest !== undefined
-        ? assertOnApprovalRequest(input.onApprovalRequest)
-        : 'ask';
-    session.keepOpen = input.keepOpen !== undefined ? Boolean(input.keepOpen) : true;
-    session.currentModel = nextModel;
-    session.currentEffort = nextEffort;
+    const header = this.retainedStore.getHeader(sourceSessionId);
+    if (!header) {
+      throw new Error(`Source session "${rawSourceSessionId}" not found.`);
+    }
+    authorizeSessionOperation(principal, this.toAuthTarget(header), 'read_transcript');
+    const throughSeq = header.latestSeq;
+    const turns = this.retainedStore.readTurns(sourceSessionId);
+    const computed = buildFormattedPeerContextAtSeq(turns, throughSeq);
+    return {
+      source: 'peer_session',
+      sourceSessionId: header.sessionId,
+      sourceLabel: header.title ?? header.label ?? header.name ?? header.pinnedChoices.agentId,
+      workspaceCwd: header.launchContext.cwd,
+      throughSeq,
+      digest: computed.digest,
+      messageCount: computed.messageCount,
+      byteLength: computed.byteLength,
+    };
+  }
 
-    const startSeq = session.nextSeq - 1;
-    this.enqueueTurn(session, {
-      prompt: input.prompt,
-      requestedTier: nextTier,
-      onApprovalRequest,
-      origin: input.origin ?? (input.workerConversationId ? 'worker' : 'parent'),
-      workerConversationId: input.workerConversationId,
-      model: nextModel,
-      effort: nextEffort,
+  private resolveVerifiedPeerSessionContext(
+    principal: OpaqueCallerPrincipal,
+    commit: Extract<ContextSeedCommit, { readonly mode: 'peer_session' }>,
+  ): { readonly text: string; readonly messageCount: number; readonly byteLength: number } {
+    const ownerId = getPrincipalOwnerId(principal);
+    const sourceSessionId = this.resolveSessionIdOrAlias(commit.sourceSessionId, ownerId);
+    let turns: readonly PersistedTurnRecord[];
+    const live = this.liveSessions.get(sourceSessionId);
+    if (live) {
+      authorizeSessionOperation(principal, this.toAuthTarget(live), 'read_transcript');
+      turns = [...live.turns.values()];
+    } else {
+      const header = this.retainedStore.getHeader(sourceSessionId);
+      if (!header) {
+        throw new Error(
+          `STALE_CONTEXT_SEED: Source session "${commit.sourceSessionId}" is no longer available; dismiss or refresh context.`,
+        );
+      }
+      authorizeSessionOperation(principal, this.toAuthTarget(header), 'read_transcript');
+      turns = this.retainedStore.readTurns(sourceSessionId);
+    }
+
+    const computed = buildFormattedPeerContextAtSeq(turns, commit.throughSeq);
+    if (computed.messageCount === 0 || computed.digest !== commit.digest) {
+      throw new Error(
+        'STALE_CONTEXT_SEED: Peer session context digest mismatch; refresh or dismiss the context pill before sending.',
+      );
+    }
+    return {
+      text: computed.text,
+      messageCount: computed.messageCount,
+      byteLength: computed.byteLength,
+    };
+  }
+
+  async sendSideChat(
+    principal: OpaqueCallerPrincipal,
+    input: SendSideChatInput,
+  ): Promise<WaitSnapshot> {
+    if (isWorkerModelPrincipal(principal)) {
+      throw new AuthorizationError(
+        'AUTH_WORKER_FORBIDDEN',
+        'Worker principal cannot send side_chat messages.',
+      );
+    }
+    if (principal.kind !== 'mcp_app' && principal.kind !== 'direct_cli') {
+      throw new AuthorizationError('AUTH_DENIED', 'Principal cannot send side_chat messages.');
+    }
+    if (!input.sessionId) {
+      authorizeGlobalOperation(principal, 'create_side_chat');
+    }
+    const hasAttachments = Boolean(input.attachments && input.attachments.length > 0);
+    if (typeof input.prompt !== 'string' || (!hasAttachments && input.prompt.trim().length === 0)) {
+      throw new Error('sendSideChat requires a non-empty prompt or at least one attachment.');
+    }
+
+    const preparedAttachments = hasAttachments
+      ? this.prepareNormalizedAttachments(input.attachments!)
+      : [];
+
+    const existingSession = input.sessionId
+      ? this.getOrHydrateAuthorizedSession(
+          principal,
+          input.sessionId,
+          'side_chat',
+          'side_send',
+          input.callerEnv,
+          input.pluginDataDir,
+        )
+      : undefined;
+
+    const sideDigest = () =>
+      hashIdempotencyPayload({
+        sessionId: existingSession?.sessionId ?? null,
+        cwd: existingSession ? existingSession.launchContext.cwd : (input.cwd ?? null),
+        prompt: input.prompt,
+        agent: input.agent ?? null,
+        runtime: input.runtime ?? null,
+        permissionTier: input.permissionTier ?? null,
+        onApprovalRequest: input.onApprovalRequest ?? null,
+        model: input.model ?? null,
+        effort: input.effort ?? null,
+        contextSeed: input.contextSeed ?? null,
+        attachments: preparedAttachments.map((a) => ({
+          kind: a.kind,
+          name: a.name,
+          mimeType: a.mimeType,
+          byteLength: a.byteLength,
+          sha256: a.sha256,
+        })),
+      });
+
+    const snap = await this.runWithAuthenticatedIdempotency({
+      principal,
+      operation: 'sendSideChat',
+      targetKey: existingSession?.sessionId ?? `draft:${input.cwd ?? ''}`,
+      clientRequestId: input.clientRequestId,
+      payloadDigest: sideDigest,
+      existingSession,
+      compute: async (submissionRecord) => {
+        const firstAttName = preparedAttachments[0]?.name;
+        const fallbackTitleSource =
+          input.prompt.trim() || (firstAttName ? `Attachment: ${firstAttName}` : 'Side Chat');
+
+        const startTurnOnSession = async (
+          session: LiveLogicalSession,
+          createdEphemeralForTurn1: boolean,
+          preloadedCfg: ReturnType<typeof loadHarnessPluginConfig> | undefined,
+          preverifiedPeerSeed:
+            | { readonly text: string; readonly messageCount: number; readonly byteLength: number }
+            | undefined,
+        ): Promise<string> => {
+          if (session.deleted) {
+            throw new Error(`Side chat "${session.sessionId}" has been deleted.`);
+          }
+          if (session.state === 'closing' || session.closePromise) {
+            throw new Error(`Side chat "${session.sessionId}" is currently closing.`);
+          }
+          if (!createdEphemeralForTurn1) {
+            if (session.state === 'running' || session.state === 'starting') {
+              throw new Error(
+                `Side chat "${session.sessionId}" is currently running (${session.activeTurnId ?? 'starting'}); steer or stop first.`,
+              );
+            }
+            if (session.state === 'requires_action') {
+              throw new Error(
+                `Side chat "${session.sessionId}" is awaiting user response; resolve pending interaction first.`,
+              );
+            }
+          }
+
+          const startGen = ++session.transitionGen;
+          const priorState = createdEphemeralForTurn1 ? 'idle' : session.state;
+          session.state = 'starting';
+          this.bumpStateRevision();
+
+          let newlyWrittenAttachmentPaths: string[] = [];
+          try {
+            if (!session.title) {
+              session.title = makeCompactPreview(fallbackTitleSource, 64);
+              session.revision += 1;
+            }
+
+            let verifiedPeerSeed = preverifiedPeerSeed;
+            if (
+              !verifiedPeerSeed &&
+              session.turnCount === 0 &&
+              input.contextSeed?.mode === 'peer_session'
+            ) {
+              verifiedPeerSeed = this.resolveVerifiedPeerSessionContext(
+                principal,
+                input.contextSeed,
+              );
+            }
+
+            const sanitizedEnv = captureSanitizedCallerEnv(input.callerEnv ?? session.callerEnv);
+            const configEnv = captureCallerConfigEnv(sanitizedEnv);
+            session.callerEnv = sanitizedEnv;
+            session.configEnv = configEnv;
+            if (input.callerEnv) session.explicitCallerEnvProvided = true;
+            if (input.pluginDataDir) session.pluginDataDir = input.pluginDataDir;
+
+            const loadedCfg =
+              preloadedCfg ??
+              loadHarnessPluginConfig({
+                cwd: session.launchContext.cwd,
+                pluginDataDir: session.pluginDataDir,
+                globalConfigPath: resolveCallerScopedConfigPath(
+                  configEnv,
+                  this.options.globalConfigPath,
+                  session.explicitCallerEnvProvided,
+                ),
+                env: configEnv,
+              });
+            session.retainTranscripts = loadedCfg.merged.retainTranscripts;
+            if (!session.retainTranscripts) {
+              this.recordPrivacyTombstonesForSession(session, 'retention_disabled');
+            }
+            session.idleTtlMs = loadedCfg.merged.sessionIdleTtlMs;
+
+            const nextAgentId = input.agent?.trim() || session.pinnedChoices.agentId;
+            const agentSwitched = nextAgentId !== session.pinnedChoices.agentId;
+            const knownAgents = await this.panelService.listUnifiedAgents(
+              session.launchContext.cwd,
+              session.pluginDataDir,
+              sanitizedEnv,
+              loadedCfg.merged,
+            );
+            const catalog = this.panelService.lookupCachedCatalog(nextAgentId, knownAgents, {
+              cwd: session.launchContext.cwd,
+              pluginDataDir: session.pluginDataDir,
+              callerEnv: sanitizedEnv,
+            });
+
+            const resolvedForNextAgent = resolveAgentAndEffectiveChoices({
+              loadedConfig: loadedCfg,
+              role: 'side_chat',
+              explicit: {
+                agent: nextAgentId,
+                runtime:
+                  input.runtime ?? (agentSwitched ? undefined : session.pinnedChoices.runtime),
+                permissionTier:
+                  input.permissionTier ?? session.pinnedChoices.requestedPermissionTier,
+                model: input.model ?? (agentSwitched ? undefined : session.pinnedChoices.model),
+                effort: input.effort ?? (agentSwitched ? undefined : session.pinnedChoices.effort),
+              },
+              catalog,
+            });
+
+            const compatEffort = selectCompatibleEffortForModel(
+              catalog,
+              resolvedForNextAgent.model,
+              resolvedForNextAgent.effort,
+            );
+            const finalEffort = compatEffort.reset
+              ? compatEffort.effort
+              : resolvedForNextAgent.effort;
+
+            const nextPinnedChoices: SessionPinnedChoices = {
+              agentId: resolvedForNextAgent.agentId,
+              driver: resolvedForNextAgent.driverId,
+              targetId: resolvedForNextAgent.targetId,
+              runtime: resolvedForNextAgent.runtime,
+              ...(resolvedForNextAgent.model ? { model: resolvedForNextAgent.model } : {}),
+              ...(finalEffort ? { effort: finalEffort } : {}),
+              requestedPermissionTier:
+                resolvedForNextAgent.requestedTier ?? resolvedForNextAgent.effectiveTier,
+            };
+
+            let seededPrefix = '';
+            let consumedLegacySeed = false;
+            if (session.turnCount === 0 && input.contextSeed?.mode !== 'none') {
+              if (input.verifiedMainContextSeed?.text) {
+                seededPrefix = [
+                  '<main_conversation_context>',
+                  "The following is the recent message history from the user's main conversation (injected automatically like /btw for background context; answer the user's request below):",
+                  input.verifiedMainContextSeed.text,
+                  '</main_conversation_context>',
+                  '',
+                ].join('\n');
+              } else if (verifiedPeerSeed?.text) {
+                seededPrefix = [
+                  '<peer_session_context>',
+                  "The following is the recent message history from the user's companion chat pane (injected for background context; answer the user's request below):",
+                  verifiedPeerSeed.text,
+                  '</peer_session_context>',
+                  '',
+                ].join('\n');
+              } else if (!session.mainContextDismissed && session.seededMainContext?.text) {
+                consumedLegacySeed = true;
+                seededPrefix = [
+                  '<main_conversation_context>',
+                  "The following is the recent message history from the user's main conversation (injected automatically like /btw for background context; answer the user's request below):",
+                  session.seededMainContext.text,
+                  '</main_conversation_context>',
+                  '',
+                ].join('\n');
+              }
+            }
+
+            const baseUserText =
+              input.prompt.trim().length > 0
+                ? input.prompt
+                : 'Please inspect the attached file(s).';
+            const promptWithSeed = seededPrefix ? `${seededPrefix}${baseUserText}` : baseUserText;
+
+            const estimatedManifestReserve =
+              preparedAttachments.length > 0 ? 4 + preparedAttachments.length * 360 : 0;
+
+            const prevModel = session.pinnedChoices.model;
+            const explicitEffortProvided = Boolean(input.effort && input.effort.trim().length > 0);
+            const modelChangedSameAgent =
+              !agentSwitched && nextPinnedChoices.model !== prevModel;
+
+            const stagedResult =
+              preparedAttachments.length > 0
+                ? this.stagePreparedAttachmentsForSession(session.sessionId, preparedAttachments)
+                : { staged: [], newlyWrittenPaths: [] };
+            newlyWrittenAttachmentPaths = stagedResult.newlyWrittenPaths;
+            if (stagedResult.staged.length > 0) {
+              session.attachmentStagingDir = join(
+                this.paths.stateDir,
+                'attachments',
+                session.sessionId,
+              );
+            }
+
+            const {
+              handle,
+              wirePrompt: baseWirePrompt,
+              generation,
+              maxWireBytes,
+            } = await this.prepareHandleAndPromptForTurn({
+              session,
+              userPrompt: promptWithSeed,
+              nextPinnedChoices,
+              explicitEffortProvided,
+              loadedConfig: loadedCfg,
+              extraWireReserveBytes: estimatedManifestReserve,
+            });
+            if (session.deleted || session.transitionGen !== startGen) {
+              await this.retireDriverHandleOnly(session, 'superseded_side_transition');
+              throw new Error(`Side chat "${session.sessionId}" transition was superseded or deleted.`);
+            }
+
+            let finalWirePrompt = baseWirePrompt;
+            let attachmentSummaries: SessionAttachmentSummary[] | undefined;
+            let driverAttachments: DriverTurnAttachment[] | undefined;
+            if (stagedResult.staged.length > 0) {
+              attachmentSummaries = [];
+              driverAttachments = [];
+              const manifestLines: string[] = [];
+              for (const att of stagedResult.staged) {
+                const targetPath = await translatePathForTargetAsync(
+                  att.hostPath,
+                  handle.resolvedRuntime,
+                  this.hostEnv,
+                );
+                attachmentSummaries.push({
+                  kind: att.kind,
+                  name: att.name,
+                  mimeType: att.mimeType,
+                  byteLength: att.byteLength,
+                });
+                driverAttachments.push({
+                  kind: att.kind,
+                  name: att.name,
+                  mimeType: att.mimeType,
+                  byteLength: att.byteLength,
+                  targetPath,
+                  ...(att.dataBase64 ? { dataBase64: att.dataBase64 } : {}),
+                });
+                manifestLines.push(
+                  `[Attached ${att.kind}: ${att.name} (${att.byteLength} B, sha256:${att.sha256.slice(0, 16)}) -> ${targetPath}]`,
+                );
+              }
+              finalWirePrompt = `${baseWirePrompt}\n\n${manifestLines.join('\n')}`;
+              const finalBytes = Buffer.byteLength(finalWirePrompt, 'utf8');
+              if (finalBytes > maxWireBytes) {
+                throw new PromptExceedsDestinationLimitError(finalBytes, maxWireBytes);
+              }
+            }
+
+            if (consumedLegacySeed) {
+              session.seededMainContext = undefined;
+              session.revision += 1;
+            }
+
+            const turnNumber = session.turnCount + 1;
+            const nextTurnId = `turn-${turnNumber}`;
+            this.dispatchTurnExecution({
+              session,
+              handle,
+              generation,
+              turnId: nextTurnId,
+              turnNumber,
+              origin: 'user_side',
+              userPrompt: input.prompt,
+              wirePrompt: finalWirePrompt,
+              ...(attachmentSummaries ? { attachments: attachmentSummaries } : {}),
+              ...(driverAttachments ? { driverAttachments } : {}),
+              effectiveTier: resolvedForNextAgent.effectiveTier,
+              onApprovalRequest: input.onApprovalRequest
+                ? assertOnApprovalRequest(input.onApprovalRequest)
+                : 'ask',
+              omitEffortInTurnOptions: modelChangedSameAgent && !explicitEffortProvided,
+              submissionRecord,
+            });
+            return nextTurnId;
+          } catch (err) {
+            for (const p of newlyWrittenAttachmentPaths) {
+              try {
+                rmSync(p, { force: true });
+              } catch {}
+            }
+            if (createdEphemeralForTurn1 && session.turnCount === 0) {
+              await this.retireDriverHandleOnly(session, 'failed_side_chat_turn1');
+              this.liveSessions.delete(session.sessionId);
+              this.removeSessionAttachmentDir(session.sessionId);
+            } else if (session.state === 'starting') {
+              session.state = session.handle
+                ? 'idle'
+                : priorState === 'starting'
+                  ? 'closed'
+                  : priorState;
+            }
+            this.bumpStateRevision();
+            throw err;
+          }
+        };
+
+        let targetSession: LiveLogicalSession;
+        let turnId: string;
+        if (existingSession) {
+          if (existingSession.deleted) {
+            throw new Error(`Side chat "${existingSession.sessionId}" has been deleted.`);
+          }
+          if (existingSession.state === 'closing' || existingSession.closePromise) {
+            throw new Error(`Side chat "${existingSession.sessionId}" is currently closing.`);
+          }
+          if (existingSession.state === 'running' || existingSession.state === 'starting') {
+            throw new Error(
+              `Side chat "${existingSession.sessionId}" is currently running (${existingSession.activeTurnId ?? 'starting'}); steer or stop first.`,
+            );
+          }
+          if (existingSession.state === 'requires_action') {
+            throw new Error(
+              `Side chat "${existingSession.sessionId}" is awaiting user response; resolve pending interaction first.`,
+            );
+          }
+          targetSession = existingSession;
+          turnId = await this.runSessionTransition(existingSession, () =>
+            startTurnOnSession(existingSession, false, undefined, undefined),
+          );
+        } else {
+          const preverifiedPeerSeed =
+            input.contextSeed?.mode === 'peer_session'
+              ? this.resolveVerifiedPeerSessionContext(principal, input.contextSeed)
+              : undefined;
+          const initialCwd = normalizeLaunchContext(input.cwd ?? process.cwd()).cwd;
+          const initialSanitizedEnv = captureSanitizedCallerEnv(input.callerEnv ?? process.env);
+          const initialConfigEnv = captureCallerConfigEnv(initialSanitizedEnv);
+          const preloadedCfg = loadHarnessPluginConfig({
+            cwd: initialCwd,
+            pluginDataDir: input.pluginDataDir,
+            globalConfigPath: resolveCallerScopedConfigPath(
+              initialConfigEnv,
+              this.options.globalConfigPath,
+              Boolean(input.callerEnv),
+            ),
+            env: initialConfigEnv,
+          });
+          const created = await this.createSideChatSession(principal, {
+            cwd: initialCwd,
+            agent: input.agent,
+            runtime: input.runtime,
+            permissionTier: input.permissionTier,
+            model: input.model,
+            effort: input.effort,
+            title: makeCompactPreview(fallbackTitleSource, 64),
+            callerEnv: input.callerEnv,
+            pluginDataDir: input.pluginDataDir,
+            loadedConfig: preloadedCfg,
+          });
+          targetSession = this.liveSessions.get(created.sessionId)!;
+          turnId = await this.runSessionTransition(targetSession, () =>
+            startTurnOnSession(targetSession, true, preloadedCfg, preverifiedPeerSeed),
+          );
+        }
+
+        const defaultWait =
+          principal.kind === 'mcp_app' ? 0 : DEFAULT_HOST_WAIT_MS;
+        return await this.waitForSessionConvergence(
+          targetSession,
+          turnId,
+          input.waitMs ?? defaultWait,
+          input.waitSignal,
+          false,
+          true,
+        );
+      },
     });
-    return this.wait(
-      session.sessionId,
-      input.waitMs ?? DEFAULT_HOST_WAIT_MS,
-      startSeq,
-      input.callerOwnerId,
-      input.expectedDriver,
-      input.waitSignal,
+    if (input.includeTranscriptAfterSeq !== undefined) {
+      return {
+        ...snap,
+        transcript: this.readTranscript(
+          principal,
+          snap.session.sessionId,
+          input.includeTranscriptAfterSeq,
+          { scope: 'full' },
+        ),
+      };
+    }
+    return snap;
+  }
+
+  async updateSessionChoices(
+    principal: OpaqueCallerPrincipal,
+    input: UpdateSessionChoicesInput,
+  ): Promise<SessionSummary> {
+    const session = this.getOrHydrateAuthorizedSession(
+      principal,
+      input.sessionId,
       undefined,
-      input.origin === 'user_resume' ? 'ui' : 'mcp',
+      'update_choices',
+      input.callerEnv,
+      input.pluginDataDir,
     );
+    return this.runSessionTransition(session, async () => {
+      if (session.deleted) {
+        throw new Error(`Session "${session.sessionId}" has been deleted.`);
+      }
+      if (session.state === 'closing' || session.closePromise) {
+        throw new Error(`Session "${session.sessionId}" is currently closing.`);
+      }
+      if (session.reviewLocked) {
+        throw new AuthorizationError(
+          'AUTH_POLICY_VIOLATION',
+          'Review-locked sessions are permanently restricted to read-only.',
+        );
+      }
+      if (input.expectedRevision !== undefined && session.revision !== input.expectedRevision) {
+        throw new Error(
+          `CONFLICT_STALE_REVISION: Expected session revision ${input.expectedRevision}, current is ${session.revision}.`,
+        );
+      }
+      if (
+        session.state === 'running' ||
+        session.state === 'starting' ||
+        session.state === 'requires_action'
+      ) {
+        throw new Error('Cannot change agent, mode, or model while a turn is active.');
+      }
+
+      const editGen = ++session.transitionGen;
+      const sanitizedEnv = captureSanitizedCallerEnv(input.callerEnv ?? session.callerEnv);
+      const configEnv = captureCallerConfigEnv(sanitizedEnv);
+      const configPath = resolveCallerScopedConfigPath(
+        configEnv,
+        this.options.globalConfigPath,
+        Boolean(input.callerEnv) || session.explicitCallerEnvProvided,
+      );
+      const loadedCfg = loadHarnessPluginConfig({
+        cwd: session.launchContext.cwd,
+        pluginDataDir: input.pluginDataDir ?? session.pluginDataDir,
+        globalConfigPath: configPath,
+        env: configEnv,
+      });
+
+      const nextAgentId = input.agent?.trim() || session.pinnedChoices.agentId;
+      const agentChanged = nextAgentId !== session.pinnedChoices.agentId;
+      const knownAgents = await this.panelService.listUnifiedAgents(
+        session.launchContext.cwd,
+        input.pluginDataDir ?? session.pluginDataDir,
+        sanitizedEnv,
+        loadedCfg.merged,
+      );
+      const catalog = this.panelService.lookupCachedCatalog(nextAgentId, knownAgents, {
+        cwd: session.launchContext.cwd,
+        pluginDataDir: input.pluginDataDir ?? session.pluginDataDir,
+        callerEnv: sanitizedEnv,
+      });
+
+      const defaultsForAgent = agentChanged
+        ? resolveAgentAndEffectiveChoices({
+            loadedConfig: loadedCfg,
+            role: session.role,
+            explicit: {
+              agent: nextAgentId,
+              ...(input.runtime ? { runtime: input.runtime } : {}),
+              ...(input.permissionTier ? { permissionTier: input.permissionTier } : {}),
+            },
+            catalog,
+          })
+        : undefined;
+
+      let nextModel =
+        input.model === null
+          ? undefined
+          : input.model !== undefined
+            ? input.model.trim() || undefined
+            : agentChanged
+              ? defaultsForAgent?.model
+              : session.pinnedChoices.model;
+      let nextEffort =
+        input.effort === null
+          ? undefined
+          : input.effort !== undefined
+            ? input.effort.trim()
+              ? assertEffortIdentifier(input.effort, 'effort')
+              : undefined
+            : agentChanged
+              ? defaultsForAgent?.effort
+              : session.pinnedChoices.effort;
+
+      if (agentChanged || (input.model !== undefined && input.effort === undefined)) {
+        const compat = selectCompatibleEffortForModel(catalog, nextModel, nextEffort);
+        if (compat.reset) nextEffort = compat.effort;
+      }
+
+      const nextRuntime = input.runtime
+        ? assertRuntimePreference(input.runtime)
+        : agentChanged
+          ? (defaultsForAgent?.runtime ?? session.pinnedChoices.runtime)
+          : session.pinnedChoices.runtime;
+      const nextTier = input.permissionTier
+        ? assertPermissionTier(input.permissionTier)
+        : session.pinnedChoices.requestedPermissionTier;
+
+      const nextPinnedChoices: SessionPinnedChoices = {
+        agentId: nextAgentId,
+        driver: nextAgentId === 'codex' ? 'codex' : 'acp',
+        targetId: nextAgentId,
+        runtime: nextRuntime,
+        ...(nextModel ? { model: nextModel } : {}),
+        ...(nextEffort ? { effort: nextEffort } : {}),
+        requestedPermissionTier: nextTier,
+      };
+      const launchChanged = hasLaunchIdentityChanged(session.pinnedChoices, nextPinnedChoices);
+
+      if (launchChanged && session.handle) {
+        await this.retireDriverHandleOnly(
+          session,
+          agentChanged ? 'choice_switch_agent' : 'choice_switch_runtime',
+        );
+      } else if (session.handle) {
+        if (
+          nextTier !== session.handle.effectivePermissionTier &&
+          session.handle.validateTierChange
+        ) {
+          try {
+            session.handle.validateTierChange(nextTier);
+          } catch {
+            await this.retireDriverHandleOnly(session, 'choice_switch_tier_reopen');
+          }
+        }
+        if (session.handle?.applySessionDefaults) {
+          await session.handle.applySessionDefaults({
+            permissionTier: nextTier,
+            model: nextModel ?? null,
+            effort: nextEffort ?? null,
+          });
+        }
+      }
+
+      if (session.deleted || session.transitionGen !== editGen) {
+        throw new Error(`Session "${session.sessionId}" choice update was superseded or deleted.`);
+      }
+
+      if (launchChanged && session.turnCount > 0) {
+        const latestBinding = session.nativeBindings.at(-1);
+        const targetDriver = this.drivers.get(nextPinnedChoices.driver);
+        const canResumeAcrossRuntime =
+          !agentChanged &&
+          Boolean(targetDriver?.supportsColdResume && latestBinding?.nativeSessionId && !latestBinding.tombstone) &&
+          isRuntimePreferenceCompatibleWithResolved(
+            nextRuntime,
+            latestBinding?.resolvedRuntime ?? session.resolvedRuntime,
+            this.hostEnv.hostRuntime,
+          );
+        if (!canResumeAcrossRuntime) {
+          session.needsHandoffOnNextTurn = true;
+        }
+      }
+
+      session.pinnedChoices = nextPinnedChoices;
+      session.revision += 1;
+      session.updatedAt = Date.now();
+      this.flushSessionCheckpoint(session);
+      this.bumpStateRevision();
+      return this.toSummary(session, principal);
+    });
+  }
+
+  updateSessionMetadata(
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
+    patch: UpdateSessionMetadataPatch,
+  ): SessionSummary {
+    const session = this.getOrHydrateAuthorizedSession(
+      principal,
+      rawSessionId,
+      undefined,
+      'update_metadata',
+    );
+    let changed = false;
+    if (patch.title !== undefined) {
+      const trimmed = typeof patch.title === 'string' ? patch.title.trim().slice(0, 256) : '';
+      const nextTitle = trimmed || undefined;
+      if (session.title !== nextTitle) {
+        session.title = nextTitle;
+        changed = true;
+      }
+    }
+    if (patch.pinned !== undefined && Boolean(session.pinned) !== patch.pinned) {
+      session.pinned = patch.pinned || undefined;
+      changed = true;
+    }
+    if (patch.archived !== undefined && Boolean(session.archived) !== patch.archived) {
+      session.archived = patch.archived || undefined;
+      changed = true;
+    }
+    if (patch.dismissMainContext === true && !session.mainContextDismissed) {
+      session.mainContextDismissed = true;
+      session.seededMainContext = undefined;
+      changed = true;
+    }
+    if (changed) {
+      session.revision += 1;
+      session.updatedAt = Date.now();
+      this.flushSessionCheckpoint(session);
+      this.bumpStateRevision();
+    }
+    return this.toSummary(session, principal);
   }
 
   async steer(
-    sessionId: string,
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
     message: string,
-    callerOwnerId?: string,
-    expectedDriver?: string,
-    expectedTurnId?: string,
-    origin: 'parent' | 'ui' = 'parent',
+    options?: { readonly expectedTurnId?: string; readonly includeTranscriptAfterSeq?: number },
   ): Promise<{
     readonly accepted: boolean;
     readonly reason?: string;
     readonly pendingRequestIds?: readonly string[];
     readonly session: SessionSummary;
+    readonly transcript?: ReadTranscriptResult;
   }> {
-    this.touch();
-    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
-    const session = this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver);
-
+    const session = this.getAuthorizedLiveSession(principal, rawSessionId, 'steer');
+    if (
+      options?.expectedTurnId &&
+      session.activeTurnId !== options.expectedTurnId
+    ) {
+      return {
+        accepted: false,
+        reason: `Turn fence mismatch: expected "${options.expectedTurnId}", active turn is "${session.activeTurnId ?? 'none'}".`,
+        session: this.toSummary(session),
+      };
+    }
     if (session.state === 'requires_action') {
-      const pendingIds = [...session.pendingRequests.keys()];
       return {
         accepted: false,
-        reason: `Session is paused waiting for action (${pendingIds.join(', ')}). Resolve pending request(s) with respond before steering.`,
-        pendingRequestIds: pendingIds,
+        reason: 'Session is paused on pending approval/input requests.',
+        pendingRequestIds: [...session.pendingRequests.keys()],
         session: this.toSummary(session),
       };
     }
-
-    if (session.state !== 'running' || !session.handle) {
-      return {
-        accepted: false,
-        reason: `Session is in state "${session.state}" (steer requires an active running turn; use send when idle).`,
-        session: this.toSummary(session),
-      };
-    }
-    if (expectedTurnId && session.activeTurnId && expectedTurnId !== session.activeTurnId) {
-      return {
-        accepted: false,
-        reason: `Turn "${expectedTurnId}" is no longer active (active turn: "${session.activeTurnId}").`,
-        session: this.toSummary(session),
-      };
-    }
-    if (!session.handle.steerTurn || !session.handle.capabilities.steer) {
+    if (session.state !== 'running' || !session.handle?.steerTurn) {
       return {
         accepted: false,
         reason:
-          'Underlying harness target does not advertise mid-turn steering; wait or cancel first.',
+          session.state !== 'running'
+            ? `Session is "${session.state}", not running.`
+            : 'Active extra agent driver does not support mid-turn steering.',
         session: this.toSummary(session),
       };
     }
 
     const res = await session.handle.steerTurn(message);
     if (res.accepted && session.activeTurnId) {
-      this.appendEvent(session, {
+      this.pushEvent(session, {
         type: 'steer_injected',
         turnId: session.activeTurnId,
-        origin,
-        messagePreview: makePreview(message) ?? message.slice(0, 200),
+        origin: principal.kind === 'mcp_model' ? 'parent' : 'ui',
+        messagePreview: makeCompactPreview(message, 160) ?? '',
       });
     }
-    session.updatedAt = Date.now();
     return {
-      ...res,
+      accepted: res.accepted,
+      ...(res.reason ? { reason: res.reason } : {}),
       session: this.toSummary(session),
-    };
-  }
-
-  async respond(input: RespondSessionInput): Promise<WaitSnapshot> {
-    this.touch();
-    const resolvedId = this.resolveSessionIdentifier(
-      input.sessionId,
-      input.callerOwnerId,
-      input.expectedDriver,
-    );
-    const session = this.requireAuthorizedSession(
-      resolvedId,
-      input.callerOwnerId,
-      input.expectedDriver,
-    );
-    const origin = input.origin ?? 'mcp';
-
-    const isBatch = Array.isArray(input.requestIds) && input.requestIds.length > 0;
-    const rawIds = isBatch
-      ? [...new Set(input.requestIds!.map((id) => id.trim()).filter(Boolean))]
-      : input.requestId
-        ? [input.requestId.trim()]
-        : [];
-
-    if (rawIds.length === 0) {
-      throw new Error('respond requires requestId or a non-empty requestIds array.');
-    }
-
-    if (isBatch) {
-      const outcome = input.resolution.outcome;
-      if (
-        (outcome !== 'approved' && outcome !== 'denied' && outcome !== 'cancelled') ||
-        (outcome === 'approved' && input.resolution.rememberForSession)
-      ) {
-        throw new Error(
-          'Batch respond(requestIds) only supports one-shot decision="approved" (without rememberForSession), "denied", or "cancelled".',
-        );
-      }
-    }
-
-    // Phase 1: Pre-validate 100% of requested IDs BEFORE mutating any state
-    const liveTargets: PendingActionEntry[] = [];
-    let allAlreadyResolved = true;
-
-    for (const id of rawIds) {
-      const pending = session.pendingRequests.get(id);
-      if (!pending) {
-        if (session.resolvedRequestIds.has(id)) {
-          continue;
-        }
-        throw new Error(
-          `No matching pending action request "${id}" on session ${resolvedId} (current state: ${session.state}, pending: ${session.pendingRequests.size}).`,
-        );
-      }
-      allAlreadyResolved = false;
-
-      if (isBatch) {
-        if (pending.request.kind !== 'permission') {
-          throw new Error(
-            `Batch respond cannot include non-permission request "${id}" (kind="${pending.request.kind}").`,
-          );
-        }
-        if (isChooserGuardRequest(pending.request)) {
-          throw new Error(
-            `Batch respond cannot include chooser-guarded request "${id}"; resolve it individually with decision="selected".`,
-          );
-        }
-      }
-      validateResolutionForPendingRequest(pending.request, input.resolution);
-      liveTargets.push(pending);
-    }
-
-    // Idempotent path: request(s) were already settled (e.g. via Side-Panel UI)
-    if (allAlreadyResolved) {
-      if (origin === 'mcp') {
-        this.clearSessionDetachedWake(session);
-      }
-      const snapshot = await this.wait(
-        session.sessionId,
-        input.waitMs ?? DEFAULT_HOST_WAIT_MS,
-        session.nextSeq - 1,
-        input.callerOwnerId,
-        input.expectedDriver,
-        input.waitSignal,
-        undefined,
-        origin,
-      );
-      return {
-        ...snapshot,
-        alreadyResolved: true,
-      };
-    }
-
-    const cursorBefore = session.nextSeq - 1;
-    const now = Date.now();
-    if (origin === 'mcp') {
-      this.clearSessionDetachedWake(session);
-    }
-
-    for (const pending of liveTargets) {
-      if (
-        !isBatch &&
-        input.resolution.outcome === 'approved' &&
-        input.resolution.rememberForSession &&
-        !isChooserGuardRequest(pending.request) &&
-        pending.request.operation &&
-        pending.request.scopeKey &&
-        pending.request.operation !== 'delete'
-      ) {
-        const liveCanonicalPaths = this.canonicalizeLivePaths(session, pending.verifyPaths);
-        if (liveCanonicalPaths !== undefined) {
-          session.rememberedScopes.add(
-            this.makeScopeGrantKey(
-              session.permissionTier,
-              pending.request.operation,
-              pending.request.scopeKey,
-              liveCanonicalPaths,
+      ...(res.accepted && options?.includeTranscriptAfterSeq !== undefined
+        ? {
+            transcript: this.readTranscript(
+              principal,
+              session.sessionId,
+              options.includeTranscriptAfterSeq,
+              { scope: 'full' },
             ),
-          );
-        }
-      }
-
-      session.pendingRequests.delete(pending.request.requestId);
-      this.recordResolvedRequest(session, pending.request.requestId);
-      this.appendEvent(session, {
-        type: 'action_resolved',
-        requestId: pending.request.requestId,
-        outcome: input.resolution.outcome,
-      });
-      pending.deferred.resolve(input.resolution);
-    }
-
-    if (session.pendingRequests.size === 0 && session.state === 'requires_action') {
-      if (session.activeTurnAbort) {
-        session.state = 'running';
-      } else if (session.startupAbort && session.turnCount === 0 && !session.handle) {
-        session.state = 'starting';
-      } else {
-        session.state = 'idle';
-      }
-    }
-    session.updatedAt = now;
-    this.notifyWaiters(session);
-
-    return this.wait(
-      session.sessionId,
-      input.waitMs ?? DEFAULT_HOST_WAIT_MS,
-      cursorBefore,
-      input.callerOwnerId,
-      input.expectedDriver,
-      input.waitSignal,
-      undefined,
-      origin,
-    );
-  }
-
-  private redactObserverSnapshot(snap: WaitSnapshot): WaitSnapshot {
-    const s = snap.session;
-    return {
-      status: snap.status,
-      session: {
-        sessionId: s.sessionId,
-        driver: s.driver,
-        targetId: s.targetId,
-        nativeSessionId: '',
-        cwd: '',
-        permissionTier: s.permissionTier,
-        state: s.state,
-        canSend: s.canSend,
-        capabilities: s.capabilities,
-        turnCount: s.turnCount,
-        latestSeq: s.latestSeq,
-        pendingRequestCount: s.pendingRequestCount,
-        ...(s.lastStopReason ? { lastStopReason: s.lastStopReason } : {}),
-        createdAt: s.createdAt,
-        updatedAt: s.updatedAt,
-      },
-      ...(snap.turnId ? { turnId: snap.turnId } : {}),
-      cursor: snap.cursor,
-      ...(snap.stopReason ? { stopReason: snap.stopReason } : {}),
+          }
+        : {}),
     };
   }
 
   async wait(
-    sessionId: string,
-    waitMs = DEFAULT_HOST_WAIT_MS,
-    afterSeq = 0,
-    callerOwnerId?: string,
-    expectedDriver?: string,
-    waitSignal?: AbortSignal,
-    turnId?: string,
-    origin: 'mcp' | 'ui' | 'observer' = 'mcp',
-    waitToken?: string,
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
+    options?: {
+      readonly turnId?: string;
+      readonly waitMs?: number;
+      readonly waitSignal?: AbortSignal;
+    },
   ): Promise<WaitSnapshot> {
-    this.touch();
-    const isObserver = origin === 'observer';
-    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
-    if (isObserver) {
-      if (callerOwnerId !== undefined) {
-        throw new Error('Observer wait cannot specify callerOwnerId.');
-      }
-      if (!isExactUuid(resolvedId)) {
-        throw new Error('Observer wait requires an exact session UUID.');
-      }
+    const session = this.getOrHydrateAuthorizedSession(
+      principal,
+      rawSessionId,
+      undefined,
+      'wait',
+    );
+    const markCollected =
+      principal.kind === 'mcp_model' ||
+      principal.kind === 'waiter' ||
+      principal.kind === 'direct_cli';
+    return this.waitForSessionConvergence(
+      session,
+      options?.turnId,
+      options?.waitMs ?? DEFAULT_HOST_WAIT_MS,
+      options?.waitSignal,
+      principal.kind === 'mcp_model' || principal.kind === 'waiter',
+      markCollected,
+      {
+        ackOwnerDeliveryOnFullInline: principal.kind === 'mcp_model',
+        trackAsOwnerWaiter: principal.kind === 'mcp_model' || principal.kind === 'waiter',
+      },
+    );
+  }
+
+  async respond(
+    principal: OpaqueCallerPrincipal,
+    input: RespondSessionInput,
+  ): Promise<WaitSnapshot> {
+    const session = this.getAuthorizedLiveSession(principal, input.sessionId, 'respond');
+    const ids = input.requestIds?.length
+      ? input.requestIds
+      : input.requestId
+        ? [input.requestId]
+        : [];
+    if (ids.length === 0) {
+      throw new Error('respond requires requestId or non-empty requestIds.');
     }
-    const waitCap =
-      !isObserver && waitToken
-        ? ({ capabilityKind: 'wait', capabilityToken: waitToken } as const)
-        : undefined;
-    const live = this.sessions.get(resolvedId);
-    if (!live || this.isTerminalSession(live)) {
-      if (live && this.servesSessionFromRam(live)) {
-        if (isObserver) {
-          if (expectedDriver !== undefined && live.driver.driverId !== expectedDriver) {
-            throw new Error(
-              `Session "${sessionId}" belongs to driver "${live.driver.driverId}", not "${expectedDriver}".`,
-            );
-          }
-          return this.redactObserverSnapshot(this.buildSnapshot(live, afterSeq, turnId, false));
+
+    const resolution = input.resolution;
+    // Phase 1: Non-destructive pre-validation across all target request IDs
+    const validatedEntries: Array<{ readonly id: string; readonly pending: PendingActionEntry }> =
+      [];
+    for (const id of ids) {
+      const pending = session.pendingRequests.get(id);
+      if (!pending) {
+        const already = session.resolvedInteractions.find((r) => r.requestId === id);
+        if (already && ids.length === 1) {
+          const snap = await this.waitForSessionConvergence(
+            session,
+            undefined,
+            0,
+            input.waitSignal,
+            principal.kind === 'mcp_model',
+            principal.kind === 'mcp_model',
+          );
+          return { ...snap, alreadyResolved: true };
         }
-        this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver, waitCap);
-        const snap = this.buildSnapshot(live, afterSeq, turnId, origin === 'mcp');
-        if (origin === 'mcp' && (!turnId || turnId === live.lastTurnId)) {
-          this.markSnapshotDeliveredToMcp(live, snap);
-        }
-        return snap;
+        throw new Error(`Pending request "${id}" not found on session "${session.sessionId}".`);
       }
 
-      if (isObserver) {
-        const rec = this.retainedStore.readSessionRecord(resolvedId, { enforceTtl: true });
-        if (!rec) {
-          throw new Error(
-            `Session "${resolvedId}" not found (it may have expired or been evicted).`,
-          );
+      const chooser = isChooserGuardRequest(pending.request);
+      if (chooser && (ids.length > 1 || resolution.outcome === 'approved')) {
+        throw new Error(
+          `Request "${id}" requires explicit option selection (pass decision="selected" with a single requestId and explicit optionId).`,
+        );
+      }
+      if (
+        resolution.outcome === 'approved' &&
+        pending.request.options &&
+        pending.request.options.length > 0 &&
+        !pending.request.options.some((o) => o.kind === 'allow_once')
+      ) {
+        throw new Error(
+          `Request "${id}" offers no one-shot allow option; pass decision="selected" with an explicit optionId.`,
+        );
+      }
+      if (resolution.outcome === 'selected') {
+        const pickedOptionId = resolution.optionId;
+        const validOpt = pending.request.options?.find((o) => o.optionId === pickedOptionId);
+        if (pending.request.options?.length && !validOpt) {
+          throw new Error(`Unknown optionId "${pickedOptionId}" on request "${id}".`);
         }
-        if (expectedDriver !== undefined && rec.driver !== expectedDriver) {
-          throw new Error(
-            `Session "${sessionId}" belongs to driver "${rec.driver}", not "${expectedDriver}".`,
-          );
-        }
-        const effectiveObserverTurnId = turnId ?? rec.lastTurnId;
-        const matchedObserverMeta = effectiveObserverTurnId
-          ? this.retainedStore.readTurnMeta(resolvedId, effectiveObserverTurnId)
+      }
+      validatedEntries.push({ id, pending });
+    }
+
+    // Phase 2: Commit resolutions
+    let anyPendingResolved = false;
+    for (const { id, pending } of validatedEntries) {
+      const chooser = isChooserGuardRequest(pending.request);
+      if (
+        !chooser &&
+        resolution.outcome === 'approved' &&
+        resolution.rememberForSession &&
+        pending.request.scopeKey &&
+        !session.reviewLocked
+      ) {
+        session.rememberedScopes.add(pending.request.scopeKey);
+      }
+
+      const selectedOpt =
+        resolution.outcome === 'selected'
+          ? pending.request.options?.find((o) => o.optionId === resolution.optionId)
           : undefined;
-        if (turnId && !matchedObserverMeta) {
-          throw new Error(
-            `Turn "${turnId}" not found on closed session ${resolvedId} (latest turn: ${
-              rec.lastTurnId ?? 'none'
-            }).`,
-          );
-        }
-        const settledObserverReason: StopReason =
-          matchedObserverMeta?.stopReason ??
-          rec.lastStopReason ??
-          (rec.state === 'failed' ? 'error' : 'cancelled');
-        return this.redactObserverSnapshot({
-          status: 'settled',
-          session: {
-            sessionId: rec.sessionId,
-            driver: rec.driver,
-            targetId: rec.targetId,
-            nativeSessionId: rec.nativeSessionId,
-            cwd: '',
-            permissionTier: rec.permissionTier,
-            state: rec.state === 'failed' || rec.lastStopReason === 'error' ? 'failed' : 'closed',
-            canSend: false,
-            capabilities: { steer: false, resume: false },
-            turnCount: rec.turnCount,
-            latestSeq: rec.latestSeq,
-            pendingRequestCount: 0,
-            createdAt: rec.createdAt,
-            updatedAt: rec.updatedAt,
-          },
-          ...(effectiveObserverTurnId ? { turnId: effectiveObserverTurnId } : {}),
-          cursor: rec.latestSeq,
-          stopReason: settledObserverReason,
-        });
-      }
 
-      const auth = this.retainedStore.readAuthorizedSessionRecord({
-        sessionId: resolvedId,
-        callerOwnerId,
-        expectedDriver,
-        ...(waitCap ? waitCap : {}),
-      });
-      if (auth.status === 'expired') {
-        throw new Error(
-          `Session "${resolvedId}" transcript has expired or been evicted from retention.`,
-        );
-      }
-      const effectiveTurnId = turnId ?? auth.record.lastTurnId;
-      const matchedTurn = effectiveTurnId
-        ? this.retainedStore.readSingleTurnRecord(
-            resolvedId,
-            effectiveTurnId,
-            MAX_INLINE_OUTPUT_BYTES,
-          )
-        : undefined;
-      if (turnId && !matchedTurn) {
-        throw new Error(
-          `Turn "${turnId}" not found on closed session ${resolvedId} (latest turn: ${
-            auth.record.lastTurnId ?? 'none'
-          }).`,
-        );
-      }
-      if (origin === 'mcp' && effectiveTurnId === auth.record.lastTurnId) {
-        this.wakeClaimLeases.delete(resolvedId);
-        this.queueClearConversationWake(resolvedId);
-      }
-      const settledReason: StopReason =
-        matchedTurn?.stopReason ??
-        (matchedTurn && matchedTurn.completedAt === undefined
-          ? auth.session.state === 'failed'
-            ? 'error'
-            : 'cancelled'
-          : auth.record.lastStopReason ??
-            (auth.session.state === 'failed' ? 'error' : 'cancelled'));
-      return this.boundSnapshotForIpc({
-        status: 'settled',
-        session: auth.session,
-        ...(effectiveTurnId ? { turnId: effectiveTurnId } : {}),
-        cursor: auth.record.latestSeq,
-        ...(matchedTurn?.outputText !== undefined ? { output: matchedTurn.outputText } : {}),
-        ...(matchedTurn?.outputTotalChars !== undefined
-          ? { outputTotalChars: matchedTurn.outputTotalChars }
+      session.pendingRequests.delete(id);
+      this.recordResolvedInteraction(session, {
+        requestId: id,
+        ...(pending.request.turnId ? { turnId: pending.request.turnId } : {}),
+        outcome: resolution.outcome,
+        ...(selectedOpt
+          ? { selectedOptionId: selectedOpt.optionId, selectedOptionLabel: selectedOpt.label }
           : {}),
-        ...(matchedTurn?.outputTruncated ? { outputTruncated: true } : {}),
-        stopReason: settledReason,
-        ...(matchedTurn?.diagnostic ?? auth.record.lastDiagnostic
-          ? { diagnostic: matchedTurn?.diagnostic ?? auth.record.lastDiagnostic }
-          : {}),
-        ...(matchedTurn?.autoDeniedCount ? { autoDeniedCount: matchedTurn.autoDeniedCount } : {}),
-        ...(origin === 'mcp' && auth.record.waitToken ? { waitToken: auth.record.waitToken } : {}),
+        settledAt: Date.now(),
       });
+      this.pushEvent(session, {
+        type: 'action_resolved',
+        requestId: id,
+        outcome: resolution.outcome,
+      });
+      pending.deferred.resolve(resolution);
+      anyPendingResolved = true;
     }
 
-    const session = isObserver
-      ? (() => {
-          if (expectedDriver !== undefined && live.driver.driverId !== expectedDriver) {
-            throw new Error(
-              `Session "${sessionId}" belongs to driver "${live.driver.driverId}", not "${expectedDriver}".`,
-            );
-          }
-          return live;
-        })()
-      : this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver, waitCap);
-    const boundedWait = Math.max(0, Math.min(waitMs, MAX_HOST_WAIT_MS));
-
-    if (origin === 'mcp') {
-      session.activeMcpWaiters += 1;
+    const targetTurnId = session.activeTurnId ?? validatedEntries[0]?.pending.request.turnId;
+    if (anyPendingResolved && session.pendingRequests.size === 0 && session.activeTurnId) {
+      session.state = 'running';
     }
+    this.flushSessionCheckpoint(session);
+    this.notifyWaiters(session);
 
-    try {
-      if (
-        boundedWait > 0 &&
-        !waitSignal?.aborted &&
-        (session.state === 'running' || session.state === 'starting') &&
-        (!turnId || !session.activeTurnId || session.activeTurnId === turnId)
-      ) {
-        await new Promise<void>((resolve) => {
-          const cleanup = (): void => {
-            clearTimeout(timer);
-            session.waiters.delete(onWake);
-            waitSignal?.removeEventListener('abort', onAbort);
-          };
-          const onWake = (): void => {
-            if (session.state !== 'running' && session.state !== 'starting') {
-              cleanup();
-              resolve();
+    const waitBudget =
+      input.waitMs ?? (principal.kind === 'mcp_app' ? 0 : DEFAULT_HOST_WAIT_MS);
+    const snap = await this.waitForSessionConvergence(
+      session,
+      targetTurnId,
+      waitBudget,
+      input.waitSignal,
+      principal.kind === 'mcp_model',
+      principal.kind === 'mcp_model',
+    );
+    if (input.includeTranscriptAfterSeq !== undefined) {
+      const scope =
+        principal.kind === 'mcp_app' && principal.appScope === 'card_scoped' ? 'card' : 'full';
+      return {
+        ...snap,
+        transcript: this.readTranscript(
+          principal,
+          session.sessionId,
+          input.includeTranscriptAfterSeq,
+          { scope },
+        ),
+      };
+    }
+    return snap;
+  }
+
+  peek(
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
+    options: {
+      readonly turnId?: string;
+      readonly outputOffset?: number;
+      readonly outputLimit?: number;
+      readonly requestId?: string;
+      readonly detailsOffset?: number;
+      readonly detailsLimit?: number;
+    } = {},
+  ): PeekSessionResult {
+    const ownerId = getPrincipalOwnerId(principal);
+    const sessionId = this.resolveSessionIdOrAlias(rawSessionId, ownerId);
+    const live = this.liveSessions.get(sessionId);
+    if (live) {
+      authorizeSessionOperation(principal, this.toAuthTarget(live), 'inspect');
+      let outputFields: Partial<PeekSessionResult> = {};
+      if (options.outputOffset !== undefined || options.outputLimit !== undefined || options.turnId) {
+        const targetId = options.turnId ?? live.lastTurnId ?? live.activeTurnId;
+        const turn = targetId ? live.turns.get(targetId) : undefined;
+        if (turn) {
+          const text = isPersistedTurnSettled(turn)
+            ? turn.outputText
+            : getActiveTurnBuiltOutput(live).outputText;
+          const off = Math.max(0, Math.floor(options.outputOffset ?? 0));
+          const lim = Math.max(1, Math.min(512_000, Math.floor(options.outputLimit ?? 200_000)));
+          const slice = slicePreservingSurrogates(text, off, lim);
+          const hasMore = off + slice.length < text.length;
+          if (!hasMore && isPersistedTurnSettled(turn)) {
+            if (live.role === 'subagent' && principal.kind === 'mcp_model') {
+              this.acknowledgeTurnDeliveredToOwner(live, turn.turnId);
+            } else if (
+              (live.role === 'subagent' && principal.kind === 'waiter') ||
+              (live.role === 'side_chat' &&
+                (principal.kind === 'mcp_app' || principal.kind === 'direct_cli'))
+            ) {
+              live.lastCollectedTurnId = turn.turnId;
             }
+          }
+          outputFields = {
+            turnId: turn.turnId,
+            outputSlice: slice,
+            outputOffset: off,
+            outputTotalChars: text.length,
+            outputHasMore: hasMore,
           };
-          const onAbort = (): void => {
-            cleanup();
-            resolve();
-          };
-          const timer = setTimeout(() => {
-            cleanup();
-            resolve();
-          }, boundedWait);
+        }
+      }
 
-          session.waiters.add(onWake);
-          waitSignal?.addEventListener('abort', onAbort, { once: true });
-          onWake();
+      let detailsFields: Partial<PeekSessionResult> = {};
+      if (options.requestId) {
+        const entry = live.pendingRequests.get(options.requestId);
+        if (entry?.rawDetailsJson) {
+          const off = Math.max(0, Math.floor(options.detailsOffset ?? 0));
+          const lim = Math.max(1, Math.min(256_000, Math.floor(options.detailsLimit ?? 16_384)));
+          const slice = slicePreservingSurrogates(entry.rawDetailsJson, off, lim);
+          detailsFields = {
+            detailsSlice: slice,
+            detailsOffset: off,
+            detailsTotalChars: entry.rawDetailsJson.length,
+            detailsHasMore: off + slice.length < entry.rawDetailsJson.length,
+          };
+        }
+      }
+
+      return {
+        session: this.toSummary(live),
+        cursor: live.nextSeq - 1,
+        ...outputFields,
+        ...detailsFields,
+      };
+    }
+
+    const header = this.retainedStore.getHeader(sessionId);
+    if (!header) {
+      throw new Error(`Session "${rawSessionId}" not found.`);
+    }
+    authorizeSessionOperation(principal, this.toAuthTarget(header), 'inspect');
+    const outSlice = this.retainedStore.readTurnOutputSlice(
+      sessionId,
+      options.turnId,
+      options.outputOffset ?? 0,
+      options.outputLimit ?? 200_000,
+    );
+    return {
+      session: this.toRetainedSummary(header),
+      cursor: header.latestSeq,
+      ...(outSlice
+        ? {
+            turnId: outSlice.turnId,
+            outputSlice: outSlice.slice,
+            outputOffset: outSlice.offset,
+            outputTotalChars: outSlice.totalChars,
+            outputHasMore: outSlice.hasMore,
+          }
+        : {}),
+    };
+  }
+
+  private validateReadTranscriptAccess(
+    principal: OpaqueCallerPrincipal,
+    sessionId: string,
+    options: ReadTranscriptRequestOptions,
+  ): 'card' | 'full' | undefined {
+    if (
+      (principal.kind === 'file_token_readonly' ||
+        (principal.kind === 'mcp_app' &&
+          (principal.appScope === 'session_scoped' || principal.appScope === 'card_scoped'))) &&
+      principal.boundSessionId !== sessionId
+    ) {
+      throw new AuthorizationError(
+        'AUTH_OWNER_MISMATCH',
+        `Scoped view is locked to session "${principal.boundSessionId}".`,
+      );
+    }
+    if (
+      principal.kind === 'mcp_app' &&
+      principal.appScope === 'card_scoped' &&
+      options.scope !== undefined &&
+      options.scope !== 'card'
+    ) {
+      throw new AuthorizationError(
+        'AUTH_ROLE_MISMATCH',
+        'Inline card view can only read transcript with scope="card".',
+      );
+    }
+    return principal.kind === 'mcp_app' && principal.appScope === 'card_scoped'
+      ? 'card'
+      : options.scope;
+  }
+
+  async readTranscriptWithWait(
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
+    afterSeq = 0,
+    options: ReadTranscriptRequestOptions & { readonly waitSignal?: AbortSignal } = {},
+  ): Promise<ReadTranscriptResult> {
+    const waitMs =
+      options.waitMs !== undefined && Number.isFinite(options.waitMs)
+        ? Math.max(0, Math.min(MAX_TRANSCRIPT_READ_WAIT_MS, Math.floor(options.waitMs)))
+        : 0;
+    if (waitMs <= 0 || this.closed || options.waitSignal?.aborted) {
+      return this.readTranscript(principal, rawSessionId, afterSeq, options);
+    }
+
+    const ownerId = getPrincipalOwnerId(principal);
+    const sessionId = this.resolveSessionIdOrAlias(rawSessionId, ownerId);
+    const effectiveScope = this.validateReadTranscriptAccess(principal, sessionId, options);
+    const prevalidated = { sessionId, effectiveScope } as const;
+    const live = this.liveSessions.get(sessionId);
+    if (!live) {
+      return this.readTranscriptInternal(principal, afterSeq, options, prevalidated);
+    }
+    const authTarget = this.toAuthTarget(live);
+    authorizeSessionOperation(principal, authTarget, 'read_transcript');
+    const preAuth = { sessionId, effectiveScope, authorizedLive: live, authTarget } as const;
+
+    const canProjectCmds = canPrincipalProjectSessionCommands(principal, authTarget);
+    const shouldReturnImmediately = (): boolean => {
+      if (this.closed || this.liveSessions.get(sessionId) !== live) return true;
+      if (afterSeq <= 0) return true;
+      if (live.nextSeq - 1 !== afterSeq) return true;
+      if (
+        canProjectCmds &&
+        options.knownCommandsRevision !== undefined &&
+        options.knownCommandsRevision !== live.commandsRevision
+      ) {
+        return true;
+      }
+      const st = live.state;
+      return st !== 'starting' && st !== 'running' && st !== 'requires_action' && st !== 'closing';
+    };
+
+    if (shouldReturnImmediately()) {
+      return this.readTranscriptInternal(principal, afterSeq, options, preAuth);
+    }
+
+    if (
+      live.transcriptReadWaiters.size >= MAX_TRANSCRIPT_READ_WAITERS_PER_SESSION ||
+      this.totalTranscriptReadWaiters >= MAX_TRANSCRIPT_READ_WAITERS_GLOBAL
+    ) {
+      return {
+        ...this.readTranscriptInternal(principal, afterSeq, options, preAuth),
+        waited: false,
+      };
+    }
+
+    await new Promise<void>((resolveWait, rejectWait) => {
+      let cleanedUp = false;
+      let timer: NodeJS.Timeout | undefined;
+      const cleanup = (): void => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (live.transcriptReadWaiters.delete(onWake)) {
+          this.totalTranscriptReadWaiters = Math.max(0, this.totalTranscriptReadWaiters - 1);
+        }
+        options.waitSignal?.removeEventListener('abort', onAbort);
+      };
+      const onWake = (): void => {
+        cleanup();
+        resolveWait();
+      };
+      const onAbort = (): void => {
+        cleanup();
+        rejectWait(new Error('Transcript read wait cancelled by caller.'));
+      };
+
+      live.transcriptReadWaiters.add(onWake);
+      this.totalTranscriptReadWaiters += 1;
+      options.waitSignal?.addEventListener('abort', onAbort, { once: true });
+      timer = setTimeout(onWake, waitMs);
+      timer.unref?.();
+
+      if (options.waitSignal?.aborted) {
+        onAbort();
+        return;
+      }
+      if (shouldReturnImmediately()) {
+        onWake();
+      }
+    });
+
+    return {
+      ...this.readTranscriptInternal(principal, afterSeq, options, preAuth),
+      waited: true,
+    };
+  }
+
+  readTranscript(
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
+    afterSeq = 0,
+    options: ReadTranscriptRequestOptions = {},
+  ): ReadTranscriptResult {
+    const ownerId = getPrincipalOwnerId(principal);
+    const sessionId = this.resolveSessionIdOrAlias(rawSessionId, ownerId);
+    const effectiveScope = this.validateReadTranscriptAccess(principal, sessionId, options);
+    return this.readTranscriptInternal(principal, afterSeq, options, {
+      sessionId,
+      effectiveScope,
+    });
+  }
+
+  private boundTranscriptEventsPage(
+    rawEvents: readonly SessionEvent[],
+    latestSeq: number,
+    reserveBytes: number,
+  ): {
+    readonly events: SessionEvent[];
+    readonly cursor: number;
+    readonly nextCursor?: number;
+  } {
+    if (rawEvents.length === 0) {
+      return { events: [], cursor: latestSeq };
+    }
+    const maxPageBytes = Math.max(65_536, MAX_TRANSCRIPT_PAGE_IPC_BYTES - Math.max(0, reserveBytes));
+    const page: SessionEvent[] = [];
+    let usedBytes = 0;
+
+    for (let i = 0; i < rawEvents.length; i += 1) {
+      let ev = rawEvents[i]!;
+      let payloadBytes = 128;
+      const p = ev.payload;
+      switch (p.type) {
+        case 'message_segment':
+          payloadBytes += Buffer.byteLength(p.text, 'utf8');
+          break;
+        case 'tool_call': {
+          if (
+            p.outputSnapshot !== undefined &&
+            p.outputSnapshot.length * 3 > MAX_SINGLE_TRANSCRIPT_EVENT_SNAPSHOT_BYTES
+          ) {
+            const bounded = truncateUtf8Safe(
+              p.outputSnapshot,
+              MAX_SINGLE_TRANSCRIPT_EVENT_SNAPSHOT_BYTES,
+            );
+            if (bounded.truncated) {
+              ev = {
+                ...ev,
+                payload: {
+                  ...p,
+                  outputSnapshot: `${bounded.slice}\n…[truncated]`,
+                },
+              };
+            }
+          }
+          const tp = ev.payload as Extract<SessionEventPayload, { readonly type: 'tool_call' }>;
+          payloadBytes +=
+            Buffer.byteLength(tp.title, 'utf8') +
+            (tp.inputText ? Buffer.byteLength(tp.inputText, 'utf8') : 0) +
+            (tp.outputSnapshot ? Buffer.byteLength(tp.outputSnapshot, 'utf8') : 0) +
+            (tp.presentation ? 512 : 0);
+          break;
+        }
+        case 'status_note':
+          payloadBytes += Buffer.byteLength(p.text, 'utf8');
+          break;
+        case 'turn_started':
+          payloadBytes += p.promptPreview ? Buffer.byteLength(p.promptPreview, 'utf8') : 0;
+          break;
+        case 'turn_completed':
+          payloadBytes +=
+            (p.outputPreview ? Buffer.byteLength(p.outputPreview, 'utf8') : 0) +
+            (p.diagnostic ? Buffer.byteLength(p.diagnostic, 'utf8') : 0);
+          break;
+        default:
+          payloadBytes += 96;
+          break;
+      }
+
+      if (page.length > 0 && usedBytes + payloadBytes > maxPageBytes) {
+        const lastSeq = page[page.length - 1]!.seq;
+        return {
+          events: page,
+          cursor: lastSeq,
+          nextCursor: lastSeq,
+        };
+      }
+      page.push(ev);
+      usedBytes += payloadBytes;
+    }
+
+    return {
+      events: page,
+      cursor: latestSeq,
+    };
+  }
+
+  private readTranscriptInternal(
+    principal: OpaqueCallerPrincipal,
+    afterSeq: number,
+    options: ReadTranscriptRequestOptions,
+    resolved: {
+      readonly sessionId: string;
+      readonly effectiveScope: 'card' | 'full' | undefined;
+      readonly authorizedLive?: LiveLogicalSession;
+      readonly authTarget?: ReturnType<SessionPool['toAuthTarget']>;
+    },
+  ): ReadTranscriptResult {
+    const { sessionId, effectiveScope } = resolved;
+    const turnsLimit = Math.max(1, Math.min(64, options.turnsLimit ?? 50));
+    const scopeKey =
+      effectiveScope === 'card'
+        ? `card:${options.focusTurnId ?? ''}`
+        : `full:${turnsLimit}`;
+    const live = this.liveSessions.get(sessionId);
+
+    if (live) {
+      const authTarget =
+        resolved.authorizedLive === live && resolved.authTarget
+          ? resolved.authTarget
+          : this.toAuthTarget(live);
+      if (resolved.authorizedLive !== live) {
+        authorizeSessionOperation(principal, authTarget, 'read_transcript');
+      }
+      const latestSeq = live.nextSeq - 1;
+      let gapBeforeSeq: number | undefined;
+      if (afterSeq > 0 && live.evictedBeforeSeq > afterSeq + 1) {
+        gapBeforeSeq = live.evictedBeforeSeq;
+      }
+
+      const baseline: TranscriptBaseline = {
+        epochId: live.epochId,
+        scopeKey,
+        turnsRevision: live.turnsRevision,
+      };
+      const kb = options.knownBaseline;
+      const omitsTurns = Boolean(
+        kb &&
+          kb.epochId === baseline.epochId &&
+          kb.scopeKey === baseline.scopeKey &&
+          kb.turnsRevision === baseline.turnsRevision &&
+          afterSeq > 0 &&
+          afterSeq <= latestSeq &&
+          gapBeforeSeq === undefined,
+      );
+
+      let inlineTurns: TranscriptTurnRecord[] = [];
+      let totalTurns = live.turns.size;
+      let turnsHasMore =
+        effectiveScope === 'card' && options.focusTurnId
+          ? totalTurns > (live.turns.has(options.focusTurnId) ? 1 : 0)
+          : totalTurns > turnsLimit;
+
+      if (!omitsTurns) {
+        const orderedTurns = [...live.turns.values()].sort((a, b) => a.turnNumber - b.turnNumber);
+        totalTurns = orderedTurns.length;
+        const windowedTurns =
+          effectiveScope === 'card' && options.focusTurnId
+            ? orderedTurns.filter((t) => t.turnId === options.focusTurnId)
+            : orderedTurns.slice(-turnsLimit);
+        turnsHasMore = orderedTurns.length > windowedTurns.length;
+
+        inlineTurns = windowedTurns.map((t) => {
+          if (!isPersistedTurnSettled(t) && live.activeTurnId === t.turnId) {
+            const liveBuilt = getActiveTurnBuiltOutput(live);
+            const liveRec: PersistedTurnRecord = {
+              ...t,
+              ...(liveBuilt.closingSegmentId
+                ? { closingSegmentId: liveBuilt.closingSegmentId }
+                : {}),
+              segments: liveBuilt.segments,
+              segmentsComplete: true,
+              outputText: liveBuilt.outputText,
+              outputTotalChars: liveBuilt.outputTotalChars,
+              outputByteLength: liveBuilt.outputByteLength,
+              outputTruncated: liveBuilt.outputTruncated,
+            };
+            return toInlineTranscriptTurnRecord(liveRec, INLINE_TRANSCRIPT_OUTPUT_BYTES);
+          }
+          return toInlineTranscriptTurnRecord(t, INLINE_TRANSCRIPT_OUTPUT_BYTES);
         });
       }
 
-      const snap = this.buildSnapshot(session, afterSeq, turnId, origin === 'mcp');
-      if (isObserver) {
-        return this.redactObserverSnapshot(snap);
-      }
-
       if (
-        origin === 'mcp' &&
-        session.currentTurnSettled &&
-        (!turnId || turnId === session.lastTurnId)
+        live.role === 'side_chat' &&
+        (principal.kind === 'mcp_app' || principal.kind === 'direct_cli') &&
+        !omitsTurns &&
+        live.lastTurnId &&
+        live.activeTurnId !== live.lastTurnId
       ) {
-        this.markSnapshotDeliveredToMcp(session, snap);
+        const inlineLast = inlineTurns.find((t) => t.turnId === live.lastTurnId);
+        if (inlineLast && !inlineLast.outputTruncated) {
+          live.lastCollectedTurnId = live.lastTurnId;
+        }
       }
 
-      return snap;
-    } finally {
-      if (origin === 'mcp') {
-        session.activeMcpWaiters = Math.max(0, session.activeMcpWaiters - 1);
-      }
+      const rawEvents =
+        afterSeq <= 0 ? [...live.events] : live.events.filter((e) => e.seq > afterSeq);
+      const turnsReserveBytes = omitsTurns ? 0 : inlineTurns.length * 4_096;
+      const pagedEvents = this.boundTranscriptEventsPage(rawEvents, latestSeq, turnsReserveBytes);
+      const now = Date.now();
+      const validResolved = live.resolvedInteractions.filter(
+        (r) => now - r.settledAt <= RESOLVED_INTERACTION_TTL_MS,
+      );
+      const isStaleWake = Boolean(
+        live.detachedWakeSetAt !== undefined &&
+          now - live.detachedWakeSetAt >= STALE_DETACHED_WAKE_MS,
+      );
+      const isSameDelegationOwner =
+        principal.kind === 'mcp_app' &&
+        Boolean(principal.verifiedOwnerConversationId) &&
+        principal.verifiedOwnerConversationId === live.ownerConversationId;
+      const activeWaiterGrace =
+        Boolean(live.hadOwnerWaiterAtSettle) &&
+        live.activeOwnerWaiterCount > 0 &&
+        live.detachedWakeSetAt !== undefined &&
+        now - live.detachedWakeSetAt < 1_500;
+      const needsWake = Boolean(
+        live.role === 'subagent' &&
+          isSameDelegationOwner &&
+          !isStaleWake &&
+          !activeWaiterGrace &&
+          live.detachedWakeTurnId &&
+          live.lastMcpDeliveredTurnId !== live.detachedWakeTurnId &&
+          (!live.wakeClaimExpiresAt || live.wakeClaimExpiresAt < now),
+      );
+
+      const canProjectCmds = canPrincipalProjectSessionCommands(principal, authTarget);
+      const omitsCommands =
+        canProjectCmds &&
+        options.knownCommandsRevision !== undefined &&
+        options.knownCommandsRevision === live.commandsRevision;
+
+      return {
+        status: live.state === 'closed' && !live.handle ? 'retained' : 'live',
+        daemonInstanceId: this.daemonInstanceId,
+        session: this.toSummary(live, principal),
+        epochId: live.epochId,
+        stateRevision: this.stateRevision,
+        cursor: pagedEvents.cursor,
+        ...(pagedEvents.nextCursor !== undefined ? { nextCursor: pagedEvents.nextCursor } : {}),
+        ...(gapBeforeSeq ? { gapBeforeSeq } : {}),
+        events: pagedEvents.events,
+        turns: omitsTurns ? [] : inlineTurns,
+        totalTurns,
+        turnsHasMore,
+        baseline,
+        ...(!omitsTurns ? { turnsSnapshotSeq: latestSeq } : {}),
+        ...(omitsTurns ? { turnsOmitted: true } : {}),
+        ...(canProjectCmds
+          ? omitsCommands
+            ? { commandsRevision: live.commandsRevision, commandsOmitted: true }
+            : { commands: [...live.liveCommands], commandsRevision: live.commandsRevision }
+          : {}),
+        pendingRequests: [...live.pendingRequests.values()].map(({ request }) => {
+          const { details: _raw, ...clean } = request;
+          return clean;
+        }),
+        ...(validResolved.length > 0 ? { resolvedInteractions: validResolved } : {}),
+        ...(needsWake ? { needsConversationWake: true } : {}),
+      };
     }
+
+    const header = this.retainedStore.getHeader(sessionId);
+    if (!header) {
+      return {
+        status: 'expired',
+        daemonInstanceId: this.daemonInstanceId,
+        stateRevision: this.stateRevision,
+        cursor: afterSeq,
+        events: [],
+        turns: [],
+        pendingRequests: [],
+      };
+    }
+    const authTarget = this.toAuthTarget(header);
+    authorizeSessionOperation(principal, authTarget, 'read_transcript');
+    const storedTurns = this.retainedStore
+      .readTurns(sessionId)
+      .map((t) => this.normalizeRecoveredColdTurn(t));
+    const epochId = this.makeSessionEpochId(header.sessionId);
+    const baseline: TranscriptBaseline = {
+      epochId,
+      scopeKey,
+      turnsRevision: header.revision * 1000 + storedTurns.length,
+    };
+    const kb = options.knownBaseline;
+    const omitsTurns = Boolean(
+      kb &&
+        kb.epochId === baseline.epochId &&
+        kb.scopeKey === baseline.scopeKey &&
+        kb.turnsRevision === baseline.turnsRevision &&
+        afterSeq > 0 &&
+        afterSeq <= header.latestSeq,
+    );
+    const windowed = omitsTurns
+      ? []
+      : effectiveScope === 'card' && options.focusTurnId
+        ? storedTurns.filter((t) => t.turnId === options.focusTurnId)
+        : storedTurns.slice(-turnsLimit);
+    const inlineRetainedTurns = omitsTurns
+      ? []
+      : windowed.map((t) => toInlineTranscriptTurnRecord(t, INLINE_TRANSCRIPT_OUTPUT_BYTES));
+    const rawRetainedEvents = this.retainedStore.readEvents(sessionId, afterSeq);
+    const pagedRetainedEvents = this.boundTranscriptEventsPage(
+      rawRetainedEvents,
+      header.latestSeq,
+      inlineRetainedTurns.length * 4_096,
+    );
+    const canProjectCmds = canPrincipalProjectSessionCommands(principal, authTarget);
+    const now = Date.now();
+    const isSameDelegationOwner =
+      principal.kind === 'mcp_app' &&
+      Boolean(principal.verifiedOwnerConversationId) &&
+      principal.verifiedOwnerConversationId === header.ownerConversationId;
+    const coldNeedsWake = Boolean(
+      header.role === 'subagent' &&
+        isSameDelegationOwner &&
+        header.pendingDelivery?.detachedWake &&
+        header.pendingDelivery.expiresAt > now,
+    );
+
+    return {
+      status: 'retained',
+      daemonInstanceId: this.daemonInstanceId,
+      session: this.toRetainedSummary(header, principal),
+      epochId,
+      stateRevision: this.stateRevision,
+      cursor: pagedRetainedEvents.cursor,
+      ...(pagedRetainedEvents.nextCursor !== undefined
+        ? { nextCursor: pagedRetainedEvents.nextCursor }
+        : {}),
+      events: pagedRetainedEvents.events,
+      turns: inlineRetainedTurns,
+      totalTurns: storedTurns.length,
+      turnsHasMore:
+        effectiveScope === 'card' && options.focusTurnId
+          ? storedTurns.length > (storedTurns.some((t) => t.turnId === options.focusTurnId) ? 1 : 0)
+          : storedTurns.length > turnsLimit,
+      baseline,
+      ...(!omitsTurns ? { turnsSnapshotSeq: header.latestSeq } : {}),
+      ...(omitsTurns ? { turnsOmitted: true } : {}),
+      ...(canProjectCmds
+        ? options.knownCommandsRevision === 0
+          ? { commandsRevision: 0, commandsOmitted: true }
+          : { commands: [], commandsRevision: 0 }
+        : {}),
+      pendingRequests: [],
+      ...(coldNeedsWake ? { needsConversationWake: true } : {}),
+    };
+  }
+
+  readTurnOutputBytes(
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
+    turnId: string,
+    byteOffset = 0,
+    maxBytes = INLINE_TRANSCRIPT_OUTPUT_BYTES,
+  ): {
+    readonly turnId: string;
+    readonly slice: string;
+    readonly offset: number;
+    readonly byteOffset: number;
+    readonly nextByteOffset: number;
+    readonly totalBytes: number;
+    readonly totalChars: number;
+    readonly truncated: boolean;
+  } {
+    const ownerId = getPrincipalOwnerId(principal);
+    const sessionId = this.resolveSessionIdOrAlias(rawSessionId, ownerId);
+    const live = this.liveSessions.get(sessionId);
+    if (live) {
+      authorizeSessionOperation(principal, this.toAuthTarget(live), 'read_turn_output');
+      const turn =
+        live.turns.get(turnId) ??
+        (live.retainTranscripts ? this.retainedStore.getTurn(sessionId, turnId) : undefined);
+      if (!turn) throw new Error(`Turn "${turnId}" not found on session "${sessionId}".`);
+      if (isPersistedTurnSettled(turn)) {
+        const sliced = sliceTurnRecordUtf8ByByteOffset(turn, byteOffset, maxBytes);
+        if (!sliced.truncated) {
+          if (live.role === 'subagent' && principal.kind === 'mcp_model') {
+            this.acknowledgeTurnDeliveredToOwner(live, turn.turnId);
+          } else if (
+            (live.role === 'subagent' && principal.kind === 'waiter') ||
+            (live.role === 'side_chat' &&
+              (principal.kind === 'mcp_app' || principal.kind === 'direct_cli'))
+          ) {
+            live.lastCollectedTurnId = turn.turnId;
+          }
+        }
+        return sliced;
+      }
+      return sliceUtf8ByByteOffset(
+        getActiveTurnBuiltOutput(live).outputText,
+        turnId,
+        byteOffset,
+        maxBytes,
+      );
+    }
+
+    const header = this.retainedStore.getHeader(sessionId);
+    if (!header) throw new Error(`Session "${rawSessionId}" not found.`);
+    authorizeSessionOperation(principal, this.toAuthTarget(header), 'read_turn_output');
+    const sliced = this.retainedStore.readTurnOutputBytesSlice(
+      sessionId,
+      turnId,
+      byteOffset,
+      maxBytes,
+    );
+    if (!sliced) throw new Error(`Turn "${turnId}" not found in retained store.`);
+    return sliced;
   }
 
   async cancel(
-    sessionId: string,
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
     scope: CancelScope = 'session',
-    callerOwnerId?: string,
-    expectedDriver?: string,
+    options?: { readonly expectedTurnId?: string; readonly promoteKeepOpen?: boolean },
   ): Promise<SessionSummary> {
-    const validScope = assertCancelScope(scope, 'scope');
-    if (validScope === 'turn') {
-      return this.interrupt(sessionId, callerOwnerId, expectedDriver, { preserveKeepOpen: true });
+    const ownerId = getPrincipalOwnerId(principal);
+    const sessionId = this.resolveSessionIdOrAlias(rawSessionId, ownerId);
+    const live = this.liveSessions.get(sessionId);
+    if (!live) {
+      const header = this.retainedStore.getHeader(sessionId);
+      if (!header) throw new Error(`Session "${rawSessionId}" not found.`);
+      authorizeSessionOperation(
+        principal,
+        this.toAuthTarget(header),
+        scope === 'turn' ? 'interrupt' : 'close',
+      );
+      return this.toRetainedSummary(header, principal);
     }
-    return this.close(sessionId, callerOwnerId, expectedDriver);
+
+    authorizeSessionOperation(
+      principal,
+      this.toAuthTarget(live),
+      scope === 'turn' ? 'interrupt' : 'close',
+    );
+
+    if (scope === 'turn') {
+      if (options?.expectedTurnId && live.activeTurnId !== options.expectedTurnId) {
+        return this.toSummary(live, principal);
+      }
+      if (options?.promoteKeepOpen) {
+        live.keepOpen = true;
+      }
+      await this.interruptActiveTurn(live);
+      this.bumpStateRevision();
+      return this.toSummary(live, principal);
+    }
+
+    live.startupAbort?.abort();
+    live.activeTurnAbort?.abort();
+    await this.runSessionTransition(live, async () => {
+      live.transitionGen += 1;
+      await this.finalizeClose(live);
+    });
+    this.bumpStateRevision();
+    return this.toSummary(live, principal);
   }
 
-  async interrupt(
-    sessionId: string,
-    callerOwnerId?: string,
-    expectedDriver?: string,
-    options?: { readonly preserveKeepOpen?: boolean },
-  ): Promise<SessionSummary> {
-    this.touch();
-    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
-    const session = this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver);
+  private async interruptActiveTurn(session: LiveLogicalSession): Promise<void> {
+    const turnId = session.activeTurnId;
+    if (!turnId) {
+      if (session.startupAbort) session.startupAbort.abort();
+      return;
+    }
+    for (const [reqId, pending] of session.pendingRequests.entries()) {
+      session.pendingRequests.delete(reqId);
+      pending.deferred.resolve({ outcome: 'cancelled' });
+      this.pushEvent(
+        session,
+        { type: 'action_revoked', requestId: reqId, reason: 'interrupted' },
+        turnId,
+      );
+    }
 
-    if (session.state === 'starting') {
-      session.startupInterrupted = true;
-      session.startupAbort?.abort(new Error('Interrupted during startup'));
-      await waitOnPromiseBounded(session.lifecycleTail, 4_000);
-      if (session.state === 'starting') {
-        return this.finalizeClose(session, { clearWake: true });
+    // Signal `startTurn` abort; drivers register their own cancel/interrupt + settle grace on `signal`.
+    session.activeTurnAbort?.abort();
+
+    if (session.activeTurnId === turnId) {
+      const settledInTime = await new Promise<boolean>((resolveWait) => {
+        const timer = setTimeout(() => {
+          session.stateChangeWaiters.delete(wake);
+          resolveWait(session.activeTurnId !== turnId);
+        }, 5_000);
+        const wake = () => {
+          if (session.activeTurnId !== turnId) {
+            clearTimeout(timer);
+            session.stateChangeWaiters.delete(wake);
+            resolveWait(true);
+          }
+        };
+        session.stateChangeWaiters.add(wake);
+      });
+
+      if (!settledInTime && session.activeTurnId === turnId) {
+        const turnRec = session.turns.get(turnId);
+        await this.retireDriverHandleOnly(session, 'unresponsive_interrupt');
+        const streamed = getActiveTurnBuiltOutput(session).outputText;
+        this.settleActiveTurn(session, {
+          turnId,
+          turnNumber: turnRec?.turnNumber ?? session.turnCount,
+          origin: turnRec?.origin ?? 'parent',
+          userPrompt: turnRec?.promptText ?? '',
+          effectiveTier: turnRec?.permissionTier ?? 'read-only',
+          startedAt: turnRec?.startedAt ?? Date.now(),
+          completedAt: Date.now(),
+          outputText: streamed,
+          outputPreview: makeCompactPreview(streamed),
+          stopReason: 'cancelled',
+          diagnostic: 'Force-closed unresponsive driver after 5s interrupt grace.',
+          handleClosed: true,
+        });
+      }
+    }
+  }
+
+  private finalizeClose(session: LiveLogicalSession): Promise<void> {
+    if (session.closePromise) return session.closePromise;
+    const promise = (async () => {
+      const wasFailed = session.state === 'failed';
+      session.state = 'closing';
+      session.startupAbort?.abort();
+      session.activeTurnAbort?.abort();
+
+      if (session.activeTurnId) {
+        const turnId = session.activeTurnId;
+        const turnRec = session.turns.get(turnId);
+        const streamed = getActiveTurnBuiltOutput(session).outputText;
+        this.settleActiveTurn(session, {
+          turnId,
+          turnNumber: turnRec?.turnNumber ?? session.turnCount,
+          origin: turnRec?.origin ?? 'parent',
+          userPrompt: turnRec?.promptText ?? '',
+          effectiveTier: turnRec?.permissionTier ?? 'read-only',
+          startedAt: turnRec?.startedAt ?? Date.now(),
+          completedAt: Date.now(),
+          outputText: streamed,
+          outputPreview: makeCompactPreview(streamed),
+          stopReason: 'cancelled',
+          handleClosed: true,
+        });
+      }
+
+      await this.retireDriverHandleOnly(session, 'finalize_close');
+      if (!wasFailed && (session.state as SessionState) !== 'failed') {
+        session.state = 'closed';
+      }
+      session.updatedAt = Date.now();
+
+      if (session.retainTranscripts) {
+        this.flushSessionCheckpoint(session);
+      } else {
+        this.recordPrivacyTombstonesForSession(session, 'retention_disabled');
+        this.retainedStore.deleteSession(session.sessionId);
+        this.removeSessionAttachmentDir(session.sessionId);
+        unlinkSubagentRoutingStub(session.transcriptFileUri);
+        session.transcriptFileUri = undefined;
       }
       this.notifyWaiters(session);
-      return this.toSummary(session);
-    }
-
-    const targetAbort = session.activeTurnAbort;
-    const targetTurnId = session.activeTurnId;
-    if (
-      !targetAbort &&
-      session.state !== 'running' &&
-      session.state !== 'requires_action'
-    ) {
-      return this.toSummary(session);
-    }
-    if (options?.preserveKeepOpen) {
-      session.keepOpen = true;
-    }
-    this.cancelAllPendingActions(session);
-    if (targetAbort) {
-      targetAbort.abort(new Error('Interrupted by caller'));
-    } else if (
-      session.handle &&
-      (session.state === 'running' || session.state === 'requires_action')
-    ) {
-      await session.handle.interruptTurn().catch(() => {});
-    }
-    await waitOnPromiseBounded(session.lifecycleTail, 5_000);
-
-    // Force-close ONLY if the exact interrupted turn failed to converge (never killing a newly started next turn!)
-    const targetStillActive =
-      (targetAbort !== undefined && session.activeTurnAbort === targetAbort) ||
-      (targetTurnId !== undefined &&
-        session.activeTurnId === targetTurnId &&
-        (session.state === 'running' || session.state === 'requires_action')) ||
-      (targetAbort === undefined &&
-        targetTurnId === undefined &&
-        (session.state === 'running' || session.state === 'requires_action'));
-    if (targetStillActive) {
-      return this.finalizeClose(session, { clearWake: true });
-    }
-
-    return this.toSummary(session);
-  }
-
-  async interruptByOwnerConversation(
-    ownerConversationId: string,
-    driverFilter?: string,
-  ): Promise<string[]> {
-    this.touch();
-    if (!ownerConversationId) return [];
-    const interrupted: string[] = [];
-    const tasks: Promise<unknown>[] = [];
-    for (const session of this.sessions.values()) {
-      if (driverFilter && session.driver.driverId !== driverFilter) continue;
-      const matchesConversation =
-        session.activeTurnWorkerId === ownerConversationId ||
-        session.ownerConversationId === ownerConversationId;
-      if (
-        matchesConversation &&
-        (session.state === 'running' ||
-          session.state === 'requires_action' ||
-          session.state === 'starting')
-      ) {
-        interrupted.push(session.sessionId);
-        tasks.push(
-          this.interrupt(
-            session.sessionId,
-            session.ownerConversationId,
-            session.driver.driverId,
-          ).catch(() => {}),
-        );
+    })().finally(() => {
+      if (session.closePromise === promise) {
+        session.closePromise = undefined;
       }
-    }
-    await Promise.all(tasks);
-    return interrupted;
+    });
+    session.closePromise = promise;
+    return promise;
   }
 
-  async close(
-    sessionId: string,
-    callerOwnerId?: string,
-    expectedDriver?: string,
-  ): Promise<SessionSummary> {
-    this.touch();
-    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
-    const session = this.requireAuthorizedSession(resolvedId, callerOwnerId, expectedDriver);
-    return this.finalizeClose(session, { clearWake: true });
+  async deleteSession(
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
+  ): Promise<{ readonly deleted: boolean; readonly sessionId: string; readonly stateRevision: number }> {
+    const ownerId = getPrincipalOwnerId(principal);
+    const sessionId = this.resolveSessionIdOrAlias(rawSessionId, ownerId);
+    const live = this.liveSessions.get(sessionId);
+    if (live) {
+      authorizeSessionOperation(principal, this.toAuthTarget(live), 'delete');
+      live.startupAbort?.abort();
+      live.activeTurnAbort?.abort();
+      await this.runSessionTransition(live, async () => {
+        live.deleted = true;
+        live.transitionGen += 1;
+        // 1. Terminate active driver subprocess tree first
+        await this.finalizeClose(live);
+        // 2. Atomically write durable privacy tombstone BEFORE deleting `session.json`!
+        this.recordPrivacyTombstonesForSession(live, 'deleted_by_user');
+        // 3. Remove in-memory & retained files
+        this.liveSessions.delete(sessionId);
+        this.retainedStore.deleteSession(sessionId);
+        this.removeSessionAttachmentDir(sessionId);
+        unlinkSubagentRoutingStub(live.transcriptFileUri);
+      });
+      const stateRevision = this.bumpStateRevision();
+      return { deleted: true, sessionId, stateRevision };
+    }
+    const header = this.retainedStore.getHeader(sessionId);
+    if (!header) {
+      return { deleted: false, sessionId, stateRevision: this.stateRevision };
+    }
+    authorizeSessionOperation(principal, this.toAuthTarget(header), 'delete');
+    // Atomically write durable privacy tombstone BEFORE deleting `session.json`!
+    this.recordPrivacyTombstonesForSession(header, 'deleted_by_user');
+    this.retainedStore.deleteSession(sessionId);
+    this.removeSessionAttachmentDir(sessionId);
+    const stateRevision = this.bumpStateRevision();
+    return { deleted: true, sessionId, stateRevision };
   }
 
   /**
-   * Single serialized session teardown & retention routine shared across explicit `cancel`,
-   * background idle/linger reaping, `Stop` hook fallback, `onClosed`, and error/force-cancel turns.
+   * Called exclusively by `hook-stop.mjs` (`owner_interrupt` principal).
+   * Interrupts active `role === "subagent"` sessions ONLY — never touches `side_chat`!
    */
-  private finalizeClose(
-    session: ManagedSession,
-    options?: {
-      readonly fromLifecycleStep?: boolean;
-      readonly terminalState?: 'closed' | 'failed';
-      readonly clearWake?: boolean;
-    },
-  ): Promise<SessionSummary> {
-    if (this.isTerminalSession(session) && !session.closePromise) {
-      if (options?.clearWake) {
-        this.clearSessionDetachedWake(session);
-        this.queueClearConversationWake(session.sessionId);
-      }
-      return Promise.resolve(this.toSummary(session));
+  async interruptByOwner(principal: OpaqueCallerPrincipal): Promise<number> {
+    if (principal.kind !== 'owner_interrupt') {
+      throw new AuthorizationError('AUTH_DENIED', 'interruptByOwner requires owner_interrupt.');
     }
-    if (session.closePromise) return session.closePromise;
-
-    session.closePromise = (async () => {
-      session.state = 'closing';
-      session.capabilities = { steer: false, resume: false };
-      session.startupInterrupted = true;
-      session.startupAbort?.abort(new Error('Session closed during startup'));
-      this.cancelAllPendingActions(session);
-      session.activeTurnAbort?.abort(new Error('Session closed'));
-
-      const handle = session.handle;
-      try {
-        await handle?.close();
-        if (!options?.fromLifecycleStep) {
-          await waitOnPromiseBounded(session.lifecycleTail, 5_000);
-        }
-        await waitOnPromiseBounded(session.persistenceTail, 5_000);
-      } catch {
-        // Ignore teardown errors after process group kill
-      } finally {
-        session.handle = undefined;
-      }
-
-      const shouldRetain = this.resolveCurrentRetainTranscripts(session);
-      session.retainTranscripts = shouldRetain;
-
-      // Guarantee every unfinished turn has a terminal `cancelled` / `error` record + preserved partial output
-      const closeTime = Date.now();
-      for (const [tid, tMeta] of session.turnHistory.entries()) {
-        if (tMeta.completedAt === undefined) {
-          const partialText =
-            session.turnOutputs.get(tid) ??
-            (tid === session.lastTurnId
-              ? (session.currentTurnOutput ?? session.liveStreamTail)
-              : '');
-          const termReason: StopReason =
-            options?.terminalState === 'failed' || session.lastStopReason === 'error'
-              ? 'error'
-              : 'cancelled';
-          const preview = makePreview(partialText);
-          const finalizedMeta: TranscriptTurnRecord = {
-            ...tMeta,
-            completedAt: closeTime,
-            stopReason: termReason,
-            ...(termReason === 'error' && session.lastDiagnostic
-              ? { diagnostic: session.lastDiagnostic }
-              : {}),
-            ...(session.currentTurnAutoDeniedCount > 0 && tid === session.lastTurnId
-              ? { autoDeniedCount: session.currentTurnAutoDeniedCount }
-              : {}),
-            ...(preview ? { outputPreview: preview } : {}),
-            outputTotalChars: partialText.length,
-          };
-          session.turnHistory.set(tid, finalizedMeta);
-          if (partialText.length > 0) {
-            session.turnOutputs.set(tid, partialText);
-          }
-          if (tid === session.lastTurnId) {
-            session.currentTurnSettled = true;
-            session.currentTurnOutput = partialText.length > 0 ? partialText : undefined;
-            session.currentTurnStopReason = termReason;
-            session.lastStopReason = termReason;
-            if (preview) {
-              session.lastOutputPreview = preview;
-            }
-          }
-          this.appendEvent(session, {
-            type: 'turn_completed',
-            turnId: tid,
-            stopReason: termReason,
-            finalText: preview ?? '',
-          });
-        }
-      }
-
-      const liveEvents = this.collectLiveEvents(session);
-      const finalState: SessionState =
-        options?.terminalState ?? (session.lastStopReason === 'error' ? 'failed' : 'closed');
-      session.state = finalState;
-      session.activeTurnWorkerId = undefined;
-      session.activeTurnId = undefined;
-      if (options?.clearWake || this.disposed) {
-        this.wakeClaimLeases.delete(session.sessionId);
-        session.detachedWakeTurnId = undefined;
-      }
-      session.configEnv = {};
-      session.updatedAt = Date.now();
-
-      if (shouldRetain && session.turnCount > 0) {
-        let allTurnsSaved = true;
-        for (const t of session.turnHistory.values()) {
-          if (t.completedAt !== undefined && !session.persistedTurnIds.has(t.turnId)) {
-            const outText = session.turnOutputs.get(t.turnId) ?? t.outputText ?? '';
-            const { outputText: _omitOut, ...metaForDisk } = t;
-            try {
-              await this.retainedStore.saveTurnCompleted(session.sessionId, metaForDisk, outText);
-              session.persistedTurnIds.add(t.turnId);
-            } catch {
-              allTurnsSaved = false;
-            }
-          }
-        }
-        await this.retainedStore
-          .saveCompactedEvents(session.sessionId, liveEvents)
-          .catch(() => {});
-        await this.persistRetainedSessionSnapshot(session, session.updatedAt).catch(() => {
-          allTurnsSaved = false;
-        });
-        this.pruneRetainedSessionsSync();
-        if (allTurnsSaved) {
-          session.turnOutputs.clear();
-          session.turnHistory.clear();
-          session.currentTurnOutput = undefined;
-        }
-      } else {
-        const oldStubUri = session.transcriptFileUri;
-        session.transcriptFileUri = undefined;
-        await this.retainedStore.deleteSession(session.sessionId, oldStubUri).catch(() => {});
-        unlinkSessionRoutingStub(oldStubUri);
-
-        // Preserve undelivered or partially-paged final turn output in memory under `retainTranscripts=false`
-        // until full MCP read (or `sessionIdleTtlMs` expiry) so callers never lose answers.
-        const preserveUndelivered =
-          !this.disposed &&
-          this.hasPendingUnretainedOutput(session) &&
-          session.lastTurnId !== undefined;
-        if (preserveUndelivered) {
-          const keepId = session.lastTurnId!;
-          for (const k of [...session.turnHistory.keys()]) {
-            if (k !== keepId) session.turnHistory.delete(k);
-          }
-          for (const k of [...session.turnOutputs.keys()]) {
-            if (k !== keepId) session.turnOutputs.delete(k);
-          }
-        } else {
-          session.turnOutputs.clear();
-          session.turnHistory.clear();
-          session.currentTurnOutput = undefined;
-        }
-      }
-
-      session.ring = [];
-      session.ringHead = 0;
-      session.eventBytes = 0;
-      session.rememberedScopes.clear();
-      session.liveStreamTail = '';
-      this.notifyWaiters(session);
-      return this.toSummary(session);
-    })();
-
-    return session.closePromise;
-  }
-
-  async getGlobalPanelState(params: {
-    readonly driver: string;
-    readonly pluginDataDir?: string;
-    readonly callerEnv?: Readonly<Record<string, string>>;
-    readonly targetId?: string;
-  }): Promise<GlobalPanelSnapshot> {
-    this.touch();
-    return this.panelStateService.getGlobalPanelState(params);
-  }
-
-  async getConversationPanelState(params: {
-    readonly driver: string;
-    readonly callerOwnerId: string;
-    readonly cwd?: string;
-    readonly pluginDataDir?: string;
-    readonly callerEnv?: Readonly<Record<string, string>>;
-    readonly targetId?: string;
-  }): Promise<ConversationPanelSnapshot> {
-    this.touch();
-    return this.panelStateService.getConversationPanelState(params);
-  }
-
-  async setConversationDefaults(params: {
-    readonly driver: string;
-    readonly callerOwnerId: string;
-    readonly patch: ConversationDefaultsPatch;
-    readonly cwd?: string;
-    readonly pluginDataDir?: string;
-    readonly callerEnv?: Readonly<Record<string, string>>;
-    readonly targetId?: string;
-    readonly changingModel?: boolean;
-  }): Promise<ConversationPanelSnapshot> {
-    this.touch();
-    return this.panelStateService.setConversationDefaults(params);
-  }
-
-  async setGlobalPreferences(params: {
-    readonly driver: string;
-    readonly expectedRevision: string;
-    readonly patch: GlobalPreferencesPatch;
-    readonly pluginDataDir?: string;
-    readonly callerEnv?: Readonly<Record<string, string>>;
-    readonly targetId?: string;
-  }): Promise<GlobalPanelSnapshot> {
-    this.touch();
-    return this.panelStateService.setGlobalPreferences(params);
-  }
-
-  async probeCatalog(params: {
-    readonly driver: string;
-    readonly targetId?: string;
-    readonly cwd?: string;
-    readonly pluginDataDir?: string;
-    readonly callerEnv?: Readonly<Record<string, string>>;
-    readonly force?: boolean;
-  }): Promise<TargetModelCatalog> {
-    this.touch();
-    return this.panelStateService.probeCatalog(params);
-  }
-
-  private async applyIdleConversationDefaults(
-    callerOwnerId: string,
-    driverId: string,
-    updatedOverrides: import('../types.js').ConversationOverrideState | undefined,
-  ): Promise<IdleDefaultsApplyOutcome> {
-    const applyTasks: Promise<void>[] = [];
-    const warnings: string[] = [];
-    const retiredSessionIds: string[] = [];
-
-    for (const session of this.sessions.values()) {
+    const targets: LiveLogicalSession[] = [];
+    for (const s of this.liveSessions.values()) {
       if (
-        session.ownerConversationId !== callerOwnerId ||
-        session.driver.driverId !== driverId ||
-        session.state !== 'idle' ||
-        !session.handle
+        s.role === 'subagent' &&
+        s.ownerConversationId === principal.ownerConversationId &&
+        (s.state === 'running' || s.state === 'starting' || s.state === 'requires_action')
+      ) {
+        authorizeSessionOperation(principal, this.toAuthTarget(s), 'interrupt');
+        targets.push(s);
+      }
+    }
+    await Promise.all(targets.map((s) => this.interruptActiveTurn(s)));
+    return targets.length;
+  }
+
+  async listNativeSessions(
+    principal: OpaqueCallerPrincipal,
+    input: ListNativeSessionsInput,
+  ): Promise<NativeSessionListPage> {
+    authorizeGlobalOperation(principal, 'list_native_sessions');
+    const agentId = input.agent?.trim() || 'agy';
+    if (agentId === 'codex') {
+      return { driver: 'codex', targetId: 'codex', cwd: input.cwd, sessions: [] };
+    }
+    const driver = this.requireDriver('acp');
+    if (!driver.listNativeSessions) {
+      return { driver: 'acp', targetId: agentId, cwd: input.cwd, sessions: [] };
+    }
+    const sanitizedEnv = captureSanitizedCallerEnv(input.callerEnv ?? process.env);
+    const configPath = resolveCallerScopedConfigPath(sanitizedEnv, this.options.globalConfigPath);
+    const loadedCfg = loadHarnessPluginConfig({
+      cwd: input.cwd,
+      pluginDataDir: input.pluginDataDir,
+      globalConfigPath: configPath,
+      env: sanitizedEnv,
+    });
+    const page = await driver.listNativeSessions({
+      targetId: agentId,
+      cwd: input.cwd,
+      cursor: input.cursor,
+      pluginDataDir: input.pluginDataDir,
+      callerEnv: sanitizedEnv,
+      config: loadedCfg.merged,
+      signal: input.signal,
+    });
+
+    const saturated = this.tombstoneStore.isTargetSaturated('acp', page.targetId);
+    const boundIndex = this.buildBoundNativeIndex('acp', page.targetId);
+    const decorated: NativeSessionSummary[] = page.sessions
+      .map((item): NativeSessionSummary | null => {
+        const bound = boundIndex.get(item.nativeSessionId);
+        const tombstone: NativePrivacyTombstone | undefined = this.tombstoneStore.get(
+          'acp',
+          page.targetId,
+          item.nativeSessionId,
+        );
+
+        if (bound?.tombstoned || tombstone?.kind === 'delivery_uncertain') {
+          return null;
+        }
+
+        if (principal.kind === 'mcp_model') {
+          // Never expose any side_chat or cross-owner subagent native session (or `boundElsewhere`) to `mcp_model`!
+          if (bound) {
+            if (bound.role !== 'subagent') return null;
+            if (bound.ownerConversationId !== principal.ownerConversationId) return null;
+            if (
+              isWorkerModelPrincipal(principal) &&
+              !bound.authorizedWorkerIds.includes(principal.workerConversationId)
+            ) {
+              return null;
+            }
+            return {
+              ...item,
+              boundSessionId: bound.sessionId,
+              ...(bound.name ? { boundSessionName: bound.name } : {}),
+              historyHydrated: bound.historyHydrated,
+            };
+          }
+          if (tombstone) {
+            if (tombstone.role !== 'subagent') return null;
+            if (tombstone.delegationOwnerId !== principal.ownerConversationId) return null;
+            if (isWorkerModelPrincipal(principal)) return null;
+            if (tombstone.kind === 'deleted_by_user') return null;
+            return item;
+          }
+          // Fail-closed when privacy tombstone index is saturated: unknown => hide!
+          if (saturated) return null;
+          return item;
+        }
+
+        if (principal.kind === 'mcp_app') {
+          if (bound) {
+            if (bound.role !== 'side_chat' || bound.sideChatAccess !== 'ui_private') {
+              return null;
+            }
+            return {
+              ...item,
+              boundSessionId: bound.sessionId,
+              ...(bound.name ? { boundSessionName: bound.name } : {}),
+              historyHydrated: bound.historyHydrated,
+            };
+          }
+          if (tombstone) {
+            if (tombstone.role !== 'side_chat' || tombstone.sideChatAccess !== 'ui_private') {
+              return null;
+            }
+            if (tombstone.kind === 'deleted_by_user') {
+              return input.includeDeleted ? { ...item, deletedByUser: true } : null;
+            }
+            return item;
+          }
+          return item;
+        }
+
+        if (principal.kind === 'direct_cli') {
+          if (bound) {
+            if (bound.role !== 'side_chat') return null;
+            if (bound.sideChatAccess === 'ui_private') {
+              if (!principal.allowUiPrivateAccess) return null;
+            } else if (bound.ownerConversationId !== principal.cliWorkspaceScopeId) {
+              return null;
+            }
+            return {
+              ...item,
+              boundSessionId: bound.sessionId,
+              ...(bound.name ? { boundSessionName: bound.name } : {}),
+              historyHydrated: bound.historyHydrated,
+            };
+          }
+          if (tombstone) {
+            if (tombstone.role !== 'side_chat') return null;
+            if (tombstone.sideChatAccess === 'ui_private') {
+              if (!principal.allowUiPrivateAccess) return null;
+            } else if (
+              tombstone.cliWorkspaceScopeId &&
+              tombstone.cliWorkspaceScopeId !== principal.cliWorkspaceScopeId
+            ) {
+              return null;
+            }
+            if (tombstone.kind === 'deleted_by_user' && !input.includeDeleted) {
+              return null;
+            }
+            return tombstone.kind === 'deleted_by_user' ? { ...item, deletedByUser: true } : item;
+          }
+          return item;
+        }
+
+        return null;
+      })
+      .filter((x): x is NativeSessionSummary => x !== null);
+
+    return {
+      driver: 'acp',
+      targetId: page.targetId,
+      ...(page.cwd ? { cwd: page.cwd } : {}),
+      sessions: decorated,
+      ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+    };
+  }
+
+  async importNativeSession(
+    principal: OpaqueCallerPrincipal,
+    input: ImportNativeSessionInput,
+  ): Promise<SessionSummary> {
+    const role: SessionRole =
+      input.role ?? (principal.kind === 'mcp_model' ? 'subagent' : 'side_chat');
+    authorizeGlobalOperation(
+      principal,
+      role === 'side_chat' ? 'create_side_chat' : 'create_subagent',
+    );
+    if (
+      principal.kind !== 'mcp_app' &&
+      principal.kind !== 'mcp_model' &&
+      principal.kind !== 'direct_cli'
+    ) {
+      throw new AuthorizationError('AUTH_DENIED', 'Principal cannot import native sessions.');
+    }
+    const agentId = input.agent.trim();
+    if (!agentId || agentId === 'codex') {
+      throw new Error('importNativeSession requires a non-codex ACP extra agent ID.');
+    }
+
+    const ownerConversationId = getPrincipalOwnerId(principal) ?? 'ui-global';
+    const launchContext = normalizeLaunchContext(input.cwd);
+    const aliasName = input.name ? assertSessionAliasName(input.name, 'name') : undefined;
+    if (aliasName) {
+      this.assertAliasAvailable(ownerConversationId, role, aliasName);
+    }
+
+    const sessionId = randomUUID();
+    const viewToken = randomBytes(24).toString('base64url');
+    const waitToken = randomBytes(24).toString('base64url');
+    const now = Date.now();
+    const sideChatAccess: SideChatAccess | undefined =
+      role === 'side_chat'
+        ? principal.kind === 'direct_cli' && !principal.allowUiPrivateAccess
+          ? 'local_cli'
+          : 'ui_private'
+        : undefined;
+
+    this.assertNativeSessionResumeAllowed(
+      principal,
+      'acp',
+      agentId,
+      input.nativeSessionId,
+      role,
+      Boolean(input.includeDeleted),
+    );
+    const releaseNativeReservation = this.reserveNativeOpening(
+      'acp',
+      agentId,
+      input.nativeSessionId,
+      {
+        sessionId,
+        ...(aliasName ? { name: aliasName } : {}),
+        role,
+        ...(sideChatAccess ? { sideChatAccess } : {}),
+        ownerConversationId,
+        authorizedWorkerIds: [],
+      },
+    );
+
+    let session: LiveLogicalSession | undefined;
+    let transcriptFileUri: string | undefined;
+    try {
+      const sanitizedEnv = captureSanitizedCallerEnv(input.callerEnv ?? process.env);
+      const configEnv = captureCallerConfigEnv(sanitizedEnv);
+      const loadedCfg = loadHarnessPluginConfig({
+        cwd: launchContext.cwd,
+        pluginDataDir: input.pluginDataDir,
+        globalConfigPath: resolveCallerScopedConfigPath(
+          configEnv,
+          this.options.globalConfigPath,
+          Boolean(input.callerEnv),
+        ),
+        env: configEnv,
+      });
+      const effective = resolveAgentAndEffectiveChoices({
+        loadedConfig: loadedCfg,
+        role,
+        explicit: {
+          agent: agentId,
+          ...(input.runtime ? { runtime: input.runtime } : {}),
+          ...(input.permissionTier ? { permissionTier: input.permissionTier } : {}),
+        },
+      });
+
+      transcriptFileUri =
+        role === 'subagent' && loadedCfg.merged.retainTranscripts
+          ? writeSubagentRoutingStub({
+              role: 'subagent',
+              sessionId,
+              agentId,
+              viewToken,
+              pluginDataDir: input.pluginDataDir,
+              stateDir: this.paths.stateDir,
+            })
+          : undefined;
+
+      session = {
+        sessionId,
+        createdAt: now,
+        ownerConversationId,
+        role,
+        ...(sideChatAccess ? { sideChatAccess } : {}),
+        ...(aliasName ? { name: aliasName } : {}),
+        ...(input.label ? { label: input.label.trim().slice(0, 128) } : {}),
+        ...(input.title ?? input.label
+          ? { title: (input.title ?? input.label)!.trim().slice(0, 256) }
+          : {}),
+        launchContext,
+        authorizedWorkerIds: new Set(),
+        reviewLocked: false,
+        viewToken,
+        waitToken,
+        waitTokenHash: hashCapabilityToken(waitToken),
+        pinnedChoices: {
+          agentId,
+          driver: 'acp',
+          targetId: agentId,
+          runtime: effective.runtime,
+          ...(effective.model ? { model: effective.model } : {}),
+          ...(effective.effort ? { effort: effective.effort } : {}),
+          requestedPermissionTier: effective.effectiveTier,
+        },
+        revision: 1,
+        activeGeneration: 0,
+        nativeBindings: [],
+        nativeSessionId: input.nativeSessionId,
+        needsHandoffOnNextTurn: false,
+        transitionChain: Promise.resolve(),
+        transitionDepth: 0,
+        transitionGen: 0,
+        keepOpen: true,
+        retainTranscripts: loadedCfg.merged.retainTranscripts,
+        idleTtlMs: loadedCfg.merged.sessionIdleTtlMs,
+        rememberedScopes: new Set(),
+        ...(input.pluginDataDir ? { pluginDataDir: input.pluginDataDir } : {}),
+        callerEnv: sanitizedEnv,
+        configEnv,
+        explicitCallerEnvProvided: Boolean(input.callerEnv),
+        ...(transcriptFileUri ? { transcriptFileUri } : {}),
+        state: 'idle',
+        turnCount: 0,
+        activeTurnApprovalPolicy: 'ask',
+        activeTurnAutoDeniedCount: 0,
+        activeTurnSawTool: false,
+        activeTurnLastWorkSeq: 0,
+        activeTurnAssistantBytes: 0,
+        activeTurnOmittedProgressCount: 0,
+        activeTurnStreamTruncated: false,
+        activeTurnSegments: new Map(),
+        activeTurnThoughtFirstSeq: new Map(),
+        activeTurnUnpersistedEvents: [],
+        liveCommands: [],
+        commandsRevision: 0,
+        activeOwnerWaiterCount: 0,
+        nextSeq: 1,
+        evictedBeforeSeq: 0,
+        turnsRevision: 1,
+        epochId: this.makeSessionEpochId(sessionId),
+        events: [],
+        liveEventsBytes: 0,
+        turns: new Map(),
+        pendingRequests: new Map(),
+        resolvedInteractions: [],
+        stateChangeWaiters: new Set(),
+        transcriptReadWaiters: new Set(),
+        updatedAt: now,
+      };
+
+      this.liveSessions.set(sessionId, session);
+      await this.openNextDriverGeneration({
+        session,
+        provenance: 'native',
+        resumeNativeSessionId: input.nativeSessionId,
+        hydrateHistory: true,
+        loadedConfig: loadedCfg,
+        signal: input.signal,
+      });
+      await this.retireDriverHandleOnly(session, 'native_import_complete');
+      session.state = 'closed';
+      if (session.retainTranscripts) {
+        this.flushSessionCheckpoint(session);
+        const header = this.retainedStore.getHeader(sessionId) ?? this.buildPersistedHeader(session, 'closed');
+        this.liveSessions.delete(sessionId);
+        this.tombstoneStore.clearTombstoneOnReimport('acp', agentId, input.nativeSessionId);
+        this.setFocusedSession(ownerConversationId, sessionId);
+        this.bumpStateRevision();
+        return this.toRetainedSummary(header, principal);
+      }
+      this.tombstoneStore.clearTombstoneOnReimport('acp', agentId, input.nativeSessionId);
+      this.setFocusedSession(ownerConversationId, sessionId);
+      this.bumpStateRevision();
+      return this.toSummary(session, principal);
+    } catch (err) {
+      if (session) {
+        await this.retireDriverHandleOnly(session, 'failed_native_import');
+      }
+      this.liveSessions.delete(sessionId);
+      unlinkSubagentRoutingStub(transcriptFileUri);
+      this.bumpStateRevision();
+      throw err;
+    } finally {
+      releaseNativeReservation();
+    }
+  }
+
+  resolveAuthorizedPromptRoots(
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
+    expectedRole?: SessionRole,
+  ): {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly additionalDirectories: readonly string[];
+  } {
+    const ownerId = getPrincipalOwnerId(principal);
+    const sessionId = this.resolveSessionIdOrAlias(rawSessionId, ownerId, expectedRole);
+    const live = this.liveSessions.get(sessionId);
+    if (live) {
+      if (expectedRole && live.role !== expectedRole) {
+        throw new AuthorizationError(
+          'AUTH_ROLE_MISMATCH',
+          `Session "${sessionId}" has role "${live.role}", expected "${expectedRole}".`,
+        );
+      }
+      authorizeSessionOperation(
+        principal,
+        this.toAuthTarget(live),
+        live.role === 'side_chat' ? 'side_send' : 'subagent_send',
+      );
+      return {
+        sessionId: live.sessionId,
+        cwd: live.launchContext.cwd,
+        additionalDirectories: live.launchContext.additionalDirectories,
+      };
+    }
+
+    const header = this.retainedStore.getHeader(sessionId);
+    if (!header) {
+      throw new Error(`Session "${rawSessionId}" not found.`);
+    }
+    if (expectedRole && header.role !== expectedRole) {
+      throw new AuthorizationError(
+        'AUTH_ROLE_MISMATCH',
+        `Session "${sessionId}" has role "${header.role}", expected "${expectedRole}".`,
+      );
+    }
+    authorizeSessionOperation(
+      principal,
+      this.toAuthTarget(header),
+      header.role === 'side_chat' ? 'side_send' : 'subagent_send',
+    );
+    return {
+      sessionId: header.sessionId,
+      cwd: header.launchContext.cwd,
+      additionalDirectories: header.launchContext.additionalDirectories,
+    };
+  }
+
+  ackDelivery(
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
+    turnId?: string,
+  ): { readonly ok: boolean; readonly turnId?: string } {
+    const session = this.getOrHydrateAuthorizedSession(
+      principal,
+      rawSessionId,
+      undefined,
+      'ack_delivery',
+    );
+    const deliveredTurnId = turnId ?? session.lastTurnId;
+    if (deliveredTurnId) {
+      this.acknowledgeTurnDeliveredToOwner(session, deliveredTurnId);
+    }
+    return { ok: true, ...(deliveredTurnId ? { turnId: deliveredTurnId } : {}) };
+  }
+
+  setFocusedSession(ownerConversationId: string, sessionId: string): void {
+    this.focusedSessionByOwner.set(ownerConversationId, {
+      sessionId,
+      expiresAt: Date.now() + FOCUS_HINT_TTL_MS,
+    });
+  }
+
+  getFocusedSessionId(ownerConversationId: string): string | undefined {
+    const entry = this.focusedSessionByOwner.get(ownerConversationId);
+    if (!entry) return undefined;
+    if (entry.expiresAt < Date.now()) {
+      this.focusedSessionByOwner.delete(ownerConversationId);
+      return undefined;
+    }
+    return entry.sessionId;
+  }
+
+  ackDetachedWake(
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
+    mode: 'claim' | 'confirm',
+    turnId?: string,
+  ): { readonly claimed?: boolean; readonly cleared?: boolean } {
+    const session = this.getOrHydrateAuthorizedSession(
+      principal,
+      rawSessionId,
+      'subagent',
+      'ack_wake',
+    );
+    const now = Date.now();
+    if (!session.detachedWakeTurnId || (turnId && session.detachedWakeTurnId !== turnId)) {
+      return { claimed: false, cleared: true };
+    }
+    if (mode === 'claim') {
+      if (session.wakeClaimExpiresAt && session.wakeClaimExpiresAt > now) {
+        return { claimed: false, cleared: false };
+      }
+      session.wakeClaimExpiresAt = now + WAKE_CLAIM_LEASE_MS;
+      return { claimed: true, cleared: false };
+    }
+    this.acknowledgeTurnDeliveredToOwner(session, session.detachedWakeTurnId);
+    return { claimed: true, cleared: true };
+  }
+
+  dismissStaleWake(
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
+  ): { readonly dismissed: boolean; readonly stateRevision: number } {
+    const session = this.getOrHydrateAuthorizedSession(
+      principal,
+      rawSessionId,
+      'subagent',
+      'dismiss_stale_wake',
+    );
+    if (!session.detachedWakeTurnId) {
+      return { dismissed: false, stateRevision: this.stateRevision };
+    }
+    const isSameOwner =
+      principal.kind === 'mcp_app' &&
+      Boolean(principal.verifiedOwnerConversationId) &&
+      principal.verifiedOwnerConversationId === session.ownerConversationId;
+    const isStale =
+      session.detachedWakeSetAt !== undefined &&
+      Date.now() - session.detachedWakeSetAt >= STALE_DETACHED_WAKE_MS;
+    if (!isStale && !isSameOwner) {
+      throw new AuthorizationError(
+        'AUTH_OWNER_MISMATCH',
+        'Cannot dismiss an active (< 24h) wake owned by another conversation.',
+      );
+    }
+    session.detachedWakeTurnId = undefined;
+    session.detachedWakeSetAt = undefined;
+    session.wakeClaimExpiresAt = undefined;
+    if (session.pendingDelivery?.detachedWake) {
+      session.pendingDelivery = { ...session.pendingDelivery, detachedWake: false };
+    }
+    session.revision += 1;
+    this.flushSessionCheckpoint(session);
+    const stateRevision = this.bumpStateRevision();
+    return { dismissed: true, stateRevision };
+  }
+
+  listDirectory(
+    principal: OpaqueCallerPrincipal,
+    options: {
+      readonly path?: string;
+      readonly showHidden?: boolean;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    } = {},
+  ): ListHostDirectoryResult {
+    authorizeGlobalOperation(principal, 'app_manage_workspaces');
+    return listHostDirectory(options);
+  }
+
+  createDirectory(
+    principal: OpaqueCallerPrincipal,
+    options: {
+      readonly parentPath: string;
+      readonly name: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): { readonly path: string; readonly name: string } {
+    authorizeGlobalOperation(principal, 'app_manage_workspaces');
+    return createHostDirectory(options);
+  }
+
+  registerWorkspace(
+    principal: OpaqueCallerPrincipal,
+    options: {
+      readonly path: string;
+      readonly pluginDataDir: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): { readonly workspace: RegisteredWorkspaceRecord; readonly stateRevision: number } {
+    authorizeGlobalOperation(principal, 'app_manage_workspaces');
+    const workspace = this.workspaceRegistry.registerWorkspace(
+      options.pluginDataDir,
+      options.path,
+      options.callerEnv,
+    );
+    return { workspace, stateRevision: this.bumpStateRevision() };
+  }
+
+  hideWorkspace(
+    principal: OpaqueCallerPrincipal,
+    options: {
+      readonly path: string;
+      readonly pluginDataDir: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): { readonly workspace: RegisteredWorkspaceRecord; readonly stateRevision: number } {
+    authorizeGlobalOperation(principal, 'app_manage_workspaces');
+    const workspace = this.workspaceRegistry.hideWorkspace(
+      options.pluginDataDir,
+      options.path,
+      options.callerEnv,
+    );
+    return { workspace, stateRevision: this.bumpStateRevision() };
+  }
+
+  private resolveAuthorizedDiscoveryContext(
+    rawPrincipal: OpaqueCallerPrincipal,
+    input: {
+      readonly sessionId?: string;
+      readonly cwd?: string;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): {
+    readonly canonicalRoot?: string;
+    readonly includeUserSkills: boolean;
+    readonly liveCommands: readonly SessionCommandDescriptor[];
+  } {
+    const principal = assertCallerPrincipal(rawPrincipal);
+    if (principal.kind === 'file_token_readonly') {
+      throw new AuthorizationError(
+        'AUTH_READONLY_TOKEN',
+        'Read-only transcript viewer cannot execute workspace discovery.',
+      );
+    }
+    if (
+      principal.kind === 'waiter' ||
+      principal.kind === 'owner_interrupt' ||
+      principal.kind === 'mcp_model'
+    ) {
+      throw new AuthorizationError(
+        'AUTH_DENIED',
+        `Principal "${principal.kind}" cannot execute workspace discovery.`,
+      );
+    }
+    if (principal.kind === 'mcp_app' && principal.appScope === 'card_scoped') {
+      throw new AuthorizationError(
+        'AUTH_ROLE_MISMATCH',
+        'Inline card lease cannot execute workspace discovery.',
+      );
+    }
+
+    if (principal.kind === 'mcp_app' && principal.appScope === 'session_scoped') {
+      const boundId = principal.boundSessionId;
+      if (!boundId) {
+        throw new AuthorizationError(
+          'AUTH_TOKEN_INVALID',
+          'session_scoped requires boundSessionId.',
+        );
+      }
+      if (input.sessionId && input.sessionId.trim() && input.sessionId.trim() !== boundId) {
+        throw new AuthorizationError(
+          'AUTH_OWNER_MISMATCH',
+          `session_scoped discovery is locked to "${boundId}".`,
+        );
+      }
+      const live = this.liveSessions.get(boundId);
+      if (live) {
+        const target = this.toAuthTarget(live);
+        const sendOp: SessionOperation =
+          live.role === 'subagent' ? 'ui_followup_send' : 'side_send';
+        if (!canPrincipalExecuteSessionOp(principal, target, sendOp)) {
+          throw new AuthorizationError(
+            'AUTH_OWNER_MISMATCH',
+            'session_scoped discovery requires interactive same-owner compose authorization.',
+          );
+        }
+        const canonicalRoot = canonicalizeExistingDirectory(
+          live.launchContext.cwd,
+          input.callerEnv,
+        );
+        if (isFilesystemRootPath(canonicalRoot)) {
+          return { includeUserSkills: false, liveCommands: [...live.liveCommands] };
+        }
+        return {
+          canonicalRoot,
+          includeUserSkills: false,
+          liveCommands: [...live.liveCommands],
+        };
+      }
+      const header = this.retainedStore.getHeader(boundId);
+      if (!header) {
+        throw new AuthorizationError('AUTH_DENIED', `Bound session "${boundId}" not found.`);
+      }
+      const target = this.toAuthTarget(header);
+      const sendOp: SessionOperation =
+        header.role === 'subagent' ? 'ui_followup_send' : 'side_send';
+      if (!canPrincipalExecuteSessionOp(principal, target, sendOp)) {
+        throw new AuthorizationError(
+          'AUTH_OWNER_MISMATCH',
+          'session_scoped discovery requires interactive same-owner compose authorization.',
+        );
+      }
+      const canonicalRoot = canonicalizeExistingDirectory(
+        header.launchContext.cwd,
+        input.callerEnv,
+      );
+      if (isFilesystemRootPath(canonicalRoot)) {
+        return { includeUserSkills: false, liveCommands: [] };
+      }
+      return {
+        canonicalRoot,
+        includeUserSkills: false,
+        liveCommands: [],
+      };
+    }
+
+    let liveCommands: readonly SessionCommandDescriptor[] = [];
+    let sessionDerivedCwd: string | undefined;
+    const rawSid = input.sessionId?.trim();
+    if (rawSid) {
+      const ownerId = getPrincipalOwnerId(principal);
+      const resolvedSid = this.resolveSessionIdOrAlias(rawSid, ownerId);
+      const live = this.liveSessions.get(resolvedSid);
+      if (live) {
+        const target = this.toAuthTarget(live);
+        authorizeSessionOperation(principal, target, 'read_transcript');
+        if (!canPrincipalProjectSessionCommands(principal, target)) {
+          throw new AuthorizationError(
+            'AUTH_DENIED',
+            'Caller is not authorized to compose on this session.',
+          );
+        }
+        sessionDerivedCwd = live.launchContext.cwd;
+        liveCommands = [...live.liveCommands];
+      } else {
+        const header = this.retainedStore.getHeader(resolvedSid);
+        if (!header) {
+          throw new Error(`Session "${rawSid}" not found.`);
+        }
+        const target = this.toAuthTarget(header);
+        authorizeSessionOperation(principal, target, 'read_transcript');
+        if (!canPrincipalProjectSessionCommands(principal, target)) {
+          throw new AuthorizationError(
+            'AUTH_DENIED',
+            'Caller is not authorized to compose on this session.',
+          );
+        }
+        sessionDerivedCwd = header.launchContext.cwd;
+      }
+    }
+
+    const candidateRawCwd = sessionDerivedCwd ?? input.cwd?.trim();
+    if (!candidateRawCwd || isFilesystemRootPath(candidateRawCwd)) {
+      return { includeUserSkills: false, liveCommands };
+    }
+
+    const canonicalRoot = canonicalizeExistingDirectory(candidateRawCwd, input.callerEnv);
+    if (isFilesystemRootPath(canonicalRoot)) {
+      return { includeUserSkills: false, liveCommands };
+    }
+
+    if (!sessionDerivedCwd) {
+      const targetKey = normalizeWorkspaceIdentityKey(canonicalRoot);
+      let isAuthorizedRoot = principal.kind === 'direct_cli';
+
+      if (
+        !isAuthorizedRoot &&
+        input.defaultWorkspaceCwd?.trim() &&
+        !isFilesystemRootPath(input.defaultWorkspaceCwd)
+      ) {
+        try {
+          const defCanon = canonicalizeExistingDirectory(
+            input.defaultWorkspaceCwd,
+            input.callerEnv,
+          );
+          if (normalizeWorkspaceIdentityKey(defCanon) === targetKey) {
+            isAuthorizedRoot = true;
+          }
+        } catch {}
+      }
+
+      if (!isAuthorizedRoot) {
+        for (const reg of this.workspaceRegistry.listRecords(input.pluginDataDir)) {
+          try {
+            const regCanon = canonicalizeExistingDirectory(reg.path, input.callerEnv);
+            if (normalizeWorkspaceIdentityKey(regCanon) === targetKey) {
+              isAuthorizedRoot = true;
+              break;
+            }
+          } catch {}
+        }
+      }
+
+      if (!isAuthorizedRoot) {
+        for (const live of this.liveSessions.values()) {
+          if (
+            !canPrincipalExecuteSessionOp(principal, this.toAuthTarget(live), 'read_transcript')
+          ) {
+            continue;
+          }
+          if (normalizeWorkspaceIdentityKey(live.launchContext.cwd) === targetKey) {
+            isAuthorizedRoot = true;
+            break;
+          }
+        }
+      }
+
+      if (!isAuthorizedRoot) {
+        for (const header of this.retainedStore.listHeaders()) {
+          if (
+            !canPrincipalExecuteSessionOp(principal, this.toAuthTarget(header), 'read_transcript')
+          ) {
+            continue;
+          }
+          if (normalizeWorkspaceIdentityKey(header.launchContext.cwd) === targetKey) {
+            isAuthorizedRoot = true;
+            break;
+          }
+        }
+      }
+
+      if (!isAuthorizedRoot) {
+        throw new AuthorizationError(
+          'AUTH_POLICY_VIOLATION',
+          `Workspace "${canonicalRoot}" is not in the authorized workspace set.`,
+        );
+      }
+    }
+
+    return {
+      canonicalRoot,
+      includeUserSkills: true,
+      liveCommands,
+    };
+  }
+
+  async searchWorkspaceFiles(
+    principal: OpaqueCallerPrincipal,
+    input: {
+      readonly sessionId?: string;
+      readonly cwd?: string;
+      readonly query?: string;
+      readonly limit?: number;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): Promise<SearchWorkspaceFilesResult> {
+    const authCtx = this.resolveAuthorizedDiscoveryContext(principal, input);
+    if (!authCtx.canonicalRoot) {
+      return { items: [], truncated: false };
+    }
+    const found = await this.discoveryCache.searchFiles(
+      authCtx.canonicalRoot,
+      input.query ?? '',
+      input.limit ?? 24,
+    );
+    return {
+      cwd: authCtx.canonicalRoot,
+      items: found.items,
+      truncated: found.truncated,
+    };
+  }
+
+  async listSlashItems(
+    principal: OpaqueCallerPrincipal,
+    input: {
+      readonly sessionId?: string;
+      readonly cwd?: string;
+      readonly query?: string;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): Promise<ListSlashItemsResult> {
+    const authCtx = this.resolveAuthorizedDiscoveryContext(principal, input);
+    if (!authCtx.canonicalRoot) {
+      return {
+        commands: authCtx.liveCommands,
+        skills: [],
+        truncated: false,
+      };
+    }
+    const foundSkills = await this.discoveryCache.listSkills({
+      canonicalWorkspaceRoot: authCtx.canonicalRoot,
+      includeUserSkills: authCtx.includeUserSkills,
+      callerEnv: input.callerEnv,
+      query: input.query,
+    });
+    const q = input.query?.trim().toLowerCase() ?? '';
+    const filteredCommands = q
+      ? authCtx.liveCommands.filter(
+          (c) =>
+            c.name.toLowerCase().includes(q) ||
+            (c.description?.toLowerCase().includes(q) ?? false),
+        )
+      : authCtx.liveCommands;
+    return {
+      cwd: authCtx.canonicalRoot,
+      commands: filteredCommands,
+      skills: foundSkills.skills,
+      truncated: foundSkills.truncated,
+    };
+  }
+
+  queryWorkbenchSessions(
+    principal: OpaqueCallerPrincipal,
+    input: QueryWorkbenchSessionsInput = {},
+  ): QueryWorkbenchSessionsResult {
+    authorizeGlobalOperation(principal, 'app_query_workbench_sessions');
+
+    const includeSubagents = input.includeSubagents ?? true;
+    const includeArchived = Boolean(input.includeArchived);
+    const searchNeedle = input.searchQuery?.trim().toLowerCase() || '';
+    const focusId = input.focusSessionId?.trim() || undefined;
+    const singleCwdFilter = input.cwd?.trim()
+      ? normalizeWorkspaceIdentityKey(input.cwd)
+      : undefined;
+    const parsedCursor = decodeWorkbenchKeysetCursor(input.cursor);
+    const perGroupLimit = Math.max(
+      1,
+      Math.min(100, Math.floor(input.limit ?? (singleCwdFilter ? 20 : 5))),
+    );
+
+    interface WorkbenchRowCandidate {
+      readonly sessionId: string;
+      readonly pinned: boolean;
+      readonly archived: boolean;
+      readonly updatedAt: number;
+      readonly cwd: string;
+      readonly isRunning: boolean;
+      readonly hasPendingAction: boolean;
+      readonly live?: LiveLogicalSession;
+      readonly header?: PersistedLogicalSessionHeader;
+    }
+
+    const compareCandidatesDesc = (a: WorkbenchRowCandidate, b: WorkbenchRowCandidate): number => {
+      const ap = a.pinned ? 1 : 0;
+      const bp = b.pinned ? 1 : 0;
+      if (bp !== ap) return bp - ap;
+      if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+      return a.sessionId < b.sessionId ? 1 : a.sessionId > b.sessionId ? -1 : 0;
+    };
+
+    const isCandidateAfterCursor = (
+      row: WorkbenchRowCandidate,
+      cursor: WorkbenchKeysetCursor,
+    ): boolean => {
+      const rp = row.pinned ? 1 : 0;
+      if (rp !== cursor.p) return rp < cursor.p;
+      if (row.updatedAt !== cursor.u) return row.updatedAt < cursor.u;
+      return row.sessionId < cursor.id;
+    };
+
+    const matchesSearchFields = (fields: {
+      readonly title?: string;
+      readonly label?: string;
+      readonly name?: string;
+      readonly agentId: string;
+      readonly cwd: string;
+      readonly sessionId: string;
+      readonly lastOutputPreview?: string;
+    }): boolean => {
+      if (!searchNeedle) return true;
+      return (
+        Boolean(fields.title?.toLowerCase().includes(searchNeedle)) ||
+        Boolean(fields.label?.toLowerCase().includes(searchNeedle)) ||
+        Boolean(fields.name?.toLowerCase().includes(searchNeedle)) ||
+        fields.agentId.toLowerCase().includes(searchNeedle) ||
+        fields.cwd.toLowerCase().includes(searchNeedle) ||
+        fields.sessionId.toLowerCase().includes(searchNeedle) ||
+        Boolean(fields.lastOutputPreview?.toLowerCase().includes(searchNeedle))
+      );
+    };
+
+    const materializeSummary = (cand: WorkbenchRowCandidate): SessionSummary =>
+      cand.live ? this.toSummary(cand.live, principal) : this.toRetainedSummary(cand.header!, principal);
+
+    const seenIds = new Set<string>();
+    const allVisibleActive: WorkbenchRowCandidate[] = [];
+    const archivedCandidates: WorkbenchRowCandidate[] = [];
+    let archivedCount = 0;
+
+    const considerCandidate = (
+      cand: WorkbenchRowCandidate,
+      matchedSearch: boolean,
+    ): void => {
+      if (cand.archived) {
+        if (matchedSearch) {
+          archivedCount += 1;
+          if (includeArchived) {
+            archivedCandidates.push(cand);
+          }
+        }
+        return;
+      }
+      if (!matchedSearch && cand.sessionId !== focusId) {
+        return;
+      }
+      allVisibleActive.push(cand);
+    };
+
+    for (const live of this.liveSessions.values()) {
+      if (!includeSubagents && live.role === 'subagent') continue;
+      if (!canPrincipalViewSessionInList(principal, this.toAuthTarget(live), live.role)) continue;
+      seenIds.add(live.sessionId);
+      const isRunning =
+        live.state === 'running' || live.state === 'starting' || live.state === 'requires_action';
+      const hasPendingAction = live.pendingRequests.size > 0 || live.state === 'requires_action';
+      considerCandidate(
+        {
+          sessionId: live.sessionId,
+          pinned: Boolean(live.pinned),
+          archived: Boolean(live.archived),
+          updatedAt: live.updatedAt,
+          cwd: live.launchContext.cwd,
+          isRunning,
+          hasPendingAction,
+          live,
+        },
+        matchesSearchFields({
+          title: live.title,
+          label: live.label,
+          name: live.name,
+          agentId: live.pinnedChoices.agentId,
+          cwd: live.launchContext.cwd,
+          sessionId: live.sessionId,
+          lastOutputPreview: live.lastOutputPreview,
+        }),
+      );
+    }
+
+    for (const header of this.retainedStore.listHeaders()) {
+      if (seenIds.has(header.sessionId)) continue;
+      if (!includeSubagents && header.role === 'subagent') continue;
+      if (!canPrincipalViewSessionInList(principal, this.toAuthTarget(header), header.role)) continue;
+      considerCandidate(
+        {
+          sessionId: header.sessionId,
+          pinned: Boolean(header.pinned),
+          archived: Boolean(header.archived),
+          updatedAt: header.updatedAt,
+          cwd: header.launchContext.cwd,
+          isRunning: false,
+          hasPendingAction: false,
+          header,
+        },
+        matchesSearchFields({
+          title: header.title,
+          label: header.label,
+          name: header.name,
+          agentId: header.pinnedChoices.agentId,
+          cwd: header.launchContext.cwd,
+          sessionId: header.sessionId,
+          lastOutputPreview: header.lastOutputPreview,
+        }),
+      );
+    }
+
+    const registered = this.workspaceRegistry.listRecords(input.pluginDataDir);
+    const registeredByKey = new Map<string, RegisteredWorkspaceRecord>();
+    for (const rec of registered) {
+      registeredByKey.set(normalizeWorkspaceIdentityKey(rec.path), rec);
+    }
+
+    interface GroupBucket {
+      readonly key: string;
+      readonly cwd: string;
+      readonly hidden: boolean;
+      readonly registeredUpdatedAt: number;
+      readonly candidates: WorkbenchRowCandidate[];
+    }
+    const buckets = new Map<string, GroupBucket>();
+
+    const ensureBucket = (cwd: string, reg?: RegisteredWorkspaceRecord): GroupBucket => {
+      const key = normalizeWorkspaceIdentityKey(cwd);
+      let bucket = buckets.get(key);
+      if (!bucket) {
+        const matchedReg = reg ?? registeredByKey.get(key);
+        bucket = {
+          key,
+          cwd: matchedReg?.path ?? cwd,
+          hidden: Boolean(matchedReg?.hidden),
+          registeredUpdatedAt: matchedReg?.updatedAt ?? 0,
+          candidates: [],
+        };
+        buckets.set(key, bucket);
+      }
+      return bucket;
+    };
+
+    for (const cand of allVisibleActive) {
+      ensureBucket(cand.cwd).candidates.push(cand);
+    }
+
+    if (!searchNeedle) {
+      for (const rec of registered) {
+        if (!rec.hidden) {
+          ensureBucket(rec.path, rec);
+        }
+      }
+      if (input.defaultWorkspaceCwd && existsSync(input.defaultWorkspaceCwd)) {
+        const key = normalizeWorkspaceIdentityKey(input.defaultWorkspaceCwd);
+        if (!registeredByKey.get(key)?.hidden) {
+          ensureBucket(input.defaultWorkspaceCwd);
+        }
+      }
+      for (const hookCwd of this.workspaceRegistry.listRecentHookWorkspaceCwds(
+        input.pluginDataDir,
+      )) {
+        const key = normalizeWorkspaceIdentityKey(hookCwd);
+        if (!registeredByKey.get(key)?.hidden) {
+          ensureBucket(hookCwd);
+        }
+      }
+    }
+
+    const defaultWsKey = input.defaultWorkspaceCwd
+      ? normalizeWorkspaceIdentityKey(input.defaultWorkspaceCwd)
+      : undefined;
+
+    const sortableGroups: Array<{
+      readonly key: string;
+      readonly latestAt: number;
+      readonly group: WorkbenchWorkspaceGroup;
+    }> = [];
+
+    for (const [key, bucket] of buckets.entries()) {
+      if (singleCwdFilter && key !== singleCwdFilter) continue;
+
+      let runningCount = 0;
+      let pendingActionCount = 0;
+      let containsFocusedSession = false;
+      for (const c of bucket.candidates) {
+        if (c.isRunning) runningCount += 1;
+        if (c.hasPendingAction) pendingActionCount += 1;
+        if (focusId && c.sessionId === focusId) containsFocusedSession = true;
+      }
+
+      if (
+        bucket.hidden &&
+        runningCount === 0 &&
+        pendingActionCount === 0 &&
+        !searchNeedle &&
+        !containsFocusedSession &&
+        !singleCwdFilter
       ) {
         continue;
       }
 
-      const task = session.lifecycleTail
-        .catch(() => {})
-        .then(async () => {
-          if (session.state !== 'idle' || !session.handle) return;
-          const cfgPath = resolveCallerScopedConfigPath(
-            session.configEnv,
-            this.options.globalConfigPath,
-          );
-          const loaded = loadHarnessPluginConfig({
-            cwd: session.cwd,
-            pluginDataDir: session.pluginDataDir,
-            globalConfigPath: cfgPath,
-            ...(Object.keys(session.configEnv).length > 0 ? { env: session.configEnv } : {}),
-          });
-          const eff = resolveEffectiveSessionChoices({
-            driverId,
-            loadedConfig: loaded,
-            conversationOverrides: updatedOverrides,
-            explicit: { target: session.targetId },
-            defaultTargetFallback: session.targetId,
-          });
-          session.maxPermissionTier = eff.effectiveMaxTier;
-          const nextTier = eff.effectiveTier;
+      bucket.candidates.sort(compareCandidatesDesc);
+      const afterCursor = parsedCursor
+        ? bucket.candidates.filter((row) => isCandidateAfterCursor(row, parsedCursor))
+        : bucket.candidates;
+      // Materialize full SessionSummary + allowedActions ONLY for the paginated slice!
+      const pageSlice = afterCursor.slice(0, perGroupLimit).map(materializeSummary);
+      const hasMore = afterCursor.length > pageSlice.length;
+      const lastInSlice = pageSlice.at(-1);
+      const latestAt = Math.max(
+        bucket.registeredUpdatedAt,
+        bucket.candidates[0]?.updatedAt ?? 0,
+      );
 
-          if (nextTier !== session.permissionTier) {
-            try {
-              session.handle.validateTierChange?.(nextTier);
-            } catch {
-              retiredSessionIds.push(session.sessionId);
-              await this.close(
-                session.sessionId,
-                session.ownerConversationId,
-                session.driver.driverId,
-              ).catch(() => {});
-              return;
-            }
-          }
-
-          const syncAppliedState = (appliedTier: PermissionTier, fallbackModel?: string, fallbackEffort?: string): void => {
-            if (TIER_RANK[appliedTier] < TIER_RANK[session.permissionTier]) {
-              session.rememberedScopes.clear();
-            }
-            session.permissionTier = appliedTier;
-            const nextModel = session.handle?.currentModel ?? fallbackModel;
-            if (nextModel !== undefined) session.currentModel = nextModel;
-            const nextEffort = session.handle?.currentEffort ?? fallbackEffort;
-            if (nextEffort !== undefined) session.currentEffort = nextEffort;
-            session.updatedAt = Date.now();
-          };
-
-          try {
-            await session.handle.applySessionDefaults?.({
-              permissionTier: nextTier,
-              model: eff.model ?? null,
-              effort: eff.effort ?? null,
-            });
-            syncAppliedState(session.handle.effectivePermissionTier ?? nextTier, eff.model, eff.effort);
-          } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : String(err);
-            const observedTier = session.handle.effectivePermissionTier;
-            if (TIER_RANK[observedTier] > TIER_RANK[eff.effectiveMaxTier]) {
-              retiredSessionIds.push(session.sessionId);
-              await this.close(
-                session.sessionId,
-                session.ownerConversationId,
-                session.driver.driverId,
-              ).catch(() => {});
-              warnings.push(
-                `Idle session ${session.name || session.sessionId.slice(0, 8)} could not confirm permission ceiling (${msg}) and was closed.`,
-              );
-              return;
-            }
-            syncAppliedState(observedTier);
-            warnings.push(
-              `Idle session ${session.name || session.sessionId.slice(0, 8)} partially failed live update (${msg}); synchronized applied handle state.`,
-            );
-          }
-        });
-
-      session.lifecycleTail = task;
-      applyTasks.push(task);
+      sortableGroups.push({
+        key,
+        latestAt,
+        group: {
+          cwd: bucket.cwd,
+          ...(bucket.hidden ? { hidden: true } : {}),
+          sessionCount: bucket.candidates.length,
+          runningCount,
+          pendingActionCount,
+          sessions: pageSlice,
+          ...(hasMore && lastInSlice
+            ? { hasMore: true, nextCursor: encodeWorkbenchKeysetCursor(lastInSlice) }
+            : {}),
+        },
+      });
     }
-    await Promise.all(applyTasks);
+
+    sortableGroups.sort((a, b) => {
+      if (defaultWsKey) {
+        const aIsDef = a.key === defaultWsKey ? 1 : 0;
+        const bIsDef = b.key === defaultWsKey ? 1 : 0;
+        if (bIsDef !== aIsDef) return bIsDef - aIsDef;
+      }
+      if (b.latestAt !== a.latestAt) return b.latestAt - a.latestAt;
+      return a.group.cwd.localeCompare(b.group.cwd);
+    });
+
+    const workspaceGroups = sortableGroups.map((entry) => entry.group);
+    const archivedSessions = includeArchived
+      ? archivedCandidates.sort(compareCandidatesDesc).map(materializeSummary)
+      : undefined;
+
     return {
-      ...(warnings.length > 0 ? { applyWarning: warnings.join(' ') } : {}),
-      retiredSessionIds,
+      daemonInstanceId: this.daemonInstanceId,
+      stateRevision: this.stateRevision,
+      workspaceGroups,
+      archivedCount,
+      ...(includeArchived ? { archivedSessions } : {}),
     };
   }
 
-  async disposeAll(): Promise<void> {
-    if (this.disposePromise) return this.disposePromise;
-    this.disposed = true;
-    clearInterval(this.reaperTimer);
-    this.disposePromise = (async () => {
-      for (const ctrl of [...this.inFlightAuxAborts]) {
-        ctrl.abort(new Error('SessionPool shutting down'));
-      }
-      this.inFlightAuxAborts.clear();
-      const tasks: Promise<unknown>[] = [];
-      for (const session of this.sessions.values()) {
-        tasks.push(
-          this.close(
-            session.sessionId,
-            session.ownerConversationId,
-            session.driver.driverId,
-          ).catch(() => {}),
+  async getWorkbenchState(
+    principal: OpaqueCallerPrincipal,
+    input: GetWorkbenchStateInput = {},
+  ): Promise<WorkbenchPanelSnapshot> {
+    authorizeGlobalOperation(principal, 'app_get_workbench_state');
+    const ownerConversationId = getPrincipalOwnerId(principal);
+    const entrypoint: WorkbenchEntrypoint = input.entrypoint ?? (ownerConversationId ? 'aux_pane' : 'global');
+    const focusedSessionId =
+      input.focusSessionId ??
+      (ownerConversationId ? this.getFocusedSessionId(ownerConversationId) : undefined);
+
+    const queried = this.queryWorkbenchSessions(principal, {
+      includeSubagents: input.includeSubagents,
+      includeArchived: false,
+      focusSessionId: focusedSessionId,
+      defaultWorkspaceCwd: input.defaultWorkspaceCwd,
+      pluginDataDir: input.pluginDataDir,
+    });
+
+    const resolvedDefaultCwd =
+      input.defaultWorkspaceCwd ?? queried.workspaceGroups[0]?.cwd;
+
+    const prefsBundle = await this.panelService.resolveWorkbenchPreferencesBundle({
+      ownerConversationId,
+      agentId: input.agentId,
+      cwd: resolvedDefaultCwd,
+      pluginDataDir: input.pluginDataDir,
+      callerEnv: input.callerEnv,
+      ...(input.knownAgents ? { knownAgents: input.knownAgents } : {}),
+    });
+
+    const visibleWorkspaces = this.workspaceRegistry
+      .listRecords(input.pluginDataDir)
+      .filter((w) => !w.hidden);
+
+    return {
+      scopeMode: 'workbench',
+      protocolVersion: 2,
+      daemonInstanceId: this.daemonInstanceId,
+      stateRevision: queried.stateRevision,
+      entrypoint,
+      ...(ownerConversationId ? { ownerConversationId } : {}),
+      ...(resolvedDefaultCwd ? { defaultWorkspaceCwd: resolvedDefaultCwd } : {}),
+      ...(focusedSessionId ? { focusedSessionId } : {}),
+      globalConfigPath: prefsBundle.globalConfigPath,
+      globalConfigFileUri: prefsBundle.globalConfigFileUri,
+      ...(prefsBundle.configError ? { configError: prefsBundle.configError } : {}),
+      workspaces: visibleWorkspaces,
+      workspaceGroups: queried.workspaceGroups,
+      archivedSessionCount: queried.archivedCount ?? 0,
+      agents: prefsBundle.agents,
+      activeAgentId: prefsBundle.activeAgentId,
+      catalog: prefsBundle.catalog,
+      effectiveGlobal: prefsBundle.effectiveGlobal,
+      effectiveSubagent: prefsBundle.effectiveSubagent,
+      preferences: prefsBundle.preferences,
+      ...(input.mainContextPreview ? { mainContextPreview: input.mainContextPreview } : {}),
+    };
+  }
+
+  // Forward panel service operations with principal enforcement
+  async setGlobalPreferences(
+    principal: OpaqueCallerPrincipal,
+    patch: GlobalPreferencesPatch,
+    options?: {
+      readonly entrypoint?: WorkbenchEntrypoint;
+      readonly agentId?: string;
+      readonly cwd?: string;
+      readonly includeSubagents?: boolean;
+      readonly mainContextPreview?: ContextSeedPreview;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): Promise<WorkbenchPanelSnapshot> {
+    const res = await this.panelService.setGlobalPreferences(principal, patch, options);
+    this.bumpStateRevision();
+    return this.getWorkbenchState(principal, {
+      ...(options?.entrypoint ? { entrypoint: options.entrypoint } : {}),
+      ...(options?.cwd ? { defaultWorkspaceCwd: options.cwd } : {}),
+      ...(options?.agentId ? { agentId: options.agentId } : {}),
+      ...(options?.includeSubagents !== undefined
+        ? { includeSubagents: options.includeSubagents }
+        : {}),
+      ...(options?.mainContextPreview
+        ? { mainContextPreview: options.mainContextPreview }
+        : {}),
+      ...(options?.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+      ...(options?.callerEnv ? { callerEnv: options.callerEnv } : {}),
+      ...(res.knownAgents ? { knownAgents: res.knownAgents } : {}),
+    });
+  }
+
+  probeCatalog(
+    principal: OpaqueCallerPrincipal,
+    options: {
+      readonly agentId: string;
+      readonly cwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+      readonly force?: boolean;
+    },
+  ): Promise<TargetModelCatalog> {
+    return this.panelService.probeCatalog(principal, options);
+  }
+
+  private getAuthorizedLiveSession(
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
+    operation: Parameters<typeof authorizeSessionOperation>[2],
+  ): LiveLogicalSession {
+    const ownerId = getPrincipalOwnerId(principal);
+    const sessionId = this.resolveSessionIdOrAlias(rawSessionId, ownerId);
+    const live = this.liveSessions.get(sessionId);
+    if (!live) {
+      throw new Error(`Session "${rawSessionId}" is not active in memory.`);
+    }
+    authorizeSessionOperation(principal, this.toAuthTarget(live), operation);
+    return live;
+  }
+
+  private getOrHydrateAuthorizedSession(
+    principal: OpaqueCallerPrincipal,
+    rawSessionId: string,
+    expectedRole: SessionRole | undefined,
+    operation: Parameters<typeof authorizeSessionOperation>[2],
+    callerEnv?: Readonly<Record<string, string>>,
+    pluginDataDir?: string,
+  ): LiveLogicalSession {
+    const ownerId = getPrincipalOwnerId(principal);
+    const sessionId = this.resolveSessionIdOrAlias(rawSessionId, ownerId, expectedRole);
+    const live = this.liveSessions.get(sessionId);
+    if (live) {
+      if (expectedRole && live.role !== expectedRole) {
+        throw new AuthorizationError(
+          'AUTH_ROLE_MISMATCH',
+          `Session "${sessionId}" has role "${live.role}", expected "${expectedRole}".`,
         );
       }
-      await Promise.all(tasks);
-      if (this.ephemeralStateDir) {
-        try {
-          rmSync(this.ephemeralStateDir, { recursive: true, force: true });
-        } catch {}
+      authorizeSessionOperation(principal, this.toAuthTarget(live), operation);
+      return live;
+    }
+
+    const header = this.retainedStore.getHeader(sessionId);
+    if (!header) {
+      throw new Error(`Session "${rawSessionId}" not found (expired or closed).`);
+    }
+    if (expectedRole && header.role !== expectedRole) {
+      throw new AuthorizationError(
+        'AUTH_ROLE_MISMATCH',
+        `Session "${sessionId}" has role "${header.role}", expected "${expectedRole}".`,
+      );
+    }
+    authorizeSessionOperation(principal, this.toAuthTarget(header), operation);
+    return this.hydrateRetainedIntoLiveSession(header, callerEnv, pluginDataDir);
+  }
+
+  private hasUnexpiredUnreadEphemeralOutput(
+    s: LiveLogicalSession,
+    now: number,
+  ): boolean {
+    if (s.retainTranscripts || !s.lastTurnId || s.lastCollectedTurnId === s.lastTurnId) {
+      return false;
+    }
+    const anchor = s.lastTurnSettledAt ?? s.updatedAt;
+    const graceMs = Math.max(s.idleTtlMs, UNCOLLECTED_EPHEMERAL_RAM_GRACE_MS);
+    return now - anchor < graceMs;
+  }
+
+  async reapIdleSessions(now = Date.now()): Promise<void> {
+    if (this.closed || this.reapInFlight) return;
+    this.reapInFlight = true;
+    try {
+      this.retainedStore.reapExpired(now);
+
+      for (const s of [...this.liveSessions.values()]) {
+        if (
+          s.state === 'running' ||
+          s.state === 'starting' ||
+          s.state === 'requires_action' ||
+          s.pendingRequests.size > 0 ||
+          Boolean(s.closePromise)
+        ) {
+          continue;
+        }
+        const effectiveTtl = s.keepOpen
+          ? s.idleTtlMs
+          : Math.min(s.idleTtlMs, this.ephemeralIdleLingerMs);
+
+        if (s.handle && now - s.updatedAt >= effectiveTtl) {
+          await this.finalizeClose(s);
+        }
+
+        if (
+          s.state === 'idle' &&
+          !s.handle &&
+          s.turnCount === 0 &&
+          !s.nativeSessionId &&
+          now - s.updatedAt >= effectiveTtl
+        ) {
+          this.liveSessions.delete(s.sessionId);
+          continue;
+        }
+
+        if (!s.handle && (s.state === 'closed' || s.state === 'failed')) {
+          if (!this.hasUnexpiredUnreadEphemeralOutput(s, now) && now - s.updatedAt >= 60_000) {
+            this.liveSessions.delete(s.sessionId);
+          }
+        }
       }
+
+      const hasUncollectedRamBuffer = [...this.liveSessions.values()].some((s) =>
+        this.hasUnexpiredUnreadEphemeralOutput(s, now),
+      );
+
+      if (
+        this.activeHandleCount() === 0 &&
+        this.panelService.activeProbeCount === 0 &&
+        !hasUncollectedRamBuffer &&
+        ![...this.liveSessions.values()].some(
+          (s) =>
+            s.state === 'running' ||
+            s.state === 'starting' ||
+            s.state === 'requires_action' ||
+            s.pendingRequests.size > 0,
+        ) &&
+        now - this.lastActivityAt >= this.daemonIdleTtlMs
+      ) {
+        this.options.onIdleEmpty?.();
+      }
+    } finally {
+      this.reapInFlight = false;
+    }
+  }
+
+  disposeAll(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise;
+    this.closed = true;
+    if (this.reaperTimer) {
+      clearInterval(this.reaperTimer);
+      this.reaperTimer = undefined;
+    }
+    this.disposePromise = (async () => {
+      await Promise.all([...this.liveSessions.values()].map((s) => this.finalizeClose(s)));
+      this.liveSessions.clear();
     })();
     return this.disposePromise;
   }
 
-  checkIdleDaemonExpiry(): void {
-    if (this.disposed) return;
-    const hasPendingUnretained = [...this.sessions.values()].some((s) =>
-      this.hasPendingUnretainedOutput(s),
-    );
-    if (
-      this.reservedSessionSlots === 0 &&
-      !hasPendingUnretained &&
-      Date.now() - this.lastActivityAt >= this.daemonIdleTtlMs
-    ) {
-      this.options.onIdleEmpty?.();
-    }
-  }
-
-  private isSessionEligibleForReap(session: ManagedSession, now: number): boolean {
-    if (session.state === 'idle') {
-      const effectiveIdleTtl = session.keepOpen
-        ? session.idleTtlMs
-        : Math.min(session.idleTtlMs, this.ephemeralIdleLingerMs);
-      return now - session.updatedAt >= effectiveIdleTtl;
-    }
-    if (session.state === 'requires_action') {
-      return now - session.updatedAt >= session.idleTtlMs;
-    }
-    if (session.state === 'failed' && session.handle !== undefined) {
-      return true;
-    }
-    return false;
-  }
-
-  private pruneRetainedSessionsSync(): void {
-    const pinned = new Set<string>();
-    for (const s of this.sessions.values()) {
-      if (s.state !== 'closed' && s.state !== 'failed') {
-        pinned.add(s.sessionId);
-      }
-    }
-    const evicted = this.retainedStore.pruneClosedSessions(pinned);
-    if (evicted.length > 0) {
-      this.cleanupAliasesForSessionIds(evicted);
-    }
-  }
-
-  async reapIdleSessions(): Promise<void> {
-    if (this.disposed) return;
-    try {
-      const snapshotNow = Date.now();
-      const candidates: ManagedSession[] = [];
-
-      for (const session of this.sessions.values()) {
-        if (this.isSessionEligibleForReap(session, snapshotNow)) {
-          candidates.push(session);
-        }
-      }
-
-      for (const s of candidates) {
-        if (!this.disposed && this.isSessionEligibleForReap(s, Date.now())) {
-          await this.finalizeClose(s).catch(() => {});
-        }
-      }
-
-      const pruneNow = Date.now();
-      this.pruneExpiredFocusAndWakeLeases(pruneNow);
-      const deletedClosedIds: string[] = [];
-      for (const [id, session] of this.sessions.entries()) {
-        if (this.isTerminalSession(session)) {
-          const hasUndeliveredUnretained = this.hasPendingUnretainedOutput(session);
-          const retentionMs = hasUndeliveredUnretained
-            ? session.idleTtlMs
-            : Math.min(session.idleTtlMs, CLOSED_RETENTION_MS);
-          const refTs = hasUndeliveredUnretained
-            ? session.updatedAt
-            : (session.firstDeliveredAt ?? session.updatedAt);
-          if (pruneNow - refTs >= retentionMs) {
-            this.sessions.delete(id);
-            deletedClosedIds.push(id);
-          }
-        }
-      }
-
-      this.pruneRetainedSessionsSync();
-      if (deletedClosedIds.length > 0) {
-        this.cleanupAliasesForSessionIds(deletedClosedIds);
-      }
-      this.checkIdleDaemonExpiry();
-    } catch {
-      // Never allow background reaper exceptions to escape
-    }
-  }
-
-  private trimLiveTurnMemory(session: ManagedSession, protectTurnId: string): void {
-    while (session.turnHistory.size > MAX_LIVE_TURN_HISTORY) {
-      const oldest = [...session.turnHistory.keys()].find((id) => id !== protectTurnId);
-      if (!oldest) break;
-      session.turnHistory.delete(oldest);
-      if (session.persistedTurnIds.has(oldest) || !session.retainTranscripts) {
-        session.turnOutputs.delete(oldest);
-      }
-    }
-
-    if (session.retainTranscripts) {
-      for (const k of [...session.turnOutputs.keys()]) {
-        if (k !== protectTurnId && session.persistedTurnIds.has(k)) {
-          session.turnOutputs.delete(k);
-        }
-      }
-      return;
-    }
-
-    let totalOutBytes = 0;
-    for (const val of session.turnOutputs.values()) {
-      totalOutBytes += val.length * 2;
-    }
-    while (
-      session.turnOutputs.size > MAX_UNRETAINED_LIVE_OUTPUT_TURNS ||
-      (session.turnOutputs.size > 1 && totalOutBytes > MAX_UNRETAINED_LIVE_OUTPUT_BYTES)
-    ) {
-      const oldest = [...session.turnOutputs.keys()].find((id) => id !== protectTurnId);
-      if (!oldest) break;
-      const dropped = session.turnOutputs.get(oldest);
-      session.turnOutputs.delete(oldest);
-      if (dropped) {
-        totalOutBytes = Math.max(0, totalOutBytes - dropped.length * 2);
-      }
-      const existingMeta = session.turnHistory.get(oldest);
-      if (existingMeta && existingMeta.outputText !== undefined) {
-        const { outputText: _drop, ...metaWithoutBody } = existingMeta;
-        session.turnHistory.set(oldest, metaWithoutBody);
-      }
-    }
-  }
-
-  private queueSettledTurnPersistence(
-    session: ManagedSession,
-    turnId: string,
-    settledMeta: TranscriptTurnRecord,
-    finalText: string,
-  ): Promise<void> {
-    const step = session.persistenceTail
-      .catch(() => {})
-      .then(async () => {
-        if (this.disposed && !session.retainTranscripts) return;
-        const shouldRetain = this.resolveCurrentRetainTranscripts(session);
-        session.retainTranscripts = shouldRetain;
-        if (!shouldRetain) {
-          this.trimLiveTurnMemory(session, turnId);
-          return;
-        }
-        const { outputText: _omitOut, ...metaForDisk } = settledMeta;
-        await this.retainedStore.saveTurnCompleted(session.sessionId, metaForDisk, finalText);
-        session.persistedTurnIds.add(turnId);
-        this.trimLiveTurnMemory(session, turnId);
-        await this.retainedStore
-          .saveCompactedEvents(session.sessionId, this.collectLiveEvents(session))
-          .catch(() => {});
-        await this.persistRetainedSessionSnapshot(session).catch(() => {});
-      })
-      .catch(() => {
-        // Keep RAM copy intact when disk write fails so callers can still read the answer
-      });
-    session.persistenceTail = step;
-    return step;
-  }
-
-  private enqueueTurn(
-    session: ManagedSession,
-    params: {
-      readonly prompt: string;
-      readonly requestedTier: PermissionTier;
-      readonly onApprovalRequest?: OnApprovalRequest;
-      readonly origin: 'parent' | 'worker' | 'user_resume';
-      readonly workerConversationId?: string;
-      readonly model?: string;
-      readonly effort?: string;
-    },
-  ): void {
-    const turnNumber = session.turnCount + 1;
-    const turnId = `turn-${turnNumber}`;
-    const abortController = new AbortController();
-    const startedAt = Date.now();
-
-    session.permissionTier = params.requestedTier;
-    session.activeTurnApprovalPolicy = params.onApprovalRequest ?? 'ask';
-    session.currentTurnAutoDeniedCount = 0;
-    session.detachedWakeTurnId = undefined;
-    session.uncollectedPagedOutput = false;
-    session.firstDeliveredAt = undefined;
-    this.wakeClaimLeases.delete(session.sessionId);
-    if (params.workerConversationId) {
-      session.authorizedWorkerIds.add(params.workerConversationId);
-    }
-    session.activeTurnWorkerId = params.workerConversationId;
-    session.activeTurnId = turnId;
-    session.lastTurnId = turnId;
-    session.activeTurnAbort = abortController;
-    session.state = 'running';
-    session.turnCount = turnNumber;
-    session.currentTurnSettled = false;
-    session.liveStreamTail = '';
-    session.currentTurnOutput = undefined;
-    session.currentTurnStopReason = undefined;
-    session.currentTurnDiagnostic = undefined;
-    session.updatedAt = startedAt;
-
-    session.retainTranscripts = this.resolveCurrentRetainTranscripts(session);
-    this.trimLiveTurnMemory(session, turnId);
-
-    const boundedPrompt = truncateUtf8Safe(params.prompt, MAX_STORED_PROMPT_BYTES).slice;
-    const turnMeta: TranscriptTurnRecord = {
-      turnId,
-      turnNumber,
-      origin: params.origin,
-      promptText: boundedPrompt,
-      permissionTier: params.requestedTier,
-      ...(params.model ? { model: params.model } : {}),
-      ...(params.effort ? { effort: params.effort } : {}),
-      startedAt,
-    };
-    session.turnHistory.set(turnId, turnMeta);
-    if (session.retainTranscripts) {
-      session.persistenceTail = session.persistenceTail
-        .catch(() => {})
-        .then(async () => {
-          if ((session.state as SessionState) === 'closed') return;
-          await this.retainedStore.saveTurnStarted(session.sessionId, turnMeta).catch(() => {});
-          await this.persistRetainedSessionSnapshot(session).catch(() => {});
-        });
-    }
-
-    this.appendEvent(session, {
-      type: 'turn_started',
-      turnId,
-      origin: params.origin,
-      promptPreview: makePreview(params.prompt),
-    });
-    this.notifyWaiters(session);
-    const turnStartSeq = session.nextSeq - 1;
-
-    const next = session.lifecycleTail
-      .catch(() => {})
-      .then(async () => {
-        const handle = session.handle;
-        if (!handle || session.state === 'closing' || session.state === 'closed') {
-          return;
-        }
-        try {
-          const res = await handle.startTurn(
-            params.prompt,
-            params.requestedTier,
-            abortController.signal,
-            {
-              ...(params.model ? { model: params.model } : {}),
-              ...(params.effort ? { effort: params.effort } : {}),
-            },
-          );
-          if ((session.state as SessionState) === 'closed') {
-            return;
-          }
-          const isClosing = (session.state as SessionState) === 'closing';
-          const effectiveStopReason: StopReason = isClosing
-            ? res.stopReason === 'error'
-              ? 'error'
-              : 'cancelled'
-            : res.stopReason;
-          const effectiveText = isClosing
-            ? res.stopReason === 'cancelled'
-              ? res.finalText
-              : session.liveStreamTail
-            : res.finalText;
-          const hasStorableText = effectiveText.length > 0 || effectiveStopReason === 'completed';
-
-          session.permissionTier = handle.effectivePermissionTier;
-          if (handle.currentModel) session.currentModel = handle.currentModel;
-          if (handle.currentEffort) session.currentEffort = handle.currentEffort;
-          session.currentTurnSettled = true;
-          session.liveStreamTail = '';
-          session.currentTurnOutput = hasStorableText ? effectiveText : undefined;
-          if (hasStorableText) {
-            session.turnOutputs.set(turnId, effectiveText);
-          }
-          session.currentTurnStopReason = effectiveStopReason;
-          session.currentTurnDiagnostic = res.diagnostic;
-
-          this.pruneTurnTextDeltas(session, turnStartSeq);
-
-          const preview = makePreview(effectiveText);
-          session.lastOutputPreview = preview;
-          session.lastStopReason = effectiveStopReason;
-          session.lastDiagnostic = res.diagnostic;
-
-          const completedAt = Date.now();
-          session.updatedAt = completedAt;
-          if (
-            !isClosing &&
-            effectiveStopReason !== 'cancelled' &&
-            session.activeMcpWaiters === 0 &&
-            session.lastMcpDeliveredTurnId !== turnId
-          ) {
-            session.detachedWakeTurnId = turnId;
-          }
-
-          const settledMeta: TranscriptTurnRecord = {
-            ...turnMeta,
-            completedAt,
-            stopReason: effectiveStopReason,
-            ...(res.diagnostic ? { diagnostic: res.diagnostic } : {}),
-            ...(session.currentTurnAutoDeniedCount > 0
-              ? { autoDeniedCount: session.currentTurnAutoDeniedCount }
-              : {}),
-            ...(preview ? { outputPreview: preview } : {}),
-            outputTotalChars: effectiveText.length,
-          };
-          session.turnHistory.set(turnId, settledMeta);
-
-          this.appendEvent(session, {
-            type: 'turn_completed',
-            turnId,
-            stopReason: effectiveStopReason,
-            finalText: preview ?? '',
-            ...(res.diagnostic ? { diagnostic: res.diagnostic } : {}),
-          });
-
-          // Persist settled turn BEFORE any handle teardown / `finalizeClose` so force-closed
-          // cancelled turns (`res.handleClosed`), explicit closes, and error turns never drop output!
-          const persistPromise = this.queueSettledTurnPersistence(
-            session,
-            turnId,
-            settledMeta,
-            effectiveText,
-          );
-          if (session.activeTurnAbort === abortController) {
-            session.activeTurnAbort = undefined;
-            session.activeTurnWorkerId = undefined;
-            session.activeTurnId = undefined;
-          }
-          this.cancelAllPendingActions(session);
-
-          if (isClosing) {
-            await persistPromise;
-            return;
-          }
-
-          if (res.handleClosed || effectiveStopReason === 'error') {
-            if (res.handleClosed) {
-              session.handle = undefined;
-              session.capabilities = { steer: false, resume: false };
-            }
-            await persistPromise;
-            await this.finalizeClose(session, {
-              fromLifecycleStep: true,
-              terminalState: effectiveStopReason === 'error' ? 'failed' : 'closed',
-            });
-          } else {
-            await persistPromise;
-            session.state = 'idle';
-            this.notifyWaiters(session);
-          }
-        } catch (err: unknown) {
-          if ((session.state as SessionState) === 'closed') {
-            return;
-          }
-          const isClosing = (session.state as SessionState) === 'closing';
-          const aborted = abortController.signal.aborted || isClosing;
-          const stopReason: StopReason = aborted ? 'cancelled' : 'error';
-          const diag = err instanceof Error ? err.message : String(err);
-          const partialCurrentText = session.liveStreamTail;
-          const preview = makePreview(partialCurrentText);
-
-          session.permissionTier = handle.effectivePermissionTier;
-          session.currentTurnSettled = true;
-          session.liveStreamTail = '';
-          session.currentTurnOutput = partialCurrentText.length > 0 ? partialCurrentText : undefined;
-          if (partialCurrentText.length > 0) {
-            session.turnOutputs.set(turnId, partialCurrentText);
-          }
-          session.currentTurnStopReason = stopReason;
-          session.currentTurnDiagnostic = aborted ? undefined : diag;
-
-          session.lastStopReason = stopReason;
-          session.lastDiagnostic = aborted ? undefined : diag;
-          if (preview) {
-            session.lastOutputPreview = preview;
-          }
-
-          const completedAt = Date.now();
-          session.updatedAt = completedAt;
-          if (
-            !isClosing &&
-            !aborted &&
-            session.activeMcpWaiters === 0 &&
-            session.lastMcpDeliveredTurnId !== turnId
-          ) {
-            session.detachedWakeTurnId = turnId;
-          }
-
-          const settledMeta: TranscriptTurnRecord = {
-            ...turnMeta,
-            completedAt,
-            stopReason,
-            ...(aborted ? {} : { diagnostic: diag }),
-            ...(session.currentTurnAutoDeniedCount > 0
-              ? { autoDeniedCount: session.currentTurnAutoDeniedCount }
-              : {}),
-            ...(preview ? { outputPreview: preview } : {}),
-            outputTotalChars: partialCurrentText.length,
-          };
-          session.turnHistory.set(turnId, settledMeta);
-
-          this.appendEvent(session, {
-            type: 'turn_completed',
-            turnId,
-            stopReason,
-            finalText: preview ?? '',
-            ...(aborted ? {} : { diagnostic: diag }),
-          });
-
-          const persistPromise = this.queueSettledTurnPersistence(
-            session,
-            turnId,
-            settledMeta,
-            partialCurrentText,
-          );
-          if (session.activeTurnAbort === abortController) {
-            session.activeTurnAbort = undefined;
-            session.activeTurnWorkerId = undefined;
-            session.activeTurnId = undefined;
-          }
-          this.cancelAllPendingActions(session);
-
-          if (isClosing) {
-            await persistPromise;
-            return;
-          }
-
-          if (aborted) {
-            await persistPromise;
-            session.state = 'idle';
-            this.notifyWaiters(session);
-          } else {
-            await persistPromise;
-            await this.finalizeClose(session, {
-              fromLifecycleStep: true,
-              terminalState: 'failed',
-            });
-          }
-        } finally {
-          if (session.activeTurnAbort === abortController) {
-            session.activeTurnAbort = undefined;
-            session.activeTurnWorkerId = undefined;
-            session.activeTurnId = undefined;
-          }
-          this.cancelAllPendingActions(session);
-          this.notifyWaiters(session);
-        }
-      });
-
-    session.lifecycleTail = next;
-  }
-
-  private collectLiveEvents(session: ManagedSession): SessionEvent[] {
-    const out: SessionEvent[] = [];
-    for (let i = session.ringHead; i < session.ring.length; i++) {
-      const slot = session.ring[i];
-      if (slot) out.push(slot.event);
-    }
-    return out;
-  }
-
-  private async persistRetainedSessionSnapshot(
-    session: ManagedSession,
-    closedAt?: number,
-  ): Promise<void> {
-    const record: RetainedSessionRecord = {
-      version: 1,
-      sessionId: session.sessionId,
-      name: session.name,
-      ...(session.ownerConversationId ? { ownerConversationId: session.ownerConversationId } : {}),
-      ...(session.authorizedWorkerIds.size > 0
-        ? { authorizedWorkerIds: [...session.authorizedWorkerIds] }
-        : {}),
-      driver: session.driver.driverId,
-      targetId: session.targetId,
-      nativeSessionId: session.nativeSessionId,
-      ...(session.resolvedRuntime ? { resolvedRuntime: session.resolvedRuntime } : {}),
-      cwd: session.cwd,
-      ...(session.additionalDirectories.length > 0
-        ? { additionalDirectories: session.additionalDirectories }
-        : {}),
-      permissionTier: session.permissionTier,
-      ...(session.currentModel ? { model: session.currentModel } : {}),
-      ...(session.currentEffort ? { effort: session.currentEffort } : {}),
-      ...(session.label ? { label: session.label } : {}),
-      ...(session.activeTurnId ? { activeTurnId: session.activeTurnId } : {}),
-      ...(session.lastTurnId ? { lastTurnId: session.lastTurnId } : {}),
-      ...(session.transcriptFileUri ? { transcriptFileUri: session.transcriptFileUri } : {}),
-      state: this.isFailedSession(session) ? 'failed' : session.state,
-      turnCount: session.turnCount,
-      latestSeq: session.nextSeq - 1,
-      ...(session.lastOutputPreview ? { lastOutputPreview: session.lastOutputPreview } : {}),
-      ...(session.lastStopReason ? { lastStopReason: session.lastStopReason } : {}),
-      ...(session.lastDiagnostic ? { lastDiagnostic: session.lastDiagnostic } : {}),
-      ...(session.historyEpoch > 0 ? { historyEpoch: session.historyEpoch } : {}),
-      ...(session.detachedWakeTurnId !== undefined &&
-      session.detachedWakeTurnId === session.lastTurnId &&
-      session.lastMcpDeliveredTurnId !== session.lastTurnId
-        ? { needsConversationWake: true }
-        : {}),
-      viewToken: session.viewToken,
-      waitToken: session.waitToken,
-      createdAt: session.createdAt,
-      updatedAt: session.updatedAt,
-      ...(closedAt !== undefined ? { closedAt } : {}),
-    };
-    await this.retainedStore.saveSessionRecord(record);
-  }
-
-  private recordResolvedRequest(session: ManagedSession, requestId: string): void {
-    session.resolvedRequestIds.delete(requestId);
-    session.resolvedRequestIds.add(requestId);
-    if (session.resolvedRequestIds.size > MAX_RESOLVED_REQUEST_LEDGER) {
-      const first = session.resolvedRequestIds.values().next().value;
-      if (first) session.resolvedRequestIds.delete(first);
-    }
-  }
-
-  private pruneTurnTextDeltas(session: ManagedSession, fromSeq: number): void {
-    if (session.currentTurnOutput === undefined || session.currentTurnOutput.length === 0) return;
-    const startIdx = findFirstSlotIndexAfterSeq(session.ring, session.ringHead, fromSeq);
-    let keptCount = 0;
-    for (let i = startIdx; i < session.ring.length; i++) {
-      const slot = session.ring[i];
-      if (!slot) continue;
-      if (slot.event.payload.type === 'text_delta') {
-        session.eventBytes = Math.max(0, session.eventBytes - slot.bytes);
-        session.ring[i] = undefined;
-      } else {
-        keptCount += 1;
-      }
-    }
-    if (keptCount < session.ring.length - startIdx) {
-      const compacted: Array<RingSlot | undefined> = session.ring.slice(0, startIdx);
-      for (let i = startIdx; i < session.ring.length; i++) {
-        const slot = session.ring[i];
-        if (slot) compacted.push(slot);
-      }
-      session.ring = compacted;
-    }
-  }
-
-  private canonicalizeLivePaths(
-    session: ManagedSession,
-    paths?: readonly string[],
-  ): readonly string[] | undefined {
-    if (!paths || paths.length === 0) return [];
-    const baseCanonical = session.canonicalRoots[0];
-    try {
-      return paths.map((p) =>
-        canonicalizePathWithAncestor(p, session.cwd, 0, baseCanonical),
-      );
-    } catch {
-      return undefined;
-    }
-  }
-
-  private makeScopeGrantKey(
-    tier: PermissionTier,
-    operation: string,
-    scopeKey: string,
-    liveCanonicalPaths: readonly string[] = [],
-  ): string {
-    if (liveCanonicalPaths.length === 0) {
-      return `${tier}::${operation}::${scopeKey}`;
-    }
-    const normalized =
-      process.platform === 'win32'
-        ? liveCanonicalPaths.map((p) => p.toLowerCase())
-        : liveCanonicalPaths;
-    return `${tier}::${operation}::${scopeKey}::paths=${JSON.stringify([...normalized].sort())}`;
-  }
-
-  private createSink(session: ManagedSession): DriverSessionSink {
-    return {
-      getMaxPermissionTier: () => session.maxPermissionTier,
-      emit: (payload) => {
-        if (session.state === 'closing' || session.state === 'closed') return;
-        session.updatedAt = Date.now();
-        if (payload.type === 'text_delta') {
-          const combined = session.liveStreamTail + payload.text;
-          session.liveStreamTail =
-            combined.length <= LIVE_STREAM_TAIL_CHARS
-              ? combined
-              : combined.slice(-LIVE_STREAM_TAIL_CHARS);
-        }
-        this.appendEvent(session, payload);
-      },
-      onClosed: (diagnostic) => {
-        if (
-          session.state === 'closing' ||
-          session.state === 'closed' ||
-          session.state === 'failed'
-        ) {
-          return;
-        }
-        if (session.activeTurnAbort) return;
-
-        if (diagnostic) {
-          session.currentTurnDiagnostic = diagnostic;
-          session.currentTurnStopReason = 'error';
-          session.lastDiagnostic = diagnostic;
-          session.lastStopReason = 'error';
-        }
-        session.updatedAt = Date.now();
-        session.lifecycleTail = session.lifecycleTail
-          .catch(() => {})
-          .then(async () => {
-            await this.finalizeClose(session, {
-              fromLifecycleStep: true,
-              terminalState: diagnostic ? 'failed' : 'closed',
-            });
-          });
-      },
-      evaluateAccess: ({ operation, paths, allowEmptyPaths, scopeKey }) => {
-        const intrinsic = evaluatePermissionPolicy({
-          tier: session.permissionTier,
-          operation,
-          cwd: session.cwd,
-          additionalDirectories: session.additionalDirectories,
-          ...(session.canonicalRoots.length > 0 ? { canonicalRoots: session.canonicalRoots } : {}),
-          paths,
-          allowEmptyPaths,
-        });
-        if (intrinsic === 'allow') {
-          return 'allow';
-        }
-        if (session.activeTurnApprovalPolicy !== 'deny' && scopeKey && operation !== 'delete') {
-          const liveCanonicalPaths = this.canonicalizeLivePaths(session, paths);
-          if (
-            liveCanonicalPaths !== undefined &&
-            session.rememberedScopes.has(
-              this.makeScopeGrantKey(
-                session.permissionTier,
-                operation,
-                scopeKey,
-                liveCanonicalPaths,
-              ),
-            )
-          ) {
-            return 'allow';
-          }
-        }
-        return 'escalate';
-      },
-      revokeActionByProviderKey: (providerRequestKey, reason) => {
-        if (!providerRequestKey) return false;
-        let revokedAny = false;
-        for (const [reqId, entry] of [...session.pendingRequests.entries()]) {
-          if (entry.providerRequestKey !== providerRequestKey) continue;
-          revokedAny = true;
-          session.pendingRequests.delete(reqId);
-          this.recordResolvedRequest(session, reqId);
-          this.appendEvent(session, {
-            type: 'action_revoked',
-            requestId: reqId,
-            reason: reason ?? 'Resolved on provider',
-          });
-          entry.deferred.resolve({ outcome: 'cancelled' });
-        }
-        if (revokedAny) {
-          if (session.pendingRequests.size === 0 && session.state === 'requires_action') {
-            session.state = session.activeTurnAbort ? 'running' : 'idle';
-          }
-          session.updatedAt = Date.now();
-          this.notifyWaiters(session);
-        }
-        return revokedAny;
-      },
-      requestAction: async (reqInput) => {
-        if (
-          session.state === 'closing' ||
-          session.state === 'closed' ||
-          session.activeTurnAbort?.signal.aborted
-        ) {
-          return { outcome: 'cancelled' };
-        }
-        const effectiveVerifyPaths = reqInput.paths ?? reqInput.locations;
-        const chooserGuarded = isChooserGuardRequest(reqInput);
-
-        if (session.activeTurnApprovalPolicy === 'deny') {
-          const autoReqId = randomUUID();
-          session.currentTurnAutoDeniedCount += 1;
-          session.updatedAt = Date.now();
-
-          let autoResolution: PendingActionResolution;
-          if (reqInput.kind === 'permission') {
-            // Codex maps both `"decline"` (non-turn-aborting) and `"cancel"` wire decisions into
-            // `kind: "reject_once"`, so prefer `"decline"` / non-cancel option IDs first.
-            const rejectCandidates = (reqInput.options ?? []).filter(
-              (o) => o.kind === 'reject_once',
-            );
-            const preferredReject =
-              rejectCandidates.find((o) => /^decline$/i.test(o.optionId)) ??
-              rejectCandidates.find((o) => !/cancel/i.test(o.optionId)) ??
-              rejectCandidates[0];
-            autoResolution = preferredReject
-              ? { outcome: 'selected', optionId: preferredReject.optionId }
-              : { outcome: 'denied', reason: 'Auto-declined by onApprovalRequest="deny"' };
-          } else if (reqInput.kind === 'elicitation') {
-            autoResolution = { outcome: 'cancelled' };
-          } else {
-            this.appendEvent(session, {
-              type: 'status_note',
-              text: `[auto-denied user_input] Declined interactive question "${reqInput.title}" under onApprovalRequest="deny".`,
-            });
-            autoResolution = {
-              outcome: 'denied',
-              reason: 'Auto-declined by onApprovalRequest="deny"',
-            };
-          }
-
-          this.appendEvent(session, {
-            type: 'action_required',
-            requestId: autoReqId,
-            kind: reqInput.kind,
-            title: reqInput.title,
-          });
-          this.appendEvent(session, {
-            type: 'action_resolved',
-            requestId: autoReqId,
-            outcome: autoResolution.outcome,
-          });
-          return autoResolution;
-        }
-
-        if (
-          reqInput.kind === 'permission' &&
-          !chooserGuarded &&
-          reqInput.operation &&
-          reqInput.scopeKey &&
-          reqInput.operation !== 'delete'
-        ) {
-          const liveCanonicalPaths = this.canonicalizeLivePaths(session, effectiveVerifyPaths);
-          if (
-            liveCanonicalPaths !== undefined &&
-            session.rememberedScopes.has(
-              this.makeScopeGrantKey(
-                session.permissionTier,
-                reqInput.operation,
-                reqInput.scopeKey,
-                liveCanonicalPaths,
-              ),
-            )
-          ) {
-            const allowOnce = reqInput.options?.find((o) => o.kind === 'allow_once');
-            if (allowOnce) {
-              return { outcome: 'selected', optionId: allowOnce.optionId };
-            }
-            if (!reqInput.options || reqInput.options.length === 0) {
-              return { outcome: 'approved' };
-            }
-          }
-        }
-
-        const {
-          details: rawDetails,
-          paths: _verifyPaths,
-          providerRequestKey,
-          ...restReq
-        } = reqInput;
-        const formattedDetails = formatBoundedActionDetails(rawDetails);
-        const request: PendingActionRequest = {
-          ...restReq,
-          ...(session.activeTurnId ? { turnId: session.activeTurnId } : {}),
-          ...(chooserGuarded ? { requiresExplicitSelection: true } : {}),
-          ...(formattedDetails.schemaSummary
-            ? { schemaSummary: formattedDetails.schemaSummary }
-            : {}),
-          ...(formattedDetails.schemaFields
-            ? { schemaFields: formattedDetails.schemaFields }
-            : {}),
-          ...(formattedDetails.detailsPreview !== undefined
-            ? { detailsPreview: formattedDetails.detailsPreview }
-            : {}),
-          ...(formattedDetails.detailsTruncated ? { detailsTruncated: true } : {}),
-          ...(formattedDetails.detailsTotalChars !== undefined
-            ? { detailsTotalChars: formattedDetails.detailsTotalChars }
-            : {}),
-          requestId: randomUUID(),
-          sessionId: session.sessionId,
-          createdAt: Date.now(),
-        };
-        const deferred = createDeferred<PendingActionResolution>();
-        session.pendingRequests.set(request.requestId, {
-          request,
-          deferred,
-          ...(providerRequestKey ? { providerRequestKey } : {}),
-          ...(formattedDetails.rawDetailsJson !== undefined
-            ? { rawDetailsJson: formattedDetails.rawDetailsJson }
-            : {}),
-          ...(effectiveVerifyPaths && effectiveVerifyPaths.length > 0
-            ? { verifyPaths: effectiveVerifyPaths }
-            : {}),
-        });
-        session.state = 'requires_action';
-        session.updatedAt = Date.now();
-        this.appendEvent(session, {
-          type: 'action_required',
-          requestId: request.requestId,
-          kind: request.kind,
-          title: request.title,
-        });
-        this.notifyWaiters(session);
-
-        return deferred.promise;
-      },
-    };
-  }
-
-  private activeRingLength(session: ManagedSession): number {
-    return session.ring.length - session.ringHead;
-  }
-
-  private appendEvent(session: ManagedSession, rawPayload: SessionEventPayload): void {
-    const payload = capDeltaPayloadForRing(rawPayload);
-    const now = Date.now();
-
-    if (this.activeRingLength(session) > 0) {
-      const lastIdx = session.ring.length - 1;
-      const lastSlot = session.ring[lastIdx];
-
-      if (
-        payload.type === 'tool_call' &&
-        payload.status === 'in_progress' &&
-        (payload.outputDelta !== undefined || payload.outputSnapshot !== undefined) &&
-        lastSlot &&
-        lastSlot.event.seq > session.lastObservedSeq &&
-        lastSlot.event.payload.type === 'tool_call' &&
-        lastSlot.event.payload.toolCallId === payload.toolCallId &&
-        lastSlot.event.payload.status === 'in_progress'
-      ) {
-        const nextOutFields: { outputDelta?: string; outputSnapshot?: string } = {};
-        if (payload.outputSnapshot !== undefined) {
-          nextOutFields.outputSnapshot = payload.outputSnapshot;
-        } else if (lastSlot.event.payload.outputSnapshot !== undefined) {
-          nextOutFields.outputSnapshot = lastSlot.event.payload.outputSnapshot;
-        }
-        if (payload.outputDelta !== undefined) {
-          const combinedRaw = (lastSlot.event.payload.outputDelta ?? '') + payload.outputDelta;
-          nextOutFields.outputDelta =
-            combinedRaw.length <= MAX_TOOL_OUTPUT_DELTA_RING_CHARS
-              ? combinedRaw
-              : `... [truncated] ${slicePreservingSurrogates(
-                  combinedRaw,
-                  combinedRaw.length - MAX_TOOL_OUTPUT_DELTA_RING_CHARS,
-                  MAX_TOOL_OUTPUT_DELTA_RING_CHARS,
-                )}`;
-        } else if (lastSlot.event.payload.outputDelta !== undefined) {
-          nextOutFields.outputDelta = lastSlot.event.payload.outputDelta;
-        }
-        const mergedPayload: SessionEventPayload = {
-          ...lastSlot.event.payload,
-          ...(payload.title ? { title: payload.title } : {}),
-          ...(payload.kind ? { kind: payload.kind } : {}),
-          ...(payload.locations ? { locations: payload.locations } : {}),
-          ...nextOutFields,
-        };
-        const newBytes = estimateEventBytes(mergedPayload);
-        session.eventBytes = Math.max(0, session.eventBytes - lastSlot.bytes) + newBytes;
-        session.ring[lastIdx] = {
-          event: {
-            seq: lastSlot.event.seq,
-            timestamp: now,
-            ...(lastSlot.event.turnId ? { turnId: lastSlot.event.turnId } : {}),
-            payload: mergedPayload,
-          },
-          bytes: newBytes,
-        };
-        this.trimEventRing(session);
-        return;
-      }
-
-      if (
-        (payload.type === 'text_delta' || payload.type === 'thought_delta') &&
-        now - session.lastCoalescedAt <= DELTA_COALESCE_WINDOW_MS &&
-        lastSlot &&
-        lastSlot.event.seq > session.lastObservedSeq &&
-        lastSlot.event.payload.type === payload.type
-      ) {
-        if (
-          lastSlot.event.payload.text.length + payload.text.length <=
-          MAX_SINGLE_DELTA_RING_CHARS
-        ) {
-          const addedBytes = payload.text.length * 2;
-          session.ring[lastIdx] = {
-            event: {
-              seq: lastSlot.event.seq,
-              timestamp: now,
-              ...(lastSlot.event.turnId ? { turnId: lastSlot.event.turnId } : {}),
-              payload: {
-                type: payload.type,
-                text: lastSlot.event.payload.text + payload.text,
-              },
-            },
-            bytes: lastSlot.bytes + addedBytes,
-          };
-          session.eventBytes += addedBytes;
-          this.trimEventRing(session);
-          return;
-        }
-      }
-    }
-
-    const eventTurnId =
-      payload.type === 'turn_started' ||
-      payload.type === 'turn_completed' ||
-      payload.type === 'steer_injected'
-        ? payload.turnId
-        : (session.activeTurnId ?? session.lastTurnId);
-    const bytes = estimateEventBytes(payload);
-    const slot: RingSlot = {
-      event: {
-        seq: session.nextSeq++,
-        timestamp: now,
-        ...(eventTurnId ? { turnId: eventTurnId } : {}),
-        payload,
-      },
-      bytes,
-    };
-    session.ring.push(slot);
-    session.eventBytes += bytes;
-    session.lastCoalescedAt = now;
-    this.trimEventRing(session);
-  }
-
-  private trimEventRing(session: ManagedSession): void {
-    let omittedCount = 0;
-    while (
-      this.activeRingLength(session) > MAX_EVENT_RING_SIZE ||
-      (this.activeRingLength(session) > 0 && session.eventBytes > MAX_EVENT_RING_BYTES)
-    ) {
-      const removed = session.ring[session.ringHead];
-      session.ring[session.ringHead] = undefined;
-      session.ringHead += 1;
-      if (removed) {
-        session.eventBytes = Math.max(0, session.eventBytes - removed.bytes);
-        if (removed.event.payload.type === 'gap') {
-          omittedCount += removed.event.payload.omittedEvents;
-        } else {
-          omittedCount += 1;
-        }
-      }
-    }
-
-    if (omittedCount > 0 && session.ringHead < session.ring.length) {
-      const survivor = session.ring[session.ringHead];
-      if (survivor) {
-        const gapPayload: SessionEventPayload =
-          survivor.event.payload.type === 'gap'
-            ? {
-                type: 'gap',
-                omittedEvents: survivor.event.payload.omittedEvents + omittedCount,
-                beforeSeq: survivor.event.payload.beforeSeq,
-              }
-            : {
-                type: 'gap',
-                omittedEvents: omittedCount,
-                beforeSeq: survivor.event.seq,
-              };
-        if (survivor.event.payload.type === 'gap') {
-          session.ring[session.ringHead] = {
-            event: { ...survivor.event, payload: gapPayload },
-            bytes: 96,
-          };
-        } else if (session.ringHead > 0) {
-          session.ringHead -= 1;
-          session.ring[session.ringHead] = {
-            event: {
-              seq: Math.max(1, survivor.event.seq - 1),
-              timestamp: survivor.event.timestamp,
-              payload: gapPayload,
-            },
-            bytes: 96,
-          };
-          session.eventBytes += 96;
-        }
-      }
-    }
-
-    if (session.ringHead >= RING_COMPACT_THRESHOLD) {
-      session.ring = session.ring.slice(session.ringHead);
-      session.ringHead = 0;
-    }
-  }
-
-  private cancelAllPendingActions(session: ManagedSession): void {
-    if (session.pendingRequests.size === 0) return;
-    const entries = [...session.pendingRequests.values()];
-    session.pendingRequests.clear();
-    for (const entry of entries) {
-      this.recordResolvedRequest(session, entry.request.requestId);
-      entry.deferred.resolve({ outcome: 'cancelled' });
-    }
-  }
-
-  private notifyWaiters(session: ManagedSession): void {
-    for (const waiter of [...session.waiters]) {
-      waiter();
-    }
-  }
-
-  private buildSnapshot(
-    session: ManagedSession,
-    _afterSeq: number,
-    requestedTurnId?: string,
-    includeWaitToken = false,
-  ): WaitSnapshot {
-    const cursor = session.nextSeq - 1;
-    const summary = this.toSummary(session);
-    const waitTokenField = includeWaitToken ? { waitToken: session.waitToken } : {};
-
-    // Authoritative historical turn resolution when `requestedTurnId` differs from the active turn
-    if (requestedTurnId !== undefined && requestedTurnId !== session.activeTurnId) {
-      const memTurn = session.turnHistory.get(requestedTurnId);
-      const diskTurn =
-        !memTurn && session.retainTranscripts
-          ? this.retainedStore.readSingleTurnRecord(
-              session.sessionId,
-              requestedTurnId,
-              MAX_INLINE_OUTPUT_BYTES,
-            )
-          : undefined;
-      const targetTurn = memTurn ?? diskTurn;
-      if (!targetTurn) {
-        throw new Error(
-          `Turn "${requestedTurnId}" not found on session ${session.sessionId} (latest turn: ${
-            session.lastTurnId ?? 'none'
-          }).`,
-        );
-      }
-
-      const rawHistOutput =
-        session.turnOutputs.get(requestedTurnId) ??
-        diskTurn?.outputText ??
-        (session.retainTranscripts
-          ? this.retainedStore.readTurnOutput(session.sessionId, requestedTurnId)
-          : undefined) ??
-        targetTurn.outputText;
-      const histStopReason: StopReason =
-        targetTurn.stopReason ??
-        (targetTurn.completedAt !== undefined
-          ? 'completed'
-          : this.isFailedSession(session)
-            ? 'error'
-            : 'cancelled');
-
-      return this.boundSnapshotForIpc({
-        status: 'settled',
-        session: summary,
-        turnId: requestedTurnId,
-        cursor,
-        ...(rawHistOutput !== undefined ? { output: rawHistOutput } : {}),
-        ...(targetTurn.outputTotalChars !== undefined
-          ? { outputTotalChars: targetTurn.outputTotalChars }
-          : {}),
-        ...(targetTurn.outputTruncated ? { outputTruncated: true } : {}),
-        stopReason: histStopReason,
-        ...(targetTurn.diagnostic !== undefined ? { diagnostic: targetTurn.diagnostic } : {}),
-        ...(targetTurn.autoDeniedCount ? { autoDeniedCount: targetTurn.autoDeniedCount } : {}),
-        ...waitTokenField,
-      });
-    }
-
-    const allPending = [...session.pendingRequests.values()].map((e) => e.request);
-    const isSessionInFlight =
-      session.state === 'starting' ||
-      session.state === 'running' ||
-      session.state === 'requires_action';
-    const effectiveTurnId =
-      requestedTurnId ??
-      session.activeTurnId ??
-      (isSessionInFlight ? undefined : session.lastTurnId);
-
-    let status: WaitSnapshot['status'];
-    switch (session.state) {
-      case 'starting':
-      case 'running':
-        status = 'running';
-        break;
-      case 'requires_action':
-        status = 'requires_action';
-        break;
-      case 'failed':
-      case 'closing':
-      case 'closed':
-      case 'idle':
-        status = 'settled';
-        break;
-    }
-
-    const effectiveTurnMeta = effectiveTurnId ? session.turnHistory.get(effectiveTurnId) : undefined;
-    const rawTurnOutput =
-      (session.currentTurnSettled ? session.currentTurnOutput : undefined) ??
-      (effectiveTurnId ? session.turnOutputs.get(effectiveTurnId) : undefined) ??
-      (effectiveTurnId &&
-      (session.state === 'closed' || session.state === 'closing' || session.state === 'failed') &&
-      session.retainTranscripts
-        ? this.retainedStore.readTurnOutput(session.sessionId, effectiveTurnId)
-        : undefined);
-    const settledStopReason: StopReason | undefined =
-      status === 'settled'
-        ? (effectiveTurnMeta && effectiveTurnMeta.completedAt === undefined
-            ? this.isFailedSession(session)
-              ? 'error'
-              : 'cancelled'
-            : session.currentTurnStopReason ??
-              effectiveTurnMeta?.stopReason ??
-              session.lastStopReason ??
-              (this.isFailedSession(session)
-                ? 'error'
-                : session.state === 'closed' || session.state === 'closing'
-                  ? 'cancelled'
-                  : 'completed'))
-        : undefined;
-    const settledDiagnostic =
-      status === 'settled'
-        ? (session.currentTurnDiagnostic ?? effectiveTurnMeta?.diagnostic ?? session.lastDiagnostic)
-        : undefined;
-    const autoDeniedCount =
-      effectiveTurnMeta?.autoDeniedCount ??
-      (session.currentTurnAutoDeniedCount > 0 ? session.currentTurnAutoDeniedCount : undefined);
-
-    return this.boundSnapshotForIpc({
-      status,
-      session: summary,
-      ...(effectiveTurnId ? { turnId: effectiveTurnId } : {}),
-      cursor,
-      ...(rawTurnOutput !== undefined ? { output: rawTurnOutput } : {}),
-      ...(effectiveTurnMeta?.outputTotalChars !== undefined
-        ? { outputTotalChars: effectiveTurnMeta.outputTotalChars }
-        : {}),
-      ...(effectiveTurnMeta?.outputTruncated ? { outputTruncated: true } : {}),
-      ...(settledStopReason !== undefined ? { stopReason: settledStopReason } : {}),
-      ...(settledDiagnostic !== undefined ? { diagnostic: settledDiagnostic } : {}),
-      ...(autoDeniedCount !== undefined && autoDeniedCount > 0 ? { autoDeniedCount } : {}),
-      ...(allPending.length > 0 ? { pendingRequests: allPending } : {}),
-      ...waitTokenField,
-    });
-  }
-
-  /**
-   * Enforces strict pre-IPC UTF-8 byte caps (`<= 16 KiB` default inline output,
-   * `<= 24 KiB` serialized `WaitSnapshot` envelope) as a hard invariant.
-   */
-  private boundSnapshotForIpc(raw: {
-    readonly status: WaitSnapshot['status'];
-    readonly session: SessionSummary;
-    readonly turnId?: string;
-    readonly cursor: number;
-    readonly output?: string;
-    readonly outputTotalChars?: number;
-    readonly outputTruncated?: boolean;
-    readonly stopReason?: StopReason;
-    readonly diagnostic?: string;
-    readonly autoDeniedCount?: number;
-    readonly pendingRequests?: readonly PendingActionRequest[];
-    readonly waitToken?: string;
-  }): WaitSnapshot {
-    let outputFields: {
-      output?: string;
-      outputTruncated?: boolean;
-      outputTotalChars?: number;
-      outputReturnedChars?: number;
-      outputByteLength?: number;
-    } = {};
-
-    if (raw.output !== undefined) {
-      const boundedOut = truncateUtf8Safe(raw.output, MAX_INLINE_OUTPUT_BYTES);
-      const effectiveTotalChars = Math.max(
-        raw.output.length,
-        raw.outputTotalChars ?? raw.output.length,
-      );
-      const isTruncated =
-        boundedOut.truncated ||
-        Boolean(raw.outputTruncated) ||
-        boundedOut.slice.length < effectiveTotalChars;
-      outputFields = {
-        output: boundedOut.slice,
-        outputByteLength: boundedOut.byteLength,
-        ...(isTruncated
-          ? {
-              outputTruncated: true,
-              outputTotalChars: effectiveTotalChars,
-              outputReturnedChars: boundedOut.slice.length,
-            }
-          : {}),
-      };
-    }
-
-    const boundedDiag =
-      raw.diagnostic !== undefined ? truncateUtf8Safe(raw.diagnostic, 2_048).slice : undefined;
-
-    const allPending = raw.pendingRequests ?? [];
-    if (allPending.length === 0) {
-      let candidate: WaitSnapshot = {
-        status: raw.status,
-        session: raw.session,
-        ...(raw.turnId ? { turnId: raw.turnId } : {}),
-        cursor: raw.cursor,
-        ...outputFields,
-        ...(raw.stopReason !== undefined ? { stopReason: raw.stopReason } : {}),
-        ...(boundedDiag !== undefined ? { diagnostic: boundedDiag } : {}),
-        ...(raw.autoDeniedCount !== undefined && raw.autoDeniedCount > 0
-          ? { autoDeniedCount: raw.autoDeniedCount }
-          : {}),
-        ...(raw.waitToken ? { waitToken: raw.waitToken } : {}),
-      };
-      const serializedBytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8');
-      if (serializedBytes > MAX_SNAPSHOT_IPC_BYTES && candidate.output !== undefined) {
-        const shrinkBudget = Math.max(
-          512,
-          MAX_INLINE_OUTPUT_BYTES - (serializedBytes - MAX_SNAPSHOT_IPC_BYTES) - 512,
-        );
-        const reshrunk = truncateUtf8Safe(raw.output!, shrinkBudget);
-        const effectiveTotalChars = Math.max(
-          raw.output!.length,
-          raw.outputTotalChars ?? raw.output!.length,
-        );
-        candidate = {
-          ...candidate,
-          output: reshrunk.slice,
-          outputByteLength: reshrunk.byteLength,
-          outputTruncated: true,
-          outputTotalChars: effectiveTotalChars,
-          outputReturnedChars: reshrunk.slice.length,
-        };
-      }
-      return candidate;
-    }
-
-    // Prepare details ONLY for the `<= 8` candidates that can ever be rendered inline
-    let detailedCount = Math.min(allPending.length, MAX_DETAILED_PENDING_REQUESTS);
-    const preparedHead =
-      allPending.length > 1
-        ? allPending
-            .slice(0, detailedCount)
-            .map((r) => compactPendingRequestForMultiSnapshot(r))
-        : allPending.slice(0, 1).map((r) => {
-            if (!r.detailsPreview) return r;
-            const b = truncateUtf8Safe(r.detailsPreview, 8_192);
-            return b.truncated
-              ? { ...r, detailsPreview: b.slice, detailsTruncated: true }
-              : r;
-          });
-
-    const makeOmittedSummary = (
-      req: PendingActionRequest,
-      titleBytes: number,
-    ): OmittedPendingRequestSummary => {
-      const t = truncateUtf8Safe(req.title, titleBytes);
-      const id = truncateUtf8Safe(req.requestId, 80).slice;
-      return {
-        requestId: id,
-        kind: req.kind,
-        title: t.truncated ? `${t.slice}...` : t.slice,
-      };
-    };
-
-    let titleCapBytes = 120;
-    let omittedCapCount = Math.min(allPending.length, MAX_OMITTED_PENDING_DIRECTORY);
-    let shrankSinglePreview = false;
-    let droppedInlineOutput = false;
-
-    while (true) {
-      const detailed = preparedHead.slice(0, detailedCount);
-      const totalOmitted = allPending.length - detailedCount;
-      const omittedSliceCount = Math.min(totalOmitted, omittedCapCount);
-      const omitted =
-        omittedSliceCount > 0
-          ? allPending
-              .slice(detailedCount, detailedCount + omittedSliceCount)
-              .map((r) => makeOmittedSummary(r, titleCapBytes))
-          : undefined;
-
-      const snapshot: WaitSnapshot = {
-        status: raw.status,
-        session: raw.session,
-        ...(raw.turnId ? { turnId: raw.turnId } : {}),
-        cursor: raw.cursor,
-        ...(droppedInlineOutput ? {} : outputFields),
-        ...(raw.stopReason !== undefined ? { stopReason: raw.stopReason } : {}),
-        ...(boundedDiag !== undefined ? { diagnostic: boundedDiag } : {}),
-        ...(raw.autoDeniedCount !== undefined && raw.autoDeniedCount > 0
-          ? { autoDeniedCount: raw.autoDeniedCount }
-          : {}),
-        ...(detailed.length > 0 ? { pendingRequests: detailed } : {}),
-        ...(omitted && omitted.length > 0 ? { omittedPendingRequests: omitted } : {}),
-        ...(totalOmitted > 0 ? { omittedPendingTotalCount: totalOmitted } : {}),
-        ...(raw.waitToken ? { waitToken: raw.waitToken } : {}),
-      };
-
-      if (Buffer.byteLength(JSON.stringify(snapshot), 'utf8') <= MAX_SNAPSHOT_IPC_BYTES) {
-        return snapshot;
-      }
-
-      if (!droppedInlineOutput && outputFields.output !== undefined) {
-        droppedInlineOutput = true;
-        continue;
-      }
-      if (detailedCount > 1) {
-        detailedCount -= 1;
-        continue;
-      }
-      if (detailedCount === 1) {
-        if (!shrankSinglePreview && preparedHead[0]?.detailsPreview) {
-          preparedHead[0] = {
-            ...preparedHead[0],
-            detailsPreview: truncateUtf8Safe(preparedHead[0].detailsPreview, 256).slice,
-            detailsTruncated: true,
-          };
-          shrankSinglePreview = true;
-          continue;
-        }
-        detailedCount = 0;
-        continue;
-      }
-      if (titleCapBytes > 24) {
-        titleCapBytes = Math.max(24, Math.floor(titleCapBytes / 2));
-        continue;
-      }
-      if (omittedCapCount > 8) {
-        omittedCapCount = Math.max(8, Math.floor(omittedCapCount / 2));
-        continue;
-      }
-      if (omittedCapCount > 0) {
-        omittedCapCount = 0;
-        continue;
-      }
-      return snapshot;
-    }
-  }
-
-  private toSummary(session: ManagedSession): SessionSummary {
-    const boundedLabel = session.label
-      ? truncateUtf8Safe(session.label, 128).slice
-      : undefined;
-    const boundedPreview = session.lastOutputPreview
-      ? truncateUtf8Safe(session.lastOutputPreview, 256).slice
-      : undefined;
-    const boundedDiag =
-      session.lastDiagnostic !== undefined
-        ? truncateUtf8Safe(session.lastDiagnostic, 512).slice
-        : undefined;
-
-    return {
-      sessionId: session.sessionId,
-      name: session.name,
-      driver: session.driver.driverId,
-      targetId: session.targetId,
-      nativeSessionId: session.nativeSessionId,
-      ...(session.resolvedRuntime ? { resolvedRuntime: session.resolvedRuntime } : {}),
-      cwd: session.cwd,
-      ...(session.additionalDirectories.length > 0
-        ? { additionalDirectories: session.additionalDirectories }
-        : {}),
-      permissionTier: session.permissionTier,
-      ...(session.currentModel ? { model: session.currentModel } : {}),
-      ...(session.currentEffort ? { effort: session.currentEffort } : {}),
-      ...(boundedLabel ? { label: boundedLabel } : {}),
-      ...(session.ownerConversationId ? { ownerConversationId: session.ownerConversationId } : {}),
-      ...(session.activeTurnId ? { activeTurnId: session.activeTurnId } : {}),
-      ...(session.lastTurnId ? { lastTurnId: session.lastTurnId } : {}),
-      ...(session.transcriptFileUri ? { transcriptFileUri: session.transcriptFileUri } : {}),
-      state: session.state,
-      canSend: session.state === 'idle' && Boolean(session.handle?.capabilities.resume),
-      capabilities: session.capabilities,
-      turnCount: session.turnCount,
-      latestSeq: session.nextSeq - 1,
-      pendingRequestCount: session.pendingRequests.size,
-      ...(boundedPreview ? { lastOutputPreview: boundedPreview } : {}),
-      ...(session.lastStopReason !== undefined ? { lastStopReason: session.lastStopReason } : {}),
-      ...(boundedDiag !== undefined ? { lastDiagnostic: boundedDiag } : {}),
-      createdAt: session.createdAt,
-      updatedAt: session.updatedAt,
-    };
-  }
-
-  private requireDriver(driverId: string): SubagentDriver {
-    const driver = this.drivers.get(driverId);
-    if (!driver) {
-      throw new Error(`Unknown subagent driver "${driverId}"`);
-    }
-    return driver;
-  }
-
-  private requireAuthorizedSession(
-    sessionId: string,
-    callerOwnerId?: string,
-    expectedDriver?: string,
-    capability?: {
-      readonly capabilityKind: 'view' | 'wait';
-      readonly capabilityToken: string;
-    },
-  ): ManagedSession {
-    const resolvedId = this.resolveSessionIdentifier(sessionId, callerOwnerId, expectedDriver);
-    const session = this.sessions.get(resolvedId);
-    if (!session) {
-      throw new Error(
-        `Session "${sessionId}" not found in active pool (it may have expired or been closed).`,
-      );
-    }
-    if (expectedDriver !== undefined && session.driver.driverId !== expectedDriver) {
-      throw new Error(
-        `Session "${sessionId}" belongs to driver "${session.driver.driverId}", not "${expectedDriver}".`,
-      );
-    }
-    const expectedToken =
-      capability?.capabilityKind === 'wait'
-        ? session.waitToken
-        : capability?.capabilityKind === 'view'
-          ? session.viewToken
-          : undefined;
-    if (
-      !isAuthorizedSessionPrincipal({
-        ownerConversationId: session.ownerConversationId,
-        authorizedWorkerIds: session.authorizedWorkerIds,
-        callerOwnerId,
-        ...(capability ? { capabilityToken: capability.capabilityToken, expectedToken } : {}),
-      })
-    ) {
-      throw new Error(
-        `Session "${sessionId}" belongs to a different host conversation and cannot be accessed here.`,
-      );
-    }
-    return session;
+  async closeAll(): Promise<void> {
+    await this.disposeAll();
   }
 }

@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, rmSync } from 'node:fs';
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import {
@@ -19,14 +18,36 @@ import {
 } from '../permissions/policy.js';
 import {
   SessionPool,
+  type CreateSideChatInput,
+  type GetWorkbenchStateInput,
+  type QueryWorkbenchSessionsInput,
   type RespondSessionInput,
-  type ResumeSessionInput,
-  type RunSessionInput,
+  type RunSubagentInput,
+  type SendSideChatInput,
+  type SendSubagentInput,
+  type UpdateSessionChoicesInput,
+  type UpdateSessionMetadataPatch,
 } from '../pool/session-pool.js';
-import { captureCallerConfigEnv } from '../process/env.js';
+import {
+  AuthorizationError,
+  getPrincipalOwnerId,
+  mintCallerPrincipal,
+  type AuthorizationErrorCode,
+  type CallerPrincipalPayload,
+  type McpAppLeaseScope,
+  type OpaqueCallerPrincipal,
+} from '../pure/principal.js';
 import { sweepOrphanedProcesses } from '../process/supervisor.js';
-import type { ConversationDefaultsPatch } from '../state/panel-stores.js';
-import type { SubagentDriver } from '../types.js';
+import type {
+  ContextSeedCommit,
+  ContextSeedPreview,
+  PromptAttachmentInput,
+  SeededMainContextPayload,
+  SessionRole,
+  SubagentDriver,
+  TranscriptBaseline,
+  WorkbenchEntrypoint,
+} from '../types.js';
 import {
   DAEMON_PROTOCOL_VERSION,
   ensureDaemonStateDir,
@@ -44,11 +65,6 @@ export interface DaemonServerOptions {
   readonly drivers: readonly SubagentDriver[];
   readonly customStateDir?: string;
   readonly reaperIntervalMs?: number;
-  /**
-   * Used exclusively at daemon startup to read daemon-wide pool parameters
-   * (`daemonIdleTtlMs`, `maxActiveSessions`). Per-RPC configuration always resolves
-   * from each caller's own environment (`XDG_CONFIG_HOME` / `HOME`).
-   */
   readonly startupConfigPath?: string;
 }
 
@@ -78,6 +94,25 @@ function isLiveDaemonListening(socketPath: string): Promise<boolean> {
   });
 }
 
+function parseTranscriptBaselineParam(raw: unknown): TranscriptBaseline | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.epochId === 'string' &&
+    obj.epochId.length > 0 &&
+    typeof obj.scopeKey === 'string' &&
+    typeof obj.turnsRevision === 'number' &&
+    Number.isFinite(obj.turnsRevision)
+  ) {
+    return {
+      epochId: obj.epochId,
+      scopeKey: obj.scopeKey,
+      turnsRevision: obj.turnsRevision,
+    };
+  }
+  return undefined;
+}
+
 function parseCallerEnvParam(raw: unknown): Record<string, string> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const out: Record<string, string> = {};
@@ -87,66 +122,123 @@ function parseCallerEnvParam(raw: unknown): Record<string, string> | undefined {
   return out;
 }
 
-function validateRunRpc(
-  p: Record<string, unknown>,
-  callerOwnerId: string,
-  waitSignal: AbortSignal,
-): RunSessionInput {
-  if (typeof p.driver !== 'string' || p.driver.length === 0) {
-    throw new Error('sessions.run requires a non-empty driver string');
+function parseSessionRoleParam(raw: unknown): SessionRole | undefined {
+  return raw === 'subagent' || raw === 'side_chat' ? raw : undefined;
+}
+
+function parseAndMintPrincipal(raw: unknown): OpaqueCallerPrincipal {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new AuthorizationError('AUTH_DENIED', 'Daemon RPC requires a valid principal payload.');
   }
+  const obj = raw as Record<string, unknown>;
+  switch (obj.kind) {
+    case 'mcp_model':
+      return mintCallerPrincipal({
+        kind: 'mcp_model',
+        ownerConversationId: typeof obj.ownerConversationId === 'string' ? obj.ownerConversationId : '',
+        ...(typeof obj.workerConversationId === 'string' && obj.workerConversationId.trim().length > 0
+          ? { workerConversationId: obj.workerConversationId }
+          : {}),
+        uiNegotiated: Boolean(obj.uiNegotiated),
+      });
+    case 'mcp_app': {
+      const appScope: McpAppLeaseScope =
+        obj.appScope === 'session_scoped' || obj.appScope === 'card_scoped'
+          ? obj.appScope
+          : 'workbench';
+      const verifiedOwner =
+        typeof obj.verifiedOwnerConversationId === 'string' &&
+        obj.verifiedOwnerConversationId.trim().length > 0
+          ? obj.verifiedOwnerConversationId.trim()
+          : undefined;
+      return mintCallerPrincipal({
+        kind: 'mcp_app',
+        appScope,
+        ...(verifiedOwner ? { verifiedOwnerConversationId: verifiedOwner } : {}),
+        ...(typeof obj.boundSessionId === 'string' && obj.boundSessionId.trim().length > 0
+          ? { boundSessionId: obj.boundSessionId.trim() }
+          : {}),
+      });
+    }
+    case 'file_token_readonly':
+      return mintCallerPrincipal({
+        kind: 'file_token_readonly',
+        boundSessionId: typeof obj.boundSessionId === 'string' ? obj.boundSessionId : '',
+        viewToken: typeof obj.viewToken === 'string' ? obj.viewToken : '',
+      });
+    case 'waiter':
+      return mintCallerPrincipal({
+        kind: 'waiter',
+        boundSessionId: typeof obj.boundSessionId === 'string' ? obj.boundSessionId : '',
+        waitToken: typeof obj.waitToken === 'string' ? obj.waitToken : '',
+      });
+    case 'direct_cli':
+      return mintCallerPrincipal({
+        kind: 'direct_cli',
+        cliWorkspaceScopeId:
+          typeof obj.cliWorkspaceScopeId === 'string' ? obj.cliWorkspaceScopeId : '',
+        allowUiPrivateAccess: Boolean(obj.allowUiPrivateAccess),
+      });
+    case 'owner_interrupt':
+      return mintCallerPrincipal({
+        kind: 'owner_interrupt',
+        ownerConversationId: typeof obj.ownerConversationId === 'string' ? obj.ownerConversationId : '',
+      });
+    default:
+      throw new AuthorizationError(
+        'AUTH_DENIED',
+        `Unsupported caller principal kind "${String(obj.kind ?? 'unknown')}".`,
+      );
+  }
+}
+
+function validateRunSubagentRpc(
+  p: Record<string, unknown>,
+  waitSignal: AbortSignal,
+): RunSubagentInput {
   if (typeof p.prompt !== 'string' || p.prompt.trim().length === 0) {
-    throw new Error('sessions.run requires a non-empty prompt string');
+    throw new Error('sessions.runSubagent requires a non-empty prompt string');
   }
   if (typeof p.cwd !== 'string' || p.cwd.trim().length === 0) {
-    throw new Error('sessions.run requires a non-empty cwd string');
+    throw new Error('sessions.runSubagent requires a non-empty cwd string');
   }
-  const permissionTier =
-    p.permissionTier !== undefined
-      ? assertPermissionTier(p.permissionTier, 'permissionTier')
-      : undefined;
-  const intent = p.intent !== undefined ? assertTurnIntent(p.intent, 'intent') : undefined;
-  const onApprovalRequest =
-    p.onApprovalRequest !== undefined
-      ? assertOnApprovalRequest(p.onApprovalRequest, 'onApprovalRequest')
-      : undefined;
-  const runtime =
-    p.runtime !== undefined ? assertRuntimePreference(p.runtime, 'runtime') : undefined;
-  const effort =
-    p.effort !== undefined && p.effort !== ''
-      ? assertEffortIdentifier(p.effort, 'effort')
-      : undefined;
-  const name =
-    p.name !== undefined && p.name !== '' ? assertSessionAliasName(p.name, 'name') : undefined;
-  const additionalDirectories = Array.isArray(p.additionalDirectories)
-    ? p.additionalDirectories.filter((x): x is string => typeof x === 'string')
-    : undefined;
-  const callerEnv = parseCallerEnvParam(p.callerEnv);
-
   return {
-    driver: p.driver,
-    prompt: p.prompt,
     cwd: p.cwd,
-    callerOwnerId,
-    waitSignal,
-    ...(typeof p.workerConversationId === 'string' && p.workerConversationId.length > 0
-      ? { workerConversationId: p.workerConversationId }
+    prompt: p.prompt,
+    ...(typeof p.agent === 'string' && p.agent.trim().length > 0 ? { agent: p.agent.trim() } : {}),
+    ...(Array.isArray(p.additionalDirectories)
+      ? {
+          additionalDirectories: p.additionalDirectories.filter(
+            (x): x is string => typeof x === 'string',
+          ),
+        }
       : {}),
-    ...(additionalDirectories ? { additionalDirectories } : {}),
-    ...(typeof p.target === 'string' && p.target.length > 0 ? { target: p.target } : {}),
     ...(typeof p.resumeNativeSessionId === 'string' && p.resumeNativeSessionId.trim().length > 0
       ? { resumeNativeSessionId: p.resumeNativeSessionId.trim() }
       : {}),
-    ...(runtime ? { runtime } : {}),
-    ...(permissionTier ? { permissionTier } : {}),
-    ...(intent ? { intent } : {}),
-    ...(onApprovalRequest ? { onApprovalRequest } : {}),
+    ...(p.runtime !== undefined
+      ? { runtime: assertRuntimePreference(p.runtime, 'runtime') }
+      : {}),
+    ...(p.permissionTier !== undefined
+      ? { permissionTier: assertPermissionTier(p.permissionTier, 'permissionTier') }
+      : {}),
+    ...(p.intent !== undefined ? { intent: assertTurnIntent(p.intent, 'intent') } : {}),
+    ...(p.onApprovalRequest !== undefined
+      ? { onApprovalRequest: assertOnApprovalRequest(p.onApprovalRequest, 'onApprovalRequest') }
+      : {}),
     ...(typeof p.keepOpen === 'boolean' ? { keepOpen: p.keepOpen } : {}),
-    ...(typeof p.model === 'string' && p.model.length > 0 ? { model: p.model } : {}),
-    ...(effort ? { effort } : {}),
-    ...(name ? { name } : {}),
-    ...(typeof p.label === 'string' && p.label.length > 0 ? { label: p.label } : {}),
-    ...(callerEnv ? { callerEnv } : {}),
+    ...(typeof p.model === 'string' && p.model.trim().length > 0 ? { model: p.model.trim() } : {}),
+    ...(p.effort !== undefined && p.effort !== ''
+      ? { effort: assertEffortIdentifier(p.effort, 'effort') }
+      : {}),
+    ...(p.name !== undefined && p.name !== ''
+      ? { name: assertSessionAliasName(p.name, 'name') }
+      : {}),
+    ...(typeof p.label === 'string' && p.label.trim().length > 0 ? { label: p.label } : {}),
+    ...(typeof p.clientRequestId === 'string' && p.clientRequestId.trim().length > 0
+      ? { clientRequestId: p.clientRequestId.trim() }
+      : {}),
+    ...(parseCallerEnvParam(p.callerEnv) ? { callerEnv: parseCallerEnvParam(p.callerEnv) } : {}),
     ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
       ? { pluginDataDir: p.pluginDataDir }
       : {}),
@@ -154,72 +246,279 @@ function validateRunRpc(
       ? { startupTimeoutMs: p.startupTimeoutMs }
       : {}),
     ...(typeof p.waitMs === 'number' && Number.isFinite(p.waitMs) ? { waitMs: p.waitMs } : {}),
+    waitSignal,
   };
 }
 
-function validateResumeRpc(
+function validateSendSubagentRpc(
   p: Record<string, unknown>,
-  callerOwnerId: string,
   waitSignal: AbortSignal,
-): ResumeSessionInput {
-  if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) {
-    throw new Error('sessions.resume requires sessionId');
+): SendSubagentInput {
+  if (typeof p.sessionId !== 'string' || p.sessionId.trim().length === 0) {
+    throw new Error('sessions.sendSubagent requires sessionId');
   }
   if (typeof p.prompt !== 'string' || p.prompt.trim().length === 0) {
-    throw new Error('sessions.resume requires a non-empty prompt');
+    throw new Error('sessions.sendSubagent requires a non-empty prompt');
   }
-  const permissionTier =
-    p.permissionTier !== undefined
-      ? assertPermissionTier(p.permissionTier, 'permissionTier')
-      : undefined;
-  const intent = p.intent !== undefined ? assertTurnIntent(p.intent, 'intent') : undefined;
-  const onApprovalRequest =
-    p.onApprovalRequest !== undefined
-      ? assertOnApprovalRequest(p.onApprovalRequest, 'onApprovalRequest')
-      : undefined;
-  const effort =
-    p.effort !== undefined && p.effort !== ''
-      ? assertEffortIdentifier(p.effort, 'effort')
-      : undefined;
-  const origin =
-    p.origin === 'parent' || p.origin === 'worker' || p.origin === 'user_resume'
-      ? p.origin
-      : undefined;
-  const callerEnv = parseCallerEnvParam(p.callerEnv);
-  const configEnv = captureCallerConfigEnv(
-    parseCallerEnvParam(p.configEnv) ?? callerEnv,
-  );
-
   return {
     sessionId: p.sessionId,
     prompt: p.prompt,
-    callerOwnerId,
-    waitSignal,
-    ...(typeof p.workerConversationId === 'string' && p.workerConversationId.length > 0
-      ? { workerConversationId: p.workerConversationId }
+    ...(typeof p.agent === 'string' && p.agent.trim().length > 0 ? { agent: p.agent.trim() } : {}),
+    ...(p.permissionTier !== undefined
+      ? { permissionTier: assertPermissionTier(p.permissionTier, 'permissionTier') }
       : {}),
-    ...(callerEnv ? { callerEnv } : {}),
-    ...(Object.keys(configEnv).length > 0 ? { configEnv } : {}),
+    ...(p.onApprovalRequest !== undefined
+      ? { onApprovalRequest: assertOnApprovalRequest(p.onApprovalRequest, 'onApprovalRequest') }
+      : {}),
+    ...(typeof p.keepOpen === 'boolean' ? { keepOpen: p.keepOpen } : {}),
+    ...(typeof p.model === 'string' && p.model.trim().length > 0 ? { model: p.model.trim() } : {}),
+    ...(p.effort !== undefined && p.effort !== ''
+      ? { effort: assertEffortIdentifier(p.effort, 'effort') }
+      : {}),
+    ...(typeof p.clientRequestId === 'string' && p.clientRequestId.trim().length > 0
+      ? { clientRequestId: p.clientRequestId.trim() }
+      : {}),
+    ...(parseCallerEnvParam(p.callerEnv) ? { callerEnv: parseCallerEnvParam(p.callerEnv) } : {}),
     ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
       ? { pluginDataDir: p.pluginDataDir }
       : {}),
-    ...(permissionTier ? { permissionTier } : {}),
-    ...(intent ? { intent } : {}),
-    ...(onApprovalRequest ? { onApprovalRequest } : {}),
-    ...(typeof p.keepOpen === 'boolean' ? { keepOpen: p.keepOpen } : {}),
-    ...(typeof p.model === 'string' && p.model.length > 0 ? { model: p.model } : {}),
-    ...(effort ? { effort } : {}),
-    ...(origin ? { origin } : {}),
-    ...(typeof p.expectedDriver === 'string' && p.expectedDriver.length > 0
-      ? { expectedDriver: p.expectedDriver }
+    ...(typeof p.includeTranscriptAfterSeq === 'number' &&
+    Number.isFinite(p.includeTranscriptAfterSeq)
+      ? { includeTranscriptAfterSeq: Math.max(0, Math.floor(p.includeTranscriptAfterSeq)) }
       : {}),
     ...(typeof p.waitMs === 'number' && Number.isFinite(p.waitMs) ? { waitMs: p.waitMs } : {}),
+    waitSignal,
+  };
+}
+
+function parseSeededMainContextParam(raw: unknown): SeededMainContextPayload | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.text !== 'string' || obj.text.trim().length === 0) return undefined;
+  const messageCount =
+    typeof obj.messageCount === 'number' && Number.isFinite(obj.messageCount)
+      ? Math.max(1, Math.floor(obj.messageCount))
+      : 1;
+  const charCount =
+    typeof obj.charCount === 'number' && Number.isFinite(obj.charCount)
+      ? Math.max(1, Math.floor(obj.charCount))
+      : obj.text.length;
+  const capturedAt =
+    typeof obj.capturedAt === 'number' && Number.isFinite(obj.capturedAt)
+      ? Math.floor(obj.capturedAt)
+      : Date.now();
+  return {
+    text: obj.text,
+    messageCount,
+    charCount,
+    capturedAt,
+  };
+}
+
+function parseAttachmentsParam(raw: unknown): PromptAttachmentInput[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: PromptAttachmentInput[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : 'attachment';
+    const mimeType =
+      typeof obj.mimeType === 'string' && obj.mimeType.trim()
+        ? obj.mimeType.trim()
+        : 'application/octet-stream';
+    const byteLength =
+      typeof obj.byteLength === 'number' && Number.isFinite(obj.byteLength)
+        ? Math.max(0, Math.floor(obj.byteLength))
+        : 0;
+    const kind = obj.kind === 'image' || obj.kind === 'file' ? obj.kind : undefined;
+    const dataBase64 =
+      typeof obj.dataBase64 === 'string' && obj.dataBase64.length > 0 ? obj.dataBase64 : undefined;
+    const stagedHostPath =
+      typeof obj.stagedHostPath === 'string' && obj.stagedHostPath.length > 0
+        ? obj.stagedHostPath
+        : undefined;
+    const sha256 = typeof obj.sha256 === 'string' && obj.sha256.length > 0 ? obj.sha256 : undefined;
+    if (!dataBase64 && !stagedHostPath) continue;
+    out.push({
+      ...(kind ? { kind } : {}),
+      name,
+      mimeType,
+      byteLength,
+      ...(dataBase64 ? { dataBase64 } : {}),
+      ...(stagedHostPath ? { stagedHostPath } : {}),
+      ...(sha256 ? { sha256 } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function validateCreateSideChatRpc(p: Record<string, unknown>): CreateSideChatInput {
+  if (typeof p.cwd !== 'string' || p.cwd.trim().length === 0) {
+    throw new Error('sessions.createSideChat requires a non-empty cwd string');
+  }
+  const seededMainContext = parseSeededMainContextParam(p.seededMainContext);
+  return {
+    cwd: p.cwd,
+    ...(Array.isArray(p.additionalDirectories)
+      ? {
+          additionalDirectories: p.additionalDirectories.filter(
+            (x): x is string => typeof x === 'string',
+          ),
+        }
+      : {}),
+    ...(typeof p.agent === 'string' && p.agent.trim().length > 0 ? { agent: p.agent.trim() } : {}),
+    ...(p.runtime !== undefined
+      ? { runtime: assertRuntimePreference(p.runtime, 'runtime') }
+      : {}),
+    ...(p.permissionTier !== undefined
+      ? { permissionTier: assertPermissionTier(p.permissionTier, 'permissionTier') }
+      : {}),
+    ...(typeof p.model === 'string' && p.model.trim().length > 0 ? { model: p.model.trim() } : {}),
+    ...(p.effort !== undefined && p.effort !== ''
+      ? { effort: assertEffortIdentifier(p.effort, 'effort') }
+      : {}),
+    ...(typeof p.title === 'string' && p.title.trim().length > 0 ? { title: p.title } : {}),
+    ...(p.name !== undefined && p.name !== ''
+      ? { name: assertSessionAliasName(p.name, 'name') }
+      : {}),
+    ...(seededMainContext ? { seededMainContext } : {}),
+    ...(parseCallerEnvParam(p.callerEnv) ? { callerEnv: parseCallerEnvParam(p.callerEnv) } : {}),
+    ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+      ? { pluginDataDir: p.pluginDataDir }
+      : {}),
+  };
+}
+
+function parseContextSeedCommitParam(raw: unknown): ContextSeedCommit | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (obj.mode === 'none') {
+    return { mode: 'none' };
+  }
+  if (
+    obj.mode === 'main_chat' &&
+    typeof obj.ownerConversationId === 'string' &&
+    typeof obj.throughByteOffset === 'number' &&
+    Number.isFinite(obj.throughByteOffset) &&
+    typeof obj.digest === 'string'
+  ) {
+    return {
+      mode: 'main_chat',
+      ownerConversationId: obj.ownerConversationId,
+      throughByteOffset: Math.max(0, Math.floor(obj.throughByteOffset)),
+      digest: obj.digest,
+    };
+  }
+  if (
+    obj.mode === 'peer_session' &&
+    typeof obj.sourceSessionId === 'string' &&
+    typeof obj.throughSeq === 'number' &&
+    Number.isFinite(obj.throughSeq) &&
+    typeof obj.digest === 'string'
+  ) {
+    return {
+      mode: 'peer_session',
+      sourceSessionId: obj.sourceSessionId,
+      throughSeq: Math.max(0, Math.floor(obj.throughSeq)),
+      digest: obj.digest,
+    };
+  }
+  return undefined;
+}
+
+function parseContextSeedPreviewParam(raw: unknown): ContextSeedPreview | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (obj.source !== 'main_chat' && obj.source !== 'peer_session') return undefined;
+  if (typeof obj.digest !== 'string' || typeof obj.messageCount !== 'number') return undefined;
+  return {
+    source: obj.source,
+    ...(typeof obj.ownerConversationId === 'string'
+      ? { ownerConversationId: obj.ownerConversationId }
+      : {}),
+    ...(typeof obj.sourceSessionId === 'string' ? { sourceSessionId: obj.sourceSessionId } : {}),
+    ...(typeof obj.sourceLabel === 'string' ? { sourceLabel: obj.sourceLabel } : {}),
+    ...(typeof obj.workspaceCwd === 'string' ? { workspaceCwd: obj.workspaceCwd } : {}),
+    ...(typeof obj.throughByteOffset === 'number'
+      ? { throughByteOffset: obj.throughByteOffset }
+      : {}),
+    ...(typeof obj.throughSeq === 'number' ? { throughSeq: obj.throughSeq } : {}),
+    digest: obj.digest,
+    messageCount: obj.messageCount,
+    byteLength: typeof obj.byteLength === 'number' ? obj.byteLength : 0,
+  };
+}
+
+function validateSendSideChatRpc(
+  p: Record<string, unknown>,
+  waitSignal: AbortSignal,
+): SendSideChatInput {
+  const attachments = parseAttachmentsParam(p.attachments);
+  const prompt = typeof p.prompt === 'string' ? p.prompt : '';
+  if (prompt.trim().length === 0 && !attachments?.length) {
+    throw new Error('sessions.sendSideChat requires a non-empty prompt or attachments');
+  }
+  const contextSeed = parseContextSeedCommitParam(p.contextSeed);
+  const rawVerifiedMain =
+    p.verifiedMainContextSeed &&
+    typeof p.verifiedMainContextSeed === 'object' &&
+    !Array.isArray(p.verifiedMainContextSeed)
+      ? (p.verifiedMainContextSeed as Record<string, unknown>)
+      : undefined;
+  const verifiedMainContextSeed =
+    rawVerifiedMain && typeof rawVerifiedMain.text === 'string' && rawVerifiedMain.text.length > 0
+      ? {
+          text: rawVerifiedMain.text,
+          messageCount:
+            typeof rawVerifiedMain.messageCount === 'number' ? rawVerifiedMain.messageCount : 1,
+          byteLength:
+            typeof rawVerifiedMain.byteLength === 'number'
+              ? rawVerifiedMain.byteLength
+              : Buffer.byteLength(rawVerifiedMain.text, 'utf8'),
+        }
+      : undefined;
+
+  return {
+    ...(typeof p.sessionId === 'string' && p.sessionId.trim().length > 0
+      ? { sessionId: p.sessionId.trim() }
+      : {}),
+    ...(typeof p.cwd === 'string' && p.cwd.trim().length > 0 ? { cwd: p.cwd.trim() } : {}),
+    prompt,
+    ...(attachments ? { attachments } : {}),
+    ...(contextSeed ? { contextSeed } : {}),
+    ...(verifiedMainContextSeed ? { verifiedMainContextSeed } : {}),
+    ...(typeof p.agent === 'string' && p.agent.trim().length > 0 ? { agent: p.agent.trim() } : {}),
+    ...(p.runtime !== undefined
+      ? { runtime: assertRuntimePreference(p.runtime, 'runtime') }
+      : {}),
+    ...(p.permissionTier !== undefined
+      ? { permissionTier: assertPermissionTier(p.permissionTier, 'permissionTier') }
+      : {}),
+    ...(typeof p.model === 'string' && p.model.trim().length > 0 ? { model: p.model.trim() } : {}),
+    ...(p.effort !== undefined && p.effort !== ''
+      ? { effort: assertEffortIdentifier(p.effort, 'effort') }
+      : {}),
+    ...(p.onApprovalRequest !== undefined
+      ? { onApprovalRequest: assertOnApprovalRequest(p.onApprovalRequest, 'onApprovalRequest') }
+      : {}),
+    ...(typeof p.clientRequestId === 'string' && p.clientRequestId.trim().length > 0
+      ? { clientRequestId: p.clientRequestId.trim() }
+      : {}),
+    ...(parseCallerEnvParam(p.callerEnv) ? { callerEnv: parseCallerEnvParam(p.callerEnv) } : {}),
+    ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+      ? { pluginDataDir: p.pluginDataDir }
+      : {}),
+    ...(typeof p.includeTranscriptAfterSeq === 'number' &&
+    Number.isFinite(p.includeTranscriptAfterSeq)
+      ? { includeTranscriptAfterSeq: Math.max(0, Math.floor(p.includeTranscriptAfterSeq)) }
+      : {}),
+    ...(typeof p.waitMs === 'number' && Number.isFinite(p.waitMs) ? { waitMs: p.waitMs } : {}),
+    waitSignal,
   };
 }
 
 function validateRespondRpc(
   p: Record<string, unknown>,
-  callerOwnerId: string,
   waitSignal: AbortSignal,
 ): RespondSessionInput {
   if (typeof p.sessionId !== 'string' || p.sessionId.length === 0) {
@@ -241,13 +540,12 @@ function validateRespondRpc(
     ...(requestId ? { requestId } : {}),
     ...(requestIds && requestIds.length > 0 ? { requestIds } : {}),
     resolution: parseActionResolutionInput(p.resolution, 'outcome'),
-    ...(p.origin === 'ui' || p.origin === 'mcp' ? { origin: p.origin } : {}),
-    callerOwnerId,
-    waitSignal,
-    ...(typeof p.expectedDriver === 'string' && p.expectedDriver.length > 0
-      ? { expectedDriver: p.expectedDriver }
+    ...(typeof p.includeTranscriptAfterSeq === 'number' &&
+    Number.isFinite(p.includeTranscriptAfterSeq)
+      ? { includeTranscriptAfterSeq: Math.max(0, Math.floor(p.includeTranscriptAfterSeq)) }
       : {}),
     ...(typeof p.waitMs === 'number' && Number.isFinite(p.waitMs) ? { waitMs: p.waitMs } : {}),
+    waitSignal,
   };
 }
 
@@ -257,7 +555,7 @@ export async function startDaemonServer(
   const paths = ensureDaemonStateDir(resolveDaemonPaths(options.customStateDir));
 
   if (await isLiveDaemonListening(paths.socketPath)) {
-    throw new Error(`A live subagent daemon is already listening on ${paths.socketPath}`);
+    throw new Error(`A live extra-harness daemon is already listening on ${paths.socketPath}`);
   }
 
   if (process.platform !== 'win32' && existsSync(paths.socketPath)) {
@@ -328,25 +626,15 @@ export async function startDaemonServer(
 
   const dispatch = async (
     req: DaemonRpcRequest,
-    connectionOwnerFallback: string,
     waitSignal: AbortSignal,
     socketRpcControllers: Map<number | string, AbortController>,
   ): Promise<unknown> => {
     if (closing && req.method !== 'rpc.cancel' && req.method !== 'daemon.shutdown') {
-      throw new Error('Subagent session daemon is shutting down');
+      throw new Error('Extra-harness session daemon is shutting down');
     }
 
     const p =
       req.params && typeof req.params === 'object' && !Array.isArray(req.params) ? req.params : {};
-    const explicitOwnerId =
-      typeof p.callerOwnerId === 'string' && p.callerOwnerId.trim().length > 0
-        ? p.callerOwnerId.trim()
-        : undefined;
-    const callerOwnerId = explicitOwnerId ?? connectionOwnerFallback;
-    const expectedDriver =
-      typeof p.expectedDriver === 'string' && p.expectedDriver.length > 0
-        ? p.expectedDriver
-        : undefined;
 
     switch (req.method) {
       case 'daemon.hello':
@@ -355,6 +643,7 @@ export async function startDaemonServer(
           pid: process.pid,
           activeSessions: pool.activeSessionCount,
         };
+
       case 'rpc.cancel': {
         const targetId = p.requestId;
         if (typeof targetId === 'number' || typeof targetId === 'string') {
@@ -362,6 +651,7 @@ export async function startDaemonServer(
         }
         return { cancelled: true };
       }
+
       case 'daemon.shutdown':
         if (pool.activeSessionCount > 0 && p.force !== true) {
           throw new Error(
@@ -372,49 +662,99 @@ export async function startDaemonServer(
           void close();
         });
         return { shuttingDown: true };
-      case 'targets.list':
-        return pool.listTargets(
-          String(p.driver ?? ''),
+    }
+
+    // Mint OpaqueCallerPrincipal once at the transport RPC boundary for all domain operations.
+    const principal = parseAndMintPrincipal(p.principal as CallerPrincipalPayload | undefined);
+
+    switch (req.method) {
+      case 'agents.list':
+        return pool.listAgents(
+          principal,
           typeof p.cwd === 'string' ? p.cwd : undefined,
           typeof p.pluginDataDir === 'string' ? p.pluginDataDir : undefined,
           parseCallerEnvParam(p.callerEnv),
         );
+
       case 'sessions.list':
-        return pool.listSessions(
-          Boolean(p.includeClosed),
-          callerOwnerId,
-          typeof p.driver === 'string' && p.driver.length > 0 ? p.driver : expectedDriver,
-        );
+        return pool.listSessions(principal, {
+          ...(parseSessionRoleParam(p.role) ? { role: parseSessionRoleParam(p.role) } : {}),
+          ...(typeof p.includeClosed === 'boolean' ? { includeClosed: p.includeClosed } : {}),
+        });
+
+      case 'sessions.listPaginated':
+        return pool.listSessionsPaginated(principal, {
+          ...(parseSessionRoleParam(p.role) ? { role: parseSessionRoleParam(p.role) } : {}),
+          ...(typeof p.includeClosed === 'boolean' ? { includeClosed: p.includeClosed } : {}),
+          ...(typeof p.includeArchived === 'boolean' ? { includeArchived: p.includeArchived } : {}),
+          ...(typeof p.offset === 'number' && Number.isFinite(p.offset) ? { offset: p.offset } : {}),
+          ...(typeof p.limit === 'number' && Number.isFinite(p.limit) ? { limit: p.limit } : {}),
+        });
+
       case 'sessions.listNative':
-        return pool.listNativeSessions({
-          driver: String(p.driver ?? expectedDriver ?? ''),
-          ...(typeof p.target === 'string' && p.target.trim().length > 0
-            ? { target: p.target.trim() }
+        return pool.listNativeSessions(principal, {
+          ...(typeof p.agent === 'string' && p.agent.trim().length > 0
+            ? { agent: p.agent.trim() }
             : {}),
           ...(typeof p.cwd === 'string' && p.cwd.trim().length > 0 ? { cwd: p.cwd.trim() } : {}),
           ...(typeof p.cursor === 'string' && p.cursor.trim().length > 0
             ? { cursor: p.cursor.trim() }
             : {}),
-          callerOwnerId,
+          ...(typeof p.includeDeleted === 'boolean' ? { includeDeleted: p.includeDeleted } : {}),
           ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
             ? { pluginDataDir: p.pluginDataDir }
             : {}),
           callerEnv: parseCallerEnvParam(p.callerEnv),
           signal: waitSignal,
         });
+
       case 'sessions.importNative':
-        return pool.importNativeSession({
-          driver: String(p.driver ?? expectedDriver ?? ''),
+        return pool.importNativeSession(principal, {
+          ...(parseSessionRoleParam(p.role) ? { role: parseSessionRoleParam(p.role) } : {}),
+          agent: String(p.agent ?? ''),
           nativeSessionId: String(p.nativeSessionId ?? ''),
           cwd: String(p.cwd ?? ''),
-          ...(typeof p.target === 'string' && p.target.trim().length > 0
-            ? { target: p.target.trim() }
-            : {}),
-          ...(typeof p.name === 'string' && p.name.trim().length > 0
-            ? { name: p.name.trim() }
-            : {}),
+          ...(typeof p.name === 'string' && p.name.trim().length > 0 ? { name: p.name.trim() } : {}),
           ...(typeof p.label === 'string' && p.label.trim().length > 0
             ? { label: p.label.trim() }
+            : {}),
+          ...(typeof p.title === 'string' && p.title.trim().length > 0
+            ? { title: p.title.trim() }
+            : {}),
+          ...(typeof p.includeDeleted === 'boolean' ? { includeDeleted: p.includeDeleted } : {}),
+          ...(p.runtime !== undefined
+            ? { runtime: assertRuntimePreference(p.runtime, 'runtime') }
+            : {}),
+          ...(p.permissionTier !== undefined
+            ? { permissionTier: assertPermissionTier(p.permissionTier, 'permissionTier') }
+            : {}),
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+          signal: waitSignal,
+        });
+
+      case 'sessions.runSubagent':
+        return pool.runSubagent(principal, validateRunSubagentRpc(p, waitSignal));
+
+      case 'sessions.sendSubagent':
+        return pool.sendSubagent(principal, validateSendSubagentRpc(p, waitSignal));
+
+      case 'sessions.createSideChat':
+        return pool.createSideChatSession(principal, validateCreateSideChatRpc(p));
+
+      case 'sessions.sendSideChat':
+        return pool.sendSideChat(principal, validateSendSideChatRpc(p, waitSignal));
+
+      case 'sessions.updateChoices': {
+        const input: UpdateSessionChoicesInput = {
+          sessionId: String(p.sessionId ?? ''),
+          ...(typeof p.expectedRevision === 'number' && Number.isFinite(p.expectedRevision)
+            ? { expectedRevision: Math.floor(p.expectedRevision) }
+            : {}),
+          ...(typeof p.agent === 'string' && p.agent.trim().length > 0
+            ? { agent: p.agent.trim() }
             : {}),
           ...(p.runtime !== undefined
             ? { runtime: assertRuntimePreference(p.runtime, 'runtime') }
@@ -422,224 +762,345 @@ export async function startDaemonServer(
           ...(p.permissionTier !== undefined
             ? { permissionTier: assertPermissionTier(p.permissionTier, 'permissionTier') }
             : {}),
-          callerOwnerId,
+          ...(p.model === null || typeof p.model === 'string' ? { model: p.model } : {}),
+          ...(p.effort === null || typeof p.effort === 'string' ? { effort: p.effort } : {}),
+          ...(parseCallerEnvParam(p.callerEnv) ? { callerEnv: parseCallerEnvParam(p.callerEnv) } : {}),
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+        };
+        return pool.updateSessionChoices(principal, input);
+      }
+
+      case 'sessions.updateMetadata': {
+        const rawPatch =
+          p.patch && typeof p.patch === 'object' && !Array.isArray(p.patch)
+            ? (p.patch as Record<string, unknown>)
+            : {};
+        const patch: UpdateSessionMetadataPatch = {
+          ...(rawPatch.title === null || typeof rawPatch.title === 'string'
+            ? { title: rawPatch.title }
+            : {}),
+          ...(typeof rawPatch.pinned === 'boolean' ? { pinned: rawPatch.pinned } : {}),
+          ...(typeof rawPatch.archived === 'boolean' ? { archived: rawPatch.archived } : {}),
+          ...(typeof rawPatch.dismissMainContext === 'boolean'
+            ? { dismissMainContext: rawPatch.dismissMainContext }
+            : {}),
+        };
+        return pool.updateSessionMetadata(principal, String(p.sessionId ?? ''), patch);
+      }
+
+      case 'sessions.steer':
+        return pool.steer(principal, String(p.sessionId ?? ''), String(p.message ?? ''), {
+          ...(typeof p.expectedTurnId === 'string' && p.expectedTurnId.length > 0
+            ? { expectedTurnId: p.expectedTurnId }
+            : {}),
+          ...(typeof p.includeTranscriptAfterSeq === 'number' &&
+          Number.isFinite(p.includeTranscriptAfterSeq)
+            ? { includeTranscriptAfterSeq: Math.max(0, Math.floor(p.includeTranscriptAfterSeq)) }
+            : {}),
+        });
+
+      case 'sessions.wait':
+        return pool.wait(principal, String(p.sessionId ?? ''), {
+          ...(typeof p.turnId === 'string' && p.turnId.length > 0 ? { turnId: p.turnId } : {}),
+          ...(typeof p.waitMs === 'number' && Number.isFinite(p.waitMs)
+            ? { waitMs: p.waitMs }
+            : {}),
+          waitSignal,
+        });
+
+      case 'sessions.respond':
+        return pool.respond(principal, validateRespondRpc(p, waitSignal));
+
+      case 'sessions.peek':
+        return pool.peek(principal, String(p.sessionId ?? ''), {
+          ...(typeof p.turnId === 'string' && p.turnId.length > 0 ? { turnId: p.turnId } : {}),
+          ...(typeof p.outputOffset === 'number' ? { outputOffset: p.outputOffset } : {}),
+          ...(typeof p.outputLimit === 'number' ? { outputLimit: p.outputLimit } : {}),
+          ...(typeof p.requestId === 'string' && p.requestId.length > 0
+            ? { requestId: p.requestId }
+            : {}),
+          ...(typeof p.detailsOffset === 'number' ? { detailsOffset: p.detailsOffset } : {}),
+          ...(typeof p.detailsLimit === 'number' ? { detailsLimit: p.detailsLimit } : {}),
+        });
+
+      case 'sessions.readTranscript': {
+        const knownBaseline = parseTranscriptBaselineParam(p.knownBaseline);
+        return pool.readTranscriptWithWait(
+          principal,
+          String(p.sessionId ?? ''),
+          typeof p.afterSeq === 'number' ? p.afterSeq : 0,
+          {
+            ...(p.scope === 'card' || p.scope === 'full' ? { scope: p.scope } : {}),
+            ...(typeof p.focusTurnId === 'string' && p.focusTurnId.length > 0
+              ? { focusTurnId: p.focusTurnId }
+              : {}),
+            ...(typeof p.turnsLimit === 'number' && Number.isFinite(p.turnsLimit)
+              ? { turnsLimit: p.turnsLimit }
+              : {}),
+            ...(typeof p.includeOutputForTurnId === 'string' && p.includeOutputForTurnId.length > 0
+              ? { includeOutputForTurnId: p.includeOutputForTurnId }
+              : {}),
+            ...(knownBaseline ? { knownBaseline } : {}),
+            ...(typeof p.knownCommandsRevision === 'number' &&
+            Number.isFinite(p.knownCommandsRevision)
+              ? { knownCommandsRevision: p.knownCommandsRevision }
+              : {}),
+            ...(typeof p.waitMs === 'number' && Number.isFinite(p.waitMs)
+              ? { waitMs: p.waitMs }
+              : {}),
+            waitSignal,
+          },
+        );
+      }
+
+      case 'sessions.readTurnOutput':
+        return pool.readTurnOutputBytes(
+          principal,
+          String(p.sessionId ?? ''),
+          String(p.turnId ?? ''),
+          typeof p.byteOffset === 'number' ? p.byteOffset : 0,
+          typeof p.maxBytes === 'number' ? p.maxBytes : undefined,
+        );
+
+      case 'sessions.promptRoots':
+        return pool.resolveAuthorizedPromptRoots(
+          principal,
+          String(p.sessionId ?? ''),
+          parseSessionRoleParam(p.expectedRole),
+        );
+
+      case 'sessions.cancel':
+        return pool.cancel(
+          principal,
+          String(p.sessionId ?? ''),
+          p.scope !== undefined ? assertCancelScope(p.scope, 'scope') : 'session',
+          {
+            ...(typeof p.expectedTurnId === 'string' && p.expectedTurnId.length > 0
+              ? { expectedTurnId: p.expectedTurnId }
+              : {}),
+            ...(typeof p.promoteKeepOpen === 'boolean'
+              ? { promoteKeepOpen: p.promoteKeepOpen }
+              : {}),
+          },
+        );
+
+      case 'sessions.delete':
+        return pool.deleteSession(principal, String(p.sessionId ?? ''));
+
+      case 'sessions.interruptByOwner':
+        return {
+          interruptedCount: await pool.interruptByOwner(principal),
+        };
+
+      case 'sessions.focusTranscript': {
+        if (principal.kind !== 'mcp_app' && principal.kind !== 'mcp_model') {
+          throw new AuthorizationError(
+            'AUTH_DENIED',
+            'focusTranscript requires an mcp_app or mcp_model principal.',
+          );
+        }
+        const sessionId = String(p.sessionId ?? '').trim();
+        if (!sessionId) {
+          throw new Error('sessions.focusTranscript requires sessionId.');
+        }
+        if (
+          (principal.kind === 'mcp_app' &&
+            (principal.appScope === 'card_scoped' || principal.appScope === 'session_scoped') &&
+            principal.boundSessionId !== sessionId)
+        ) {
+          throw new AuthorizationError(
+            'AUTH_OWNER_MISMATCH',
+            'Scoped view can only focus its own bound sessionId.',
+          );
+        }
+        pool.setFocusedSession(getPrincipalOwnerId(principal) ?? 'ui-global', sessionId);
+        return { ok: true, sessionId };
+      }
+
+      case 'sessions.getFocusedSession': {
+        if (principal.kind !== 'mcp_app' && principal.kind !== 'mcp_model') {
+          throw new AuthorizationError(
+            'AUTH_DENIED',
+            'getFocusedSession requires an mcp_app or mcp_model principal.',
+          );
+        }
+        return {
+          sessionId: pool.getFocusedSessionId(getPrincipalOwnerId(principal) ?? 'ui-global'),
+        };
+      }
+
+      case 'sessions.ackWake':
+        return pool.ackDetachedWake(
+          principal,
+          String(p.sessionId ?? ''),
+          p.mode === 'confirm' ? 'confirm' : 'claim',
+          typeof p.turnId === 'string' && p.turnId.length > 0 ? p.turnId : undefined,
+        );
+
+      case 'sessions.dismissStaleWake':
+        return pool.dismissStaleWake(principal, String(p.sessionId ?? ''));
+
+      case 'sessions.previewPeerContext':
+        return pool.previewPeerSessionContext(principal, String(p.sourceSessionId ?? ''));
+
+      case 'sessions.ackDelivery':
+        return pool.ackDelivery(
+          principal,
+          String(p.sessionId ?? ''),
+          typeof p.turnId === 'string' && p.turnId.length > 0 ? p.turnId : undefined,
+        );
+
+      case 'panel.setGlobalPreferences': {
+        if (!p.patch || typeof p.patch !== 'object' || Array.isArray(p.patch)) {
+          throw new Error('panel.setGlobalPreferences requires a patch object.');
+        }
+        const entrypoint: WorkbenchEntrypoint | undefined =
+          p.entrypoint === 'global' || p.entrypoint === 'aux_pane' ? p.entrypoint : undefined;
+        const mainContextPreview = parseContextSeedPreviewParam(p.mainContextPreview);
+        return pool.setGlobalPreferences(principal, p.patch as GlobalPreferencesPatch, {
+          ...(entrypoint ? { entrypoint } : {}),
+          ...(typeof p.agentId === 'string' && p.agentId.length > 0 ? { agentId: p.agentId } : {}),
+          ...(typeof p.cwd === 'string' && p.cwd.length > 0 ? { cwd: p.cwd } : {}),
+          ...(typeof p.includeSubagents === 'boolean'
+            ? { includeSubagents: p.includeSubagents }
+            : {}),
+          ...(mainContextPreview ? { mainContextPreview } : {}),
+          ...(typeof p.pluginDataDir === 'string' ? { pluginDataDir: p.pluginDataDir } : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+        });
+      }
+
+      case 'panel.getWorkbenchState': {
+        const entrypoint: WorkbenchEntrypoint | undefined =
+          p.entrypoint === 'global' || p.entrypoint === 'aux_pane' ? p.entrypoint : undefined;
+        const mainContextPreview = parseContextSeedPreviewParam(p.mainContextPreview);
+        const wbInput: GetWorkbenchStateInput = {
+          ...(entrypoint ? { entrypoint } : {}),
+          ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
+            ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
+            : {}),
+          ...(typeof p.agentId === 'string' && p.agentId.length > 0 ? { agentId: p.agentId } : {}),
+          ...(typeof p.includeSubagents === 'boolean'
+            ? { includeSubagents: p.includeSubagents }
+            : {}),
+          ...(typeof p.focusSessionId === 'string' && p.focusSessionId.length > 0
+            ? { focusSessionId: p.focusSessionId }
+            : {}),
+          ...(mainContextPreview ? { mainContextPreview } : {}),
           ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
             ? { pluginDataDir: p.pluginDataDir }
             : {}),
           callerEnv: parseCallerEnvParam(p.callerEnv),
-          signal: waitSignal,
-        });
-      case 'sessions.run':
-        return pool.run(validateRunRpc(p, callerOwnerId, waitSignal));
-      case 'sessions.resume':
-        return pool.resume(validateResumeRpc(p, callerOwnerId, waitSignal));
-      case 'sessions.steer':
-        return pool.steer(
-          String(p.sessionId ?? ''),
-          String(p.message ?? ''),
-          callerOwnerId,
-          expectedDriver,
-          typeof p.expectedTurnId === 'string' && p.expectedTurnId ? p.expectedTurnId : undefined,
-          p.origin === 'ui' ? 'ui' : 'parent',
-        );
-      case 'sessions.wait': {
-        const originParam: 'mcp' | 'ui' | 'observer' =
-          p.origin === 'ui' ? 'ui' : p.origin === 'observer' ? 'observer' : 'mcp';
-        const waitToken =
-          typeof p.waitToken === 'string' && p.waitToken.trim().length > 0
-            ? p.waitToken.trim()
-            : undefined;
-        const useTokenOrObserver =
-          originParam === 'observer' || (!explicitOwnerId && waitToken !== undefined);
-        return pool.wait(
-          String(p.sessionId ?? ''),
-          typeof p.waitMs === 'number' ? p.waitMs : undefined,
-          typeof p.afterSeq === 'number' ? p.afterSeq : undefined,
-          useTokenOrObserver ? undefined : callerOwnerId,
-          expectedDriver,
-          waitSignal,
-          typeof p.turnId === 'string' && p.turnId ? p.turnId : undefined,
-          originParam,
-          waitToken,
-        );
-      }
-      case 'sessions.peek': {
-        const originParam: 'mcp' | 'ui' = p.origin === 'ui' ? 'ui' : 'mcp';
-        const waitToken =
-          typeof p.waitToken === 'string' && p.waitToken.trim().length > 0
-            ? p.waitToken.trim()
-            : undefined;
-        const viewToken =
-          typeof p.viewToken === 'string' && p.viewToken.trim().length > 0
-            ? p.viewToken.trim()
-            : undefined;
-        const useTokenAuth =
-          !explicitOwnerId && (waitToken !== undefined || viewToken !== undefined);
-        return pool.peek(
-          String(p.sessionId ?? ''),
-          typeof p.afterSeq === 'number' ? p.afterSeq : undefined,
-          typeof p.limit === 'number' ? p.limit : undefined,
-          useTokenAuth ? undefined : callerOwnerId,
-          expectedDriver,
-          typeof p.outputOffset === 'number' ? p.outputOffset : undefined,
-          typeof p.outputLimit === 'number' ? p.outputLimit : undefined,
-          typeof p.requestId === 'string' && p.requestId.length > 0 ? p.requestId : undefined,
-          typeof p.detailsOffset === 'number' ? p.detailsOffset : undefined,
-          typeof p.detailsLimit === 'number' ? p.detailsLimit : undefined,
-          typeof p.turnId === 'string' && p.turnId.length > 0 ? p.turnId : undefined,
-          {
-            origin: originParam,
-            ...(waitToken ? { waitToken } : {}),
-            ...(viewToken ? { viewToken } : {}),
-          },
-        );
-      }
-      case 'sessions.readTranscript': {
-        const viewToken =
-          typeof p.viewToken === 'string' && p.viewToken.trim().length > 0
-            ? p.viewToken.trim()
-            : undefined;
-        const useTokenAuth = !explicitOwnerId && viewToken !== undefined;
-        return pool.readTranscript({
-          sessionId: String(p.sessionId ?? ''),
-          ...(typeof p.afterSeq === 'number' ? { afterSeq: p.afterSeq } : {}),
-          ...(p.scope === 'card' || p.scope === 'full' ? { scope: p.scope } : {}),
-          ...(typeof p.focusTurnId === 'string' && p.focusTurnId.length > 0
-            ? { focusTurnId: p.focusTurnId }
-            : {}),
-          ...(typeof p.turnsLimit === 'number' && Number.isFinite(p.turnsLimit)
-            ? { turnsLimit: p.turnsLimit }
-            : {}),
-          ...(typeof p.includeOutputForTurnId === 'string' && p.includeOutputForTurnId.length > 0
-            ? { includeOutputForTurnId: p.includeOutputForTurnId }
-            : {}),
-          ...(typeof p.knownTurnsVersion === 'string' && p.knownTurnsVersion.length > 0
-            ? { knownTurnsVersion: p.knownTurnsVersion }
-            : {}),
-          callerOwnerId: useTokenAuth ? undefined : callerOwnerId,
-          expectedDriver,
-          ...(viewToken ? { viewToken } : {}),
-        });
-      }
-      case 'sessions.promptRoots':
-        return pool.resolveAuthorizedPromptRoots(
-          String(p.sessionId ?? ''),
-          callerOwnerId,
-          expectedDriver,
-        );
-      case 'sessions.focusTranscript':
-        return pool.focusTranscriptSession(
-          String(p.driver ?? expectedDriver ?? ''),
-          String(p.sessionId ?? ''),
-          explicitOwnerId,
-        );
-      case 'sessions.viewerBootstrap':
-        return pool.resolveTranscriptViewerBootstrap({
-          driver: String(p.driver ?? expectedDriver ?? ''),
-          ...(explicitOwnerId ? { callerOwnerId: explicitOwnerId } : {}),
-          ...(typeof p.requestedSessionId === 'string' && p.requestedSessionId.trim().length > 0
-            ? { requestedSessionId: p.requestedSessionId.trim() }
-            : {}),
-          ...(typeof p.viewToken === 'string' && p.viewToken.trim().length > 0
-            ? { viewToken: p.viewToken.trim() }
-            : {}),
-        });
-      case 'sessions.ackWake':
-        return pool.acknowledgeConversationWake(
-          String(p.sessionId ?? ''),
-          callerOwnerId,
-          expectedDriver,
-          {
-            ...(typeof p.turnId === 'string' && p.turnId.trim().length > 0
-              ? { turnId: p.turnId.trim() }
-              : {}),
-            ...(p.lease === true ? { lease: true } : {}),
-            ...(p.release === true ? { release: true } : {}),
-          },
-        );
-      case 'sessions.respond':
-        return pool.respond(validateRespondRpc(p, callerOwnerId, waitSignal));
-      case 'sessions.interrupt':
-        return pool.interrupt(String(p.sessionId ?? ''), callerOwnerId, expectedDriver);
-      case 'sessions.cancel':
-        return pool.cancel(
-          String(p.sessionId ?? ''),
-          p.scope as import('../types.js').CancelScope | undefined,
-          callerOwnerId,
-          expectedDriver,
-        );
-      case 'sessions.interruptByOwner':
-        return {
-          interrupted: await pool.interruptByOwnerConversation(
-            String(p.ownerConversationId ?? ''),
-            typeof p.driver === 'string' && p.driver.length > 0 ? p.driver : expectedDriver,
-          ),
         };
-      case 'sessions.close':
-        return pool.close(String(p.sessionId ?? ''), callerOwnerId, expectedDriver);
-      case 'panel.globalState':
-        return pool.getGlobalPanelState({
-          driver: String(p.driver ?? expectedDriver ?? ''),
-          ...(typeof p.pluginDataDir === 'string' ? { pluginDataDir: p.pluginDataDir } : {}),
-          ...(typeof p.targetId === 'string' ? { targetId: p.targetId } : {}),
-          callerEnv: parseCallerEnvParam(p.callerEnv),
-        });
-      case 'panel.conversationState': {
-        if (!explicitOwnerId) {
-          throw new Error('panel.conversationState requires explicit callerOwnerId.');
-        }
-        return pool.getConversationPanelState({
-          driver: String(p.driver ?? expectedDriver ?? ''),
-          callerOwnerId: explicitOwnerId,
-          ...(typeof p.cwd === 'string' ? { cwd: p.cwd } : {}),
-          ...(typeof p.pluginDataDir === 'string' ? { pluginDataDir: p.pluginDataDir } : {}),
-          ...(typeof p.targetId === 'string' ? { targetId: p.targetId } : {}),
-          callerEnv: parseCallerEnvParam(p.callerEnv),
-        });
+        return pool.getWorkbenchState(principal, wbInput);
       }
-      case 'panel.setConversationDefaults': {
-        if (!explicitOwnerId) {
-          throw new Error('panel.setConversationDefaults requires explicit callerOwnerId.');
-        }
-        if (!p.patch || typeof p.patch !== 'object' || Array.isArray(p.patch)) {
-          throw new Error('panel.setConversationDefaults requires a patch object.');
-        }
-        return pool.setConversationDefaults({
-          driver: String(p.driver ?? expectedDriver ?? ''),
-          callerOwnerId: explicitOwnerId,
-          patch: p.patch as ConversationDefaultsPatch,
-          ...(typeof p.cwd === 'string' ? { cwd: p.cwd } : {}),
-          ...(typeof p.pluginDataDir === 'string' ? { pluginDataDir: p.pluginDataDir } : {}),
-          ...(typeof p.targetId === 'string' ? { targetId: p.targetId } : {}),
-          ...(p.changingModel === true ? { changingModel: true } : {}),
+
+      case 'panel.queryWorkbenchSessions': {
+        const qInput: QueryWorkbenchSessionsInput = {
+          ...(typeof p.cwd === 'string' && p.cwd.length > 0 ? { cwd: p.cwd } : {}),
+          ...(typeof p.cursor === 'string' && p.cursor.length > 0 ? { cursor: p.cursor } : {}),
+          ...(typeof p.limit === 'number' && Number.isFinite(p.limit) ? { limit: p.limit } : {}),
+          ...(typeof p.includeSubagents === 'boolean'
+            ? { includeSubagents: p.includeSubagents }
+            : {}),
+          ...(typeof p.includeArchived === 'boolean'
+            ? { includeArchived: p.includeArchived }
+            : {}),
+          ...(typeof p.searchQuery === 'string' ? { searchQuery: p.searchQuery } : {}),
+          ...(typeof p.focusSessionId === 'string' && p.focusSessionId.length > 0
+            ? { focusSessionId: p.focusSessionId }
+            : {}),
+          ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
+            ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
+            : {}),
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+        };
+        return pool.queryWorkbenchSessions(principal, qInput);
+      }
+
+      case 'fs.listDirectory':
+        return pool.listDirectory(principal, {
+          ...(typeof p.path === 'string' && p.path.length > 0 ? { path: p.path } : {}),
+          ...(typeof p.showHidden === 'boolean' ? { showHidden: p.showHidden } : {}),
           callerEnv: parseCallerEnvParam(p.callerEnv),
         });
-      }
-      case 'panel.setGlobalPreferences': {
-        if (typeof p.expectedRevision !== 'string' || p.expectedRevision.trim().length === 0) {
-          throw new Error('panel.setGlobalPreferences requires expectedRevision.');
-        }
-        if (!p.patch || typeof p.patch !== 'object' || Array.isArray(p.patch)) {
-          throw new Error('panel.setGlobalPreferences requires a patch object.');
-        }
-        return pool.setGlobalPreferences({
-          driver: String(p.driver ?? expectedDriver ?? ''),
-          expectedRevision: p.expectedRevision,
-          patch: p.patch as GlobalPreferencesPatch,
-          ...(typeof p.pluginDataDir === 'string' ? { pluginDataDir: p.pluginDataDir } : {}),
-          ...(typeof p.targetId === 'string' ? { targetId: p.targetId } : {}),
+
+      case 'fs.createDirectory':
+        return pool.createDirectory(principal, {
+          parentPath: String(p.parentPath ?? ''),
+          name: String(p.name ?? ''),
           callerEnv: parseCallerEnvParam(p.callerEnv),
         });
-      }
+
+      case 'workspaces.register':
+        if (typeof p.pluginDataDir !== 'string' || p.pluginDataDir.length === 0) {
+          throw new Error('workspaces.register requires pluginDataDir.');
+        }
+        return pool.registerWorkspace(principal, {
+          path: String(p.path ?? ''),
+          pluginDataDir: p.pluginDataDir,
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+        });
+
+      case 'workspaces.hide':
+        if (typeof p.pluginDataDir !== 'string' || p.pluginDataDir.length === 0) {
+          throw new Error('workspaces.hide requires pluginDataDir.');
+        }
+        return pool.hideWorkspace(principal, {
+          path: String(p.path ?? ''),
+          pluginDataDir: p.pluginDataDir,
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+        });
+
+      case 'workspaces.searchFiles':
+        return pool.searchWorkspaceFiles(principal, {
+          ...(typeof p.sessionId === 'string' && p.sessionId.length > 0
+            ? { sessionId: p.sessionId }
+            : {}),
+          ...(typeof p.cwd === 'string' && p.cwd.length > 0 ? { cwd: p.cwd } : {}),
+          ...(typeof p.query === 'string' ? { query: p.query } : {}),
+          ...(typeof p.limit === 'number' && Number.isFinite(p.limit) ? { limit: p.limit } : {}),
+          ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
+            ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
+            : {}),
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+        });
+
+      case 'workspaces.listSlashItems':
+        return pool.listSlashItems(principal, {
+          ...(typeof p.sessionId === 'string' && p.sessionId.length > 0
+            ? { sessionId: p.sessionId }
+            : {}),
+          ...(typeof p.cwd === 'string' && p.cwd.length > 0 ? { cwd: p.cwd } : {}),
+          ...(typeof p.query === 'string' ? { query: p.query } : {}),
+          ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
+            ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
+            : {}),
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+        });
+
       case 'panel.probeCatalog':
-        return pool.probeCatalog({
-          driver: String(p.driver ?? expectedDriver ?? ''),
-          ...(typeof p.targetId === 'string' ? { targetId: p.targetId } : {}),
-          ...(typeof p.cwd === 'string' ? { cwd: p.cwd } : {}),
+        if (typeof p.agentId !== 'string' || p.agentId.trim().length === 0) {
+          throw new Error('panel.probeCatalog requires agentId.');
+        }
+        return pool.probeCatalog(principal, {
+          agentId: p.agentId.trim(),
+          ...(typeof p.cwd === 'string' && p.cwd.length > 0 ? { cwd: p.cwd } : {}),
           ...(typeof p.pluginDataDir === 'string' ? { pluginDataDir: p.pluginDataDir } : {}),
           ...(typeof p.force === 'boolean' ? { force: p.force } : {}),
           callerEnv: parseCallerEnvParam(p.callerEnv),
         });
+
       default:
         throw new Error(`Unsupported daemon RPC method: ${req.method}`);
     }
@@ -651,7 +1112,6 @@ export async function startDaemonServer(
       return;
     }
     activeSockets.add(socket);
-    const connectionOwnerFallback = `ipc-conn-${randomUUID()}`;
     const socketRpcControllers = new Map<number | string, AbortController>();
     let socketPausedForDrain = false;
 
@@ -660,6 +1120,17 @@ export async function startDaemonServer(
       let line: string;
       try {
         line = `${JSON.stringify(res)}\n`;
+        const byteLen = Buffer.byteLength(line, 'utf8');
+        if (byteLen > MAX_IPC_LINE_BYTES) {
+          line = `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: res.id ?? null,
+            error: {
+              code: -32603,
+              message: `Daemon RPC response (${byteLen} bytes) exceeded MAX_IPC_LINE_BYTES (${MAX_IPC_LINE_BYTES} bytes).`,
+            },
+          })}\n`;
+        }
       } catch (err: unknown) {
         line = `${JSON.stringify({
           jsonrpc: '2.0',
@@ -791,23 +1262,22 @@ export async function startDaemonServer(
             : {}),
         };
 
-        void dispatch(
-          validatedReq,
-          connectionOwnerFallback,
-          rpcAbort.signal,
-          socketRpcControllers,
-        )
+        void dispatch(validatedReq, rpcAbort.signal, socketRpcControllers)
           .then(
             (result) => sendWithBackpressure({ jsonrpc: '2.0', id: reqId, result }),
-            (err: unknown) =>
-              sendWithBackpressure({
+            (err: unknown) => {
+              const authCode: AuthorizationErrorCode | undefined =
+                err instanceof AuthorizationError ? err.code : undefined;
+              return sendWithBackpressure({
                 jsonrpc: '2.0',
                 id: reqId,
                 error: {
-                  code: -32000,
+                  code: authCode ? -32001 : -32000,
                   message: err instanceof Error ? err.message : String(err),
+                  ...(authCode ? { data: { authErrorCode: authCode } } : {}),
                 },
-              }),
+              });
+            },
           )
           .finally(() => {
             socketRpcControllers.delete(reqId);

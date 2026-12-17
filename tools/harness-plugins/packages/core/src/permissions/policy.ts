@@ -10,7 +10,6 @@ import {
   assertRuntimePreference,
   assertTurnIntent,
   CANCEL_SCOPES,
-  clampPermissionTier,
   CODEX_WINDOWS_SANDBOX_MODES,
   INSPECT_ACTIONS,
   isCodexWindowsSandboxMode,
@@ -42,7 +41,6 @@ export {
   assertRuntimePreference,
   assertTurnIntent,
   CANCEL_SCOPES,
-  clampPermissionTier,
   CODEX_WINDOWS_SANDBOX_MODES,
   INSPECT_ACTIONS,
   isCodexWindowsSandboxMode,
@@ -95,62 +93,28 @@ export function truncateUtf8Safe(
     return { slice: text, byteLength: totalBytes, truncated: false };
   }
 
-  let lo = 0;
-  let hi = Math.min(text.length, maxUtf8Bytes);
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >>> 1;
-    const splitsPair =
-      mid > 0 &&
-      mid < text.length &&
-      text.charCodeAt(mid - 1) >= 0xd800 &&
-      text.charCodeAt(mid - 1) <= 0xdbff &&
-      text.charCodeAt(mid) >= 0xdc00 &&
-      text.charCodeAt(mid) <= 0xdfff;
-
-    if (!splitsPair) {
-      if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxUtf8Bytes) {
-        lo = mid;
-      } else {
-        hi = mid - 1;
-      }
-      continue;
-    }
-
-    if (mid - 1 > lo) {
-      const beforePair = mid - 1;
-      if (Buffer.byteLength(text.slice(0, beforePair), 'utf8') <= maxUtf8Bytes) {
-        lo = beforePair;
-      } else {
-        hi = beforePair - 1;
-      }
-      continue;
-    }
-
-    // `mid - 1 === lo`: `[lo, lo + 1]` is a surrogate pair at the lower boundary.
-    if (hi < lo + 2) {
-      hi = lo;
-      break;
-    }
-    const afterPair = lo + 2;
-    if (Buffer.byteLength(text.slice(0, afterPair), 'utf8') <= maxUtf8Bytes) {
-      lo = afterPair;
-    } else {
-      hi = lo;
-    }
+  // Every UTF-16 code unit encodes to >= 1 UTF-8 byte, so the truncated result can never exceed `maxUtf8Bytes` chars.
+  let upperChars = Math.min(text.length, maxUtf8Bytes);
+  if (
+    upperChars > 0 &&
+    upperChars < text.length &&
+    text.charCodeAt(upperChars - 1) >= 0xd800 &&
+    text.charCodeAt(upperChars - 1) <= 0xdbff &&
+    text.charCodeAt(upperChars) >= 0xdc00 &&
+    text.charCodeAt(upperChars) <= 0xdfff
+  ) {
+    upperChars -= 1;
   }
-
-  if (lo > 0 && lo < text.length) {
-    const prev = text.charCodeAt(lo - 1);
-    const curr = text.charCodeAt(lo);
-    if (prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff) {
-      lo -= 1;
-    }
+  const buf = Buffer.from(text.slice(0, upperChars), 'utf8');
+  let end = Math.min(buf.length, maxUtf8Bytes);
+  // Step back over UTF-8 continuation bytes (`10xxxxxx`) so multi-byte / 4-byte codepoints are never split.
+  while (end > 0 && end < buf.length && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
   }
-
-  const slice = text.slice(0, lo);
+  const slice = end === 0 ? '' : buf.toString('utf8', 0, end);
   return {
     slice,
-    byteLength: Buffer.byteLength(slice, 'utf8'),
+    byteLength: end,
     truncated: true,
   };
 }

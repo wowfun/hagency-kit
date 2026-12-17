@@ -12,9 +12,15 @@ export type OnApprovalRequest = 'ask' | 'deny';
 
 export type CancelScope = 'session' | 'turn';
 
-export type InspectAction = 'targets' | 'sessions' | 'native_sessions' | 'output' | 'request';
+export type InspectAction = 'agents' | 'sessions' | 'native_sessions' | 'output' | 'request';
 
 export type CodexWindowsSandboxMode = 'auto' | 'mxc' | 'unelevated' | 'elevated' | 'inherit';
+
+export type SessionRole = 'subagent' | 'side_chat';
+
+export type SideChatAccess = 'ui_private' | 'local_cli';
+
+export type TurnOrigin = 'parent' | 'worker' | 'user_resume' | 'user_side';
 
 export type SessionState =
   | 'starting'
@@ -73,10 +79,6 @@ export interface PendingActionRequest {
   readonly toolKind?: string;
   readonly operation?: 'read' | 'write' | 'delete' | 'execute' | 'other';
   readonly scopeKey?: string;
-  /**
-   * Set when multiple `allow_once` options or `choice` options represent a human decision
-   * (`Chooser Guard`), forbidding generic `decision="approved"` across live and remembered paths.
-   */
   readonly requiresExplicitSelection?: boolean;
   readonly locations?: readonly string[];
   readonly schemaSummary?: readonly string[];
@@ -103,12 +105,111 @@ export type PendingActionResolution =
   | { readonly outcome: 'denied'; readonly reason?: string }
   | { readonly outcome: 'cancelled' };
 
+export interface ResolvedInteractionRecord {
+  readonly requestId: string;
+  readonly turnId?: string;
+  readonly outcome: PendingActionResolution['outcome'];
+  readonly selectedOptionId?: string;
+  readonly selectedOptionLabel?: string;
+  readonly settledAt: number;
+}
+
+export interface ToolCallSearchMatch {
+  readonly line?: number;
+  readonly column?: number;
+  readonly preview: string;
+}
+
+export interface ToolCallSearchFileGroup {
+  readonly path: string;
+  readonly matches: readonly ToolCallSearchMatch[];
+}
+
+export interface ToolCallWebCitation {
+  readonly title: string;
+  readonly url: string;
+  readonly snippet?: string;
+}
+
+export interface ToolCallQuestionItem {
+  readonly id?: string;
+  readonly header?: string;
+  readonly question: string;
+  readonly answerSummary?: string;
+  readonly redacted?: boolean;
+}
+
+export type ToolCallPresentation =
+  | {
+      readonly kind: 'diff';
+      readonly path: string;
+      readonly oldText?: string;
+      readonly newText: string;
+      readonly addedLines?: number;
+      readonly removedLines?: number;
+    }
+  | {
+      readonly kind: 'terminal';
+      readonly command?: string;
+      readonly cwd?: string;
+      readonly exitCode?: number | null;
+      readonly signal?: string;
+      readonly background?: boolean;
+    }
+  | {
+      readonly kind: 'read';
+      readonly path: string;
+      readonly startLine?: number;
+      readonly endLine?: number;
+      readonly totalLines?: number;
+    }
+  | {
+      readonly kind: 'search';
+      readonly query: string;
+      readonly glob?: string;
+      readonly totalMatches?: number;
+      readonly fileGroups?: readonly ToolCallSearchFileGroup[];
+    }
+  | {
+      readonly kind: 'web';
+      readonly mode: 'search' | 'fetch';
+      readonly queryOrUrl: string;
+      readonly citations?: readonly ToolCallWebCitation[];
+    }
+  | {
+      readonly kind: 'code';
+      readonly language?: string;
+      readonly code: string;
+    }
+  | {
+      readonly kind: 'question';
+      readonly questions: readonly ToolCallQuestionItem[];
+    }
+  | {
+      readonly kind: 'io';
+      readonly inputJson?: string;
+      readonly outputJson?: string;
+    }
+  | { readonly kind: 'generic' };
+
+export type MessageSegmentRole = 'assistant' | 'thought';
+export type MessageSegmentMode = 'append' | 'replace';
+export type MessageSegmentPhase = 'commentary' | 'partial_answer' | 'final_answer';
+export type TimingProvenance = 'measured' | 'unmeasured';
+
+export interface SessionCommandDescriptor {
+  readonly name: string;
+  readonly description?: string;
+  readonly inputHint?: string;
+}
+
 export type SessionEventPayload =
   | {
       readonly type: 'turn_started';
       readonly turnId: string;
-      readonly origin?: 'parent' | 'worker' | 'user_resume';
+      readonly origin?: TurnOrigin;
       readonly promptPreview?: string;
+      readonly startedAt?: number;
     }
   | {
       readonly type: 'steer_injected';
@@ -116,8 +217,15 @@ export type SessionEventPayload =
       readonly origin: 'parent' | 'ui';
       readonly messagePreview: string;
     }
-  | { readonly type: 'text_delta'; readonly text: string }
-  | { readonly type: 'thought_delta'; readonly text: string }
+  | {
+      readonly type: 'message_segment';
+      readonly segmentId: string;
+      readonly role: MessageSegmentRole;
+      readonly mode: MessageSegmentMode;
+      readonly text: string;
+      readonly phase?: MessageSegmentPhase;
+      readonly final?: boolean;
+    }
   | {
       readonly type: 'status_note';
       readonly text: string;
@@ -126,10 +234,13 @@ export type SessionEventPayload =
   | {
       readonly type: 'tool_call';
       readonly toolCallId: string;
+      readonly parentCallId?: string;
       readonly title: string;
       readonly kind?: string;
       readonly status: 'pending' | 'in_progress' | 'completed' | 'failed';
       readonly locations?: readonly string[];
+      readonly inputText?: string;
+      readonly presentation?: ToolCallPresentation;
       readonly outputDelta?: string;
       readonly outputSnapshot?: string;
     }
@@ -162,8 +273,12 @@ export type SessionEventPayload =
       readonly type: 'turn_completed';
       readonly turnId: string;
       readonly stopReason: StopReason;
-      readonly finalText: string;
+      readonly outputPreview?: string;
       readonly diagnostic?: string;
+      readonly startedAt?: number;
+      readonly completedAt?: number;
+      readonly deliveryUncertain?: boolean;
+      readonly closingSegmentId?: string;
     };
 
 export interface SessionEvent {
@@ -190,12 +305,14 @@ export interface ModelOptionDescriptor {
   readonly isCustom?: boolean;
   readonly status?: 'active' | 'advertised' | 'cached' | 'custom';
   readonly defaultEffort?: string;
+  readonly contextWindowTokens?: number;
   readonly efforts: readonly EffortOptionDescriptor[];
 }
 
 export interface TargetModelCatalog {
   readonly driver: string;
   readonly targetId: string;
+  readonly catalogKey?: string;
   readonly origin: 'live-session' | 'probed' | 'cached' | 'unknown';
   readonly fetchedAt?: number;
   readonly defaultModel?: string;
@@ -210,7 +327,6 @@ export interface TargetModelCatalog {
 export type ChoiceProvenance =
   | 'review-enforced'
   | 'explicit'
-  | 'conversation'
   | 'workspace'
   | 'plugin'
   | 'global-target'
@@ -218,19 +334,49 @@ export type ChoiceProvenance =
   | 'built-in';
 
 export interface EffectiveSessionChoices {
-  readonly targetId?: string;
-  readonly targetProvenance?: ChoiceProvenance;
+  readonly agentId: string;
+  readonly driverId: 'acp' | 'codex';
+  readonly targetId: string;
+  readonly targetProvenance: ChoiceProvenance;
   readonly runtime: RuntimePreference;
   readonly runtimeProvenance: ChoiceProvenance;
   readonly requestedTier?: PermissionTier;
-  readonly effectiveMaxTier: PermissionTier;
-  readonly maxTierProvenance: ChoiceProvenance;
   readonly effectiveTier: PermissionTier;
   readonly tierProvenance: ChoiceProvenance;
   readonly model?: string;
   readonly modelProvenance?: ChoiceProvenance;
   readonly effort?: string;
   readonly effortProvenance?: ChoiceProvenance;
+}
+
+export interface SessionLaunchContext {
+  readonly cwd: string;
+  readonly additionalDirectories: readonly string[];
+}
+
+export interface SessionPinnedChoices {
+  readonly agentId: string;
+  readonly driver: 'acp' | 'codex';
+  readonly targetId: string;
+  readonly runtime: RuntimePreference;
+  readonly model?: string;
+  readonly effort?: string;
+  readonly requestedPermissionTier: PermissionTier;
+}
+
+export interface NativeSessionBinding {
+  readonly generation: number;
+  readonly provenance: 'native' | 'fresh_handoff';
+  readonly agentId: string;
+  readonly driver: string;
+  readonly targetId: string;
+  readonly nativeSessionId?: string;
+  readonly resolvedRuntime?: ResolvedRuntime;
+  readonly turnRange: {
+    readonly firstTurn: number;
+    readonly lastTurn?: number;
+  };
+  readonly tombstone?: 'delivery_uncertain';
 }
 
 export interface HydratedNativeTurn {
@@ -252,6 +398,7 @@ export interface NativeSessionSummary {
   readonly boundSessionName?: string;
   readonly boundElsewhere?: boolean;
   readonly historyHydrated?: boolean;
+  readonly deletedByUser?: boolean;
 }
 
 export interface NativeSessionListPage {
@@ -267,7 +414,6 @@ export interface DriverOpenSpec {
   readonly cwd: string;
   readonly additionalDirectories: readonly string[];
   readonly permissionTier: PermissionTier;
-  readonly maxPermissionTier: PermissionTier;
   readonly runtimePreference: RuntimePreference;
   readonly target?: string;
   readonly resumeNativeSessionId?: string;
@@ -285,17 +431,13 @@ export interface DriverOpenSpec {
 export interface DriverActionRequestInput
   extends Omit<PendingActionRequest, 'requestId' | 'sessionId' | 'createdAt'> {
   readonly paths?: readonly string[];
-  /**
-   * Optional provider-native request key (for example Codex JSON-RPC `RequestId`) so
-   * `sink.revokeActionByProviderKey` can cancel the exact pending prompt on `serverRequest/resolved`.
-   */
   readonly providerRequestKey?: string;
 }
 
 export interface DriverSessionSink {
   emit(payload: SessionEventPayload): void;
+  onCommandsObserved?(commands: readonly SessionCommandDescriptor[]): void;
   onClosed?(diagnostic?: string): void;
-  getMaxPermissionTier(): PermissionTier;
   requestAction(request: DriverActionRequestInput): Promise<PendingActionResolution>;
   revokeActionByProviderKey?(providerRequestKey: string, reason?: string): boolean;
   evaluateAccess(params: {
@@ -306,19 +448,52 @@ export interface DriverSessionSink {
   }): 'allow' | 'escalate';
 }
 
+export interface SeededMainContextInfo {
+  readonly messageCount: number;
+  readonly charCount: number;
+  readonly capturedAt: number;
+}
+
+export interface SeededMainContextPayload extends SeededMainContextInfo {
+  readonly text: string;
+}
+
+export interface PromptAttachmentInput {
+  readonly kind?: 'image' | 'file';
+  readonly name: string;
+  readonly mimeType: string;
+  readonly byteLength: number;
+  readonly dataBase64?: string;
+  readonly stagedHostPath?: string;
+  readonly sha256?: string;
+}
+
+export interface SessionAttachmentSummary {
+  readonly kind: 'image' | 'file';
+  readonly name: string;
+  readonly mimeType: string;
+  readonly byteLength: number;
+}
+
+export interface DriverTurnAttachment {
+  readonly kind: 'image' | 'file';
+  readonly name: string;
+  readonly mimeType: string;
+  readonly byteLength: number;
+  readonly targetPath: string;
+  readonly dataBase64?: string;
+}
+
 export interface DriverTurnOptions {
   readonly model?: string;
   readonly effort?: string;
+  readonly attachments?: readonly DriverTurnAttachment[];
 }
 
 export interface DriverTurnResult {
   readonly stopReason: StopReason;
   readonly finalText: string;
   readonly diagnostic?: string;
-  /**
-   * Set when the driver had to forcefully terminate an unresponsive subprocess
-   * during cancellation so `SessionPool` detaches the dead handle immediately.
-   */
   readonly handleClosed?: boolean;
 }
 
@@ -359,6 +534,7 @@ export interface TargetDescriptor {
   readonly binaryPath?: string;
   readonly version?: string;
   readonly homeDir?: string;
+  readonly catalogKey?: string;
   readonly isDefault?: boolean;
   readonly notes?: string;
 }
@@ -366,15 +542,12 @@ export interface TargetDescriptor {
 export interface SubagentDriver {
   readonly driverId: string;
   readonly supportsColdResume?: boolean;
-  resolveOpenDefaults?(config: SubagentGlobalConfig, targetId?: string): {
-    readonly runtime?: RuntimePreference;
-    readonly model?: string;
-    readonly effort?: string;
-  };
+  readonly maxPromptBytes?: number;
   listTargets(
     cwd?: string,
     pluginDataDir?: string,
     callerEnv?: Readonly<Record<string, string>>,
+    config?: SubagentGlobalConfig,
   ): Promise<readonly TargetDescriptor[]>;
   probeCatalog(options: {
     readonly targetId?: string;
@@ -404,20 +577,47 @@ export interface SubagentDriver {
   ): Promise<DriverSessionHandle>;
 }
 
+export interface SessionAllowedActions {
+  readonly canSend: boolean;
+  readonly canSteer: boolean;
+  readonly canInterrupt: boolean;
+  readonly canRespond: boolean;
+  readonly canClose: boolean;
+  readonly canDelete: boolean;
+  readonly canEditChoices: boolean;
+  readonly canEditMetadata: boolean;
+  readonly canAckWake: boolean;
+  readonly canDismissStaleWake?: boolean;
+}
+
 export interface SessionSummary {
   readonly sessionId: string;
+  readonly role: SessionRole;
+  readonly sideChatAccess?: SideChatAccess;
   readonly name?: string;
+  readonly title?: string;
+  readonly label?: string;
+  readonly pinned?: boolean;
+  readonly archived?: boolean;
+  readonly revision: number;
+  readonly stateRevision?: number;
+  readonly epochId?: string;
+  readonly agentId: string;
   readonly driver: string;
   readonly targetId: string;
   readonly nativeSessionId: string;
+  readonly activeGeneration: number;
+  readonly nativeBindings?: readonly NativeSessionBinding[];
   readonly resolvedRuntime?: ResolvedRuntime;
   readonly cwd: string;
   readonly additionalDirectories?: readonly string[];
+  readonly reviewLocked: boolean;
   readonly permissionTier: PermissionTier;
   readonly model?: string;
   readonly effort?: string;
-  readonly label?: string;
   readonly ownerConversationId?: string;
+  readonly delegationOwnerId?: string;
+  readonly originConversationId?: string;
   readonly activeTurnId?: string;
   readonly lastTurnId?: string;
   readonly transcriptFileUri?: string;
@@ -427,12 +627,16 @@ export interface SessionSummary {
     readonly steer: boolean;
     readonly resume: boolean;
   };
+  readonly allowedActions?: SessionAllowedActions;
+  readonly seededMainContext?: SeededMainContextInfo;
   readonly turnCount: number;
   readonly latestSeq: number;
   readonly pendingRequestCount: number;
   readonly lastOutputPreview?: string;
   readonly lastStopReason?: StopReason;
   readonly lastDiagnostic?: string;
+  readonly deliveryUncertain?: boolean;
+  readonly staleWake?: boolean;
   readonly createdAt: number;
   readonly updatedAt: number;
 }
@@ -450,28 +654,91 @@ export interface WaitSnapshot {
   readonly stopReason?: StopReason;
   readonly diagnostic?: string;
   readonly autoDeniedCount?: number;
+  readonly deliveryUncertain?: boolean;
   readonly pendingRequests?: readonly PendingActionRequest[];
   readonly omittedPendingRequests?: readonly OmittedPendingRequestSummary[];
   readonly omittedPendingTotalCount?: number;
   readonly alreadyResolved?: boolean;
   readonly waitToken?: string;
+  readonly transcript?: ReadTranscriptResult;
 }
 
-export interface GlobalPanelSnapshot {
-  readonly scopeMode: 'global';
-  readonly driver: string;
-  readonly globalConfigPath: string;
-  readonly globalConfigFileUri: string;
-  readonly configRevision: string;
-  readonly configError?: string;
+export interface DirectoryBreadcrumb {
+  readonly label: string;
+  readonly path: string;
+}
+
+export interface DirectoryEntrySummary {
+  readonly name: string;
+  readonly path: string;
+  readonly hidden: boolean;
+}
+
+export interface ListHostDirectoryResult {
+  readonly path: string;
+  readonly parentPath?: string;
+  readonly home: string;
+  readonly crumbs: readonly DirectoryBreadcrumb[];
+  readonly entries: readonly DirectoryEntrySummary[];
+  readonly truncated: boolean;
+}
+
+export interface RegisteredWorkspaceRecord {
+  readonly path: string;
+  readonly hidden: boolean;
+  readonly addedAt: number;
+  readonly updatedAt: number;
+}
+
+export type PreferenceScope = 'global' | 'subagent';
+
+export type WorkbenchEntrypoint = 'global' | 'aux_pane';
+
+export interface ContextSeedPreview {
+  readonly source: 'main_chat' | 'peer_session';
+  readonly ownerConversationId?: string;
+  readonly sourceSessionId?: string;
+  readonly sourceLabel?: string;
+  readonly workspaceCwd?: string;
+  readonly throughByteOffset?: number;
+  readonly throughSeq?: number;
+  readonly digest: string;
+  readonly messageCount: number;
+  readonly byteLength: number;
+}
+
+export type ContextSeedCommit =
+  | { readonly mode: 'none' }
+  | {
+      readonly mode: 'main_chat';
+      readonly ownerConversationId: string;
+      readonly throughByteOffset: number;
+      readonly digest: string;
+    }
+  | {
+      readonly mode: 'peer_session';
+      readonly sourceSessionId: string;
+      readonly throughSeq: number;
+      readonly digest: string;
+    };
+
+export interface ScopePreferencesView {
+  readonly scope: PreferenceScope;
+  readonly defaultAgent?: string;
+  readonly agentOverridden: boolean;
+  readonly effectiveDefaultAgent: string;
   readonly defaultPermissionTier: PermissionTier;
-  readonly maxPermissionTier: PermissionTier;
-  readonly globalMaxPermissionTier: PermissionTier;
-  readonly retainTranscripts: boolean;
+  readonly permissionTierOverridden: boolean;
+  readonly workspaceNarrowedPermissionTier?: PermissionTier;
   readonly runtime: RuntimePreference;
-  readonly defaultTarget?: string;
   readonly defaultModel?: string;
+  readonly modelOverridden: boolean;
   readonly defaultEffort?: string;
+  readonly effortOverridden: boolean;
+  readonly codexDefaults?: {
+    readonly defaultModel?: string;
+    readonly defaultEffort?: string;
+  };
   readonly targetDefaults?: Readonly<
     Record<
       string,
@@ -482,50 +749,103 @@ export interface GlobalPanelSnapshot {
       }
     >
   >;
-  readonly targets: readonly TargetDescriptor[];
-  readonly activeTargetId: string;
-  readonly catalog: TargetModelCatalog;
 }
 
-export interface ConversationOverrideState {
-  readonly defaultTarget?: string;
-  readonly runtime?: RuntimePreference;
-  readonly permissionTier?: PermissionTier;
-  readonly targetOverrides: Readonly<
-    Record<string, { readonly model?: string; readonly effort?: string }>
-  >;
-  readonly updatedAt: number;
-}
-
-export interface ConversationPanelSnapshot extends Omit<GlobalPanelSnapshot, 'scopeMode'> {
-  readonly scopeMode: 'conversation';
-  readonly ownerConversationId: string;
-  readonly cwd?: string;
-  readonly conversationOverrides?: ConversationOverrideState;
-  readonly effective: EffectiveSessionChoices;
+export interface WorkbenchWorkspaceGroup {
+  readonly cwd: string;
+  readonly hidden?: boolean;
+  readonly sessionCount: number;
+  readonly runningCount: number;
+  readonly pendingActionCount: number;
   readonly sessions: readonly SessionSummary[];
-  readonly applyWarning?: string;
-  readonly retiredSessionIds?: readonly string[];
+  readonly hasMore?: boolean;
+  readonly nextCursor?: string;
 }
 
-export type PanelSnapshot = GlobalPanelSnapshot | ConversationPanelSnapshot;
+export interface QueryWorkbenchSessionsResult {
+  readonly daemonInstanceId?: string;
+  readonly stateRevision: number;
+  readonly workspaceGroups: readonly WorkbenchWorkspaceGroup[];
+  readonly archivedSessions?: readonly SessionSummary[];
+  readonly archivedCount?: number;
+}
+
+export interface WorkbenchPanelSnapshot {
+  readonly scopeMode: 'workbench';
+  readonly protocolVersion: 2;
+  readonly daemonInstanceId?: string;
+  readonly stateRevision: number;
+  readonly entrypoint: WorkbenchEntrypoint;
+  readonly ownerConversationId?: string;
+  readonly defaultWorkspaceCwd?: string;
+  readonly focusedSessionId?: string;
+  readonly globalConfigPath: string;
+  readonly globalConfigFileUri: string;
+  readonly configError?: string;
+  readonly workspaces: readonly RegisteredWorkspaceRecord[];
+  readonly workspaceGroups: readonly WorkbenchWorkspaceGroup[];
+  readonly archivedSessionCount: number;
+  readonly agents: readonly TargetDescriptor[];
+  readonly activeAgentId: string;
+  readonly catalog: TargetModelCatalog;
+  readonly effectiveGlobal: EffectiveSessionChoices;
+  readonly effectiveSubagent: EffectiveSessionChoices;
+  readonly preferences: {
+    readonly global: ScopePreferencesView;
+    readonly subagent: ScopePreferencesView;
+    readonly general: {
+      readonly retainTranscripts: boolean;
+      readonly acpRuntime: RuntimePreference;
+      readonly codexRuntime: RuntimePreference;
+    };
+  };
+  readonly mainContextPreview?: ContextSeedPreview;
+}
+
+export type PanelSnapshot = WorkbenchPanelSnapshot;
+
+export interface TranscriptTurnSegment {
+  readonly segmentId: string;
+  readonly firstSeq: number;
+  readonly charOffset: number;
+  readonly charLength: number;
+  readonly byteOffset: number;
+  readonly byteLength: number;
+  readonly afterTool: boolean;
+  readonly isClosing: boolean;
+}
+
+export interface TranscriptBaseline {
+  readonly epochId: string;
+  readonly scopeKey: string;
+  readonly turnsRevision: number;
+}
 
 export interface TranscriptTurnRecord {
   readonly turnId: string;
   readonly turnNumber: number;
-  readonly origin: 'parent' | 'worker' | 'user_resume';
+  readonly origin: TurnOrigin;
+  readonly agentId?: string;
   readonly promptText: string;
+  readonly attachments?: readonly SessionAttachmentSummary[];
   readonly permissionTier: PermissionTier;
   readonly model?: string;
   readonly effort?: string;
-  readonly startedAt: number;
+  readonly startedAt?: number;
   readonly completedAt?: number;
+  readonly timingProvenance?: TimingProvenance;
   readonly stopReason?: StopReason;
   readonly diagnostic?: string;
   readonly autoDeniedCount?: number;
+  readonly deliveryUncertain?: boolean;
+  readonly closingSegmentId?: string;
+  readonly segments?: readonly TranscriptTurnSegment[];
+  readonly segmentsComplete?: boolean;
   readonly outputPreview?: string;
   readonly outputText?: string;
   readonly outputTotalChars?: number;
+  readonly outputByteLength?: number;
+  readonly outputNextByteOffset?: number;
   readonly outputTruncated?: boolean;
 }
 
@@ -536,20 +856,56 @@ export interface ReadTranscriptRequestOptions {
   readonly includeOutputForTurnId?: string;
   readonly outputOffset?: number;
   readonly outputLimit?: number;
-  readonly knownTurnsVersion?: string;
+  readonly knownBaseline?: TranscriptBaseline;
+  readonly knownCommandsRevision?: number;
+  readonly waitMs?: number;
 }
 
 export interface ReadTranscriptResult {
   readonly status: 'live' | 'retained' | 'expired';
+  readonly daemonInstanceId?: string;
   readonly session?: SessionSummary;
+  readonly epochId?: string;
+  readonly stateRevision?: number;
   readonly cursor: number;
+  readonly nextCursor?: number;
   readonly gapBeforeSeq?: number;
   readonly events: readonly SessionEvent[];
   readonly turns: readonly TranscriptTurnRecord[];
   readonly totalTurns?: number;
   readonly turnsHasMore?: boolean;
-  readonly turnsVersion?: string;
+  readonly baseline?: TranscriptBaseline;
+  readonly turnsSnapshotSeq?: number;
   readonly turnsOmitted?: boolean;
+  readonly waited?: boolean;
+  readonly commands?: readonly SessionCommandDescriptor[];
+  readonly commandsRevision?: number;
+  readonly commandsOmitted?: boolean;
   readonly pendingRequests: readonly PendingActionRequest[];
+  readonly resolvedInteractions?: readonly ResolvedInteractionRecord[];
   readonly needsConversationWake?: boolean;
+}
+
+export interface WorkspaceFileSearchItem {
+  readonly path: string;
+  readonly kind: 'file' | 'directory';
+}
+
+export interface SearchWorkspaceFilesResult {
+  readonly cwd?: string;
+  readonly items: readonly WorkspaceFileSearchItem[];
+  readonly truncated: boolean;
+}
+
+export interface SlashSkillItem {
+  readonly name: string;
+  readonly description?: string;
+  readonly scope: 'workspace' | 'user';
+}
+
+export interface ListSlashItemsResult {
+  readonly cwd?: string;
+  readonly commands: readonly SessionCommandDescriptor[];
+  readonly skills: readonly SlashSkillItem[];
+  readonly truncated: boolean;
 }

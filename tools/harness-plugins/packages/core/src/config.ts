@@ -1,15 +1,13 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { releaseDaemonLock, tryAcquireMutexLock } from './daemon/lock.js';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import {
   assertCodexWindowsSandboxMode,
   assertEffortIdentifier,
   assertPermissionTier,
   assertRuntimePreference,
-  clampPermissionTier,
   isEffortIdentifier,
   isPermissionTier,
   isRuntimePreference,
@@ -17,7 +15,29 @@ import {
   TIER_RANK,
 } from './permissions/policy.js';
 import { getEnvCaseInsensitive, resolveCallerHomeDir } from './process/env.js';
-import type { CodexWindowsSandboxMode, PermissionTier, RuntimePreference } from './types.js';
+import type {
+  CodexWindowsSandboxMode,
+  PermissionTier,
+  PreferenceScope,
+  RuntimePreference,
+} from './types.js';
+
+export const BUILTIN_ACP_PRESET_IDS: ReadonlySet<string> = new Set([
+  'agy',
+  'dsh',
+  'opencode',
+  'codex-acp',
+  'gemini',
+]);
+
+export interface ScopedConfigValues {
+  readonly defaultAgent?: string;
+  readonly defaultPermissionTier?: PermissionTier;
+  readonly acpDefaultTarget?: string;
+  readonly acpTargetDefaults?: Readonly<Record<string, AcpTargetDefaultPreferences>>;
+  readonly codexDefaultModel?: string;
+  readonly codexDefaultEffort?: string;
+}
 
 export interface AcpTargetConfig {
   readonly command: string;
@@ -34,8 +54,8 @@ export interface AcpTargetDefaultPreferences {
 }
 
 export interface SubagentGlobalConfig {
+  readonly defaultAgent?: string;
   readonly defaultPermissionTier: PermissionTier;
-  readonly maxPermissionTier: PermissionTier;
   readonly retainTranscripts: boolean;
   readonly sessionIdleTtlMs: number;
   readonly daemonIdleTtlMs: number;
@@ -50,8 +70,6 @@ export interface SubagentGlobalConfig {
     readonly runtime: RuntimePreference;
     readonly commands: {
       readonly posix?: string;
-      /** @deprecated Alias for `posix` kept for config backward compatibility. */
-      readonly wsl?: string;
       readonly windows?: string;
     };
     readonly defaultModel?: string;
@@ -60,11 +78,12 @@ export interface SubagentGlobalConfig {
     readonly suppressNotify: boolean;
     readonly env: Readonly<Record<string, string>>;
   };
+  readonly subagent?: ScopedConfigValues;
 }
 
 export interface LoadedConfigLayerValues {
+  readonly defaultAgent?: string;
   readonly defaultPermissionTier?: PermissionTier;
-  readonly maxPermissionTier?: PermissionTier;
   readonly retainTranscripts?: boolean;
   readonly acpRuntime?: RuntimePreference;
   readonly acpDefaultTarget?: string;
@@ -72,6 +91,103 @@ export interface LoadedConfigLayerValues {
   readonly codexRuntime?: RuntimePreference;
   readonly codexDefaultModel?: string;
   readonly codexDefaultEffort?: string;
+  readonly subagent?: ScopedConfigValues;
+}
+
+export function extractRawTierValues(
+  layer: LoadedConfigLayerValues,
+  scope: PreferenceScope,
+): ScopedConfigValues {
+  if (scope === 'subagent') {
+    const sub = layer.subagent;
+    if (!sub) return {};
+    const defaultAgent = sub.defaultAgent ?? sub.acpDefaultTarget;
+    return {
+      ...(defaultAgent !== undefined ? { defaultAgent } : {}),
+      ...(sub.defaultPermissionTier !== undefined
+        ? { defaultPermissionTier: sub.defaultPermissionTier }
+        : {}),
+      ...(sub.acpDefaultTarget !== undefined ? { acpDefaultTarget: sub.acpDefaultTarget } : {}),
+      ...(sub.acpTargetDefaults ? { acpTargetDefaults: sub.acpTargetDefaults } : {}),
+      ...(sub.codexDefaultModel !== undefined ? { codexDefaultModel: sub.codexDefaultModel } : {}),
+      ...(sub.codexDefaultEffort !== undefined
+        ? { codexDefaultEffort: sub.codexDefaultEffort }
+        : {}),
+    };
+  }
+  const defaultAgent = layer.defaultAgent ?? layer.acpDefaultTarget;
+  return {
+    ...(defaultAgent !== undefined ? { defaultAgent } : {}),
+    ...(layer.defaultPermissionTier !== undefined
+      ? { defaultPermissionTier: layer.defaultPermissionTier }
+      : {}),
+    ...(layer.acpDefaultTarget !== undefined ? { acpDefaultTarget: layer.acpDefaultTarget } : {}),
+    ...(layer.acpTargetDefaults ? { acpTargetDefaults: layer.acpTargetDefaults } : {}),
+    ...(layer.codexDefaultModel !== undefined
+      ? { codexDefaultModel: layer.codexDefaultModel }
+      : {}),
+    ...(layer.codexDefaultEffort !== undefined
+      ? { codexDefaultEffort: layer.codexDefaultEffort }
+      : {}),
+  };
+}
+
+export function projectLayerForScope(
+  layer: LoadedConfigLayerValues,
+  scope: PreferenceScope,
+): ScopedConfigValues {
+  if (scope === 'global') {
+    return extractRawTierValues(layer, 'global');
+  }
+  const scoped = layer.subagent;
+  const defaultAgent =
+    scoped?.defaultAgent ??
+    scoped?.acpDefaultTarget ??
+    layer.defaultAgent ??
+    layer.acpDefaultTarget;
+  const defaultPermissionTier = scoped?.defaultPermissionTier ?? layer.defaultPermissionTier;
+  const acpDefaultTarget = scoped?.acpDefaultTarget ?? layer.acpDefaultTarget;
+  const codexDefaultModel = scoped?.codexDefaultModel ?? layer.codexDefaultModel;
+  const codexDefaultEffort = scoped?.codexDefaultEffort ?? layer.codexDefaultEffort;
+
+  const targetKeys = new Set<string>([
+    ...Object.keys(layer.acpTargetDefaults ?? {}),
+    ...Object.keys(scoped?.acpTargetDefaults ?? {}),
+  ]);
+  let acpTargetDefaults: Record<string, AcpTargetDefaultPreferences> | undefined;
+  if (targetKeys.size > 0) {
+    acpTargetDefaults = {};
+    for (const id of targetKeys) {
+      const sEntry = scoped?.acpTargetDefaults?.[id];
+      const topEntry = layer.acpTargetDefaults?.[id];
+      const dModel = sEntry?.defaultModel ?? topEntry?.defaultModel;
+      const dEffort = sEntry?.defaultEffort ?? topEntry?.defaultEffort;
+      const dTier =
+        sEntry?.defaultPermissionTier ??
+        (scoped?.defaultPermissionTier !== undefined
+          ? undefined
+          : topEntry?.defaultPermissionTier);
+      if (dModel || dEffort || dTier) {
+        acpTargetDefaults[id] = {
+          ...(dModel ? { defaultModel: dModel } : {}),
+          ...(dEffort ? { defaultEffort: dEffort } : {}),
+          ...(dTier ? { defaultPermissionTier: dTier } : {}),
+        };
+      }
+    }
+    if (Object.keys(acpTargetDefaults).length === 0) {
+      acpTargetDefaults = undefined;
+    }
+  }
+
+  return {
+    ...(defaultAgent !== undefined ? { defaultAgent } : {}),
+    ...(defaultPermissionTier !== undefined ? { defaultPermissionTier } : {}),
+    ...(acpDefaultTarget !== undefined ? { acpDefaultTarget } : {}),
+    ...(acpTargetDefaults ? { acpTargetDefaults } : {}),
+    ...(codexDefaultModel !== undefined ? { codexDefaultModel } : {}),
+    ...(codexDefaultEffort !== undefined ? { codexDefaultEffort } : {}),
+  };
 }
 
 export interface LoadedHarnessPluginConfig {
@@ -86,7 +202,6 @@ export interface LoadedHarnessPluginConfig {
 
 export const DEFAULT_SUBAGENT_CONFIG: SubagentGlobalConfig = {
   defaultPermissionTier: 'workspace-write',
-  maxPermissionTier: 'workspace-write',
   retainTranscripts: true,
   sessionIdleTtlMs: 30 * 60_000,
   daemonIdleTtlMs: 10 * 60_000,
@@ -106,52 +221,31 @@ export const DEFAULT_SUBAGENT_CONFIG: SubagentGlobalConfig = {
 };
 
 export const HARNESS_PLUGIN_CONFIG_BASENAME = 'harness-plugins.json';
-export const RETIRED_SUBAGENT_CONFIG_BASENAME = 'subagents.json';
-export const CONFIG_REVISION_CONFLICT_CODE = 'CONFIG_REVISION_CONFLICT';
-
-export class LegacyConfigHoldError extends Error {
-  readonly code = 'LEGACY_CONFIG_HOLD';
-  readonly legacyPath: string;
-  readonly expectedPath: string;
-
-  constructor(legacyPath: string, expectedPath: string) {
-    super(
-      `Retired configuration file "${legacyPath}" detected without "${expectedPath}". Rename or migrate "${legacyPath}" to "${expectedPath}" so permission ceilings and pinned commands are preserved explicitly.`,
-    );
-    this.name = 'LegacyConfigHoldError';
-    this.legacyPath = legacyPath;
-    this.expectedPath = expectedPath;
-  }
-}
-
-export class ConfigRevisionConflictError extends Error {
-  readonly code = CONFIG_REVISION_CONFLICT_CODE;
-  readonly expectedRevision: string;
-  readonly currentRevision: string;
-
-  constructor(expectedRevision: string, currentRevision: string) {
-    super(
-      `${CONFIG_REVISION_CONFLICT_CODE}: global configuration changed on disk (expected revision "${expectedRevision}", found "${currentRevision}"). Reload panel state and retry.`,
-    );
-    this.name = 'ConfigRevisionConflictError';
-    this.expectedRevision = expectedRevision;
-    this.currentRevision = currentRevision;
-  }
-}
+export const EXTRA_HARNESS_PLUGIN_NAME = 'agy-extra-harness';
 
 const MAX_WORKSPACE_CONFIG_BYTES = 256 * 1024;
 
 const ALLOWED_TOP_KEYS = new Set([
   '$schema',
+  'defaultAgent',
   'defaultPermissionTier',
-  'maxPermissionTier',
   'retainTranscripts',
   'sessionIdleTtlMs',
   'daemonIdleTtlMs',
   'maxActiveSessions',
   'acp',
   'codex',
+  'subagent',
 ]);
+
+const ALLOWED_SCOPE_ENTRY_KEYS = new Set([
+  'defaultAgent',
+  'defaultPermissionTier',
+  'acp',
+  'codex',
+]);
+const ALLOWED_SCOPE_ACP_KEYS = new Set(['defaultTarget', 'targetDefaults']);
+const ALLOWED_SCOPE_CODEX_KEYS = new Set(['defaultModel', 'defaultEffort']);
 
 const ALLOWED_ACP_KEYS = new Set(['runtime', 'defaultTarget', 'targets', 'targetDefaults']);
 const ALLOWED_ACP_TARGET_KEYS = new Set([
@@ -176,15 +270,15 @@ const ALLOWED_CODEX_KEYS = new Set([
   'suppressNotify',
   'env',
 ]);
-const ALLOWED_CODEX_COMMANDS_KEYS = new Set(['posix', 'native', 'wsl', 'windows']);
+const ALLOWED_CODEX_COMMANDS_KEYS = new Set(['posix', 'native', 'windows']);
 
 const ALLOWED_PATCH_TOP_KEYS = new Set([
+  'defaultAgent',
   'defaultPermissionTier',
-  'maxPermissionTier',
-  'confirmWidenCeiling',
   'retainTranscripts',
   'acp',
   'codex',
+  'subagent',
 ]);
 const ALLOWED_PATCH_CODEX_KEYS = new Set(['runtime', 'defaultModel', 'defaultEffort']);
 const ALLOWED_PATCH_ACP_KEYS = new Set(['runtime', 'defaultTarget', 'targetDefaults']);
@@ -194,16 +288,9 @@ interface CachedMergedConfigEntry {
   readonly loaded: LoadedHarnessPluginConfig;
 }
 
-interface CachedGlobalRevisionEntry {
-  readonly stamp: string;
-  readonly snapshot: GlobalConfigRevisionSnapshot;
-}
-
 const MAX_CACHE_ENTRIES = 64;
 const mergedConfigCache = new Map<string, CachedMergedConfigEntry>();
-const globalRevisionCache = new Map<string, CachedGlobalRevisionEntry>();
 const warnedUnknownKeys = new Set<string>();
-const warnedIgnoredLegacyFiles = new Set<string>();
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
@@ -222,22 +309,16 @@ function warnUnknownKeys(
     if (!allowed.has(key)) {
       const warnId = `${context}::${key}`;
       if (!warnedUnknownKeys.has(warnId)) {
+        if (warnedUnknownKeys.size >= 256) {
+          const oldest = warnedUnknownKeys.values().next().value;
+          if (oldest !== undefined) warnedUnknownKeys.delete(oldest);
+        }
         warnedUnknownKeys.add(warnId);
         process.stderr.write(
-          `[hagency-subagent-config] Ignoring unknown configuration key "${key}" in ${context}.\n`,
+          `[hagency-extra-harness-config] Ignoring unknown configuration key "${key}" in ${context}.\n`,
         );
       }
     }
-  }
-}
-
-function warnIgnoredLegacyConfigOnce(legacyPath: string, activePath: string): void {
-  const key = `${legacyPath}=>${activePath}`;
-  if (!warnedIgnoredLegacyFiles.has(key)) {
-    warnedIgnoredLegacyFiles.add(key);
-    process.stderr.write(
-      `[hagency-subagent-config] Ignoring retired configuration file "${legacyPath}" because "${activePath}" is present.\n`,
-    );
   }
 }
 
@@ -274,9 +355,17 @@ function statConfigFile(
   }
 }
 
+const MAX_TRUSTED_CONFIG_FILE_BYTES = 1024 * 1024;
+
 function readTrustedJsonStrict(filePath: string): Record<string, unknown> {
   let raw: string;
   try {
+    const st = statSync(filePath);
+    if (st.size > MAX_TRUSTED_CONFIG_FILE_BYTES) {
+      throw new Error(
+        `Configuration file exceeds ${MAX_TRUSTED_CONFIG_FILE_BYTES} bytes (${st.size} bytes).`,
+      );
+    }
     raw = readFileSync(filePath, 'utf8');
   } catch (err: unknown) {
     throw new Error(
@@ -333,42 +422,175 @@ function parseNonEmptyString(val: unknown, context: string): string {
   return val.trim();
 }
 
+function parseTrustedScopedSection(
+  baseScope: ScopedConfigValues | undefined,
+  rawScope: unknown,
+  context: string,
+): { readonly merged: ScopedConfigValues; readonly layer: ScopedConfigValues } {
+  if (!isPlainObject(rawScope)) {
+    throw new Error(`Invalid ${context}: expected an object.`);
+  }
+  warnUnknownKeys(rawScope, ALLOWED_SCOPE_ENTRY_KEYS, context);
+
+  const layerDefaultAgent =
+    rawScope.defaultAgent !== undefined
+      ? parseNonEmptyString(rawScope.defaultAgent, `${context}.defaultAgent`)
+      : undefined;
+  const layerDefaultTier =
+    rawScope.defaultPermissionTier !== undefined
+      ? assertPermissionTier(rawScope.defaultPermissionTier, `${context}.defaultPermissionTier`)
+      : undefined;
+
+  let layerAcpDefaultTarget: string | undefined;
+  const mergedTargetDefaults: Record<string, AcpTargetDefaultPreferences> = {
+    ...(baseScope?.acpTargetDefaults ?? {}),
+  };
+  const layerTargetDefaults: Record<string, AcpTargetDefaultPreferences> = {};
+
+  if (rawScope.acp !== undefined) {
+    if (!isPlainObject(rawScope.acp)) {
+      throw new Error(`Invalid ${context}.acp: expected an object.`);
+    }
+    warnUnknownKeys(rawScope.acp, ALLOWED_SCOPE_ACP_KEYS, `${context}.acp`);
+    if (rawScope.acp.defaultTarget !== undefined) {
+      layerAcpDefaultTarget = parseNonEmptyString(
+        rawScope.acp.defaultTarget,
+        `${context}.acp.defaultTarget`,
+      );
+    }
+    if (rawScope.acp.targetDefaults !== undefined) {
+      if (!isPlainObject(rawScope.acp.targetDefaults)) {
+        throw new Error(`Invalid ${context}.acp.targetDefaults: expected an object.`);
+      }
+      for (const [targetId, entry] of Object.entries(rawScope.acp.targetDefaults)) {
+        if (!isPlainObject(entry)) {
+          throw new Error(`Invalid ${context}.acp.targetDefaults.${targetId}: expected an object.`);
+        }
+        warnUnknownKeys(
+          entry,
+          ALLOWED_ACP_TARGET_DEFAULT_KEYS,
+          `${context}.acp.targetDefaults.${targetId}`,
+        );
+        const dModel =
+          entry.defaultModel !== undefined
+            ? parseNonEmptyString(
+                entry.defaultModel,
+                `${context}.acp.targetDefaults.${targetId}.defaultModel`,
+              )
+            : undefined;
+        const dEffort =
+          entry.defaultEffort !== undefined
+            ? assertEffortIdentifier(
+                entry.defaultEffort,
+                `${context}.acp.targetDefaults.${targetId}.defaultEffort`,
+              )
+            : undefined;
+        const dTier =
+          entry.defaultPermissionTier !== undefined
+            ? assertPermissionTier(
+                entry.defaultPermissionTier,
+                `${context}.acp.targetDefaults.${targetId}.defaultPermissionTier`,
+              )
+            : undefined;
+
+        const prev = mergedTargetDefaults[targetId];
+        const nextEntry: AcpTargetDefaultPreferences = {
+          ...(dModel ?? prev?.defaultModel ? { defaultModel: dModel ?? prev?.defaultModel } : {}),
+          ...(dEffort ?? prev?.defaultEffort
+            ? { defaultEffort: dEffort ?? prev?.defaultEffort }
+            : {}),
+          ...(dTier ?? prev?.defaultPermissionTier
+            ? { defaultPermissionTier: dTier ?? prev?.defaultPermissionTier }
+            : {}),
+        };
+        if (Object.keys(nextEntry).length > 0) {
+          mergedTargetDefaults[targetId] = nextEntry;
+        }
+        layerTargetDefaults[targetId] = {
+          ...(dModel ? { defaultModel: dModel } : {}),
+          ...(dEffort ? { defaultEffort: dEffort } : {}),
+          ...(dTier ? { defaultPermissionTier: dTier } : {}),
+        };
+      }
+    }
+  }
+
+  let layerCodexModel: string | undefined;
+  let layerCodexEffort: string | undefined;
+  if (rawScope.codex !== undefined) {
+    if (!isPlainObject(rawScope.codex)) {
+      throw new Error(`Invalid ${context}.codex: expected an object.`);
+    }
+    warnUnknownKeys(rawScope.codex, ALLOWED_SCOPE_CODEX_KEYS, `${context}.codex`);
+    if (rawScope.codex.defaultModel !== undefined) {
+      layerCodexModel = parseNonEmptyString(
+        rawScope.codex.defaultModel,
+        `${context}.codex.defaultModel`,
+      );
+    }
+    if (rawScope.codex.defaultEffort !== undefined) {
+      layerCodexEffort = assertEffortIdentifier(
+        rawScope.codex.defaultEffort,
+        `${context}.codex.defaultEffort`,
+      );
+    }
+  }
+
+  const mergedDefaultAgent = layerDefaultAgent ?? baseScope?.defaultAgent;
+  const mergedTier = layerDefaultTier ?? baseScope?.defaultPermissionTier;
+  const mergedAcpDefaultTarget = layerAcpDefaultTarget ?? baseScope?.acpDefaultTarget;
+  const mergedCodexModel = layerCodexModel ?? baseScope?.codexDefaultModel;
+  const mergedCodexEffort = layerCodexEffort ?? baseScope?.codexDefaultEffort;
+
+  return {
+    merged: {
+      ...(mergedDefaultAgent !== undefined ? { defaultAgent: mergedDefaultAgent } : {}),
+      ...(mergedTier !== undefined ? { defaultPermissionTier: mergedTier } : {}),
+      ...(mergedAcpDefaultTarget !== undefined ? { acpDefaultTarget: mergedAcpDefaultTarget } : {}),
+      ...(Object.keys(mergedTargetDefaults).length > 0
+        ? { acpTargetDefaults: mergedTargetDefaults }
+        : {}),
+      ...(mergedCodexModel !== undefined ? { codexDefaultModel: mergedCodexModel } : {}),
+      ...(mergedCodexEffort !== undefined ? { codexDefaultEffort: mergedCodexEffort } : {}),
+    },
+    layer: {
+      ...(layerDefaultAgent !== undefined ? { defaultAgent: layerDefaultAgent } : {}),
+      ...(layerDefaultTier !== undefined ? { defaultPermissionTier: layerDefaultTier } : {}),
+      ...(layerAcpDefaultTarget !== undefined ? { acpDefaultTarget: layerAcpDefaultTarget } : {}),
+      ...(Object.keys(layerTargetDefaults).length > 0
+        ? { acpTargetDefaults: layerTargetDefaults }
+        : {}),
+      ...(layerCodexModel !== undefined ? { codexDefaultModel: layerCodexModel } : {}),
+      ...(layerCodexEffort !== undefined ? { codexDefaultEffort: layerCodexEffort } : {}),
+    },
+  };
+}
+
 function parseTrustedLayer(
   base: SubagentGlobalConfig,
   raw: Record<string, unknown>,
   sourcePath: string,
-  explicitCeiling?: PermissionTier,
 ): { readonly config: SubagentGlobalConfig; readonly layer: LoadedConfigLayerValues } {
   warnUnknownKeys(raw, ALLOWED_TOP_KEYS, `"${sourcePath}"`);
 
-  const layerMaxTier =
-    raw.maxPermissionTier !== undefined
-      ? assertPermissionTier(raw.maxPermissionTier, `${sourcePath}#maxPermissionTier`)
-      : undefined;
-  const unclampedMaxTier = layerMaxTier ?? base.maxPermissionTier;
-  const maxPermissionTier = explicitCeiling
-    ? minPermissionTier(unclampedMaxTier, explicitCeiling)
-    : unclampedMaxTier;
+  let defaultAgent = base.defaultAgent;
+  let layerDefaultAgent: string | undefined;
+  if (raw.defaultAgent !== undefined) {
+    layerDefaultAgent = parseNonEmptyString(raw.defaultAgent, `defaultAgent in "${sourcePath}"`);
+    defaultAgent = layerDefaultAgent;
+  }
 
   const layerDefaultTier =
     raw.defaultPermissionTier !== undefined
       ? assertPermissionTier(raw.defaultPermissionTier, `${sourcePath}#defaultPermissionTier`)
       : undefined;
-  const rawDefaultTier = layerDefaultTier ?? base.defaultPermissionTier;
-
-  const defaultPermissionTier = clampPermissionTier(
-    rawDefaultTier,
-    rawDefaultTier,
-    maxPermissionTier,
-  );
+  const defaultPermissionTier = layerDefaultTier ?? base.defaultPermissionTier;
 
   let retainTranscripts = base.retainTranscripts;
   let layerRetainTranscripts: boolean | undefined;
   if (raw.retainTranscripts !== undefined) {
     if (typeof raw.retainTranscripts !== 'boolean') {
-      throw new Error(
-        `Invalid retainTranscripts in "${sourcePath}": expected a boolean.`,
-      );
+      throw new Error(`Invalid retainTranscripts in "${sourcePath}": expected a boolean.`);
     }
     layerRetainTranscripts = raw.retainTranscripts;
     retainTranscripts = raw.retainTranscripts;
@@ -409,9 +631,7 @@ function parseTrustedLayer(
       !Number.isInteger(raw.maxActiveSessions) ||
       raw.maxActiveSessions < 1
     ) {
-      throw new Error(
-        `Invalid maxActiveSessions in "${sourcePath}": must be an integer >= 1.`,
-      );
+      throw new Error(`Invalid maxActiveSessions in "${sourcePath}": must be an integer >= 1.`);
     }
     maxActiveSessions = raw.maxActiveSessions;
   }
@@ -448,14 +668,15 @@ function parseTrustedLayer(
         throw new Error(`Invalid acp.targets in "${sourcePath}": expected an object.`);
       }
       for (const [key, entry] of Object.entries(raw.acp.targets)) {
+        if (key.trim().toLowerCase() === 'codex') {
+          throw new Error(
+            `Invalid acp.targets.${key} in "${sourcePath}": agent ID "codex" is reserved for @hagency/subagent-driver-codex (use "codex-acp" for the ACP adapter).`,
+          );
+        }
         if (!isPlainObject(entry)) {
           throw new Error(`Invalid acp.targets.${key} in "${sourcePath}": expected an object.`);
         }
-        warnUnknownKeys(
-          entry,
-          ALLOWED_ACP_TARGET_KEYS,
-          `"${sourcePath}"#acp.targets.${key}`,
-        );
+        warnUnknownKeys(entry, ALLOWED_ACP_TARGET_KEYS, `"${sourcePath}"#acp.targets.${key}`);
         const command = parseNonEmptyString(
           entry.command,
           `acp.targets.${key}.command in "${sourcePath}"`,
@@ -532,20 +753,11 @@ function parseTrustedLayer(
                 `${sourcePath}#acp.targetDefaults.${targetId}.defaultPermissionTier`,
               )
             : undefined;
-        const clampedTargetTier =
-          rawTargetTier !== undefined
-            ? minPermissionTier(rawTargetTier, maxPermissionTier)
-            : undefined;
 
         const prev = mergedTargetDefaults[targetId];
         const nextModel = defaultModel ?? prev?.defaultModel;
         const nextEffort = defaultEffort ?? prev?.defaultEffort;
-        const nextTier =
-          clampedTargetTier !== undefined
-            ? clampedTargetTier
-            : prev?.defaultPermissionTier !== undefined
-              ? minPermissionTier(prev.defaultPermissionTier, maxPermissionTier)
-              : undefined;
+        const nextTier = rawTargetTier ?? prev?.defaultPermissionTier;
 
         const mergedEntry: AcpTargetDefaultPreferences = {
           ...(nextModel ? { defaultModel: nextModel } : {}),
@@ -558,24 +770,15 @@ function parseTrustedLayer(
         layerTargetDefaults[targetId] = {
           ...(defaultModel ? { defaultModel } : {}),
           ...(defaultEffort ? { defaultEffort } : {}),
-          ...(clampedTargetTier ? { defaultPermissionTier: clampedTargetTier } : {}),
+          ...(rawTargetTier ? { defaultPermissionTier: rawTargetTier } : {}),
         };
       }
     }
   }
 
-  for (const [targetId, td] of Object.entries(mergedTargetDefaults)) {
-    if (td.defaultPermissionTier !== undefined) {
-      mergedTargetDefaults[targetId] = {
-        ...td,
-        defaultPermissionTier: minPermissionTier(td.defaultPermissionTier, maxPermissionTier),
-      };
-    }
-  }
-
   let codexRuntime = base.codex.runtime;
   let layerCodexRuntime: RuntimePreference | undefined;
-  let codexPosixCmd = base.codex.commands.posix ?? base.codex.commands.wsl;
+  let codexPosixCmd = base.codex.commands.posix;
   let codexWinCmd = base.codex.commands.windows;
   let codexDefaultModel = base.codex.defaultModel;
   let layerCodexDefaultModel: string | undefined;
@@ -597,11 +800,8 @@ function parseTrustedLayer(
     }
     if (raw.codex.command !== undefined) {
       const cmd = parseNonEmptyString(raw.codex.command, `codex.command in "${sourcePath}"`);
-      if (process.platform === 'win32') {
-        codexWinCmd = cmd;
-      } else {
-        codexPosixCmd = cmd;
-      }
+      if (process.platform === 'win32') codexWinCmd = cmd;
+      else codexPosixCmd = cmd;
     }
     if (raw.codex.commands !== undefined) {
       if (!isPlainObject(raw.codex.commands)) {
@@ -612,12 +812,6 @@ function parseTrustedLayer(
         ALLOWED_CODEX_COMMANDS_KEYS,
         `"${sourcePath}"#codex.commands`,
       );
-      if (raw.codex.commands.wsl !== undefined) {
-        codexPosixCmd = parseNonEmptyString(
-          raw.codex.commands.wsl,
-          `codex.commands.wsl in "${sourcePath}"`,
-        );
-      }
       if (raw.codex.commands.native !== undefined) {
         const nat = parseNonEmptyString(
           raw.codex.commands.native,
@@ -661,9 +855,7 @@ function parseTrustedLayer(
     }
     if (raw.codex.suppressNotify !== undefined) {
       if (typeof raw.codex.suppressNotify !== 'boolean') {
-        throw new Error(
-          `Invalid codex.suppressNotify in "${sourcePath}": expected a boolean.`,
-        );
+        throw new Error(`Invalid codex.suppressNotify in "${sourcePath}": expected a boolean.`);
       }
       codexSuppressNotify = raw.codex.suppressNotify;
     }
@@ -672,10 +864,26 @@ function parseTrustedLayer(
     }
   }
 
+  let mergedSubagent = base.subagent;
+  let layerSubagent: ScopedConfigValues | undefined;
+
+  if (raw.subagent !== undefined) {
+    const parsedSub = parseTrustedScopedSection(
+      base.subagent,
+      raw.subagent,
+      `"${sourcePath}"#subagent`,
+    );
+    mergedSubagent = parsedSub.merged;
+    layerSubagent = parsedSub.layer;
+  }
+
+  const hasMergedSubagent = Boolean(mergedSubagent && Object.keys(mergedSubagent).length > 0);
+  const hasLayerSubagent = Boolean(layerSubagent && Object.keys(layerSubagent).length > 0);
+
   return {
     config: {
+      ...(defaultAgent ? { defaultAgent } : {}),
       defaultPermissionTier,
-      maxPermissionTier,
       retainTranscripts,
       sessionIdleTtlMs,
       daemonIdleTtlMs,
@@ -689,7 +897,7 @@ function parseTrustedLayer(
       codex: {
         runtime: codexRuntime,
         commands: {
-          ...(codexPosixCmd ? { posix: codexPosixCmd, wsl: codexPosixCmd } : {}),
+          ...(codexPosixCmd ? { posix: codexPosixCmd } : {}),
           ...(codexWinCmd ? { windows: codexWinCmd } : {}),
         },
         ...(codexDefaultModel ? { defaultModel: codexDefaultModel } : {}),
@@ -698,12 +906,11 @@ function parseTrustedLayer(
         suppressNotify: codexSuppressNotify,
         env: codexEnv,
       },
+      ...(hasMergedSubagent && mergedSubagent ? { subagent: mergedSubagent } : {}),
     },
     layer: {
-      ...(layerDefaultTier !== undefined
-        ? { defaultPermissionTier: minPermissionTier(layerDefaultTier, maxPermissionTier) }
-        : {}),
-      ...(layerMaxTier !== undefined ? { maxPermissionTier: maxPermissionTier } : {}),
+      ...(layerDefaultAgent !== undefined ? { defaultAgent: layerDefaultAgent } : {}),
+      ...(layerDefaultTier !== undefined ? { defaultPermissionTier: layerDefaultTier } : {}),
       ...(layerRetainTranscripts !== undefined
         ? { retainTranscripts: layerRetainTranscripts }
         : {}),
@@ -719,28 +926,123 @@ function parseTrustedLayer(
       ...(layerCodexDefaultEffort !== undefined
         ? { codexDefaultEffort: layerCodexDefaultEffort }
         : {}),
+      ...(hasLayerSubagent && layerSubagent ? { subagent: layerSubagent } : {}),
     },
   };
+}
+
+function validateUntrustedWorkspaceAgentId(
+  rawCandidate: unknown,
+  trusted: SubagentGlobalConfig,
+  context: string,
+  acpOnly = false,
+): string | undefined {
+  if (typeof rawCandidate !== 'string' || rawCandidate.trim().length === 0) {
+    return undefined;
+  }
+  const candidate = rawCandidate.trim();
+  const isKnown =
+    (!acpOnly && candidate === 'codex') ||
+    BUILTIN_ACP_PRESET_IDS.has(candidate) ||
+    Object.prototype.hasOwnProperty.call(trusted.acp.targets, candidate);
+  if (!isKnown) {
+    const warnId = `ws-unknown-agent::${context}::${candidate}`;
+    if (!warnedUnknownKeys.has(warnId)) {
+      warnedUnknownKeys.add(warnId);
+      process.stderr.write(
+        `[hagency-extra-harness-config] Ignoring unknown untrusted workspace agent "${candidate}" in ${context}.\n`,
+      );
+    }
+    return undefined;
+  }
+  return candidate;
+}
+
+function parseUntrustedWorkspaceScopedValues(
+  trusted: SubagentGlobalConfig,
+  rawScope: unknown,
+  context: string,
+): ScopedConfigValues | undefined {
+  if (!isPlainObject(rawScope)) return undefined;
+  const wsAgent = validateUntrustedWorkspaceAgentId(
+    rawScope.defaultAgent,
+    trusted,
+    `${context}.defaultAgent`,
+  );
+  const wsTier = isPermissionTier(rawScope.defaultPermissionTier)
+    ? rawScope.defaultPermissionTier
+    : undefined;
+  const rawAcp = isPlainObject(rawScope.acp) ? rawScope.acp : undefined;
+  const rawCodex = isPlainObject(rawScope.codex) ? rawScope.codex : undefined;
+  const wsAcpTarget = validateUntrustedWorkspaceAgentId(
+    rawAcp?.defaultTarget,
+    trusted,
+    `${context}.acp.defaultTarget`,
+    true,
+  );
+  const wsTargetDefaults: Record<string, AcpTargetDefaultPreferences> = {};
+  if (isPlainObject(rawAcp?.targetDefaults)) {
+    for (const [targetId, entry] of Object.entries(rawAcp.targetDefaults)) {
+      if (!isPlainObject(entry)) continue;
+      if (!validateUntrustedWorkspaceAgentId(targetId, trusted, `${context}.acp.targetDefaults`, true)) {
+        continue;
+      }
+      const wsModel =
+        typeof entry.defaultModel === 'string' && entry.defaultModel.trim().length > 0
+          ? entry.defaultModel.trim()
+          : undefined;
+      const wsEffort = isEffortIdentifier(entry.defaultEffort)
+        ? entry.defaultEffort.trim()
+        : undefined;
+      const wsTargetTier = isPermissionTier(entry.defaultPermissionTier)
+        ? entry.defaultPermissionTier
+        : undefined;
+      if (wsModel || wsEffort || wsTargetTier) {
+        wsTargetDefaults[targetId] = {
+          ...(wsModel ? { defaultModel: wsModel } : {}),
+          ...(wsEffort ? { defaultEffort: wsEffort } : {}),
+          ...(wsTargetTier ? { defaultPermissionTier: wsTargetTier } : {}),
+        };
+      }
+    }
+  }
+  const wsCodexModel =
+    typeof rawCodex?.defaultModel === 'string' && rawCodex.defaultModel.trim().length > 0
+      ? rawCodex.defaultModel.trim()
+      : undefined;
+  const wsCodexEffort = isEffortIdentifier(rawCodex?.defaultEffort)
+    ? rawCodex.defaultEffort.trim()
+    : undefined;
+
+  const out: ScopedConfigValues = {
+    ...(wsAgent !== undefined ? { defaultAgent: wsAgent } : {}),
+    ...(wsTier !== undefined ? { defaultPermissionTier: wsTier } : {}),
+    ...(wsAcpTarget !== undefined ? { acpDefaultTarget: wsAcpTarget } : {}),
+    ...(Object.keys(wsTargetDefaults).length > 0 ? { acpTargetDefaults: wsTargetDefaults } : {}),
+    ...(wsCodexModel !== undefined ? { codexDefaultModel: wsCodexModel } : {}),
+    ...(wsCodexEffort !== undefined ? { codexDefaultEffort: wsCodexEffort } : {}),
+  };
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function applyWorkspaceOverrides(
   trusted: SubagentGlobalConfig,
   raw: Record<string, unknown>,
+  sourcePath = 'workspace#harness-plugins.json',
 ): { readonly config: SubagentGlobalConfig; readonly layer: LoadedConfigLayerValues } {
-  const wsMaxTier = isPermissionTier(raw.maxPermissionTier) ? raw.maxPermissionTier : undefined;
-  const maxPermissionTier = wsMaxTier
-    ? minPermissionTier(wsMaxTier, trusted.maxPermissionTier)
-    : trusted.maxPermissionTier;
+  const wsDefaultAgent = validateUntrustedWorkspaceAgentId(
+    raw.defaultAgent,
+    trusted,
+    `"${sourcePath}"#defaultAgent`,
+  );
 
   const wsDefaultTier = isPermissionTier(raw.defaultPermissionTier)
     ? raw.defaultPermissionTier
     : undefined;
-  // Narrowing-only: workspace `defaultPermissionTier` can never raise `trusted.defaultPermissionTier`.
   const defaultPermissionTier = wsDefaultTier
-    ? minPermissionTier(wsDefaultTier, trusted.defaultPermissionTier, maxPermissionTier)
-    : minPermissionTier(trusted.defaultPermissionTier, maxPermissionTier);
+    ? minPermissionTier(wsDefaultTier, trusted.defaultPermissionTier)
+    : trusted.defaultPermissionTier;
 
-  // Narrowing-only: workspace may opt out of disk transcript retention (`false`), never re-enable `true`.
   const wsRetain = typeof raw.retainTranscripts === 'boolean' ? raw.retainTranscripts : undefined;
   const retainTranscripts = wsRetain === false ? false : trusted.retainTranscripts;
 
@@ -748,20 +1050,16 @@ function applyWorkspaceOverrides(
   const rawCodex = isPlainObject(raw.codex) ? raw.codex : undefined;
 
   const wsAcpRuntime = isRuntimePreference(rawAcp?.runtime) ? rawAcp.runtime : undefined;
-  const wsAcpDefaultTarget =
-    typeof rawAcp?.defaultTarget === 'string' && rawAcp.defaultTarget.trim().length > 0
-      ? rawAcp.defaultTarget.trim()
-      : undefined;
+  const wsAcpDefaultTarget = validateUntrustedWorkspaceAgentId(
+    rawAcp?.defaultTarget,
+    trusted,
+    `"${sourcePath}"#acp.defaultTarget`,
+    true,
+  );
 
-  const mergedTargetDefaults: Record<string, AcpTargetDefaultPreferences> = {};
-  for (const [id, td] of Object.entries(trusted.acp.targetDefaults)) {
-    mergedTargetDefaults[id] = {
-      ...td,
-      ...(td.defaultPermissionTier !== undefined
-        ? { defaultPermissionTier: minPermissionTier(td.defaultPermissionTier, maxPermissionTier) }
-        : {}),
-    };
-  }
+  const mergedTargetDefaults: Record<string, AcpTargetDefaultPreferences> = {
+    ...trusted.acp.targetDefaults,
+  };
   const wsTargetDefaultsLayer: Record<string, AcpTargetDefaultPreferences> = {};
   if (isPlainObject(rawAcp?.targetDefaults)) {
     for (const [targetId, entry] of Object.entries(rawAcp.targetDefaults)) {
@@ -781,7 +1079,7 @@ function applyWorkspaceOverrides(
       const trustedBaseTier = prev?.defaultPermissionTier ?? trusted.defaultPermissionTier;
       const narrowedTier =
         wsTier !== undefined && TIER_RANK[wsTier] <= TIER_RANK[trustedBaseTier]
-          ? minPermissionTier(wsTier, trustedBaseTier, maxPermissionTier)
+          ? minPermissionTier(wsTier, trustedBaseTier)
           : prev?.defaultPermissionTier;
 
       const nextEntry: AcpTargetDefaultPreferences = {
@@ -813,11 +1111,17 @@ function applyWorkspaceOverrides(
     ? rawCodex.defaultEffort.trim()
     : undefined;
 
+  const wsSubagent =
+    raw.subagent !== undefined
+      ? parseUntrustedWorkspaceScopedValues(trusted, raw.subagent, `"${sourcePath}"#subagent`)
+      : undefined;
+
+  const effectiveDefaultAgent = wsDefaultAgent ?? trusted.defaultAgent;
   return {
     config: {
       ...trusted,
+      ...(effectiveDefaultAgent ? { defaultAgent: effectiveDefaultAgent } : {}),
       defaultPermissionTier,
-      maxPermissionTier,
       retainTranscripts,
       acp: {
         ...trusted.acp,
@@ -833,8 +1137,8 @@ function applyWorkspaceOverrides(
       },
     },
     layer: {
+      ...(wsDefaultAgent !== undefined ? { defaultAgent: wsDefaultAgent } : {}),
       ...(wsDefaultTier !== undefined ? { defaultPermissionTier: wsDefaultTier } : {}),
-      ...(wsMaxTier !== undefined ? { maxPermissionTier: wsMaxTier } : {}),
       ...(wsRetain !== undefined ? { retainTranscripts: wsRetain } : {}),
       ...(wsAcpRuntime !== undefined ? { acpRuntime: wsAcpRuntime } : {}),
       ...(wsAcpDefaultTarget !== undefined ? { acpDefaultTarget: wsAcpDefaultTarget } : {}),
@@ -844,6 +1148,7 @@ function applyWorkspaceOverrides(
       ...(wsCodexRuntime !== undefined ? { codexRuntime: wsCodexRuntime } : {}),
       ...(wsCodexModel !== undefined ? { codexDefaultModel: wsCodexModel } : {}),
       ...(wsCodexEffort !== undefined ? { codexDefaultEffort: wsCodexEffort } : {}),
+      ...(wsSubagent ? { subagent: wsSubagent } : {}),
     },
   };
 }
@@ -874,46 +1179,32 @@ export function resolveGlobalHarnessPluginConfigPath(
   return join(xdgConfigHome, 'hagency', HARNESS_PLUGIN_CONFIG_BASENAME);
 }
 
+export function resolveDefaultAgyPluginDataDir(
+  env?: Readonly<Record<string, string | undefined>>,
+): string {
+  const source = env ?? process.env;
+  const explicit = getEnvCaseInsensitive(source, 'PLUGIN_DATA')?.trim();
+  if (explicit && isAbsolute(explicit)) {
+    return explicit;
+  }
+  const home = env ? resolveCallerHomeDir(env) : homedir();
+  return join(home, '.gemini', 'antigravity', 'plugin_data', EXTRA_HARNESS_PLUGIN_NAME);
+}
+
 export function resolveWorkspaceHarnessPluginConfigPath(cwd: string): string {
   return join(resolve(cwd), '.agents', 'config', 'hagency', HARNESS_PLUGIN_CONFIG_BASENAME);
 }
 
-function checkLegacyConfigHold(
-  expectedPath: string,
-  expectedExists: boolean,
-  legacyPath: string | undefined,
-): void {
-  if (!legacyPath) return;
-  const legacyMeta = statConfigFile(legacyPath, false);
-  if (!legacyMeta.exists) return;
-  if (!expectedExists) {
-    throw new LegacyConfigHoldError(legacyPath, expectedPath);
-  }
-  warnIgnoredLegacyConfigOnce(legacyPath, expectedPath);
-}
-
 export function loadHarnessPluginConfig(options: LoadConfigOptions = {}): LoadedHarnessPluginConfig {
   const globalPath = options.globalConfigPath ?? resolveGlobalHarnessPluginConfigPath(options.env);
-  const legacyGlobalPath =
-    basename(globalPath) === HARNESS_PLUGIN_CONFIG_BASENAME
-      ? join(dirname(globalPath), RETIRED_SUBAGENT_CONFIG_BASENAME)
-      : undefined;
   const pluginPath = options.pluginDataDir ? join(options.pluginDataDir, 'config.json') : undefined;
   const workspacePath = options.cwd
     ? resolveWorkspaceHarnessPluginConfigPath(options.cwd)
     : undefined;
-  const legacyWorkspacePath = options.cwd
-    ? join(resolve(options.cwd), '.agents', RETIRED_SUBAGENT_CONFIG_BASENAME)
-    : undefined;
 
   const gMeta = statConfigFile(globalPath, true);
-  checkLegacyConfigHold(globalPath, gMeta.exists, legacyGlobalPath);
-
   const pMeta = statConfigFile(pluginPath, true);
   const wMeta = statConfigFile(workspacePath, false, MAX_WORKSPACE_CONFIG_BYTES);
-  if (workspacePath) {
-    checkLegacyConfigHold(workspacePath, wMeta.exists, legacyWorkspacePath);
-  }
 
   const cacheKey = `${globalPath}|${pluginPath ?? ''}|${workspacePath ?? ''}`;
   const stamp = `${gMeta.exists ? `${gMeta.mtimeMs}:${gMeta.size}` : '0'}|${
@@ -937,12 +1228,7 @@ export function loadHarnessPluginConfig(options: LoadConfigOptions = {}): Loaded
   }
 
   if (pluginPath && pMeta.exists) {
-    const parsed = parseTrustedLayer(
-      config,
-      readTrustedJsonStrict(pluginPath),
-      pluginPath,
-      globalLayer.maxPermissionTier,
-    );
+    const parsed = parseTrustedLayer(config, readTrustedJsonStrict(pluginPath), pluginPath);
     config = parsed.config;
     pluginLayer = parsed.layer;
   }
@@ -950,7 +1236,7 @@ export function loadHarnessPluginConfig(options: LoadConfigOptions = {}): Loaded
   if (workspacePath && wMeta.exists) {
     const workspaceRaw = readUntrustedWorkspaceJson(workspacePath);
     if (workspaceRaw) {
-      const applied = applyWorkspaceOverrides(config, workspaceRaw);
+      const applied = applyWorkspaceOverrides(config, workspaceRaw, workspacePath);
       config = applied.config;
       workspaceLayer = applied.layer;
     }
@@ -981,11 +1267,9 @@ export function loadSubagentConfig(options: LoadConfigOptions = {}): SubagentGlo
 export function invalidateMergedConfigCacheForPath(targetPath?: string): void {
   if (!targetPath) {
     mergedConfigCache.clear();
-    globalRevisionCache.clear();
     return;
   }
   const resolved = resolve(targetPath);
-  globalRevisionCache.delete(resolved);
   for (const key of [...mergedConfigCache.keys()]) {
     const parts = key.split('|');
     if (parts.some((p) => p && resolve(p) === resolved)) {
@@ -994,84 +1278,31 @@ export function invalidateMergedConfigCacheForPath(targetPath?: string): void {
   }
 }
 
-export interface GlobalConfigRevisionSnapshot {
-  readonly path: string;
-  readonly revision: string;
-  readonly config: SubagentGlobalConfig;
-}
-
-export function readGlobalConfigWithRevision(
-  options: Pick<LoadConfigOptions, 'globalConfigPath' | 'env'> = {},
-): GlobalConfigRevisionSnapshot {
-  const globalPath = resolve(
-    options.globalConfigPath ?? resolveGlobalHarnessPluginConfigPath(options.env),
-  );
-  const legacyGlobalPath =
-    basename(globalPath) === HARNESS_PLUGIN_CONFIG_BASENAME
-      ? join(dirname(globalPath), RETIRED_SUBAGENT_CONFIG_BASENAME)
-      : undefined;
-
-  const meta = statConfigFile(globalPath, true);
-  checkLegacyConfigHold(globalPath, meta.exists, legacyGlobalPath);
-
-  if (!meta.exists) {
-    globalRevisionCache.delete(globalPath);
-    return {
-      path: globalPath,
-      revision: 'absent',
-      config: DEFAULT_SUBAGENT_CONFIG,
-    };
-  }
-
-  const stamp = `${meta.mtimeMs}:${meta.size}`;
-  const cached = globalRevisionCache.get(globalPath);
-  if (cached && cached.stamp === stamp) {
-    return cached.snapshot;
-  }
-
-  let rawBytes: Buffer;
-  try {
-    rawBytes = readFileSync(globalPath);
-  } catch (err: unknown) {
-    throw new Error(
-      `Failed to read global configuration file "${globalPath}": ${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    );
-  }
-
-  const revision = createHash('sha256').update(rawBytes).digest('hex');
-  let parsedJson: unknown;
-  try {
-    parsedJson = JSON.parse(rawBytes.toString('utf8'));
-  } catch (err: unknown) {
-    throw new Error(
-      `Malformed JSON in trusted configuration file "${globalPath}": ${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    );
-  }
-  if (!isPlainObject(parsedJson)) {
-    throw new Error(`Trusted configuration file "${globalPath}" must contain a JSON object.`);
-  }
-  const { config } = parseTrustedLayer(DEFAULT_SUBAGENT_CONFIG, parsedJson, globalPath);
-  const snapshot: GlobalConfigRevisionSnapshot = {
-    path: globalPath,
-    revision,
-    config,
+export interface ScopedPreferencesPatch {
+  readonly defaultAgent?: string | null;
+  readonly defaultPermissionTier?: PermissionTier | null;
+  readonly codex?: {
+    readonly defaultModel?: string | null;
+    readonly defaultEffort?: string | null;
   };
-  if (globalRevisionCache.size >= MAX_CACHE_ENTRIES && !globalRevisionCache.has(globalPath)) {
-    const oldest = globalRevisionCache.keys().next().value;
-    if (oldest !== undefined) globalRevisionCache.delete(oldest);
-  }
-  globalRevisionCache.set(globalPath, { stamp, snapshot });
-  return snapshot;
+  readonly acp?: {
+    readonly defaultTarget?: string | null;
+    readonly targetDefaults?: Readonly<
+      Record<
+        string,
+        {
+          readonly defaultModel?: string | null;
+          readonly defaultEffort?: string | null;
+          readonly defaultPermissionTier?: PermissionTier | null;
+        } | null
+      >
+    >;
+  };
 }
 
 export interface GlobalPreferencesPatch {
-  readonly defaultPermissionTier?: PermissionTier;
-  readonly maxPermissionTier?: PermissionTier;
-  readonly confirmWidenCeiling?: boolean;
+  readonly defaultAgent?: string | null;
+  readonly defaultPermissionTier?: PermissionTier | null;
   readonly retainTranscripts?: boolean;
   readonly codex?: {
     readonly runtime?: RuntimePreference;
@@ -1088,17 +1319,166 @@ export interface GlobalPreferencesPatch {
           readonly defaultModel?: string | null;
           readonly defaultEffort?: string | null;
           readonly defaultPermissionTier?: PermissionTier | null;
-        }
+        } | null
       >
     >;
   };
+  readonly subagent?: ScopedPreferencesPatch | null;
 }
 
 export interface WriteGlobalPreferencesOptions {
-  readonly expectedRevision: string;
   readonly globalConfigPath?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
-  readonly allowedAcpTargetIds?: ReadonlySet<string>;
+  readonly allowedAgentIds?: ReadonlySet<string>;
+}
+
+function validateAcpTargetDefaultsPatch(targetDefaults: unknown, prefix: string): void {
+  if (!isPlainObject(targetDefaults)) {
+    throw new Error(`${prefix} must be an object.`);
+  }
+  for (const [targetId, td] of Object.entries(targetDefaults)) {
+    if (td === null) continue;
+    if (!isPlainObject(td)) {
+      throw new Error(`${prefix}.${targetId} must be an object or null.`);
+    }
+    for (const k of Object.keys(td)) {
+      if (!ALLOWED_ACP_TARGET_DEFAULT_KEYS.has(k)) {
+        throw new Error(`Field "${prefix}.${targetId}.${k}" is not writable over MCP.`);
+      }
+    }
+    if (
+      td.defaultModel !== undefined &&
+      td.defaultModel !== null &&
+      typeof td.defaultModel !== 'string'
+    ) {
+      throw new Error(`${prefix}.${targetId}.defaultModel must be a string or null.`);
+    }
+    if (td.defaultEffort !== undefined && td.defaultEffort !== null && td.defaultEffort !== '') {
+      assertEffortIdentifier(td.defaultEffort, `${prefix}.${targetId}.defaultEffort`);
+    }
+    if (td.defaultPermissionTier !== undefined && td.defaultPermissionTier !== null) {
+      assertPermissionTier(td.defaultPermissionTier, `${prefix}.${targetId}.defaultPermissionTier`);
+    }
+  }
+}
+
+function mergeAcpTargetDefaultsPatch(
+  existingTargetDefaults: unknown,
+  patchTargetDefaults: Readonly<
+    Record<
+      string,
+      {
+        readonly defaultModel?: string | null;
+        readonly defaultEffort?: string | null;
+        readonly defaultPermissionTier?: PermissionTier | null;
+      } | null
+    >
+  >,
+  isAllowedAgent: (id: string) => boolean,
+): Record<string, unknown> {
+  const nextTargetDefaults: Record<string, unknown> = isPlainObject(existingTargetDefaults)
+    ? { ...existingTargetDefaults }
+    : {};
+  for (const [targetId, tdPatch] of Object.entries(patchTargetDefaults)) {
+    if (targetId === 'codex' || !isAllowedAgent(targetId)) {
+      throw new Error(`Unknown ACP target "${targetId}".`);
+    }
+    if (tdPatch === null) {
+      delete nextTargetDefaults[targetId];
+      continue;
+    }
+    const entryObj: Record<string, unknown> = isPlainObject(nextTargetDefaults[targetId])
+      ? { ...(nextTargetDefaults[targetId] as Record<string, unknown>) }
+      : {};
+    if (tdPatch.defaultModel !== undefined) {
+      const trimmed = typeof tdPatch.defaultModel === 'string' ? tdPatch.defaultModel.trim() : '';
+      if (!trimmed) delete entryObj.defaultModel;
+      else entryObj.defaultModel = trimmed;
+    }
+    if (tdPatch.defaultEffort !== undefined) {
+      const trimmed = typeof tdPatch.defaultEffort === 'string' ? tdPatch.defaultEffort.trim() : '';
+      if (!trimmed) delete entryObj.defaultEffort;
+      else entryObj.defaultEffort = assertEffortIdentifier(trimmed, 'defaultEffort');
+    }
+    if (tdPatch.defaultPermissionTier !== undefined) {
+      if (tdPatch.defaultPermissionTier === null) delete entryObj.defaultPermissionTier;
+      else entryObj.defaultPermissionTier = tdPatch.defaultPermissionTier;
+    }
+    if (Object.keys(entryObj).length === 0) delete nextTargetDefaults[targetId];
+    else nextTargetDefaults[targetId] = entryObj;
+  }
+  return nextTargetDefaults;
+}
+
+function assertStrictlySafeScopedPatch(
+  scopePatch: unknown,
+  context: string,
+): asserts scopePatch is ScopedPreferencesPatch {
+  if (!isPlainObject(scopePatch)) {
+    throw new Error(`${context} must be a JSON object or null.`);
+  }
+  for (const key of Object.keys(scopePatch)) {
+    if (!ALLOWED_SCOPE_ENTRY_KEYS.has(key)) {
+      throw new Error(`Field "${context}.${key}" is not writable over MCP.`);
+    }
+  }
+  if (
+    scopePatch.defaultAgent !== undefined &&
+    scopePatch.defaultAgent !== null &&
+    typeof scopePatch.defaultAgent !== 'string'
+  ) {
+    throw new Error(`${context}.defaultAgent must be a string or null.`);
+  }
+  if (
+    scopePatch.defaultPermissionTier !== undefined &&
+    scopePatch.defaultPermissionTier !== null
+  ) {
+    assertPermissionTier(scopePatch.defaultPermissionTier, `${context}.defaultPermissionTier`);
+  }
+  if (scopePatch.codex !== undefined) {
+    if (!isPlainObject(scopePatch.codex)) {
+      throw new Error(`${context}.codex must be an object.`);
+    }
+    for (const k of Object.keys(scopePatch.codex)) {
+      if (!ALLOWED_SCOPE_CODEX_KEYS.has(k)) {
+        throw new Error(`Field "${context}.codex.${k}" is not writable over MCP.`);
+      }
+    }
+    if (
+      scopePatch.codex.defaultModel !== undefined &&
+      scopePatch.codex.defaultModel !== null &&
+      typeof scopePatch.codex.defaultModel !== 'string'
+    ) {
+      throw new Error(`${context}.codex.defaultModel must be a string or null.`);
+    }
+    if (
+      scopePatch.codex.defaultEffort !== undefined &&
+      scopePatch.codex.defaultEffort !== null &&
+      scopePatch.codex.defaultEffort !== ''
+    ) {
+      assertEffortIdentifier(scopePatch.codex.defaultEffort, `${context}.codex.defaultEffort`);
+    }
+  }
+  if (scopePatch.acp !== undefined) {
+    if (!isPlainObject(scopePatch.acp)) {
+      throw new Error(`${context}.acp must be an object.`);
+    }
+    for (const k of Object.keys(scopePatch.acp)) {
+      if (!ALLOWED_SCOPE_ACP_KEYS.has(k)) {
+        throw new Error(`Field "${context}.acp.${k}" is not writable over MCP.`);
+      }
+    }
+    if (
+      scopePatch.acp.defaultTarget !== undefined &&
+      scopePatch.acp.defaultTarget !== null &&
+      typeof scopePatch.acp.defaultTarget !== 'string'
+    ) {
+      throw new Error(`${context}.acp.defaultTarget must be a string or null.`);
+    }
+    if (scopePatch.acp.targetDefaults !== undefined) {
+      validateAcpTargetDefaultsPatch(scopePatch.acp.targetDefaults, `${context}.acp.targetDefaults`);
+    }
+  }
 }
 
 function assertStrictlySafePreferencePatch(patch: unknown): asserts patch is GlobalPreferencesPatch {
@@ -1112,17 +1492,15 @@ function assertStrictlySafePreferencePatch(patch: unknown): asserts patch is Glo
       );
     }
   }
-  if (patch.defaultPermissionTier !== undefined) {
-    assertPermissionTier(patch.defaultPermissionTier, 'defaultPermissionTier');
-  }
-  if (patch.maxPermissionTier !== undefined) {
-    assertPermissionTier(patch.maxPermissionTier, 'maxPermissionTier');
-  }
   if (
-    patch.confirmWidenCeiling !== undefined &&
-    typeof patch.confirmWidenCeiling !== 'boolean'
+    patch.defaultAgent !== undefined &&
+    patch.defaultAgent !== null &&
+    typeof patch.defaultAgent !== 'string'
   ) {
-    throw new Error('confirmWidenCeiling must be a boolean.');
+    throw new Error('defaultAgent must be a string or null.');
+  }
+  if (patch.defaultPermissionTier !== undefined && patch.defaultPermissionTier !== null) {
+    assertPermissionTier(patch.defaultPermissionTier, 'defaultPermissionTier');
   }
   if (patch.retainTranscripts !== undefined && typeof patch.retainTranscripts !== 'boolean') {
     throw new Error('retainTranscripts must be a boolean.');
@@ -1174,43 +1552,14 @@ function assertStrictlySafePreferencePatch(patch: unknown): asserts patch is Glo
       }
     }
     if (patch.acp.targetDefaults !== undefined) {
-      if (!isPlainObject(patch.acp.targetDefaults)) {
-        throw new Error('acp.targetDefaults must be an object.');
-      }
-      for (const [targetId, td] of Object.entries(patch.acp.targetDefaults)) {
-        if (!isPlainObject(td)) {
-          throw new Error(`acp.targetDefaults.${targetId} must be an object.`);
-        }
-        for (const k of Object.keys(td)) {
-          if (!ALLOWED_ACP_TARGET_DEFAULT_KEYS.has(k)) {
-            throw new Error(`Field "acp.targetDefaults.${targetId}.${k}" is not writable over MCP.`);
-          }
-        }
-        if (td.defaultModel !== undefined && td.defaultModel !== null && typeof td.defaultModel !== 'string') {
-          throw new Error(`acp.targetDefaults.${targetId}.defaultModel must be a string or null.`);
-        }
-        if (
-          td.defaultEffort !== undefined &&
-          td.defaultEffort !== null &&
-          td.defaultEffort !== ''
-        ) {
-          assertEffortIdentifier(td.defaultEffort, `acp.targetDefaults.${targetId}.defaultEffort`);
-        }
-        if (td.defaultPermissionTier !== undefined && td.defaultPermissionTier !== null) {
-          assertPermissionTier(
-            td.defaultPermissionTier,
-            `acp.targetDefaults.${targetId}.defaultPermissionTier`,
-          );
-        }
-      }
+      validateAcpTargetDefaultsPatch(patch.acp.targetDefaults, 'acp.targetDefaults');
     }
+  }
+  if (patch.subagent !== undefined && patch.subagent !== null) {
+    assertStrictlySafeScopedPatch(patch.subagent, 'subagent');
   }
 }
 
-/**
- * Atomically writes a private JSON/text file (`0o600` on POSIX) via temp file + retryable rename
- * without blocking the daemon event loop or altering permissions on shared parent directories.
- */
 export async function writeAtomicPrivateJsonFile(
   targetPath: string,
   serializedText: string,
@@ -1249,15 +1598,16 @@ export async function writeAtomicPrivateJsonFile(
 
 const configWriteQueues = new Map<string, Promise<unknown>>();
 
+export interface GlobalConfigWriteResult {
+  readonly path: string;
+  readonly config: SubagentGlobalConfig;
+}
+
 export async function writeGlobalHarnessPluginConfigPatch(
   patch: GlobalPreferencesPatch,
-  options: WriteGlobalPreferencesOptions,
-): Promise<GlobalConfigRevisionSnapshot> {
+  options: WriteGlobalPreferencesOptions = {},
+): Promise<GlobalConfigWriteResult> {
   assertStrictlySafePreferencePatch(patch);
-  if (typeof options.expectedRevision !== 'string' || options.expectedRevision.trim().length === 0) {
-    throw new Error('expectedRevision is required when updating global preferences.');
-  }
-  const expectedRevision = options.expectedRevision.trim();
 
   const targetPath = resolve(
     options.globalConfigPath ?? resolveGlobalHarnessPluginConfigPath(options.env),
@@ -1266,242 +1616,220 @@ export async function writeGlobalHarnessPluginConfigPatch(
   const prev = configWriteQueues.get(targetPath) ?? Promise.resolve();
   const run = prev
     .catch(() => {})
-    .then(async (): Promise<GlobalConfigRevisionSnapshot> => {
-      const dir = dirname(targetPath);
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-
-      const lockPath = `${targetPath}.lock`;
-      let lock = tryAcquireMutexLock(lockPath);
-      const deadline = Date.now() + 3_000;
-      while (!lock && Date.now() < deadline) {
-        await sleepMs(25);
-        lock = tryAcquireMutexLock(lockPath);
-      }
-      if (!lock) {
-        throw new Error(
-          `Timed out acquiring configuration write lock "${lockPath}". Try again once concurrent edits finish.`,
-        );
+    .then(async (): Promise<GlobalConfigWriteResult> => {
+      const meta = statConfigFile(targetPath, true);
+      let existingDoc: Record<string, unknown> = {};
+      if (meta.exists) {
+        existingDoc = { ...readTrustedJsonStrict(targetPath) };
       }
 
-      try {
-        const legacyGlobalPath =
-          basename(targetPath) === HARNESS_PLUGIN_CONFIG_BASENAME
-            ? join(dir, RETIRED_SUBAGENT_CONFIG_BASENAME)
-            : undefined;
-        const meta = statConfigFile(targetPath, true);
-        checkLegacyConfigHold(targetPath, meta.exists, legacyGlobalPath);
+      const existingValidated = meta.exists
+        ? parseTrustedLayer(DEFAULT_SUBAGENT_CONFIG, existingDoc, targetPath).config
+        : DEFAULT_SUBAGENT_CONFIG;
 
-        let currentRevision = 'absent';
-        let existingDoc: Record<string, unknown> = {};
-        if (meta.exists) {
-          const rawBytes = readFileSync(targetPath);
-          currentRevision = createHash('sha256').update(rawBytes).digest('hex');
-          const parsed = JSON.parse(rawBytes.toString('utf8')) as unknown;
-          if (!isPlainObject(parsed)) {
+      const isAllowedAgent = (id: string): boolean => {
+        if (id === 'codex') return true;
+        if (Object.prototype.hasOwnProperty.call(existingValidated.acp.targets, id)) {
+          return true;
+        }
+        return options.allowedAgentIds ? options.allowedAgentIds.has(id) : true;
+      };
+
+      const nextDoc: Record<string, unknown> = { ...existingDoc };
+
+      if (patch.defaultAgent !== undefined) {
+        const trimmed = typeof patch.defaultAgent === 'string' ? patch.defaultAgent.trim() : '';
+        if (!trimmed) {
+          delete nextDoc.defaultAgent;
+        } else {
+          if (!isAllowedAgent(trimmed)) {
             throw new Error(
-              `Trusted configuration file "${targetPath}" must contain a JSON object.`,
+              `Unknown extra agent "${trimmed}". Only configured presets, codex, or custom acp.targets can be selected.`,
             );
           }
-          existingDoc = { ...parsed };
+          nextDoc.defaultAgent = trimmed;
         }
+      }
 
-        if (currentRevision !== expectedRevision) {
-          throw new ConfigRevisionConflictError(expectedRevision, currentRevision);
+      if (patch.defaultPermissionTier !== undefined) {
+        if (patch.defaultPermissionTier === null) {
+          delete nextDoc.defaultPermissionTier;
+        } else {
+          nextDoc.defaultPermissionTier = patch.defaultPermissionTier;
         }
+      }
 
-        const existingValidated = meta.exists
-          ? parseTrustedLayer(DEFAULT_SUBAGENT_CONFIG, existingDoc, targetPath).config
-          : DEFAULT_SUBAGENT_CONFIG;
+      if (patch.retainTranscripts !== undefined) {
+        nextDoc.retainTranscripts = patch.retainTranscripts;
+      }
 
-        if (
-          patch.maxPermissionTier !== undefined &&
-          TIER_RANK[patch.maxPermissionTier] > TIER_RANK[existingValidated.maxPermissionTier] &&
-          patch.confirmWidenCeiling !== true
-        ) {
-          throw new Error(
-            `Widening maxPermissionTier from "${existingValidated.maxPermissionTier}" to "${patch.maxPermissionTier}" requires explicit confirmation (confirmWidenCeiling=true).`,
-          );
+      if (patch.codex !== undefined) {
+        const nextCodex: Record<string, unknown> = isPlainObject(existingDoc.codex)
+          ? { ...existingDoc.codex }
+          : {};
+        if (patch.codex.runtime !== undefined) {
+          nextCodex.runtime = patch.codex.runtime;
         }
-
-        const ceiling = patch.maxPermissionTier ?? existingValidated.maxPermissionTier;
-
-        const isAllowedAcpTarget = (id: string): boolean => {
-          if (Object.prototype.hasOwnProperty.call(existingValidated.acp.targets, id)) {
-            return true;
-          }
-          if (options.allowedAcpTargetIds) {
-            return options.allowedAcpTargetIds.has(id);
-          }
-          return true;
-        };
-
-        const nextDoc: Record<string, unknown> = { ...existingDoc };
-
-        if (patch.maxPermissionTier !== undefined) {
-          nextDoc.maxPermissionTier = patch.maxPermissionTier;
+        if (patch.codex.defaultModel !== undefined) {
+          const trimmed =
+            typeof patch.codex.defaultModel === 'string' ? patch.codex.defaultModel.trim() : '';
+          if (!trimmed) delete nextCodex.defaultModel;
+          else nextCodex.defaultModel = trimmed;
         }
-
-        if (patch.defaultPermissionTier !== undefined) {
-          nextDoc.defaultPermissionTier = minPermissionTier(patch.defaultPermissionTier, ceiling);
-        } else if (isPermissionTier(nextDoc.defaultPermissionTier)) {
-          nextDoc.defaultPermissionTier = minPermissionTier(nextDoc.defaultPermissionTier, ceiling);
+        if (patch.codex.defaultEffort !== undefined) {
+          const trimmed =
+            typeof patch.codex.defaultEffort === 'string'
+              ? patch.codex.defaultEffort.trim()
+              : '';
+          if (!trimmed) delete nextCodex.defaultEffort;
+          else nextCodex.defaultEffort = assertEffortIdentifier(trimmed, 'codex.defaultEffort');
         }
+        nextDoc.codex = nextCodex;
+      }
 
-        if (patch.retainTranscripts !== undefined) {
-          nextDoc.retainTranscripts = patch.retainTranscripts;
+      if (patch.acp !== undefined) {
+        const nextAcp: Record<string, unknown> = isPlainObject(existingDoc.acp)
+          ? { ...existingDoc.acp }
+          : {};
+        if (patch.acp.runtime !== undefined) {
+          nextAcp.runtime = patch.acp.runtime;
         }
-
-        if (patch.codex !== undefined) {
-          const nextCodex: Record<string, unknown> = isPlainObject(existingDoc.codex)
-            ? { ...existingDoc.codex }
-            : {};
-          if (patch.codex.runtime !== undefined) {
-            nextCodex.runtime = patch.codex.runtime;
-          }
-          if (patch.codex.defaultModel !== undefined) {
-            const trimmed =
-              typeof patch.codex.defaultModel === 'string' ? patch.codex.defaultModel.trim() : '';
-            if (!trimmed) {
-              delete nextCodex.defaultModel;
-            } else {
-              nextCodex.defaultModel = trimmed;
+        if (patch.acp.defaultTarget !== undefined) {
+          const trimmed =
+            typeof patch.acp.defaultTarget === 'string' ? patch.acp.defaultTarget.trim() : '';
+          if (!trimmed) {
+            delete nextAcp.defaultTarget;
+          } else {
+            if (trimmed === 'codex' || !isAllowedAgent(trimmed)) {
+              throw new Error(`Unknown ACP target "${trimmed}".`);
             }
+            nextAcp.defaultTarget = trimmed;
           }
-          if (patch.codex.defaultEffort !== undefined) {
-            const trimmed =
-              typeof patch.codex.defaultEffort === 'string'
-                ? patch.codex.defaultEffort.trim()
-                : '';
-            if (!trimmed) {
-              delete nextCodex.defaultEffort;
-            } else {
-              nextCodex.defaultEffort = assertEffortIdentifier(trimmed, 'codex.defaultEffort');
-            }
-          }
-          nextDoc.codex = nextCodex;
         }
-
-        if (patch.acp !== undefined || patch.maxPermissionTier !== undefined) {
-          const nextAcp: Record<string, unknown> = isPlainObject(existingDoc.acp)
-            ? { ...existingDoc.acp }
-            : {};
-          if (patch.acp?.runtime !== undefined) {
-            nextAcp.runtime = patch.acp.runtime;
-          }
-          if (patch.acp?.defaultTarget !== undefined) {
-            const trimmed =
-              typeof patch.acp.defaultTarget === 'string' ? patch.acp.defaultTarget.trim() : '';
-            if (!trimmed) {
-              delete nextAcp.defaultTarget;
-            } else {
-              if (!isAllowedAcpTarget(trimmed)) {
-                throw new Error(
-                  `Unknown ACP target "${trimmed}". Only configured presets or targets in harness-plugins.json can be selected.`,
-                );
-              }
-              nextAcp.defaultTarget = trimmed;
-            }
-          }
-          if (patch.acp?.targetDefaults !== undefined || isPlainObject(nextAcp.targetDefaults)) {
-            const nextTargetDefaults: Record<string, unknown> = isPlainObject(
-              nextAcp.targetDefaults,
-            )
+        if (patch.acp.targetDefaults !== undefined || isPlainObject(nextAcp.targetDefaults)) {
+          const nextTargetDefaults = patch.acp.targetDefaults
+            ? mergeAcpTargetDefaultsPatch(nextAcp.targetDefaults, patch.acp.targetDefaults, isAllowedAgent)
+            : isPlainObject(nextAcp.targetDefaults)
               ? { ...nextAcp.targetDefaults }
               : {};
-
-            if (patch.acp?.targetDefaults) {
-              for (const [targetId, tdPatch] of Object.entries(patch.acp.targetDefaults)) {
-                if (!isAllowedAcpTarget(targetId)) {
-                  throw new Error(
-                    `Unknown ACP target "${targetId}". Only configured presets or targets in harness-plugins.json can be customized.`,
-                  );
-                }
-                const entryObj: Record<string, unknown> = isPlainObject(
-                  nextTargetDefaults[targetId],
-                )
-                  ? { ...(nextTargetDefaults[targetId] as Record<string, unknown>) }
-                  : {};
-
-                if (tdPatch.defaultModel !== undefined) {
-                  const trimmed =
-                    typeof tdPatch.defaultModel === 'string' ? tdPatch.defaultModel.trim() : '';
-                  if (!trimmed) delete entryObj.defaultModel;
-                  else entryObj.defaultModel = trimmed;
-                }
-                if (tdPatch.defaultEffort !== undefined) {
-                  const trimmed =
-                    typeof tdPatch.defaultEffort === 'string' ? tdPatch.defaultEffort.trim() : '';
-                  if (!trimmed) delete entryObj.defaultEffort;
-                  else entryObj.defaultEffort = assertEffortIdentifier(trimmed, 'defaultEffort');
-                }
-                if (tdPatch.defaultPermissionTier !== undefined) {
-                  if (tdPatch.defaultPermissionTier === null) {
-                    delete entryObj.defaultPermissionTier;
-                  } else {
-                    entryObj.defaultPermissionTier = minPermissionTier(
-                      tdPatch.defaultPermissionTier,
-                      ceiling,
-                    );
-                  }
-                }
-
-                if (Object.keys(entryObj).length === 0) {
-                  delete nextTargetDefaults[targetId];
-                } else {
-                  nextTargetDefaults[targetId] = entryObj;
-                }
-              }
-            }
-
-            if (patch.maxPermissionTier !== undefined) {
-              for (const [targetId, entryVal] of Object.entries(nextTargetDefaults)) {
-                if (isPlainObject(entryVal) && isPermissionTier(entryVal.defaultPermissionTier)) {
-                  nextTargetDefaults[targetId] = {
-                    ...entryVal,
-                    defaultPermissionTier: minPermissionTier(
-                      entryVal.defaultPermissionTier,
-                      ceiling,
-                    ),
-                  };
-                }
-              }
-            }
-
-            if (Object.keys(nextTargetDefaults).length === 0) {
-              delete nextAcp.targetDefaults;
-            } else {
-              nextAcp.targetDefaults = nextTargetDefaults;
-            }
-          }
-          if (Object.keys(nextAcp).length > 0 || isPlainObject(existingDoc.acp)) {
-            nextDoc.acp = nextAcp;
+          if (Object.keys(nextTargetDefaults).length === 0) {
+            delete nextAcp.targetDefaults;
+          } else {
+            nextAcp.targetDefaults = nextTargetDefaults;
           }
         }
-
-        const validated = parseTrustedLayer(DEFAULT_SUBAGENT_CONFIG, nextDoc, targetPath).config;
-        const serialized = `${JSON.stringify(nextDoc, null, 2)}\n`;
-        const nextRevision = createHash('sha256')
-          .update(Buffer.from(serialized, 'utf8'))
-          .digest('hex');
-
-        await writeAtomicPrivateJsonFile(targetPath, serialized);
-        invalidateMergedConfigCacheForPath(targetPath);
-        const postMeta = statConfigFile(targetPath, true);
-        const snapshot: GlobalConfigRevisionSnapshot = {
-          path: targetPath,
-          revision: nextRevision,
-          config: validated,
-        };
-        if (postMeta.exists) {
-          globalRevisionCache.set(targetPath, {
-            stamp: `${postMeta.size}:${postMeta.mtimeMs}`,
-            snapshot,
-          });
+        if (Object.keys(nextAcp).length > 0 || isPlainObject(existingDoc.acp)) {
+          nextDoc.acp = nextAcp;
         }
-        return snapshot;
-      } finally {
-        releaseDaemonLock(lock, lockPath);
       }
+
+      if (patch.subagent !== undefined) {
+        if (patch.subagent === null) {
+          delete nextDoc.subagent;
+        } else {
+          const scopePatch = patch.subagent;
+          const scopeObj: Record<string, unknown> = isPlainObject(existingDoc.subagent)
+            ? { ...existingDoc.subagent }
+            : {};
+
+          if (scopePatch.defaultAgent !== undefined) {
+            const trimmed =
+              typeof scopePatch.defaultAgent === 'string' ? scopePatch.defaultAgent.trim() : '';
+            if (!trimmed) {
+              delete scopeObj.defaultAgent;
+            } else {
+              if (!isAllowedAgent(trimmed)) {
+                throw new Error(`Unknown extra agent "${trimmed}" in subagent.defaultAgent.`);
+              }
+              scopeObj.defaultAgent = trimmed;
+            }
+          }
+
+          if (scopePatch.defaultPermissionTier !== undefined) {
+            if (scopePatch.defaultPermissionTier === null) {
+              delete scopeObj.defaultPermissionTier;
+            } else {
+              scopeObj.defaultPermissionTier = scopePatch.defaultPermissionTier;
+            }
+          }
+
+          if (scopePatch.codex !== undefined) {
+            const scopeCodex: Record<string, unknown> = isPlainObject(scopeObj.codex)
+              ? { ...(scopeObj.codex as Record<string, unknown>) }
+              : {};
+            if (scopePatch.codex.defaultModel !== undefined) {
+              const trimmed =
+                typeof scopePatch.codex.defaultModel === 'string'
+                  ? scopePatch.codex.defaultModel.trim()
+                  : '';
+              if (!trimmed) delete scopeCodex.defaultModel;
+              else scopeCodex.defaultModel = trimmed;
+            }
+            if (scopePatch.codex.defaultEffort !== undefined) {
+              const trimmed =
+                typeof scopePatch.codex.defaultEffort === 'string'
+                  ? scopePatch.codex.defaultEffort.trim()
+                  : '';
+              if (!trimmed) delete scopeCodex.defaultEffort;
+              else {
+                scopeCodex.defaultEffort = assertEffortIdentifier(
+                  trimmed,
+                  'subagent.codex.defaultEffort',
+                );
+              }
+            }
+            if (Object.keys(scopeCodex).length === 0) delete scopeObj.codex;
+            else scopeObj.codex = scopeCodex;
+          }
+
+          if (scopePatch.acp !== undefined) {
+            const scopeAcp: Record<string, unknown> = isPlainObject(scopeObj.acp)
+              ? { ...(scopeObj.acp as Record<string, unknown>) }
+              : {};
+            if (scopePatch.acp.defaultTarget !== undefined) {
+              const trimmed =
+                typeof scopePatch.acp.defaultTarget === 'string'
+                  ? scopePatch.acp.defaultTarget.trim()
+                  : '';
+              if (!trimmed) {
+                delete scopeAcp.defaultTarget;
+              } else {
+                if (trimmed === 'codex' || !isAllowedAgent(trimmed)) {
+                  throw new Error(`Unknown ACP target "${trimmed}".`);
+                }
+                scopeAcp.defaultTarget = trimmed;
+              }
+            }
+            if (scopePatch.acp.targetDefaults !== undefined) {
+              const scopeTds = mergeAcpTargetDefaultsPatch(
+                scopeAcp.targetDefaults,
+                scopePatch.acp.targetDefaults,
+                isAllowedAgent,
+              );
+              if (Object.keys(scopeTds).length === 0) delete scopeAcp.targetDefaults;
+              else scopeAcp.targetDefaults = scopeTds;
+            }
+            if (Object.keys(scopeAcp).length === 0) delete scopeObj.acp;
+            else scopeObj.acp = scopeAcp;
+          }
+
+          if (Object.keys(scopeObj).length === 0) {
+            delete nextDoc.subagent;
+          } else {
+            nextDoc.subagent = scopeObj;
+          }
+        }
+      }
+
+      const validated = parseTrustedLayer(DEFAULT_SUBAGENT_CONFIG, nextDoc, targetPath).config;
+      const serialized = `${JSON.stringify(nextDoc, null, 2)}\n`;
+
+      await writeAtomicPrivateJsonFile(targetPath, serialized);
+      invalidateMergedConfigCacheForPath(targetPath);
+      return {
+        path: targetPath,
+        config: validated,
+      };
     })
     .finally(() => {
       if (configWriteQueues.get(targetPath) === run) {

@@ -38,12 +38,14 @@ export const ON_APPROVAL_REQUEST_MODES: readonly OnApprovalRequest[] = ['ask', '
 export const CANCEL_SCOPES: readonly CancelScope[] = ['session', 'turn'] as const;
 
 export const INSPECT_ACTIONS: readonly InspectAction[] = [
-  'targets',
+  'agents',
   'sessions',
   'native_sessions',
   'output',
   'request',
 ] as const;
+
+export const SUBAGENT_STUB_EXTENSION = '.extra-agent' as const;
 
 export const TIER_RANK: Readonly<Record<PermissionTier, number>> = {
   'read-only': 0,
@@ -60,8 +62,8 @@ const EFFORT_IDENTIFIER_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
 const SAFE_TOKEN_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
 export const UUID_EXACT_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SUBAGENT_ROUTING_STUB_REGEX =
-  /session-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.[a-zA-Z0-9_-]+-subagent/i;
+const EXTRA_AGENT_ROUTING_STUB_REGEX =
+  /session-([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.extra-agent/i;
 
 export function isExactUuid(val: unknown): val is string {
   return typeof val === 'string' && UUID_EXACT_PATTERN.test(val.trim());
@@ -145,7 +147,7 @@ export function assertCancelScope(val: unknown, label = 'scope'): CancelScope {
 
 export function assertInspectAction(val: unknown, label = 'action'): InspectAction {
   if (
-    val !== 'targets' &&
+    val !== 'agents' &&
     val !== 'sessions' &&
     val !== 'native_sessions' &&
     val !== 'output' &&
@@ -183,18 +185,6 @@ export function minPermissionTier(...tiers: readonly PermissionTier[]): Permissi
   return chosen;
 }
 
-export function clampPermissionTier(
-  requested: PermissionTier | undefined,
-  defaultTier: PermissionTier,
-  maxTier: PermissionTier,
-): PermissionTier {
-  const validDefault = assertPermissionTier(defaultTier, 'defaultPermissionTier');
-  const validMax = assertPermissionTier(maxTier, 'maxPermissionTier');
-  const effective =
-    requested !== undefined ? assertPermissionTier(requested, 'permissionTier') : validDefault;
-  return minPermissionTier(effective, validMax);
-}
-
 export function isChooserGuardRequest(
   req: Pick<PendingActionRequest, 'requiresExplicitSelection' | 'options'>,
 ): boolean {
@@ -213,7 +203,7 @@ export function isChooserGuardRequest(
 }
 
 export function parseSessionIdFromRoutingUri(input: string): string | undefined {
-  const match = SUBAGENT_ROUTING_STUB_REGEX.exec(input);
+  const match = EXTRA_AGENT_ROUTING_STUB_REGEX.exec(input);
   return match?.[1];
 }
 
@@ -243,7 +233,7 @@ export function extractSessionIdFromRoutingMetadata(
 
 export interface ParsedRoutingStubInfo {
   readonly sessionId: string;
-  readonly driver?: string;
+  readonly agentId?: string;
   readonly viewToken?: string;
 }
 
@@ -254,14 +244,14 @@ export function parseRoutingStubInfo(input: string): ParsedRoutingStubInfo | und
   try {
     const parsed = JSON.parse(trimmed) as {
       sessionId?: unknown;
-      driver?: unknown;
+      agentId?: unknown;
       viewToken?: unknown;
     };
     if (typeof parsed.sessionId === 'string' && SAFE_TOKEN_PATTERN.test(parsed.sessionId)) {
       return {
         sessionId: parsed.sessionId,
-        ...(typeof parsed.driver === 'string' && SAFE_TOKEN_PATTERN.test(parsed.driver)
-          ? { driver: parsed.driver }
+        ...(typeof parsed.agentId === 'string' && SAFE_TOKEN_PATTERN.test(parsed.agentId)
+          ? { agentId: parsed.agentId }
           : {}),
         ...(typeof parsed.viewToken === 'string' && SAFE_TOKEN_PATTERN.test(parsed.viewToken)
           ? { viewToken: parsed.viewToken }
@@ -286,10 +276,6 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }
 
-/**
- * Slices UTF-16 `text` without splitting surrogate pairs and guarantees monotonic progress
- * (`chunk.length >= 1` code point whenever `start < text.length && maxLen >= 1`).
- */
 export function slicePreservingSurrogates(text: string, start: number, maxLen: number): string {
   if (start >= text.length || maxLen <= 0) return '';
   let actualStart = Math.max(0, start);
@@ -319,10 +305,6 @@ export function slicePreservingSurrogates(text: string, start: number, maxLen: n
   return text.slice(actualStart, end);
 }
 
-/**
- * Appends `delta` to `current` up to `maxChars` UTF-16 code units without leaving a trailing
- * lone high surrogate at the cap boundary.
- */
 export function appendCappedSurrogateSafe(
   current: string,
   delta: string,

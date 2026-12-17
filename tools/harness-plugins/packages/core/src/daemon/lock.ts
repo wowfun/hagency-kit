@@ -124,20 +124,6 @@ function evictVerifiedStaleLock(lockFile: string, expectedStat: Stats): boolean 
   }
 }
 
-export function tryAcquireMutexLock(lockFile: string): AcquiredDaemonLock | undefined {
-  try {
-    return acquireExclusiveLock(lockFile);
-  } catch {
-    const check = inspectStaleOrDeadLock(lockFile, undefined);
-    if (check.stale && check.stat && evictVerifiedStaleLock(lockFile, check.stat)) {
-      try {
-        return acquireExclusiveLock(lockFile);
-      } catch {}
-    }
-    return undefined;
-  }
-}
-
 export function tryAcquireDaemonLock(
   lockFile: string,
   connectTimeoutMs = 8_000,
@@ -173,11 +159,10 @@ function isLockStillOwnedOnDisk(lock: AcquiredDaemonLock, lockFile: string): boo
 
 export function releaseDaemonLock(lock: AcquiredDaemonLock | undefined, lockFile: string): void {
   if (!lock) return;
-  const ownedBeforeClose = isLockStillOwnedOnDisk(lock, lockFile);
   try {
     closeSync(lock.fd);
   } catch {}
-  if (!ownedBeforeClose || !isLockStillOwnedOnDisk(lock, lockFile)) {
+  if (!isLockStillOwnedOnDisk(lock, lockFile)) {
     return;
   }
   try {

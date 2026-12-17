@@ -4,9 +4,11 @@ import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, typ
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { NativePrivacyTombstoneStore } from '../state/native-privacy-tombstones.js';
+import type { NativeSessionBinding, SessionRole, SideChatAccess } from '../types.js';
 
-export const DAEMON_PROTOCOL_VERSION = 10;
-export const DAEMON_STORE_SCHEMA_VERSION = 1;
+export const DAEMON_PROTOCOL_VERSION = 2;
+export const DAEMON_STORE_SCHEMA_VERSION = 2;
 export const MAX_IPC_LINE_BYTES = 32 * 1024 * 1024;
 
 export interface DaemonPaths {
@@ -17,17 +19,10 @@ export interface DaemonPaths {
   readonly startupLogFile: string;
   readonly ledgerDir: string;
   readonly transcriptsDir: string;
-  readonly conversationDefaultsFile: string;
-  readonly catalogCacheFile: string;
 }
 
 const tightenedWindowsDirs = new Set<string>();
 
-/**
- * Best-effort user-only NTFS ACL tightening on Windows private state root directories (`SYSTEM`,
- * `Administrators`, and current user with `(OI)(CI)F` inheritance so subdirectories inherit the
- * DACL automatically without repeated `icacls.exe` spawns).
- */
 export function tightenWindowsPrivateDirAcl(dirPath: string): void {
   if (process.platform !== 'win32') return;
   const key = resolve(dirPath).toLowerCase();
@@ -58,14 +53,6 @@ export function tightenWindowsPrivateDirAcl(dirPath: string): void {
   }
 }
 
-/**
- * Pure path resolver for the local user-private daemon state directory
- * (`$XDG_RUNTIME_DIR` or `/tmp` on POSIX, `%LOCALAPPDATA%\hagency\subagent-state` on Windows;
- * never WSL `/mnt/*` DrvFs where POSIX `AF_UNIX` sockets are unsupported).
- *
- * Performs zero filesystem mutations or subprocess spawns; call `ensureDaemonStateDir(paths)`
- * before creating sockets, locks, or files inside `paths.stateDir`.
- */
 export function resolveDaemonPaths(customStateDir?: string): DaemonPaths {
   const v = DAEMON_PROTOCOL_VERSION;
   const s = DAEMON_STORE_SCHEMA_VERSION;
@@ -75,8 +62,8 @@ export function resolveDaemonPaths(customStateDir?: string): DaemonPaths {
     const localAppData = process.env.LOCALAPPDATA?.trim();
     const defaultWinDir =
       localAppData && isAbsolute(localAppData)
-        ? join(localAppData, 'hagency', 'subagent-state')
-        : join(tmpdir(), `hagency-subagent-${username}`);
+        ? join(localAppData, 'hagency', 'extra-harness')
+        : join(tmpdir(), `hagency-extra-harness-${username}`);
     const stateDir = customStateDir ? resolve(customStateDir) : defaultWinDir;
     const pipeBase = customStateDir
       ? createHash('sha256').update(stateDir.toLowerCase()).digest('hex').slice(0, 28)
@@ -85,13 +72,11 @@ export function resolveDaemonPaths(customStateDir?: string): DaemonPaths {
     return {
       stateDir,
       persistDir: stateDir,
-      socketPath: `\\\\.\\pipe\\hagency-subagent-${pipeBase}-v${v}`,
+      socketPath: `\\\\.\\pipe\\hagency-extra-harness-${pipeBase}-v${v}`,
       lockFile: join(stateDir, `daemon-v${v}.lock`),
       startupLogFile: join(stateDir, `daemon-v${v}.startup.log`),
       ledgerDir: join(stateDir, `pids-v${v}`),
       transcriptsDir: join(stateDir, `transcripts-s${s}`),
-      conversationDefaultsFile: join(stateDir, `conversation-defaults-s${s}.json`),
-      catalogCacheFile: join(stateDir, `catalog-cache-s${s}.json`),
     };
   }
 
@@ -99,8 +84,8 @@ export function resolveDaemonPaths(customStateDir?: string): DaemonPaths {
   const xdgRuntime = process.env.XDG_RUNTIME_DIR;
   const defaultBase =
     xdgRuntime && !xdgRuntime.startsWith('/mnt/')
-      ? join(xdgRuntime, 'hagency-subagent')
-      : join('/tmp', `hagency-subagent-${uid}`);
+      ? join(xdgRuntime, 'hagency-extra-harness')
+      : join('/tmp', `hagency-extra-harness-${uid}`);
   const stateDir = customStateDir ? resolve(customStateDir) : defaultBase;
 
   let persistDir = stateDir;
@@ -108,9 +93,9 @@ export function resolveDaemonPaths(customStateDir?: string): DaemonPaths {
     const xdgState = process.env.XDG_STATE_HOME?.trim();
     const home = homedir();
     if (xdgState && isAbsolute(xdgState) && !xdgState.startsWith('/mnt/')) {
-      persistDir = join(xdgState, 'hagency', 'subagent-state');
+      persistDir = join(xdgState, 'hagency', 'extra-harness');
     } else if (home && isAbsolute(home) && !home.startsWith('/mnt/')) {
-      persistDir = join(home, '.local', 'state', 'hagency', 'subagent-state');
+      persistDir = join(home, '.local', 'state', 'hagency', 'extra-harness');
     }
   }
 
@@ -122,8 +107,6 @@ export function resolveDaemonPaths(customStateDir?: string): DaemonPaths {
     startupLogFile: join(stateDir, `daemon-v${v}.startup.log`),
     ledgerDir: join(stateDir, `pids-v${v}`),
     transcriptsDir: join(persistDir, `transcripts-s${s}`),
-    conversationDefaultsFile: join(persistDir, `conversation-defaults-s${s}.json`),
-    catalogCacheFile: join(persistDir, `catalog-cache-s${s}.json`),
   };
 }
 
@@ -141,8 +124,6 @@ function assertPosixPrivateStateDir(
       `Refusing to ${verb} daemon state directory "${stateDir}" owned by uid ${st.uid} (expected ${uid}).`,
     );
   }
-  // WSL DrvFs mounts (`/mnt/<drive>/`) synthesize mode bits without POSIX chmod support;
-  // native POSIX filesystems enforce strict `0700` owner-only access.
   if ((st.mode & 0o077) !== 0 && !stateDir.startsWith('/mnt/')) {
     throw new Error(
       `Refusing to ${verb} daemon socket inside non-private directory "${stateDir}" (mode ${(st.mode & 0o777).toString(8)}; expected 0700).`,
@@ -163,17 +144,11 @@ function ensurePrivateDirSync(dirPath: string): void {
     try {
       chmodSync(dirPath, 0o700);
       st = lstatSync(dirPath);
-    } catch {
-      // Verified below by `assertPosixPrivateStateDir`
-    }
+    } catch {}
   }
   assertPosixPrivateStateDir(dirPath, st, 'use');
 }
 
-/**
- * Ensures `paths.stateDir` and `paths.persistDir` exist as private user-owned directories
- * (`0700` on POSIX, `(OI)(CI)F` user DACL on Windows). Memoizes root ACL tightening per process.
- */
 export function ensureDaemonStateDir(paths: DaemonPaths): DaemonPaths {
   ensurePrivateDirSync(paths.stateDir);
   if (paths.persistDir !== paths.stateDir) {
@@ -182,12 +157,6 @@ export function ensureDaemonStateDir(paths: DaemonPaths): DaemonPaths {
   return paths;
 }
 
-/**
- * Verifies an existing POSIX `paths.stateDir` before attempting any client socket connection
- * (without creating directories when `autoStart` is `false`). Returns `false` if `stateDir`
- * does not exist yet, `true` if verified private and owned by the current UID, or throws if
- * `stateDir` is a symlink, non-directory, owned by another user, or group/world-accessible.
- */
 export function verifyPosixStateDirBeforeConnect(paths: DaemonPaths): boolean {
   if (process.platform === 'win32') return true;
   let st: Stats;
@@ -203,12 +172,6 @@ export function verifyPosixStateDirBeforeConnect(paths: DaemonPaths): boolean {
   return true;
 }
 
-/**
- * Best-effort sweep of obsolete IPC runtime artifacts (`daemon-v<old>.*`, `pids-v<old>`) and
- * retired store schemas (`*-s<old>*` where `old !== DAEMON_STORE_SCHEMA_VERSION`, plus legacy
- * pre-decoupling `transcripts-v*` / `*-v*.json` files), never touching active `s<s>` stores
- * across `DAEMON_PROTOCOL_VERSION` upgrades.
- */
 function isDaemonVersionLockLive(rootDir: string, ver: number): boolean {
   try {
     const raw = readFileSync(join(rootDir, `daemon-v${ver}.lock`), 'utf8');
@@ -229,59 +192,148 @@ function isDaemonVersionLockLive(rootDir: string, ver: number): boolean {
 export function sweepObsoleteDaemonVersionState(paths: DaemonPaths): void {
   const roots =
     paths.persistDir !== paths.stateDir ? [paths.stateDir, paths.persistDir] : [paths.stateDir];
+  const anyOlderDaemonLive = (root: string): boolean => {
+    for (let v = 1; v < DAEMON_PROTOCOL_VERSION; v += 1) {
+      if (isDaemonVersionLockLive(root, v)) return true;
+    }
+    return false;
+  };
+
   for (const root of roots) {
+    const hasLiveOlderDaemon = anyOlderDaemonLive(root) || anyOlderDaemonLive(paths.stateDir);
     try {
       for (const entry of readdirSync(root, { withFileTypes: true })) {
-        const ipcMatch = /^(daemon|pids|transcripts|conversation-defaults|catalog-cache)-v(\d+)(?:\.|$)/.exec(
-          entry.name,
-        );
-        const schemaMatch = !ipcMatch
-          ? /^(transcripts|conversation-defaults|catalog-cache)-s(\d+)(?:\.|$)/.exec(entry.name)
-          : null;
+        const ipcMatch = /^(daemon|pids)-v(\d+)(?:\.|$)/.exec(entry.name);
+        const schemaMatch = !ipcMatch ? /^transcripts-s(\d+)$/.exec(entry.name) : null;
 
-        let shouldRemove = false;
-        if (ipcMatch?.[1] && ipcMatch[2]) {
-          const kind = ipcMatch[1];
+        if (ipcMatch?.[2]) {
           const ver = Number(ipcMatch[2]);
-          if (Number.isFinite(ver)) {
-            if (kind === 'daemon' || kind === 'pids') {
-              shouldRemove =
-                ver !== DAEMON_PROTOCOL_VERSION && !isDaemonVersionLockLive(root, ver);
-            } else {
-              shouldRemove = true;
-            }
+          if (
+            Number.isInteger(ver) &&
+            ver > 0 &&
+            ver < DAEMON_PROTOCOL_VERSION &&
+            !isDaemonVersionLockLive(root, ver)
+          ) {
+            try {
+              rmSync(join(root, entry.name), { recursive: true, force: true });
+            } catch {}
           }
-        } else if (schemaMatch?.[2]) {
-          const schemaVer = Number(schemaMatch[2]);
-          if (Number.isFinite(schemaVer) && schemaVer !== DAEMON_STORE_SCHEMA_VERSION) {
-            shouldRemove = true;
-          }
+          continue;
         }
-        if (!shouldRemove) continue;
+
+        if (!schemaMatch?.[1]) continue;
+        const schemaVer = Number(schemaMatch[1]);
+        // Only sweep strictly older inactive transcript schemas; leave current, newer, or live older stores untouched.
+        if (
+          !Number.isInteger(schemaVer) ||
+          schemaVer <= 0 ||
+          schemaVer >= DAEMON_STORE_SCHEMA_VERSION ||
+          hasLiveOlderDaemon
+        ) {
+          continue;
+        }
 
         const full = join(root, entry.name);
-        if (entry.isDirectory() && entry.name.startsWith('transcripts-')) {
-          try {
-            for (const sub of readdirSync(full, { withFileTypes: true })) {
-              if (!sub.isDirectory()) continue;
-              const recPath = join(full, sub.name, 'session.json');
-              try {
-                const rec = JSON.parse(readFileSync(recPath, 'utf8')) as {
-                  transcriptFileUri?: string;
-                };
-                if (rec.transcriptFileUri?.startsWith('file://')) {
+        if (!entry.isDirectory()) continue;
+
+        let allEntriesTransferred = true;
+        try {
+          const tombstoneStore = new NativePrivacyTombstoneStore(paths.persistDir);
+          const subEntries = readdirSync(full, { withFileTypes: true });
+          for (const sub of subEntries) {
+            if (!sub.isDirectory()) {
+              allEntriesTransferred = false;
+              continue;
+            }
+            const subDir = join(full, sub.name);
+            const recPath = join(subDir, 'session.json');
+            try {
+              const rawRec = JSON.parse(readFileSync(recPath, 'utf8')) as unknown;
+              if (!rawRec || typeof rawRec !== 'object' || Array.isArray(rawRec)) {
+                allEntriesTransferred = false;
+                continue;
+              }
+              const rec = rawRec as {
+                sessionId?: string;
+                role?: string;
+                sideChatAccess?: string;
+                ownerConversationId?: string;
+                driver?: string;
+                targetId?: string;
+                pinnedChoices?: { driver?: string; targetId?: string };
+                nativeSessionId?: string;
+                nativeBindings?: readonly NativeSessionBinding[];
+                deliveryUncertain?: boolean;
+                transcriptFileUri?: string;
+              };
+              const driver =
+                typeof rec.pinnedChoices?.driver === 'string'
+                  ? rec.pinnedChoices.driver
+                  : typeof rec.driver === 'string'
+                    ? rec.driver
+                    : undefined;
+              const targetId =
+                typeof rec.pinnedChoices?.targetId === 'string'
+                  ? rec.pinnedChoices.targetId
+                  : typeof rec.targetId === 'string'
+                    ? rec.targetId
+                    : undefined;
+              const hasRecognizedHeader =
+                typeof rec.sessionId === 'string' ||
+                typeof rec.role === 'string' ||
+                driver !== undefined ||
+                Array.isArray(rec.nativeBindings);
+              if (!hasRecognizedHeader) {
+                allEntriesTransferred = false;
+                continue;
+              }
+
+              const role: SessionRole = rec.role === 'side_chat' ? 'side_chat' : 'subagent';
+              const sideChatAccess: SideChatAccess | undefined =
+                role === 'side_chat'
+                  ? rec.sideChatAccess === 'ui_private'
+                    ? 'ui_private'
+                    : 'local_cli'
+                  : undefined;
+              tombstoneStore.recordSessionTombstones({
+                sessionId:
+                  typeof rec.sessionId === 'string' && rec.sessionId ? rec.sessionId : sub.name,
+                role,
+                ...(sideChatAccess ? { sideChatAccess } : {}),
+                ...(role === 'subagent' &&
+                typeof rec.ownerConversationId === 'string' &&
+                rec.ownerConversationId
+                  ? { delegationOwnerId: rec.ownerConversationId }
+                  : {}),
+                ...(driver ? { driver } : {}),
+                ...(targetId ? { targetId } : {}),
+                ...(typeof rec.nativeSessionId === 'string'
+                  ? { nativeSessionId: rec.nativeSessionId }
+                  : {}),
+                ...(Array.isArray(rec.nativeBindings)
+                  ? { nativeBindings: rec.nativeBindings }
+                  : {}),
+                kind: rec.deliveryUncertain ? 'delivery_uncertain' : 'evicted_retained',
+              });
+              if (rec.transcriptFileUri?.startsWith('file://')) {
+                try {
                   const stubFile = fileURLToPath(rec.transcriptFileUri);
-                  if (/-subagent$/i.test(stubFile)) {
+                  if (/\.extra-agent$/i.test(stubFile)) {
                     rmSync(stubFile, { force: true });
                   }
-                }
-              } catch {}
+                } catch {}
+              }
+              rmSync(subDir, { recursive: true, force: true });
+            } catch {
+              allEntriesTransferred = false;
             }
-          } catch {}
+          }
+          if (allEntriesTransferred) {
+            rmSync(full, { recursive: true, force: true });
+          }
+        } catch {
+          // Leave older store intact if tombstone journal is unavailable
         }
-        try {
-          rmSync(full, { recursive: true, force: true });
-        } catch {}
       }
     } catch {}
   }
@@ -306,6 +358,9 @@ export interface DaemonRpcFailure {
   readonly error: {
     readonly code: number;
     readonly message: string;
+    readonly data?: {
+      readonly authErrorCode?: string;
+    };
   };
 }
 

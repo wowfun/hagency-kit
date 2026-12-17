@@ -1,4 +1,9 @@
-import { DEFAULT_SUBAGENT_CONFIG, type LoadedHarnessPluginConfig } from '../config.js';
+import {
+  DEFAULT_SUBAGENT_CONFIG,
+  extractRawTierValues,
+  projectLayerForScope,
+  type LoadedHarnessPluginConfig,
+} from '../config.js';
 import {
   assertEffortIdentifier,
   assertPermissionTier,
@@ -9,38 +14,36 @@ import {
 } from '../permissions/policy.js';
 import type {
   ChoiceProvenance,
-  ConversationOverrideState,
   EffectiveSessionChoices,
   EffortOptionDescriptor,
   ModelOptionDescriptor,
   PermissionTier,
+  PreferenceScope,
   RuntimePreference,
+  SessionRole,
   TargetModelCatalog,
   TurnIntent,
 } from '../types.js';
 
 export interface ExplicitChoiceOverrides {
-  readonly target?: string;
+  readonly agent?: string;
   readonly runtime?: RuntimePreference;
   readonly permissionTier?: PermissionTier;
   readonly model?: string;
   readonly effort?: string;
   readonly intent?: TurnIntent;
+  readonly reviewLocked?: boolean;
 }
 
-export interface ResolveEffectiveChoicesInput {
-  readonly driverId: string;
+export interface ResolveAgentAndChoicesInput {
   readonly loadedConfig: LoadedHarnessPluginConfig;
-  readonly conversationOverrides?: ConversationOverrideState;
+  readonly scope?: PreferenceScope;
+  readonly role?: SessionRole;
   readonly explicit?: ExplicitChoiceOverrides;
   readonly catalog?: TargetModelCatalog;
-  readonly defaultTargetFallback?: string;
+  readonly defaultAgentFallback?: string;
 }
 
-/**
- * Checks whether `candidateEffort` is supported by `modelId` in `catalog`. When incompatible,
- * returns the newly selected model's default effort (or `undefined` when none is advertised).
- */
 export function selectCompatibleEffortForModel(
   catalog: TargetModelCatalog | undefined,
   modelId: string | undefined,
@@ -64,53 +67,65 @@ export function selectCompatibleEffortForModel(
   return { effort: undefined, reset: true };
 }
 
-export function resolveEffectiveSessionChoices(
-  input: ResolveEffectiveChoicesInput,
+/**
+ * Single authoritative resolver mapping an extra agent ID (`"codex"` -> `driver-codex`,
+ * ACP presets and custom `acp.targets` -> `driver-acp`) alongside effective runtime,
+ * permission tier, model, and effort choices under two-tier (`global` + `subagent` override) truth rules.
+ *
+ * Non-empty fields in `subagent` override same-named `global` fields across trusted layers.
+ */
+export function resolveAgentAndEffectiveChoices(
+  input: ResolveAgentAndChoicesInput,
 ): EffectiveSessionChoices {
-  const {
-    driverId,
-    loadedConfig,
-    conversationOverrides,
-    explicit,
-    catalog,
-    defaultTargetFallback,
-  } = input;
-
+  const { loadedConfig, explicit, catalog, defaultAgentFallback } = input;
+  const effectiveScope: PreferenceScope =
+    input.scope ?? (input.role === 'side_chat' ? 'global' : 'subagent');
   const { globalLayer, pluginLayer, workspaceLayer } = loadedConfig;
-  const isCodex = driverId === 'codex';
 
-  // 1. Target resolution
-  let targetId: string | undefined;
-  let targetProvenance: ChoiceProvenance | undefined;
-  if (isCodex) {
-    if (explicit?.target && explicit.target.trim().length > 0) {
-      targetId = explicit.target.trim();
-      targetProvenance = 'explicit';
-    } else {
-      targetId = defaultTargetFallback ?? 'codex';
-      targetProvenance = 'built-in';
-    }
+  const gGlobal = extractRawTierValues(globalLayer, 'global');
+  const pGlobal = extractRawTierValues(pluginLayer, 'global');
+  const gSub = effectiveScope === 'subagent' ? extractRawTierValues(globalLayer, 'subagent') : {};
+  const pSub = effectiveScope === 'subagent' ? extractRawTierValues(pluginLayer, 'subagent') : {};
+  const w = projectLayerForScope(workspaceLayer, effectiveScope);
+
+  const trustedFallbackAgent = defaultAgentFallback?.trim() || 'codex';
+  const trustedAgentId =
+    pSub.defaultAgent ??
+    gSub.defaultAgent ??
+    pGlobal.defaultAgent ??
+    gGlobal.defaultAgent ??
+    trustedFallbackAgent;
+
+  // 1. Unified Extra Agent & Driver routing (`subagent` override -> `global` -> fallback)
+  let agentId: string;
+  let targetProvenance: ChoiceProvenance;
+  const explicitAgent = explicit?.agent?.trim();
+  if (explicitAgent) {
+    agentId = explicitAgent;
+    targetProvenance = 'explicit';
+  } else if (w.defaultAgent) {
+    agentId = w.defaultAgent;
+    targetProvenance = 'workspace';
+  } else if (pSub.defaultAgent) {
+    agentId = pSub.defaultAgent;
+    targetProvenance = 'plugin';
+  } else if (gSub.defaultAgent) {
+    agentId = gSub.defaultAgent;
+    targetProvenance = 'global';
+  } else if (pGlobal.defaultAgent) {
+    agentId = pGlobal.defaultAgent;
+    targetProvenance = 'plugin';
+  } else if (gGlobal.defaultAgent) {
+    agentId = gGlobal.defaultAgent;
+    targetProvenance = 'global';
   } else {
-    if (explicit?.target && explicit.target.trim().length > 0) {
-      targetId = explicit.target.trim();
-      targetProvenance = 'explicit';
-    } else if (conversationOverrides?.defaultTarget) {
-      targetId = conversationOverrides.defaultTarget;
-      targetProvenance = 'conversation';
-    } else if (workspaceLayer.acpDefaultTarget) {
-      targetId = workspaceLayer.acpDefaultTarget;
-      targetProvenance = 'workspace';
-    } else if (pluginLayer.acpDefaultTarget) {
-      targetId = pluginLayer.acpDefaultTarget;
-      targetProvenance = 'plugin';
-    } else if (globalLayer.acpDefaultTarget) {
-      targetId = globalLayer.acpDefaultTarget;
-      targetProvenance = 'global';
-    } else if (defaultTargetFallback) {
-      targetId = defaultTargetFallback;
-      targetProvenance = 'built-in';
-    }
+    agentId = trustedFallbackAgent;
+    targetProvenance = 'built-in';
   }
+
+  const isCodex = agentId === 'codex';
+  const driverId: 'acp' | 'codex' = isCodex ? 'codex' : 'acp';
+  const targetId = agentId;
 
   // 2. Runtime resolution
   let runtime: RuntimePreference = 'auto';
@@ -122,9 +137,6 @@ export function resolveEffectiveSessionChoices(
   if (explicit?.runtime !== undefined) {
     runtime = assertRuntimePreference(explicit.runtime, 'runtime');
     runtimeProvenance = 'explicit';
-  } else if (conversationOverrides?.runtime !== undefined) {
-    runtime = assertRuntimePreference(conversationOverrides.runtime, 'conversation.runtime');
-    runtimeProvenance = 'conversation';
   } else if (wsRuntime !== undefined) {
     runtime = wsRuntime;
     runtimeProvenance = 'workspace';
@@ -136,185 +148,194 @@ export function resolveEffectiveSessionChoices(
     runtimeProvenance = 'global';
   }
 
-  // 3. Mandatory ceiling (`effectiveMaxTier`: explicit global caps plugin; plugin/workspace only narrow)
-  let effectiveMaxTier: PermissionTier = DEFAULT_SUBAGENT_CONFIG.maxPermissionTier;
-  let maxTierProvenance: ChoiceProvenance = 'built-in';
-  if (globalLayer.maxPermissionTier !== undefined) {
-    effectiveMaxTier = globalLayer.maxPermissionTier;
-    maxTierProvenance = 'global';
-  }
-  if (pluginLayer.maxPermissionTier !== undefined) {
-    if (globalLayer.maxPermissionTier === undefined) {
-      effectiveMaxTier = pluginLayer.maxPermissionTier;
-      maxTierProvenance = 'plugin';
-    } else if (TIER_RANK[pluginLayer.maxPermissionTier] < TIER_RANK[effectiveMaxTier]) {
-      effectiveMaxTier = pluginLayer.maxPermissionTier;
-      maxTierProvenance = 'plugin';
+  // 3. Trusted tier helper for any agent A (`subagent` non-empty fields override `global`)
+  const resolveTrustedTierForAgent = (
+    candidateAgentId: string,
+  ): { readonly tier: PermissionTier; readonly provenance: ChoiceProvenance } => {
+    const candidateIsCodex = candidateAgentId === 'codex';
+    const pSubTargetTier = !candidateIsCodex
+      ? pSub.acpTargetDefaults?.[candidateAgentId]?.defaultPermissionTier
+      : undefined;
+    const gSubTargetTier = !candidateIsCodex
+      ? gSub.acpTargetDefaults?.[candidateAgentId]?.defaultPermissionTier
+      : undefined;
+    const pGlobalTargetTier = !candidateIsCodex
+      ? pGlobal.acpTargetDefaults?.[candidateAgentId]?.defaultPermissionTier
+      : undefined;
+    const gGlobalTargetTier = !candidateIsCodex
+      ? gGlobal.acpTargetDefaults?.[candidateAgentId]?.defaultPermissionTier
+      : undefined;
+
+    if (pSubTargetTier !== undefined) {
+      return { tier: pSubTargetTier, provenance: 'plugin' };
+    }
+    if (gSubTargetTier !== undefined) {
+      return { tier: gSubTargetTier, provenance: 'global-target' };
+    }
+    if (pSub.defaultPermissionTier !== undefined) {
+      return { tier: pSub.defaultPermissionTier, provenance: 'plugin' };
+    }
+    if (gSub.defaultPermissionTier !== undefined) {
+      return { tier: gSub.defaultPermissionTier, provenance: 'global' };
+    }
+    if (pGlobalTargetTier !== undefined) {
+      return { tier: pGlobalTargetTier, provenance: 'plugin' };
+    }
+    if (gGlobalTargetTier !== undefined) {
+      return { tier: gGlobalTargetTier, provenance: 'global-target' };
+    }
+    if (pGlobal.defaultPermissionTier !== undefined) {
+      return { tier: pGlobal.defaultPermissionTier, provenance: 'plugin' };
+    }
+    if (gGlobal.defaultPermissionTier !== undefined) {
+      return { tier: gGlobal.defaultPermissionTier, provenance: 'global' };
+    }
+    return { tier: DEFAULT_SUBAGENT_CONFIG.defaultPermissionTier, provenance: 'built-in' };
+  };
+
+  // 4. Permission ceiling truth table (untrusted workspace can never widen above trustedBaselineTier!)
+  const selectedTrusted = resolveTrustedTierForAgent(agentId);
+  const wsTargetTier = !isCodex
+    ? w.acpTargetDefaults?.[targetId]?.defaultPermissionTier
+    : undefined;
+  const wsCandidateTier = wsTargetTier ?? w.defaultPermissionTier;
+
+  let trustedCeiling = selectedTrusted.tier;
+  let trustedCeilingProvenance = selectedTrusted.provenance;
+  if (targetProvenance === 'workspace') {
+    const baselineTrusted = resolveTrustedTierForAgent(trustedAgentId);
+    if (TIER_RANK[baselineTrusted.tier] < TIER_RANK[trustedCeiling]) {
+      trustedCeiling = minPermissionTier(baselineTrusted.tier, trustedCeiling);
+      trustedCeilingProvenance = baselineTrusted.provenance;
     }
   }
-  if (
-    workspaceLayer.maxPermissionTier !== undefined &&
-    TIER_RANK[workspaceLayer.maxPermissionTier] < TIER_RANK[effectiveMaxTier]
-  ) {
-    effectiveMaxTier = workspaceLayer.maxPermissionTier;
-    maxTierProvenance = 'workspace';
-  }
 
-  // 4. Trusted default tier (`Plugin Target` -> `Global Target` -> `Plugin` -> `Global` -> `Built-in`)
-  let trustedDefaultTier: PermissionTier = DEFAULT_SUBAGENT_CONFIG.defaultPermissionTier;
-  let trustedTierProvenance: ChoiceProvenance = 'built-in';
-
-  const pluginTargetTier =
-    !isCodex && targetId
-      ? pluginLayer.acpTargetDefaults?.[targetId]?.defaultPermissionTier
-      : undefined;
-  const globalTargetTier =
-    !isCodex && targetId
-      ? globalLayer.acpTargetDefaults?.[targetId]?.defaultPermissionTier
-      : undefined;
-
-  if (pluginTargetTier !== undefined) {
-    trustedDefaultTier = pluginTargetTier;
-    trustedTierProvenance = 'plugin';
-  } else if (globalTargetTier !== undefined) {
-    trustedDefaultTier = globalTargetTier;
-    trustedTierProvenance = 'global-target';
-  } else if (pluginLayer.defaultPermissionTier !== undefined) {
-    trustedDefaultTier = pluginLayer.defaultPermissionTier;
-    trustedTierProvenance = 'plugin';
-  } else if (globalLayer.defaultPermissionTier !== undefined) {
-    trustedDefaultTier = globalLayer.defaultPermissionTier;
-    trustedTierProvenance = 'global';
-  }
-  trustedDefaultTier = minPermissionTier(trustedDefaultTier, effectiveMaxTier);
-
-  // 5. Workspace-narrowed default (workspace can only narrow `trustedDefaultTier`, never raise)
-  let workspaceDefaultTier = trustedDefaultTier;
-  let workspaceTierProvenance: ChoiceProvenance = trustedTierProvenance;
-  const wsTargetTier =
-    !isCodex && targetId
-      ? workspaceLayer.acpTargetDefaults?.[targetId]?.defaultPermissionTier
-      : undefined;
-  const wsCandidateTier = wsTargetTier ?? workspaceLayer.defaultPermissionTier;
+  let workspaceDefaultTier = trustedCeiling;
+  let workspaceTierProvenance: ChoiceProvenance = trustedCeilingProvenance;
   if (
     wsCandidateTier !== undefined &&
-    TIER_RANK[wsCandidateTier] < TIER_RANK[trustedDefaultTier]
+    TIER_RANK[wsCandidateTier] < TIER_RANK[trustedCeiling]
   ) {
-    workspaceDefaultTier = minPermissionTier(wsCandidateTier, effectiveMaxTier);
+    workspaceDefaultTier = wsCandidateTier;
     workspaceTierProvenance = 'workspace';
   }
 
-  // 6. Conversation & explicit / review override
+  // 5. Review lock / explicit / tier default
   const intent = explicit?.intent !== undefined ? assertTurnIntent(explicit.intent) : undefined;
-  const requestedTier =
-    explicit?.permissionTier !== undefined
+  const isReview = explicit?.reviewLocked === true || intent === 'review';
+  const requestedTier = isReview
+    ? 'read-only'
+    : explicit?.permissionTier !== undefined
       ? assertPermissionTier(explicit.permissionTier, 'permissionTier')
-      : conversationOverrides?.permissionTier;
+      : undefined;
 
   let effectiveTier: PermissionTier;
   let tierProvenance: ChoiceProvenance;
-  if (intent === 'review') {
+  if (isReview) {
     effectiveTier = 'read-only';
     tierProvenance = 'review-enforced';
   } else if (explicit?.permissionTier !== undefined) {
-    effectiveTier = minPermissionTier(
-      assertPermissionTier(explicit.permissionTier, 'permissionTier'),
-      effectiveMaxTier,
-    );
+    effectiveTier = assertPermissionTier(explicit.permissionTier, 'permissionTier');
     tierProvenance = 'explicit';
-  } else if (conversationOverrides?.permissionTier !== undefined) {
-    effectiveTier = minPermissionTier(
-      assertPermissionTier(conversationOverrides.permissionTier, 'conversation.permissionTier'),
-      effectiveMaxTier,
-    );
-    tierProvenance = 'conversation';
   } else {
     effectiveTier = workspaceDefaultTier;
     tierProvenance = workspaceTierProvenance;
   }
 
-  // 7. Model resolution
-  const convTargetOverride = targetId
-    ? conversationOverrides?.targetOverrides?.[targetId]
-    : undefined;
+  // 6. Model resolution (`subagent` override -> `global` -> catalog)
   let model: string | undefined;
   let modelProvenance: ChoiceProvenance | undefined;
 
-  const wsModel = isCodex
-    ? workspaceLayer.codexDefaultModel
-    : targetId
-      ? workspaceLayer.acpTargetDefaults?.[targetId]?.defaultModel
-      : undefined;
-  const plugModel = isCodex
-    ? pluginLayer.codexDefaultModel
-    : targetId
-      ? pluginLayer.acpTargetDefaults?.[targetId]?.defaultModel
-      : undefined;
-  const globTargetModel =
-    !isCodex && targetId ? globalLayer.acpTargetDefaults?.[targetId]?.defaultModel : undefined;
-  const globModel = isCodex ? globalLayer.codexDefaultModel : undefined;
+  const wsModel = isCodex ? w.codexDefaultModel : w.acpTargetDefaults?.[targetId]?.defaultModel;
+  const pSubModel = isCodex
+    ? pSub.codexDefaultModel
+    : pSub.acpTargetDefaults?.[targetId]?.defaultModel;
+  const gSubTargetModel = !isCodex
+    ? gSub.acpTargetDefaults?.[targetId]?.defaultModel
+    : undefined;
+  const gSubModel = isCodex ? gSub.codexDefaultModel : undefined;
+  const pGlobalModel = isCodex
+    ? pGlobal.codexDefaultModel
+    : pGlobal.acpTargetDefaults?.[targetId]?.defaultModel;
+  const gGlobalTargetModel = !isCodex
+    ? gGlobal.acpTargetDefaults?.[targetId]?.defaultModel
+    : undefined;
+  const gGlobalModel = isCodex ? gGlobal.codexDefaultModel : undefined;
 
   if (explicit?.model && explicit.model.trim().length > 0) {
     model = explicit.model.trim();
     modelProvenance = 'explicit';
-  } else if (convTargetOverride?.model) {
-    model = convTargetOverride.model;
-    modelProvenance = 'conversation';
   } else if (wsModel) {
     model = wsModel;
     modelProvenance = 'workspace';
-  } else if (plugModel) {
-    model = plugModel;
+  } else if (pSubModel) {
+    model = pSubModel;
     modelProvenance = 'plugin';
-  } else if (globTargetModel) {
-    model = globTargetModel;
+  } else if (gSubTargetModel) {
+    model = gSubTargetModel;
     modelProvenance = 'global-target';
-  } else if (globModel) {
-    model = globModel;
+  } else if (gSubModel) {
+    model = gSubModel;
+    modelProvenance = 'global';
+  } else if (pGlobalModel) {
+    model = pGlobalModel;
+    modelProvenance = 'plugin';
+  } else if (gGlobalTargetModel) {
+    model = gGlobalTargetModel;
+    modelProvenance = 'global-target';
+  } else if (gGlobalModel) {
+    model = gGlobalModel;
     modelProvenance = 'global';
   } else if (catalog?.defaultModel) {
     model = catalog.defaultModel;
     modelProvenance = 'built-in';
   }
 
-  // 8. Effort resolution
+  // 7. Effort resolution (`subagent` override -> `global` -> catalog)
   let effort: string | undefined;
   let effortProvenance: ChoiceProvenance | undefined;
 
-  const wsEffort = isCodex
-    ? workspaceLayer.codexDefaultEffort
-    : targetId
-      ? workspaceLayer.acpTargetDefaults?.[targetId]?.defaultEffort
-      : undefined;
-  const plugEffort = isCodex
-    ? pluginLayer.codexDefaultEffort
-    : targetId
-      ? pluginLayer.acpTargetDefaults?.[targetId]?.defaultEffort
-      : undefined;
-  const globTargetEffort =
-    !isCodex && targetId ? globalLayer.acpTargetDefaults?.[targetId]?.defaultEffort : undefined;
-  const globEffort = isCodex ? globalLayer.codexDefaultEffort : undefined;
-
+  const wsEffort = isCodex ? w.codexDefaultEffort : w.acpTargetDefaults?.[targetId]?.defaultEffort;
+  const pSubEffort = isCodex
+    ? pSub.codexDefaultEffort
+    : pSub.acpTargetDefaults?.[targetId]?.defaultEffort;
+  const gSubTargetEffort = !isCodex
+    ? gSub.acpTargetDefaults?.[targetId]?.defaultEffort
+    : undefined;
+  const gSubEffort = isCodex ? gSub.codexDefaultEffort : undefined;
+  const pGlobalEffort = isCodex
+    ? pGlobal.codexDefaultEffort
+    : pGlobal.acpTargetDefaults?.[targetId]?.defaultEffort;
+  const gGlobalTargetEffort = !isCodex
+    ? gGlobal.acpTargetDefaults?.[targetId]?.defaultEffort
+    : undefined;
+  const gGlobalEffort = isCodex ? gGlobal.codexDefaultEffort : undefined;
   const catalogModelDescriptor =
     model && catalog ? catalog.models.find((m) => m.id === model) : undefined;
 
   if (explicit?.effort && explicit.effort.trim().length > 0) {
     effort = assertEffortIdentifier(explicit.effort, 'effort');
     effortProvenance = 'explicit';
-  } else if (convTargetOverride?.effort) {
-    effort = convTargetOverride.effort;
-    effortProvenance = 'conversation';
   } else if (wsEffort) {
     effort = wsEffort;
     effortProvenance = 'workspace';
-  } else if (plugEffort) {
-    effort = plugEffort;
+  } else if (pSubEffort) {
+    effort = pSubEffort;
     effortProvenance = 'plugin';
-  } else if (globTargetEffort) {
-    effort = globTargetEffort;
+  } else if (gSubTargetEffort) {
+    effort = gSubTargetEffort;
     effortProvenance = 'global-target';
-  } else if (globEffort) {
-    effort = globEffort;
+  } else if (gSubEffort) {
+    effort = gSubEffort;
+    effortProvenance = 'global';
+  } else if (pGlobalEffort) {
+    effort = pGlobalEffort;
+    effortProvenance = 'plugin';
+  } else if (gGlobalTargetEffort) {
+    effort = gGlobalTargetEffort;
+    effortProvenance = 'global-target';
+  } else if (gGlobalEffort) {
+    effort = gGlobalEffort;
     effortProvenance = 'global';
   } else if (catalogModelDescriptor?.defaultEffort ?? catalog?.defaultEffort) {
     effort = catalogModelDescriptor?.defaultEffort ?? catalog?.defaultEffort;
@@ -322,12 +343,13 @@ export function resolveEffectiveSessionChoices(
   }
 
   return {
-    ...(targetId ? { targetId, ...(targetProvenance ? { targetProvenance } : {}) } : {}),
+    agentId,
+    driverId,
+    targetId,
+    targetProvenance,
     runtime,
     runtimeProvenance,
     ...(requestedTier ? { requestedTier } : {}),
-    effectiveMaxTier,
-    maxTierProvenance,
     effectiveTier,
     tierProvenance,
     ...(model ? { model, ...(modelProvenance ? { modelProvenance } : {}) } : {}),
@@ -335,15 +357,36 @@ export function resolveEffectiveSessionChoices(
   };
 }
 
-/**
- * Preserves custom user-configured model/effort strings as explicit selectable options
- * so opening the panel never clobbers custom model IDs.
- */
 export function augmentCatalogWithCustomChoices(
   catalog: TargetModelCatalog,
   currentModel?: string,
   currentEffort?: string,
 ): TargetModelCatalog {
+  const trimmedModel = currentModel?.trim() ?? '';
+  const trimmedEffort = currentEffort?.trim() ?? '';
+  if (!trimmedModel && !trimmedEffort) {
+    return catalog;
+  }
+  const existingIdx = trimmedModel
+    ? catalog.models.findIndex((m) => m.id === trimmedModel)
+    : -1;
+  const needsCustomModel = Boolean(trimmedModel) && existingIdx < 0;
+  const needsCustomModelEffort =
+    !needsCustomModel &&
+    existingIdx >= 0 &&
+    Boolean(trimmedEffort) &&
+    catalog.models[existingIdx]!.efforts.length > 0 &&
+    !catalog.models[existingIdx]!.efforts.some((e) => e.id === trimmedEffort);
+  const needsCustomStandaloneEffort =
+    Boolean(trimmedEffort) &&
+    Boolean(catalog.standaloneEfforts && catalog.standaloneEfforts.length > 0) &&
+    !catalog.standaloneEfforts!.some((e) => e.id === trimmedEffort);
+
+  if (!needsCustomModel && !needsCustomModelEffort && !needsCustomStandaloneEffort) {
+    return catalog;
+  }
+
+  const customSuffix = catalog.origin === 'unknown' ? '' : ' (Custom)';
   let models = [...catalog.models];
   let standaloneEfforts = catalog.standaloneEfforts ? [...catalog.standaloneEfforts] : undefined;
 
@@ -356,14 +399,14 @@ export function augmentCatalogWithCustomChoices(
           ? [
               {
                 id: currentEffort.trim(),
-                label: `${currentEffort.trim()} (Custom)`,
+                label: `${currentEffort.trim()}${customSuffix}`,
                 isCustom: true,
               },
             ]
           : [];
       const customModel: ModelOptionDescriptor = {
         id: trimmedModel,
-        label: `${trimmedModel} (Custom)`,
+        label: `${trimmedModel}${customSuffix}`,
         isCustom: true,
         status: 'custom',
         efforts: customEfforts,
@@ -381,7 +424,7 @@ export function augmentCatalogWithCustomChoices(
           efforts: [
             {
               id: trimmedEffort,
-              label: `${trimmedEffort} (Custom)`,
+              label: `${trimmedEffort}${customSuffix}`,
               isCustom: true,
             },
             ...targetModel.efforts,
@@ -401,7 +444,7 @@ export function augmentCatalogWithCustomChoices(
     standaloneEfforts = [
       {
         id: currentEffort.trim(),
-        label: `${currentEffort.trim()} (Custom)`,
+        label: `${currentEffort.trim()}${customSuffix}`,
         isCustom: true,
       },
       ...standaloneEfforts,

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-extra-harness",
+  "displayName": "Extra Harness (Codex & ACP)",
+  "version": "0.1.0",
+  "description": "Delegate subagent tasks or chat directly out-of-band with extra coding agents (Codex, DeepSeek Harness, Antigravity CLI, OpenCode, Gemini CLI, and custom ACP profiles) across the Extra Harness workbench, Extra Side Chat panel, and `agx` / `side-extra` terminal REPL, with unified pretty-aui session views and Portable Context Handoff.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Inspect available extra coding agents discovered on this machine",
+    "Run a read-only architectural review of this repository with an extra subagent",
+    "Compare two extra coding agents in parallel on a design question"
+  ],
+  "author": {
+    "name": "Hagency Kit",
+    "url": "https://github.com/wowfun/hagency-kit"
+  },
+  "repository": "https://github.com/wowfun/hagency-kit",
+  "license": "MIT",
+  "keywords": [
+    "extra-harness",
+    "extra-agents",
+    "subagent",
+    "side-chat",
+    "codex",
+    "acp",
+    "deepseek-harness",
+    "delegation"
+  ]
+}

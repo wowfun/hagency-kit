@@ -30,7 +30,7 @@ const allInternalNames = new Set([
   ...dependencyWorkspacePackages.keys(),
   '@hagency/subagent-host-mcp',
 ]);
-const allPlugins = ['agy-subagent-acp', 'agy-subagent-codex'];
+const allPlugins = ['agy-extra-harness'];
 
 function isCompileTimeArtifact(fileName) {
   return (
@@ -296,10 +296,17 @@ async function materializeRuntimePlan(plan, destRuntimeRoot, concurrency = 64) {
 function syncLaunchersIntoScriptsDir(scriptsDir) {
   mkdirSync(scriptsDir, { recursive: true });
   const canonicalLaunchers = new Set(readdirSync(sharedEntrypointsDir));
+  const isStaleLauncherFile = (name) =>
+    /\.(mjs|sh|cmd|bat)$/i.test(name) ||
+    name === 'agx' ||
+    name === 'side-extra' ||
+    name === 'side-external';
   for (const existing of readdirSync(scriptsDir)) {
     if (
-      (existing.endsWith('.sh') || existing.endsWith('.mjs')) &&
-      !canonicalLaunchers.has(existing)
+      existing !== 'runtime' &&
+      !existing.startsWith('.runtime-') &&
+      !canonicalLaunchers.has(existing) &&
+      isStaleLauncherFile(existing)
     ) {
       rmSync(join(scriptsDir, existing), { force: true });
     }
@@ -309,7 +316,7 @@ function syncLaunchersIntoScriptsDir(scriptsDir) {
   }
   if (process.platform !== 'win32') {
     for (const entry of canonicalLaunchers) {
-      if (entry.endsWith('.mjs')) {
+      if (!entry.endsWith('.cmd')) {
         chmodSync(join(scriptsDir, entry), 0o755);
       }
     }

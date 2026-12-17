@@ -17,7 +17,7 @@
     "test:panel-browser": "pnpm run build:ui && pnpm run build:ts && node --test packages/panel-ui/tests/panel-browser.mjs",
     "test": "pnpm run build:ui && pnpm run build:ts && vitest run",
     "validate:agy": "node ./scripts/validate-agy-plugins.mjs",
-    "clean": "tsc -b --clean && node -e \"import('node:fs').then(fs => { for (const p of ['plugins/agy-subagent-acp/scripts/runtime', 'plugins/agy-subagent-codex/scripts/runtime']) fs.rmSync(p, { recursive: true, force: true }); })\""
+    "clean": "tsc -b --clean && node -e \"import('node:fs').then(fs => { for (const p of ['plugins/agy-extra-harness/scripts/runtime']) fs.rmSync(p, { recursive: true, force: true }); })\""
   },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "^2.0.4",

@@ -1,11 +1,9 @@
 {
   "mcpServers": {
-    "codex": {
+    "ext": {
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/scripts/mcp-entry.mjs",
-        "--driver",
-        "codex",
         "--shared",
         "--data-dir",
         "${PLUGIN_DATA}"

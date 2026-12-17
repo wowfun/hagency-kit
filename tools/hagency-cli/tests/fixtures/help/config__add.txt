@@ -28,4 +28,5 @@ Options:
   --command <str>                 Tool: executable name
   --version-arg <str>             Tool: version probe argument (repeatable)
   --install-arg <str>             Tool: installer argument (repeatable)
+  --post-install-arg <str>        Tool: post-install argument (repeatable)
   --help, -h                      Show this message and exit.

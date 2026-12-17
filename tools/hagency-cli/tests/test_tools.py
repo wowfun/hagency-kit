@@ -198,6 +198,45 @@ class ToolTests(IsolatedConfig, unittest.TestCase):
         self.cli("tool", "rm", "extra", "--profile", "dev")
         self.assertNotIn("extra", read_toml(self.profile)["tool"])
 
+    def test_post_install_args_cli_inheritance_override_and_validation(self):
+        self.cli(
+            "tool",
+            "a",
+            "playwright",
+            "-i",
+            "pnpm",
+            "-i",
+            "npm",
+            "--post-install-arg",
+            "install-deps",
+            "--post-install-arg",
+            "chromium",
+        )
+        self.assertEqual(
+            catalog(self.root, None)["playwright"].post_install_args,
+            ("install-deps", "chromium"),
+        )
+        self.cli("tool", "a", "playwright", "--profile", "dev", "--version", ">=1.50")
+        self.assertEqual(
+            catalog(self.root, "dev")["playwright"].post_install_args,
+            ("install-deps", "chromium"),
+        )
+        write_toml(
+            self.profile,
+            {"name": "dev", "tool": {"playwright": {"post_install_args": []}}},
+        )
+        self.assertEqual(catalog(self.root, "dev")["playwright"].post_install_args, ())
+        for bad in ("install-deps", ["ok", "bad\0arg"]):
+            with self.assertRaisesRegex(WorkspaceError, "post_install_args"):
+                effective_tools({"tool": {"demo": {"post_install_args": bad}}})
+        self.assertIn(
+            "no post_install_args configured",
+            self.cli("tool", "i", "demo", "--post-install", "--dry-run", code=1),
+        )
+        with patch("hagency_cli.commands.tool.manage_tool") as manage:
+            self.cli("tool", "i", "playwright", "--post-install")
+            self.assertTrue(manage.call_args.kwargs["post_install"])
+
     def test_explicit_profile_tools_and_dry_run(self):
         with patch("hagency_cli.workspace.operations.tools.manage_tool") as manage:
             for action in ("apply", "install", "i"):

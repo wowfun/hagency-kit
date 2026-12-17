@@ -88,6 +88,7 @@ class Tool:
     version_args: tuple[str, ...]
     install_args: tuple[str, ...]
     extras: frozenset[str]
+    post_install_args: tuple[str, ...] = ()
 
     def accepts(self, version: Version) -> bool:
         return version_range(self.version).contains(version, prereleases=True)
@@ -122,6 +123,7 @@ def effective_tools(*layers: dict) -> dict[str, Tool]:
             "install",
             "version_args",
             "install_args",
+            "post_install_args",
         }
         if unknown := entry.keys() - fields:
             fail(f"tool {name}: unknown fields {', '.join(sorted(unknown))}")
@@ -141,7 +143,7 @@ def effective_tools(*layers: dict) -> dict[str, Tool]:
             package,
         ):
             fail(f"tool {name}: invalid package name or extras {package!r}")
-        for key in ("install", "version_args", "install_args"):
+        for key in ("install", "version_args", "install_args", "post_install_args"):
             if key not in entry:
                 continue
             items = entry[key]
@@ -175,6 +177,7 @@ def effective_tools(*layers: dict) -> dict[str, Tool]:
             ),
             tuple(entry.get("install_args", [])),
             extras,
+            tuple(entry.get("post_install_args", [])),
         )
     return result
 

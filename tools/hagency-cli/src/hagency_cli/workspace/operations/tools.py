@@ -1,17 +1,23 @@
 from __future__ import annotations
 
 import os
+import queue
+import re
 import shlex
 import shutil
 import sqlite3
+import subprocess
+import sys
+import threading
 import time
 import zipfile
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
+from typing import NoReturn
 
 from packaging.utils import canonicalize_name
 
@@ -38,6 +44,7 @@ from hagency_cli.workspace.tool_catalog import (
     select_tools,
     upstream_version,
 )
+from hagency_cli.workspace.tool_process import node_script
 from hagency_cli.workspace.tool_state import (
     InvalidReceipt,
     Receipt,
@@ -61,6 +68,116 @@ class Target:
     @property
     def location(self) -> str:
         return str(self.root or self.entry or "manager global directory")
+
+
+_POST_INSTALL_TIMEOUT = 20 * 60
+
+
+class PostInstallRun:
+    def __init__(
+        self,
+        *,
+        tool: Tool,
+        installed: Path,
+        argv: tuple[str, ...],
+        child: subprocess.Popen,
+        interactive_tty: bool,
+        progress: Progress | None,
+        reused: bool,
+        retry_options: Sequence[str] | None,
+    ) -> None:
+        self.tool = tool
+        self.installed = installed
+        self.argv = argv
+        self.child = child
+        self.interactive_tty = interactive_tty
+        self.progress = progress
+        self.reused = reused
+        self.retry_options = retry_options
+        self._stopped = threading.Event()
+        self._reader_started = False
+
+    def close(self) -> None:
+        self._stopped.set()
+        if self.child.poll() is None:
+            self.child.kill()
+            self.child.wait()
+        if not self._reader_started:
+            for stream in (self.child.stdout, self.child.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+
+    def _wait_stream(self, timeout: float) -> tuple[int, str]:
+        output: queue.Queue[str | None] = queue.Queue(maxsize=64)
+
+        def enqueue(line: str | None) -> None:
+            while not self._stopped.is_set():
+                try:
+                    output.put(line, timeout=0.1)
+                    return
+                except queue.Full:
+                    continue
+
+        def read_output() -> None:
+            try:
+                assert self.child.stdout is not None
+                with self.child.stdout as stream:
+                    for line in iter(lambda: stream.readline(8192), ""):
+                        if self._stopped.is_set():
+                            break
+                        enqueue(line.rstrip("\r\n"))
+            finally:
+                enqueue(None)
+
+        self._reader_started = True
+        threading.Thread(target=read_output, daemon=True).start()
+        deadline = time.monotonic() + timeout
+        tail: deque[str] = deque(maxlen=12)
+        while True:
+            try:
+                line = output.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise subprocess.TimeoutExpired(list(self.argv), timeout) from None
+            if line is None:
+                break
+            emit_event(self.progress, line, error=True)
+            tail.append(line[-2000:])
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(list(self.argv), timeout)
+        code = self.child.wait(timeout=max(0.0, deadline - time.monotonic()))
+        return code, "\n".join(tail).strip()
+
+    def wait(self, timeout: float = _POST_INSTALL_TIMEOUT) -> None:
+        try:
+            if self.interactive_tty:
+                code = self.child.wait(timeout=timeout)
+                detail = ""
+            elif self.progress is not None:
+                code, detail = self._wait_stream(timeout)
+            else:
+                stdout, stderr = self.child.communicate(timeout=timeout)
+                code = self.child.returncode
+                detail = (stderr or stdout or "").strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.close()
+            _fail_post_install(
+                self.tool,
+                self.installed,
+                reused=self.reused,
+                retry_options=self.retry_options,
+                detail=f"cannot run {self.argv[0]}: {exc}",
+            )
+        if code:
+            message = f"{shlex.join(self.argv)} exited {code}" + (
+                f": {detail}" if detail else ""
+            )
+            _fail_post_install(
+                self.tool,
+                self.installed,
+                reused=self.reused,
+                retry_options=self.retry_options,
+                detail=message,
+            )
 
 
 def _bounded_entry(entry: Path | None, root: Path | None) -> Path | None:
@@ -777,37 +894,102 @@ def manage_tool(
     install_dir: str | None = None,
     extra: tuple[str, ...] = (),
     dry_run: bool = False,
+    post_install: bool = False,
+    retry_options: Sequence[str] | None = None,
     progress: Progress | None = None,
 ) -> None:
     try:
+        if post_install and not tool.post_install_args:
+            fail(f"{tool.name}: no post_install_args configured")
+        scoped_retry = (
+            (
+                *retry_options,
+                *(("--install-dir", install_dir) if install_dir else ()),
+            )
+            if retry_options is not None
+            else None
+        )
         package = tool.package.partition("[")[0]
         lock = (
             tool_lock(tool.name, tool.command, canonicalize_name(package))
             if not dry_run
             else nullcontext()
         )
-        with lock:
-            explicit = (
-                expand_path(install_dir, Path.cwd()).resolve() if install_dir else None
-            )
-            active = active_path(tool)
-            receipt = choose_receipt(tool.name, explicit, active)
-            args = (*tool.install_args, *extra) if action != "uninstall" else ()
-            if (
-                action == "install"
-                and active
-                and not (receipt or explicit or args or tool.extras)
-            ):
-                current = probe(tool, active)
-                if current.status == "available":
-                    emit_event(progress, current.display(tool.name))
-                    return
-            else:
-                current = None
-            target = resolve_target(tool, action, explicit, active, receipt, dry_run)
-            _apply(tool, target, receipt, action, args, current, dry_run, progress)
+        post_run: PostInstallRun | None = None
+        try:
+            with lock:
+                explicit = (
+                    expand_path(install_dir, Path.cwd()).resolve()
+                    if install_dir
+                    else None
+                )
+                active = active_path(tool)
+                receipt = choose_receipt(tool.name, explicit, active)
+                current: Status | None = None
+                if (
+                    action == "install"
+                    and active
+                    and not (receipt or explicit or extra or tool.extras)
+                ):
+                    current = probe(tool, active)
+                if current is not None and current.status == "available":
+                    post_run = _finish_reused(
+                        tool,
+                        active,
+                        current,
+                        dry_run,
+                        post_install,
+                        progress,
+                        retry_options=scoped_retry,
+                    )
+                else:
+                    target = resolve_target(
+                        tool, action, explicit, active, receipt, dry_run
+                    )
+                    post_run = _apply(
+                        tool,
+                        target,
+                        receipt,
+                        action,
+                        extra,
+                        current,
+                        dry_run,
+                        post_install,
+                        progress,
+                        retry_options=scoped_retry,
+                    )
+            if post_run is not None:
+                post_run.wait()
+        finally:
+            if post_run is not None:
+                post_run.close()
     except (OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as exc:
         raise WorkspaceError(f"{tool.name}: {exc}") from exc
+
+
+def _finish_reused(
+    tool: Tool,
+    entry: Path,
+    status: Status,
+    dry_run: bool,
+    post_install: bool,
+    progress: Progress | None,
+    *,
+    retry_options: Sequence[str] | None = None,
+) -> PostInstallRun | None:
+    report_active(tool, progress, status, reused=True)
+    if not post_install:
+        return None
+    if dry_run:
+        _preview_post_install(entry, tool, progress)
+        return None
+    return _start_post_install(
+        tool,
+        entry,
+        progress,
+        reused=True,
+        retry_options=retry_options,
+    )
 
 
 def _apply(
@@ -815,11 +997,14 @@ def _apply(
     target: Target,
     receipt: Receipt | None,
     action: str,
-    args: tuple[str, ...],
+    extra: tuple[str, ...],
     current: Status | None,
     dry_run: bool,
+    post_install: bool,
     progress: Progress | None,
-) -> None:
+    *,
+    retry_options: Sequence[str] | None = None,
+) -> PostInstallRun | None:
     entry = target.entry
     if action in {"uninstall", "upgrade"} and (not entry or not entry.is_file()):
         if action == "uninstall" and receipt and not Path(receipt.path).exists():
@@ -827,7 +1012,7 @@ def _apply(
                 release_installation(receipt)
             emit_event(progress, f"{tool.name}: already removed from {receipt.path}")
             report_active(tool, progress)
-            return
+            return None
         hint = (
             f"; use hgc tool uninstall {tool.name} --forget to discard the receipt"
             if receipt
@@ -837,6 +1022,7 @@ def _apply(
             f"{tool.name}: no installation owned by {target.method} at {target.location}{hint}"
         )
 
+    args = (*tool.install_args, *extra) if action != "uninstall" else ()
     status = Status(None, None, "missing")
     if (
         entry
@@ -852,7 +1038,7 @@ def _apply(
     if (
         action == "install"
         and status.status == "available"
-        and not args
+        and not extra
         and (
             not tool.extras
             or (
@@ -862,10 +1048,18 @@ def _apply(
             )
         )
     ):
+        assert entry is not None
         if not dry_run and os.name == "nt" and target.root:
             record_install(tool, target, entry, receipt.checksum if receipt else None)
-        report_active(tool, progress, status, reused=True)
-        return
+        return _finish_reused(
+            tool,
+            entry,
+            status,
+            dry_run,
+            post_install,
+            progress,
+            retry_options=retry_options,
+        )
 
     version = None
     if (
@@ -886,23 +1080,194 @@ def _apply(
             target = portable_target(tool, target.root, dry_run, reason)
         elif (
             backend.reuses_matching_version
-            and not args
+            and not extra
             and status.version == upstream_version(version)
+            and entry is not None
         ):
-            report_active(tool, progress, status, reused=True)
-            return
+            return _finish_reused(
+                tool,
+                entry,
+                status,
+                dry_run,
+                post_install,
+                progress,
+                retry_options=retry_options,
+            )
     emit_event(
         progress,
         f"{'Would ' if dry_run else ''}{action} {tool.package} {tool.version or '*'} via {target.method} at {target.location}"
         + (" " + shlex.join(args) if args else ""),
     )
     if dry_run:
-        return
+        if post_install:
+            _preview_post_install(target.entry or tool.command, tool, progress)
+        return None
 
     installed, checksum = execute_change(
         tool, target, action, args, version, status, receipt, progress
     )
-    finish_change(tool, target, action, installed, checksum, receipt, progress)
+    return finish_change(
+        tool,
+        target,
+        action,
+        installed,
+        checksum,
+        receipt,
+        post_install,
+        progress,
+        retry_options=retry_options,
+    )
+
+
+def _retry_post_install_command(
+    tool: Tool, retry_options: Sequence[str] = ()
+) -> str:
+    return shlex.join(
+        ("hgc", "tool", "install", tool.name, *retry_options, "--post-install")
+    )
+
+
+def _fail_post_install(
+    tool: Tool,
+    installed: Path,
+    *,
+    reused: bool,
+    retry_options: Sequence[str] | None,
+    detail: str,
+) -> NoReturn:
+    direct = shlex.join((str(installed), *tool.post_install_args))
+    retry = (
+        f"{_retry_post_install_command(tool, retry_options)} (or {direct})"
+        if retry_options is not None
+        else direct
+    )
+    status = "reused" if reused else "installed and recorded"
+    fail(
+        f"{tool.name} was {status}, but post-install failed ({detail}). "
+        f"Retry with: {retry}"
+    )
+
+
+def _preview_post_install(
+    executable: str | Path, tool: Tool, progress: Progress | None
+) -> None:
+    emit_event(
+        progress,
+        "Would run post-install: " + shlex.join((str(executable), *tool.post_install_args)),
+    )
+
+
+def _resolve_post_install_command(argv: list[str], env: dict[str, str]) -> list[str]:
+    command = argv
+    if os.name == "nt":
+        exe = shutil.which(argv[0], path=env.get("PATH"))
+        if exe and Path(exe).suffix.lower() in {".cmd", ".bat"}:
+            shim = Path(exe)
+            command = [str(shim), *argv[1:]]
+            script = node_script(shim)
+            if script:
+                node = shim.with_name("node.exe")
+                command = [
+                    str(node) if node.is_file() else "node",
+                    str(script),
+                    *argv[1:],
+                ]
+            elif any(re.search(r'[&|<>^%!()\r\n"]', arg) for arg in argv[1:]):
+                fail(f"cannot pass shell metacharacters through batch wrapper {shim}")
+    return command
+
+
+def _spawn_post_install(
+    command: list[str],
+    *,
+    env: dict[str, str],
+    interactive_tty: bool,
+    progress: Progress | None,
+) -> subprocess.Popen:
+    if interactive_tty:
+        return subprocess.Popen(command, env=env)
+    if progress is not None:
+        return subprocess.Popen(
+            command,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+        )
+    return subprocess.Popen(
+        command,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+
+def _verified_executable(installed: Path) -> Path:
+    if installed.is_symlink():
+        resolved = installed.resolve()
+        if resolved.is_file() and (
+            resolved.name == installed.name
+            or resolved.suffix.lower() in {".js", ".mjs", ".cjs"}
+        ):
+            return resolved
+    return installed
+
+
+def _start_post_install(
+    tool: Tool,
+    installed: Path,
+    progress: Progress | None,
+    *,
+    reused: bool,
+    retry_options: Sequence[str] | None = None,
+) -> PostInstallRun:
+    executable = _verified_executable(installed)
+    argv = [str(executable), *tool.post_install_args]
+    emit_event(progress, "Running post-install: " + shlex.join(argv))
+    bin_dirs = list(dict.fromkeys((str(executable.parent), str(installed.parent))))
+    current_path = os.environ.get("PATH", "")
+    path_parts = (*bin_dirs, current_path) if current_path else tuple(bin_dirs)
+    env = {**os.environ, "PATH": os.pathsep.join(path_parts)}
+    interactive_tty = bool(sys.stdin is not None and sys.stdin.isatty())
+    try:
+        command = _resolve_post_install_command(argv, env)
+        child = _spawn_post_install(
+            command,
+            env=env,
+            interactive_tty=interactive_tty,
+            progress=progress,
+        )
+    except OSError as exc:
+        _fail_post_install(
+            tool,
+            installed,
+            reused=reused,
+            retry_options=retry_options,
+            detail=f"cannot run {argv[0]}: {exc}",
+        )
+    except WorkspaceError as exc:
+        _fail_post_install(
+            tool,
+            installed,
+            reused=reused,
+            retry_options=retry_options,
+            detail=str(exc),
+        )
+    return PostInstallRun(
+        tool=tool,
+        installed=installed,
+        argv=tuple(argv),
+        child=child,
+        interactive_tty=interactive_tty,
+        progress=progress,
+        reused=reused,
+        retry_options=retry_options,
+    )
 
 
 def finish_change(
@@ -912,8 +1277,11 @@ def finish_change(
     installed: Path | None,
     checksum: str | None,
     receipt: Receipt | None,
+    post_install: bool,
     progress: Progress | None,
-) -> None:
+    *,
+    retry_options: Sequence[str] | None = None,
+) -> PostInstallRun | None:
     if action == "uninstall":
         if installed:
             fail(
@@ -922,7 +1290,7 @@ def finish_change(
         if receipt:
             release_installation(receipt)
         report_active(tool, progress)
-        return
+        return None
     if not installed:
         fail(
             f"{target.method} did not expose {tool.command} at the selected location: {target.location}"
@@ -932,3 +1300,20 @@ def finish_change(
         fail(f"installed tool failed verification: {verified.display(tool.name)}")
     record_install(tool, target, installed, checksum)
     report_active(tool, progress, verified)
+    if post_install:
+        return _start_post_install(
+            tool,
+            installed,
+            progress,
+            reused=False,
+            retry_options=retry_options,
+        )
+    if tool.post_install_args:
+        direct = shlex.join((str(installed), *tool.post_install_args))
+        note = (
+            f"Note: post-install step not run by default; run `{_retry_post_install_command(tool, retry_options)}` to execute: {direct}"
+            if retry_options is not None
+            else f"Note: post-install step not run by default; run: {direct}"
+        )
+        emit_event(progress, note)
+    return None

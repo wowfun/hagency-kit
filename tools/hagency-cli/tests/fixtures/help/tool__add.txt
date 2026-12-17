@@ -21,4 +21,5 @@ Options:
   --command <str>                Executable name
   --version-arg <str>            Version probe argument (repeatable)
   --install-arg <str>            Saved installer argument (repeatable)
+  --post-install-arg <str>       Post-install executable argument (repeatable)
   --help, -h                     Show this message and exit.

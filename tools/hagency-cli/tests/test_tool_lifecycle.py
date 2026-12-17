@@ -7,6 +7,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from tests.support import IsolatedConfig
 import zipfile
@@ -352,7 +354,9 @@ class ToolLifecycleTests(IsolatedConfig, unittest.TestCase):
             expose.assert_called_once_with(self.public, remove=True)
 
     def test_native_noop_uses_one_discovery_and_probe(self):
-        tool = self.declare({"demo": {"install": "brew"}})["demo"]
+        tool = self.declare(
+            {"demo": {"install": "brew", "post_install_args": ["setup"]}}
+        )["demo"]
         path = Path(sys.executable)
         with (
             patch.object(tools, "active_path", return_value=path),
@@ -365,6 +369,7 @@ class ToolLifecycleTests(IsolatedConfig, unittest.TestCase):
                 return_value=Status(path, tools.upstream_version("1.2"), "available"),
             ) as probe,
             patch.object(tool_native, "change_native") as change,
+            patch.object(tools, "_spawn_post_install") as post_run,
         ):
             events = []
             tools.manage_tool(tool, "upgrade", progress=events.append)
@@ -372,6 +377,7 @@ class ToolLifecycleTests(IsolatedConfig, unittest.TestCase):
             owner.assert_called_once()
             probe.assert_called_once()
             change.assert_not_called()
+            post_run.assert_not_called()
 
     @unittest.skipUnless(os.name == "nt", "native Windows lacks POSIX UID")
     def test_msys_pacman_has_no_posix_privilege_check(self):
@@ -465,3 +471,681 @@ class ToolLifecycleTests(IsolatedConfig, unittest.TestCase):
         )
         self.assertIn("first: denied", out)
         self.assertIn("last: offline", out)
+
+    def _post_install_fixture(self):
+        tool = self.declare(
+            {
+                "playwright": {
+                    "install": "pnpm",
+                    "post_install_args": ["install-deps", "chromium"],
+                }
+            }
+        )["playwright"]
+        entry = self.public / "pnpm/playwright"
+        post_calls = []
+
+        def fake_change(_tool, _method, _root, action, _args, _current, progress=None):
+            if action == "uninstall":
+                entry.unlink(missing_ok=True)
+            else:
+                entry.parent.mkdir(parents=True, exist_ok=True)
+                entry.write_text("#!/bin/sh\n")
+
+        def fake_owned(_tool, _method, _root):
+            return entry if entry.is_file() else None
+
+        def assert_locked():
+            with self.assertRaisesRegex(WorkspaceError, "another tool operation"):
+                with tools.tool_lock(
+                    tool.name, tool.command, tools.canonicalize_name(tool.package)
+                ):
+                    pass
+
+        def assert_unlocked():
+            with tools.tool_lock(
+                tool.name, tool.command, tools.canonicalize_name(tool.package)
+            ):
+                pass
+
+        class FakeChild:
+            def __init__(self, *, interactive_tty, progress, code=0, line="deps installed"):
+                self.returncode = code
+                self.stdout = (
+                    io.StringIO(line + "\n")
+                    if (not interactive_tty and progress is not None)
+                    else None
+                )
+                self.stderr = None
+
+            def poll(self):
+                return self.returncode
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                assert_unlocked()
+                return self.returncode
+
+            def communicate(self, timeout=None):
+                assert_unlocked()
+                return ("", "")
+
+        def fake_spawn_post(command, *, env=None, interactive_tty=False, progress=None):
+            # Child creation MUST happen while tool_lock is still held.
+            assert_locked()
+            post_calls.append((command, env.get("PATH", "") if env else ""))
+            return FakeChild(interactive_tty=interactive_tty, progress=progress)
+
+        return tool, entry, post_calls, fake_change, fake_owned, fake_spawn_post
+
+    def test_post_install_is_opt_in_on_install_upgrade_and_uninstall(self):
+        tool, entry, post_calls, fake_change, fake_owned, fake_post = (
+            self._post_install_fixture()
+        )
+        with (
+            patch.object(tools.shutil, "which", return_value="pnpm"),
+            patch.object(tool_packages, "change_package", side_effect=fake_change),
+            patch.object(tool_packages, "owned_entry", side_effect=fake_owned),
+            patch.object(
+                tools,
+                "probe",
+                side_effect=lambda _t, p: Status(
+                    p, tools.upstream_version("1.55.0"), "available"
+                ),
+            ),
+            patch.object(tools, "_spawn_post_install", side_effect=fake_post),
+            patch.object(tool_state, "expose_windows", return_value=True),
+        ):
+            preview = []
+            tools.manage_tool(
+                tool,
+                "install",
+                install_dir=str(self.public),
+                dry_run=True,
+                progress=preview.append,
+            )
+            self.assertFalse(any("post-install" in e.message for e in preview))
+
+            # Unscoped service calls (retry_options=None) show direct executable only.
+            unscoped_events = []
+            tools.manage_tool(
+                tool,
+                "install",
+                install_dir=str(self.public),
+                progress=unscoped_events.append,
+            )
+            self.assertEqual(post_calls, [])
+            self.assertTrue(
+                any(
+                    "Note: post-install step not run by default" in e.message
+                    and str(entry) in e.message
+                    and "hgc tool install" not in e.message
+                    for e in unscoped_events
+                )
+            )
+
+            # Scoped CLI calls include the reconstructed `hgc tool install ... --post-install` hint.
+            scoped_events = []
+            tools.manage_tool(
+                tool,
+                "upgrade",
+                install_dir=str(self.public),
+                retry_options=("--profile", "dev"),
+                progress=scoped_events.append,
+            )
+            self.assertEqual(post_calls, [])
+            expected_hint = tools._retry_post_install_command(
+                tool, ("--profile", "dev", "--install-dir", str(self.public))
+            )
+            self.assertTrue(
+                any(
+                    expected_hint in e.message and str(entry) in e.message
+                    for e in scoped_events
+                )
+            )
+
+            uninstall_preview = []
+            tools.manage_tool(
+                tool,
+                "uninstall",
+                install_dir=str(self.public),
+                dry_run=True,
+                progress=uninstall_preview.append,
+            )
+            self.assertFalse(
+                any("post-install" in e.message for e in uninstall_preview)
+            )
+            tools.manage_tool(tool, "uninstall", install_dir=str(self.public))
+            self.assertEqual(post_calls, [])
+
+    def test_post_install_runs_when_explicitly_requested_across_install_upgrade_and_reuse(
+        self,
+    ):
+        tool, entry, post_calls, fake_change, fake_owned, fake_post = (
+            self._post_install_fixture()
+        )
+        with (
+            patch.object(tools.shutil, "which", return_value="pnpm"),
+            patch.object(tool_packages, "change_package", side_effect=fake_change),
+            patch.object(tool_packages, "owned_entry", side_effect=fake_owned),
+            patch.object(
+                tools,
+                "probe",
+                side_effect=lambda _t, p: Status(
+                    p, tools.upstream_version("1.55.0"), "available"
+                ),
+            ),
+            patch.object(tools, "_spawn_post_install", side_effect=fake_post),
+            patch.object(tool_state, "expose_windows", return_value=True),
+            patch.object(sys.stdin, "isatty", return_value=False),
+        ):
+            preview = []
+            tools.manage_tool(
+                tool,
+                "install",
+                install_dir=str(self.public),
+                dry_run=True,
+                post_install=True,
+                progress=preview.append,
+            )
+            self.assertTrue(
+                any(
+                    "Would run post-install: playwright install-deps chromium"
+                    in e.message
+                    for e in preview
+                )
+            )
+            self.assertEqual(post_calls, [])
+
+            install_events = []
+            tools.manage_tool(
+                tool,
+                "install",
+                install_dir=str(self.public),
+                post_install=True,
+                progress=install_events.append,
+            )
+            self.assertEqual(len(post_calls), 1)
+            self.assertEqual(
+                post_calls[0][0], [str(entry), "install-deps", "chromium"]
+            )
+            self.assertEqual(
+                post_calls[0][1].split(os.pathsep)[0], str(entry.parent)
+            )
+            self.assertTrue(
+                any("Running post-install:" in e.message for e in install_events)
+            )
+            self.assertTrue(any(e.message == "deps installed" for e in install_events))
+
+            # Recorded reuse with post_install=True previews & runs without reinstalling.
+            expected_rerun = "Would run post-install: " + tools.shlex.join(
+                (str(entry), "install-deps", "chromium")
+            )
+            rerun_preview = []
+            tools.manage_tool(
+                tool,
+                "install",
+                install_dir=str(self.public),
+                dry_run=True,
+                post_install=True,
+                progress=rerun_preview.append,
+            )
+            self.assertTrue(any(expected_rerun in e.message for e in rerun_preview))
+            with patch.object(
+                tool_packages,
+                "change_package",
+                side_effect=AssertionError("should reuse without reinstalling"),
+            ):
+                tools.manage_tool(
+                    tool,
+                    "install",
+                    install_dir=str(self.public),
+                    post_install=True,
+                )
+            self.assertEqual(len(post_calls), 2)
+
+            # Active PATH reuse without receipt runs when post_install=True.
+            with (
+                patch.object(tools, "active_path", return_value=entry),
+                patch.object(tools, "choose_receipt", return_value=None),
+                patch.object(
+                    tool_packages,
+                    "change_package",
+                    side_effect=AssertionError("should reuse active executable"),
+                ),
+            ):
+                tools.manage_tool(tool, "install", post_install=True)
+            self.assertEqual(len(post_calls), 3)
+
+            # Upgrade with post_install=True runs post_install_args.
+            tools.manage_tool(
+                tool, "upgrade", install_dir=str(self.public), post_install=True
+            )
+            self.assertEqual(len(post_calls), 4)
+
+    def test_post_install_runs_on_native_matching_version_reuse(self):
+        tool = self.declare(
+            {"demo": {"install": "brew", "post_install_args": ["setup"]}}
+        )["demo"]
+        path = Path(sys.executable)
+
+        class OkChild:
+            returncode = 0
+            stdout = None
+            stderr = None
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def communicate(self, timeout=None):
+                return ("", "")
+
+        with (
+            patch.object(tools, "active_path", return_value=path),
+            patch.object(tools.shutil, "which", return_value="brew"),
+            patch.object(tool_native, "owned_entry", return_value=path),
+            patch.object(tool_native, "compatible", return_value="1.2"),
+            patch.object(
+                tools,
+                "probe",
+                return_value=Status(path, tools.upstream_version("1.2"), "available"),
+            ),
+            patch.object(
+                tool_native,
+                "change_native",
+                side_effect=AssertionError("should reuse matching native version"),
+            ),
+            patch.object(tools, "_spawn_post_install", return_value=OkChild()) as post_run,
+        ):
+            tools.manage_tool(tool, "upgrade", post_install=True, retry_options=())
+            post_run.assert_called_once()
+            self.assertEqual(post_run.call_args.args[0], [str(path), "setup"])
+            post_run.side_effect = WorkspaceError("setup failed")
+            with self.assertRaisesRegex(
+                WorkspaceError,
+                r"reused.*setup failed.*hgc tool install demo --post-install",
+            ):
+                tools.manage_tool(tool, "upgrade", post_install=True, retry_options=())
+
+    def test_post_install_skipped_on_probe_failure_and_reports_install_with_retry_on_error(
+        self,
+    ):
+        tool = self.declare(
+            {
+                "playwright": {
+                    "install": "pnpm",
+                    "post_install_args": ["install-deps", "chromium"],
+                }
+            }
+        )["playwright"]
+        entry = self.public / "pnpm/playwright"
+
+        def fake_change(*_args, **_kwargs):
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.write_text("#!/bin/sh\n")
+
+        def fake_owned(*_args, **_kwargs):
+            return entry if entry.is_file() else None
+
+        with (
+            patch.object(tools.shutil, "which", return_value="pnpm"),
+            patch.object(tool_packages, "change_package", side_effect=fake_change),
+            patch.object(tool_packages, "owned_entry", side_effect=fake_owned),
+            patch.object(
+                tools, "probe", return_value=Status(entry, None, "unavailable")
+            ),
+            patch.object(tools, "_spawn_post_install") as post_run,
+        ):
+            with self.assertRaisesRegex(WorkspaceError, "failed verification"):
+                tools.manage_tool(
+                    tool, "install", install_dir=str(self.public), post_install=True
+                )
+            post_run.assert_not_called()
+            self.assertEqual(self.records("playwright"), [])
+
+        entry.unlink()
+        events = []
+        with (
+            patch.object(tools.shutil, "which", return_value="pnpm"),
+            patch.object(tool_packages, "change_package", side_effect=fake_change),
+            patch.object(tool_packages, "owned_entry", side_effect=fake_owned),
+            patch.object(
+                tools,
+                "probe",
+                return_value=Status(entry, tools.upstream_version("1.55.0"), "available"),
+            ),
+            patch.object(
+                tools, "_spawn_post_install", side_effect=WorkspaceError("sudo failed")
+            ) as post_run,
+            patch.object(tool_state, "expose_windows", return_value=True),
+        ):
+            with self.assertRaisesRegex(
+                WorkspaceError,
+                r"installed and recorded.*sudo failed.*hgc tool install playwright --install-dir .+ --post-install",
+            ):
+                tools.manage_tool(
+                    tool,
+                    "install",
+                    install_dir=str(self.public),
+                    post_install=True,
+                    retry_options=(),
+                    progress=events.append,
+                )
+            post_run.assert_called_once()
+            self.assertEqual(len(self.records("playwright")), 1)
+            self.assertTrue(any("playwright" in e.message for e in events))
+
+    def test_post_install_retry_with_install_args_reuses_package_and_preserves_catalog_scope(
+        self,
+    ):
+        # Ambient workspace catalog defines a different hook from the `ci` profile.
+        self.declare(
+            {
+                "playwright": {
+                    "install": "pnpm",
+                    "post_install_args": ["install-deps", "chromium"],
+                }
+            }
+        )
+        ci_profile = self.root / ".agents/config/hagency/profiles/ci/config.toml"
+        ci_profile.parent.mkdir(parents=True)
+        write_toml(
+            ci_profile,
+            {
+                "name": "ci",
+                "tool": {
+                    "playwright": {
+                        "install": "pnpm",
+                        "install_args": ["--prefer-offline", "--frozen-lockfile"],
+                        "post_install_args": ["install", "firefox"],
+                    }
+                },
+            },
+        )
+        entry = self.public / "pnpm/playwright"
+        backend_calls = []
+        hook_calls = []
+        fail_next_hook = False
+
+        def fake_change(_tool, _method, _root, action, args, _current, progress=None):
+            backend_calls.append((action, args))
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.write_text("#!/bin/sh\n")
+
+        def fake_owned(_tool, _method, _root):
+            return entry if entry.is_file() else None
+
+        class HookChild:
+            def __init__(self, code, err=""):
+                self.returncode = code
+                self.stdout = io.StringIO(err) if err else io.StringIO("")
+                self.stderr = None
+
+            def poll(self):
+                return self.returncode
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def communicate(self, timeout=None):
+                return ("", "")
+
+        def fake_spawn(command, **_kwargs):
+            hook_calls.append(command)
+            if fail_next_hook:
+                return HookChild(1, "network timeout\n")
+            return HookChild(0)
+
+        target_dir = self.root / "project"
+        target_dir.mkdir()
+        with (
+            patch.object(tools.shutil, "which", return_value="pnpm"),
+            patch.object(tool_packages, "change_package", side_effect=fake_change),
+            patch.object(tool_packages, "owned_entry", side_effect=fake_owned),
+            patch.object(
+                tools,
+                "probe",
+                side_effect=lambda _t, p: Status(
+                    p, tools.upstream_version("1.55.0"), "available"
+                ),
+            ),
+            patch.object(tools, "_spawn_post_install", side_effect=fake_spawn),
+            patch.object(tool_state, "expose_windows", return_value=True),
+        ):
+            # 1) `config apply --with-tools` stays opt-in, passes saved `install_args` on first
+            #    install, and omits any misleading ambient `hgc tool install` suggestion.
+            apply_out = self.cli(
+                "config",
+                "apply",
+                "-P",
+                "ci",
+                "--with-tools",
+                "--dir",
+                str(target_dir),
+                "--install-dir",
+                str(self.public),
+            )
+            self.assertEqual(
+                backend_calls,
+                [("install", ("--prefer-offline", "--frozen-lockfile"))],
+            )
+            self.assertEqual(hook_calls, [])
+            self.assertNotIn("hgc tool install", apply_out)
+            self.assertIn("install firefox", apply_out)
+
+            # Re-running `config apply --with-tools` reuses the installation despite `install_args`.
+            self.cli(
+                "config",
+                "apply",
+                "-P",
+                "ci",
+                "--with-tools",
+                "--dir",
+                str(target_dir),
+                "--install-dir",
+                str(self.public),
+            )
+            self.assertEqual(len(backend_calls), 1)
+
+            # 2) Failing hook after `upgrade --post-install` preserves originating selectors.
+            fail_next_hook = True
+            err_out = self.cli(
+                "tool",
+                "upgrade",
+                "playwright",
+                "--profile",
+                "ci",
+                "--install-dir",
+                str(self.public),
+                "--post-install",
+                code=1,
+            )
+            self.assertEqual(len(backend_calls), 2)
+            self.assertEqual(hook_calls, [[str(entry), "install", "firefox"]])
+            self.assertIn("--profile ci", err_out)
+            self.assertIn(f"--root {tools.shlex.quote(str(self.root))}", err_out)
+            self.assertIn(
+                f"--install-dir {tools.shlex.quote(str(self.public))}", err_out
+            )
+            self.assertIn("--post-install", err_out)
+
+            # 3) Retrying `tool install ... --post-install` with the preserved scope reuses
+            #    the verified binary WITHOUT invoking the package backend again.
+            fail_next_hook = False
+            self.cli(
+                "tool",
+                "install",
+                "playwright",
+                "--profile",
+                "ci",
+                "--install-dir",
+                str(self.public),
+                "--post-install",
+            )
+            self.assertEqual(len(backend_calls), 2)
+            self.assertEqual(
+                hook_calls,
+                [
+                    [str(entry), "install", "firefox"],
+                    [str(entry), "install", "firefox"],
+                ],
+            )
+
+            # 4) Explicit passthrough installer arguments after `--` still force the manager.
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                try:
+                    main(
+                        [
+                            "tool",
+                            "install",
+                            "playwright",
+                            "--profile",
+                            "ci",
+                            "--root",
+                            str(self.root),
+                            "--install-dir",
+                            str(self.public),
+                            "--",
+                            "--force",
+                        ]
+                    )
+                except SystemExit as exc:
+                    self.assertEqual(exc.code, 0, out.getvalue())
+            self.assertEqual(len(backend_calls), 3)
+            self.assertEqual(
+                backend_calls[-1],
+                ("install", ("--prefer-offline", "--frozen-lockfile", "--force")),
+            )
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable script barrier test")
+    def test_post_install_spawns_verified_binary_inside_lock_before_competing_replacement(
+        self,
+    ):
+        tool = self.declare(
+            {
+                "playwright": {
+                    "install": "pnpm",
+                    "post_install_args": ["install-deps"],
+                }
+            }
+        )["playwright"]
+        entry = self.public / "bin/playwright"
+        v1_file = self.public / "versions/1.0/playwright"
+        v2_file = self.public / "versions/2.0/playwright"
+        replaced_barrier = self.root / "replaced"
+        v1_script = (
+            "#!/bin/sh\n"
+            "echo verified-v1-started\n"
+            f"i=0; while [ ! -f {tools.shlex.quote(str(replaced_barrier))} ]; do\n"
+            "  i=$((i + 1)); if [ $i -gt 500 ]; then exit 98; fi\n"
+            "  sleep 0.01\n"
+            "done\n"
+            "echo verified-v1-finished\n"
+        )
+        v2_file.parent.mkdir(parents=True, exist_ok=True)
+        v2_file.write_text("#!/bin/sh\necho hijacked-v2\nexit 42\n", encoding="utf-8")
+        v2_file.chmod(0o755)
+
+        def fake_change(*_args, **_kwargs):
+            v1_file.parent.mkdir(parents=True, exist_ok=True)
+            v1_file.write_text(v1_script, encoding="utf-8")
+            v1_file.chmod(0o755)
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.unlink(missing_ok=True)
+            entry.symlink_to(v1_file)
+
+        def fake_owned(*_args, **_kwargs):
+            return entry if entry.is_file() else None
+
+        contended = threading.Event()
+        replacer_errors = []
+
+        def competing_replace():
+            try:
+                while True:
+                    try:
+                        with tools.tool_lock(
+                            tool.name,
+                            tool.command,
+                            tools.canonicalize_name(tool.package),
+                        ):
+                            staged = entry.with_name("playwright.next")
+                            staged.unlink(missing_ok=True)
+                            staged.symlink_to(v2_file)
+                            os.replace(staged, entry)
+                            replaced_barrier.touch()
+                            return
+                    except WorkspaceError:
+                        contended.set()
+                        time.sleep(0.002)
+            except BaseException as exc:  # pragma: no cover - surfaced via assertion
+                replacer_errors.append(exc)
+                replaced_barrier.touch()
+
+        real_report_active = tools.report_active
+        real_popen = subprocess.Popen
+        spawn_locked_checks = []
+        replacer_thread = threading.Thread(target=competing_replace, daemon=True)
+
+        def checked_popen(*args, **kwargs):
+            with self.assertRaisesRegex(WorkspaceError, "another tool operation"):
+                with tools.tool_lock(
+                    tool.name,
+                    tool.command,
+                    tools.canonicalize_name(tool.package),
+                ):
+                    pass
+            spawn_locked_checks.append(args[0])
+            return real_popen(*args, **kwargs)
+
+        def report_and_arm_competitor(*args, **kwargs):
+            real_report_active(*args, **kwargs)
+            replacer_thread.start()
+            self.assertTrue(
+                contended.wait(timeout=5),
+                "competitor did not observe held tool_lock before hook launch",
+            )
+
+        events = []
+        with (
+            patch.object(tools.shutil, "which", return_value="pnpm"),
+            patch.object(tool_packages, "change_package", side_effect=fake_change),
+            patch.object(tool_packages, "owned_entry", side_effect=fake_owned),
+            patch.object(
+                tools,
+                "probe",
+                side_effect=lambda _t, p: Status(
+                    p, tools.upstream_version("1.55.0"), "available"
+                ),
+            ),
+            patch.object(tools, "report_active", side_effect=report_and_arm_competitor),
+            patch.object(tools.subprocess, "Popen", side_effect=checked_popen),
+            patch.object(sys.stdin, "isatty", return_value=False),
+        ):
+            tools.manage_tool(
+                tool,
+                "install",
+                install_dir=str(self.public),
+                post_install=True,
+                retry_options=(),
+                progress=events.append,
+            )
+
+        replacer_thread.join(timeout=5)
+        self.assertFalse(replacer_thread.is_alive())
+        self.assertEqual(replacer_errors, [])
+        self.assertEqual(len(spawn_locked_checks), 1)
+        self.assertTrue(replaced_barrier.is_file())
+        messages = [e.message for e in events]
+        self.assertIn("verified-v1-started", messages)
+        self.assertIn("verified-v1-finished", messages)
+        self.assertNotIn("hijacked-v2", messages)
+        self.assertEqual(entry.resolve(), v2_file.resolve())

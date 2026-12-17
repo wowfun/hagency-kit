@@ -13,4 +13,5 @@ Options:
   --global, -g         Use the global configuration node
   --install-dir <str>  Exact installation root
   --dry-run, -n        Preview the requested change
+  --post-install       Run configured post_install_args after upgrading
   --help, -h           Show this message and exit.

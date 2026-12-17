@@ -184,6 +184,10 @@ def tool_add(
     install_arg: Annotated[
         list[str] | None, typer.Option(help="Saved installer argument (repeatable)")
     ] = None,
+    post_install_arg: Annotated[
+        list[str] | None,
+        typer.Option(help="Post-install executable argument (repeatable)"),
+    ] = None,
 ) -> None:
     """Register a tool or edit its supplied fields. Profiles inherit other fields
     from the workspace declaration.
@@ -203,6 +207,7 @@ def tool_add(
                 "command": command,
                 "version_args": version_arg,
                 "install_args": install_arg,
+                "post_install_args": post_install_arg,
             },
             dry_run,
             config_value=config,
@@ -238,7 +243,17 @@ def tool_remove(
 
 
 def _change(
-    action, name, profile, root, config, global_scope, install_dir, dry_run, extra=()
+    action,
+    name,
+    profile,
+    root,
+    config,
+    global_scope,
+    install_dir,
+    dry_run,
+    extra=(),
+    *,
+    post_install=False,
 ):
     (tool,) = select_tools(
         catalog(
@@ -250,12 +265,23 @@ def _change(
         ),
         name,
     )
+    retry_options: list[str] = []
+    if profile is not None:
+        retry_options.extend(("--profile", profile))
+    if root is not None:
+        retry_options.extend(("--root", str(root)))
+    if config is not None:
+        retry_options.extend(("--config", str(config)))
+    if global_scope:
+        retry_options.append("--global")
     manage_tool(
         tool,
         action,
         install_dir=install_dir,
         extra=tuple(extra or ()),
         dry_run=dry_run,
+        post_install=post_install,
+        retry_options=tuple(retry_options),
         progress=render_event,
     )
 
@@ -275,6 +301,13 @@ def tool_install(
     global_scope: GlobalScope = False,
     install_dir: Directory = None,
     dry_run: DryRun = False,
+    post_install: Annotated[
+        bool,
+        typer.Option(
+            "--post-install",
+            help="Run configured post_install_args after ensuring the tool is installed",
+        ),
+    ] = False,
     extra: Extra = None,
 ) -> None:
     """Reuse a compatible installation or install the newest compatible release.
@@ -282,6 +315,7 @@ def tool_install(
 
     \b
       hgc tool install markitdown --install-dir ./tools -- --offline
+      hgc tool install playwright --post-install
     """
     _change(
         "install",
@@ -293,6 +327,7 @@ def tool_install(
         install_dir,
         dry_run,
         extra,
+        post_install=post_install,
     )
 
 
@@ -311,6 +346,13 @@ def tool_upgrade(
     global_scope: GlobalScope = False,
     install_dir: Directory = None,
     dry_run: DryRun = False,
+    post_install: Annotated[
+        bool,
+        typer.Option(
+            "--post-install",
+            help="Run configured post_install_args after upgrading",
+        ),
+    ] = False,
     extra: Extra = None,
 ) -> None:
     """Upgrade a recorded or package-manager-owned tool within its configured range."""
@@ -324,6 +366,7 @@ def tool_upgrade(
         install_dir,
         dry_run,
         extra,
+        post_install=post_install,
     )
 
 

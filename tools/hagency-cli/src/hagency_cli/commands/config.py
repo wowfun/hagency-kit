@@ -159,6 +159,7 @@ _OBJECT_OPTION_TYPES = {
             "--command",
             "--version-arg",
             "--install-arg",
+            "--post-install-arg",
         ),
         ("tool",),
     ),
@@ -248,6 +249,10 @@ def config_add(
         list[str] | None,
         _object_option("--install-arg", "installer argument (repeatable)"),
     ] = None,
+    post_install_arg: Annotated[
+        list[str] | None,
+        _object_option("--post-install-arg", "post-install argument (repeatable)"),
+    ] = None,
 ) -> None:
     """Edit declarations in the nearest workspace (otherwise global), optionally in -P PROFILE.
     Skill references (SOURCE:selector or GitHub skill directory URLs) form one atomic edit.
@@ -260,6 +265,7 @@ def config_add(
         "command": command,
         "version_args": version_arg or None,
         "install_args": install_arg or None,
+        "post_install_args": post_install_arg or None,
     }
     scope = _scope(root, config, global_scope)
     if object_type == "source":

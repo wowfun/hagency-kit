@@ -145,7 +145,25 @@ class ConfigObjectTests(IsolatedConfig, unittest.TestCase):
         self.assertNotIn("owner/repo", read_toml(self.config).get("skill", {}))
 
     def test_tool_edit_and_reference_guarded_source_removal(self):
-        self.cli("c", "a", "-t", "tool", "demo", "--install", "uv", "--version", ">=1")
+        self.cli(
+            "c",
+            "a",
+            "-t",
+            "tool",
+            "demo",
+            "--install",
+            "uv",
+            "--version",
+            ">=1",
+            "--post-install-arg",
+            "setup",
+            "--post-install-arg",
+            "chromium",
+        )
+        self.assertEqual(
+            read_toml(self.config)["tool"]["demo"]["post_install_args"],
+            ["setup", "chromium"],
+        )
         self.cli("c", "a", "-t", "tool", "demo", "-P", "dev", "--version", "2")
         self.assertEqual(read_toml(self.dev)["tool"]["demo"]["version"], "2")
         self.assertIn("install: uv", self.cli("tool", "ls", "-P", "dev"))
@@ -239,6 +257,7 @@ class ConfigObjectTests(IsolatedConfig, unittest.TestCase):
         for args in (
             ("a", "repo:one", "--url", "unused"),
             ("a", "repo:one", "--version", "1"),
+            ("a", "repo:one", "--post-install-arg", "x"),
             ("rm", "repo:one", "-f"),
             ("a", "-t", "profile", "-P", "dev", "other"),
             ("rm", "-t", "source", "first", "second"),

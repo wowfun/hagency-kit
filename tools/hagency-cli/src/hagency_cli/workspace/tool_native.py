@@ -236,8 +236,10 @@ def change_native(
                 "--accept-source-agreements",
                 "--accept-package-agreements",
             ]
-            if root and verb == "install":
-                argv += ["--scope", "user", "--location", str(root / tool.name)]
+        if root:
+            argv += ["--scope", "user"]
+            if verb == "install":
+                argv += ["--location", str(root / tool.name)]
     elif method == "brew":
         verb = "uninstall" if remove else ("upgrade" if installed else "install")
         argv = ["brew", verb, "--formula", package]

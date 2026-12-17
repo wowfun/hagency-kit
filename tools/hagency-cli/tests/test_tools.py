@@ -42,6 +42,31 @@ class ToolTests(IsolatedConfig, unittest.TestCase):
             with self.subTest(method=method):
                 self.assertEqual(tool_native.package_id(gh, method), "gh")
 
+    def test_winget_change_native_scopes_managed_root_operations_to_user(self):
+        tool = effective_tools({"tool": {"gh": {"install": "winget"}}})["gh"]
+        with patch.object(tool_native, "process") as run:
+            for action, installed, root, expected_scope, expected_location in (
+                ("install", False, self.root, True, True),
+                ("upgrade", True, self.root, True, False),
+                ("uninstall", True, self.root, True, False),
+                ("upgrade", True, None, False, False),
+                ("uninstall", True, None, False, False),
+            ):
+                with self.subTest(action=action, root=bool(root)):
+                    tool_native.change_native(
+                        tool, "winget", root, action, "2.106.1", (), installed=installed
+                    )
+                    argv = run.call_args.args[0]
+                    self.assertIn("GitHub.cli", argv)
+                    self.assertEqual("--scope" in argv, expected_scope)
+                    if expected_scope:
+                        self.assertEqual(argv[argv.index("--scope") + 1], "user")
+                    self.assertEqual("--location" in argv, expected_location)
+                    if expected_location:
+                        self.assertEqual(
+                            argv[argv.index("--location") + 1], str(self.root / "gh")
+                        )
+
     def test_native_package_install_uses_the_terminal_for_sudo_authentication(self):
         tool = effective_tools({"tool": {"demo": {}}}, {})["demo"]
         with (

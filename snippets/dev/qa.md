@@ -12,13 +12,13 @@ For each confirmed issue, adapt and port the relevant solution from `<reference>
 
 Conduct a comprehensive, in-depth, and adversarial review of all uncommitted changes, covering areas including, but not limited to:
 - scalability, extensibility, and maintainability, including algorithmic bottlenecks, unbounded work, lock contention, and architectural constraints
-- over-engineering, unnecessary indirection, redundant or excessive validation, unjustified constraints or blocking, and overly defensive design
+- over-engineering, unnecessary indirection, redundant or excessive validation, unjustified constraints or blocking, and **overly defensive design**
 - avoidable performance and resource overhead, including cloning, allocation, I/O, IPC round trips, thread or task spawning, latency, and CPU cost
 - **unnecessary or low-value computation, synchronization, and bookkeeping, including locking, fingerprinting, hashing, serialization, encoding, verification, counting, and budget calculation, tracking, and enforcement**
 - unnecessary complexity, including unreachable defensive paths, duplicate logic, and convoluted control flow
 - dead code, duplication, and maintenance burden
 - UI/UX and design quality, including clarity, consistency, accessibility, responsiveness, and cognitive load; flag anything that does not clarify intent, enable action, or add meaningful value
-- data and state storage and persistence, including storage suitability, unnecessary or low-value persistence (especially of state and logs), persistence boundaries, fragmented persistence logic, and read/write patterns
+- data and state storage and persistence, including storage suitability, **unnecessary or low-value persistence** (especially of state and logs), persistence boundaries, fragmented persistence logic, and read/write patterns
 
 Save as .local/review/new.md (overwrite directly if it exists).
 

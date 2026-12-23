@@ -7,7 +7,8 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { realpath } from 'node:fs/promises';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import {
   resolveAgentAndEffectiveChoices,
   selectCompatibleEffortForModel,
@@ -74,20 +75,46 @@ import {
 import {
   canonicalizeExistingDirectory,
   createHostDirectory,
+  expandTildePath,
   listHostDirectory,
   normalizeWorkspaceIdentityKey,
   WorkspaceRegistryStore,
 } from '../state/host-directories.js';
+import { PinnedFilesStore } from '../state/pinned-files.js';
+import {
+  classifyAgentSkillDispatch,
+  extractSlashSkillTokens,
+  formatInvokedSkillBlock,
+  MAX_INVOKED_SKILLS_PER_TURN,
+  rewriteSkillTokensSigil,
+  SKILL_BODY_MAX_BYTES,
+} from '../pure/slash-skills.js';
 import {
   isFilesystemRootPath,
+  isRealpathWithinRoot,
   WorkspaceDiscoveryCache,
+  type DiscoveredSkillRecord,
 } from '../state/workspace-discovery.js';
+import {
+  createWorkspaceDirectory as createWorkspaceDirectoryFs,
+  createWorkspaceFile as createWorkspaceFileFs,
+  deleteWorkspaceEntry as deleteWorkspaceEntryFs,
+  listWorkspaceDirectory as listWorkspaceDirectoryFs,
+  normalizeWorkspaceRelativePath,
+  readWorkspaceFile as readWorkspaceFileFs,
+  renameWorkspaceEntry as renameWorkspaceEntryFs,
+  revealWorkspaceEntryInFileManager as revealWorkspaceEntryInFileManagerFs,
+  toPosixRelPath,
+  WorkspaceFileError,
+  writeWorkspaceFile as writeWorkspaceFileFs,
+} from '../state/workspace-files.js';
 import {
   NativePrivacyTombstoneStore,
   type NativePrivacyTombstone,
 } from '../state/native-privacy-tombstones.js';
 import { CatalogCacheStore } from '../state/panel-stores.js';
 import {
+  coalesceToolSnapshotEvents,
   MAX_RETAINED_TURN_OUTPUT_BYTES,
   RetainedTranscriptStore,
   sliceTurnRecordUtf8ByByteOffset,
@@ -100,29 +127,39 @@ import type {
   CancelScope,
   ContextSeedCommit,
   ContextSeedPreview,
+  CreateWorkspaceEntryResult,
+  DeleteWorkspaceEntryResult,
   DriverOpenSpec,
   DriverSessionHandle,
   DriverSessionSink,
   DriverTurnAttachment,
+  DriverTurnSkill,
   HydratedNativeTurn,
   ListHostDirectoryResult,
   ListSlashItemsResult,
+  ListWorkspaceDirectoryResult,
   MessageSegmentPhase,
   MessageSegmentRole,
   NativeSessionBinding,
   NativeSessionListPage,
   NativeSessionSummary,
+  ObservedAgentSkill,
   OnApprovalRequest,
   PendingActionRequest,
   PendingActionResolution,
   PermissionTier,
+  PinnedFileRecord,
   PromptAttachmentInput,
   QueryWorkbenchSessionsResult,
   ReadTranscriptRequestOptions,
   ReadTranscriptResult,
+  ReadWorkspaceFileMode,
+  ReadWorkspaceFileResult,
   RegisteredWorkspaceRecord,
+  RenameWorkspaceEntryResult,
   ResolvedInteractionRecord,
   ResolvedRuntime,
+  RevealWorkspaceEntryResult,
   RuntimePreference,
   SearchWorkspaceFilesResult,
   SeededMainContextPayload,
@@ -149,6 +186,7 @@ import type {
   WorkbenchEntrypoint,
   WorkbenchPanelSnapshot,
   WorkbenchWorkspaceGroup,
+  WriteWorkspaceFileResult,
 } from '../types.js';
 import {
   PanelStateService,
@@ -572,6 +610,7 @@ interface LiveLogicalSession {
     charLen: number;
   };
   liveCommands: readonly SessionCommandDescriptor[];
+  liveSkills: readonly ObservedAgentSkill[];
   commandsRevision: number;
   lastTurnId?: string;
   lastTurnSettledAt?: number;
@@ -605,6 +644,13 @@ interface LiveLogicalSession {
   readonly epochId: string;
   events: SessionEvent[];
   liveEventsBytes: number;
+  fullSnapshotEventsCache?: {
+    readonly nextSeq: number;
+    readonly evictedBeforeSeq: number;
+    readonly pendingThoughtSeq: number;
+    readonly pendingThoughtChunkCount: number;
+    readonly events: readonly SessionEvent[];
+  };
   turns: Map<string, PersistedTurnRecord>;
   pendingRequests: Map<string, PendingActionEntry>;
   resolvedInteractions: ResolvedInteractionRecord[];
@@ -760,12 +806,15 @@ export interface QueryWorkbenchSessionsInput {
   readonly searchQuery?: string;
   readonly focusSessionId?: string;
   readonly defaultWorkspaceCwd?: string;
+  readonly conversationWorkspaceCwd?: string;
   readonly pluginDataDir?: string;
+  readonly callerEnv?: Readonly<Record<string, string>>;
 }
 
 export interface GetWorkbenchStateInput {
   readonly entrypoint?: WorkbenchEntrypoint;
   readonly defaultWorkspaceCwd?: string;
+  readonly conversationWorkspaceCwd?: string;
   readonly agentId?: string;
   readonly includeSubagents?: boolean;
   readonly focusSessionId?: string;
@@ -974,6 +1023,8 @@ export class SessionPool {
   private readonly retainedStore: RetainedTranscriptStore;
   private readonly tombstoneStore: NativePrivacyTombstoneStore;
   private readonly workspaceRegistry = new WorkspaceRegistryStore();
+  private readonly pinnedFilesStore = new PinnedFilesStore();
+  private readonly workspaceFileWriteLocks = new Map<string, Promise<void>>();
   private readonly discoveryCache: WorkspaceDiscoveryCache;
   private readonly catalogCacheStore = new CatalogCacheStore();
   readonly panelService: PanelStateService;
@@ -2106,6 +2157,7 @@ export class SessionPool {
       activeTurnThoughtFirstSeq: new Map(),
       activeTurnUnpersistedEvents: [],
       liveCommands: [],
+      liveSkills: [],
       commandsRevision: 0,
       ...(latestRecoveredTurnId ? { lastTurnId: latestRecoveredTurnId } : {}),
       ...(isLastTurnAlreadyDelivered && latestRecoveredTurnId
@@ -2279,6 +2331,58 @@ export class SessionPool {
       onCommandsObserved: (commands) => {
         if (this.closed || session.activeGeneration !== generation) return;
         session.liveCommands = commands;
+        session.commandsRevision += 1;
+        this.bumpStateRevision();
+        this.notifyTranscriptReadersImmediate(session);
+      },
+      onSkillsObserved: (skills) => {
+        if (this.closed || session.activeGeneration !== generation) return;
+        const normalized: ObservedAgentSkill[] = [];
+        const seen = new Set<string>();
+        for (const sk of skills) {
+          if (normalized.length >= 256) break;
+          const name = typeof sk.name === 'string' ? sk.name.trim().slice(0, 128) : '';
+          if (!name) continue;
+          const key = name.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const description =
+            typeof sk.description === 'string' && sk.description.trim()
+              ? sk.description.trim().slice(0, 256)
+              : undefined;
+          const path =
+            typeof sk.path === 'string' && sk.path.trim()
+              ? sk.path.trim().slice(0, 1024)
+              : undefined;
+          const scope =
+            sk.scope === 'workspace' || sk.scope === 'user' || sk.scope === 'agent'
+              ? sk.scope
+              : undefined;
+          const invokeSigil =
+            sk.invokeSigil === '$' || sk.invokeSigil === '/' ? sk.invokeSigil : undefined;
+          normalized.push({
+            name,
+            ...(description ? { description } : {}),
+            ...(path ? { path } : {}),
+            ...(scope ? { scope } : {}),
+            ...(invokeSigil ? { invokeSigil } : {}),
+          });
+        }
+        const prev = session.liveSkills;
+        const unchanged =
+          prev.length === normalized.length &&
+          prev.every((p, idx) => {
+            const n = normalized[idx]!;
+            return (
+              p.name === n.name &&
+              p.description === n.description &&
+              p.path === n.path &&
+              p.scope === n.scope &&
+              p.invokeSigil === n.invokeSigil
+            );
+          });
+        if (unchanged) return;
+        session.liveSkills = normalized;
         session.commandsRevision += 1;
         this.bumpStateRevision();
         this.notifyTranscriptReadersImmediate(session);
@@ -3187,6 +3291,240 @@ export class SessionPool {
     } catch {}
   }
 
+  private async prepareTurnSlashSkills(params: {
+    readonly rawPrompt: string;
+    readonly cwd: string;
+    readonly agentId: string;
+    readonly liveCommands: readonly SessionCommandDescriptor[];
+    readonly liveSkills?: readonly ObservedAgentSkill[];
+    readonly includeUserSkills: boolean;
+    readonly callerEnv?: Readonly<Record<string, string>>;
+  }): Promise<{
+    readonly rewrittenPrompt: string;
+    readonly codexNativeSkills: readonly DiscoveredSkillRecord[];
+    readonly inlineSkills: readonly {
+      readonly skill: DiscoveredSkillRecord;
+      readonly body?: string;
+      readonly bodyTruncatedOnRead?: boolean;
+    }[];
+  }> {
+    const tokens = extractSlashSkillTokens(params.rawPrompt);
+    if (tokens.length === 0) {
+      return { rewrittenPrompt: params.rawPrompt, codexNativeSkills: [], inlineSkills: [] };
+    }
+
+    const liveCommandNames = new Set(params.liveCommands.map((c) => c.name.trim().toLowerCase()));
+    const candidateLowerNames = new Set<string>();
+    for (const tok of tokens) {
+      const lower = tok.name.toLowerCase();
+      if (!lower || liveCommandNames.has(lower)) continue;
+      candidateLowerNames.add(lower);
+    }
+    if (candidateLowerNames.size === 0) {
+      return { rewrittenPrompt: params.rawPrompt, codexNativeSkills: [], inlineSkills: [] };
+    }
+
+    let canonicalWorkspaceRoot: string | undefined;
+    if (params.cwd && !isFilesystemRootPath(params.cwd)) {
+      try {
+        const canonical = canonicalizeExistingDirectory(params.cwd, params.callerEnv);
+        if (!isFilesystemRootPath(canonical)) {
+          canonicalWorkspaceRoot = canonical;
+        }
+      } catch {
+        canonicalWorkspaceRoot = undefined;
+      }
+    }
+
+    const discovered = await this.discoveryCache
+      .listSkillRecords({
+        ...(canonicalWorkspaceRoot ? { canonicalWorkspaceRoot } : {}),
+        includeUserSkills: params.includeUserSkills,
+        allowExternalWorkspaceSkillSymlinks: params.includeUserSkills,
+        agentId: params.agentId,
+        callerEnv: params.callerEnv,
+      })
+      .catch(() => ({ skills: [] as readonly DiscoveredSkillRecord[], truncated: false }));
+
+    const byLowerName = new Map<string, DiscoveredSkillRecord>();
+    const pathlessLiveSigilByLowerName = new Map<string, '$' | '/'>();
+    for (const sk of discovered.skills) {
+      const key = sk.name.toLowerCase();
+      if (!byLowerName.has(key)) byLowerName.set(key, sk);
+    }
+    for (const liveSk of params.liveSkills ?? []) {
+      const skScope = liveSk.scope ?? 'agent';
+      if (!params.includeUserSkills && skScope === 'user') continue;
+      const key = liveSk.name.toLowerCase();
+      if (byLowerName.has(key)) continue;
+      if (liveSk.path) {
+        byLowerName.set(key, {
+          name: liveSk.name,
+          ...(liveSk.description ? { description: liveSk.description } : {}),
+          scope: skScope,
+          skillFilePath: liveSk.path,
+          skillDirPath: dirname(liveSk.path),
+          sourceSubpath: `agent:${params.agentId.trim().toLowerCase()}`,
+        });
+      } else if (!pathlessLiveSigilByLowerName.has(key)) {
+        pathlessLiveSigilByLowerName.set(key, liveSk.invokeSigil ?? '/');
+      }
+    }
+
+    if (byLowerName.size === 0 && pathlessLiveSigilByLowerName.size === 0) {
+      return { rewrittenPrompt: params.rawPrompt, codexNativeSkills: [], inlineSkills: [] };
+    }
+
+    const matchedSkills: DiscoveredSkillRecord[] = [];
+    const codexRewriteLowerNames = new Set<string>();
+    const dshRewriteLowerNames = new Set<string>();
+    const seenMatched = new Set<string>();
+    for (const tok of tokens) {
+      const lower = tok.name.toLowerCase();
+      if (liveCommandNames.has(lower) || seenMatched.has(lower)) continue;
+      const skill = byLowerName.get(lower);
+      if (skill) {
+        seenMatched.add(lower);
+        matchedSkills.push(skill);
+        if (seenMatched.size >= MAX_INVOKED_SKILLS_PER_TURN) break;
+        continue;
+      }
+      const nativeSigil = pathlessLiveSigilByLowerName.get(lower);
+      if (nativeSigil) {
+        seenMatched.add(lower);
+        if (nativeSigil === '$') {
+          codexRewriteLowerNames.add(lower);
+        } else {
+          dshRewriteLowerNames.add(lower);
+        }
+        if (seenMatched.size >= MAX_INVOKED_SKILLS_PER_TURN) break;
+      }
+    }
+
+    if (
+      matchedSkills.length === 0 &&
+      codexRewriteLowerNames.size === 0 &&
+      dshRewriteLowerNames.size === 0
+    ) {
+      return { rewrittenPrompt: params.rawPrompt, codexNativeSkills: [], inlineSkills: [] };
+    }
+
+    const codexNativeSkills: DiscoveredSkillRecord[] = [];
+    const inlineSkills: Array<{
+      readonly skill: DiscoveredSkillRecord;
+      readonly body?: string;
+      readonly bodyTruncatedOnRead?: boolean;
+    }> = [];
+
+    for (const skill of matchedSkills) {
+      const mode = classifyAgentSkillDispatch(params.agentId, skill);
+      if (mode === 'codex_native') {
+        codexNativeSkills.push(skill);
+        codexRewriteLowerNames.add(skill.name.toLowerCase());
+      } else if (mode === 'dsh_native') {
+        // DeepSeek Harness natively intercepts `/<name>` for `.dsh/skills` and `.agents/skills`;
+        // rewrite `$<name>` -> `/<name>` so both sigils work seamlessly on DSH.
+        dshRewriteLowerNames.add(skill.name.toLowerCase());
+      } else {
+        const loaded = await this.discoveryCache
+          .readSkillBodyForInvocation({
+            skill,
+            ...(canonicalWorkspaceRoot ? { canonicalWorkspaceRoot } : {}),
+            allowExternalWorkspaceSkillSymlinks: params.includeUserSkills,
+            maxBytes: SKILL_BODY_MAX_BYTES,
+          })
+          .catch(() => null);
+        inlineSkills.push({
+          skill,
+          ...(loaded ? { body: loaded.body, bodyTruncatedOnRead: loaded.truncated } : {}),
+        });
+      }
+    }
+
+    let rewrittenPrompt = params.rawPrompt;
+    if (codexRewriteLowerNames.size > 0) {
+      rewrittenPrompt = rewriteSkillTokensSigil(
+        rewrittenPrompt,
+        tokens,
+        codexRewriteLowerNames,
+        '$',
+      );
+    }
+    if (dshRewriteLowerNames.size > 0) {
+      rewrittenPrompt = rewriteSkillTokensSigil(
+        rewrittenPrompt,
+        tokens,
+        dshRewriteLowerNames,
+        '/',
+      );
+    }
+
+    return { rewrittenPrompt, codexNativeSkills, inlineSkills };
+  }
+
+  private async finalizeTurnSlashSkills(params: {
+    readonly prepared: Awaited<ReturnType<SessionPool['prepareTurnSlashSkills']>>;
+    readonly baseWirePrompt: string;
+    readonly maxWireBytes: number;
+    readonly resolvedRuntime: ResolvedRuntime;
+  }): Promise<{
+    readonly wirePrompt: string;
+    readonly driverSkills?: readonly DriverTurnSkill[];
+  }> {
+    const { prepared, baseWirePrompt, maxWireBytes, resolvedRuntime } = params;
+
+    let driverSkills: DriverTurnSkill[] | undefined;
+    if (prepared.codexNativeSkills.length > 0) {
+      driverSkills = [];
+      for (const sk of prepared.codexNativeSkills) {
+        const targetPath = await translatePathForTargetAsync(
+          sk.skillFilePath,
+          resolvedRuntime,
+          this.hostEnv,
+        );
+        driverSkills.push({ name: sk.name, path: targetPath });
+      }
+    }
+
+    let wirePrompt = baseWirePrompt;
+    if (prepared.inlineSkills.length > 0) {
+      const blocks: string[] = [];
+      let remainingBytes = Math.max(0, maxWireBytes - Buffer.byteLength(wirePrompt, 'utf8'));
+      const count = prepared.inlineSkills.length;
+      for (let i = 0; i < count; i += 1) {
+        const entry = prepared.inlineSkills[i]!;
+        const separatorBytes = 2;
+        if (remainingBytes <= separatorBytes + 64) break;
+        const perSkillBudget = Math.floor((remainingBytes - separatorBytes) / (count - i));
+        const [targetBaseDir, targetFilePath] = await Promise.all([
+          translatePathForTargetAsync(entry.skill.skillDirPath, resolvedRuntime, this.hostEnv),
+          translatePathForTargetAsync(entry.skill.skillFilePath, resolvedRuntime, this.hostEnv),
+        ]);
+        const block = formatInvokedSkillBlock({
+          name: entry.skill.name,
+          baseDir: targetBaseDir,
+          skillFilePath: targetFilePath,
+          ...(entry.body !== undefined ? { body: entry.body } : {}),
+          ...(entry.bodyTruncatedOnRead ? { bodyTruncatedOnRead: true } : {}),
+          maxBytes: perSkillBudget,
+        });
+        if (!block) continue;
+        const usedBytes = Buffer.byteLength(block, 'utf8') + separatorBytes;
+        if (usedBytes > remainingBytes) continue;
+        blocks.push(block);
+        remainingBytes -= usedBytes;
+      }
+      if (blocks.length > 0) {
+        wirePrompt = `${wirePrompt}\n\n${blocks.join('\n\n')}`;
+      }
+    }
+
+    return {
+      wirePrompt,
+      ...(driverSkills && driverSkills.length > 0 ? { driverSkills } : {}),
+    };
+  }
+
   private dispatchTurnExecution(params: {
     readonly session: LiveLogicalSession;
     readonly handle: DriverSessionHandle;
@@ -3198,6 +3536,7 @@ export class SessionPool {
     readonly wirePrompt: string;
     readonly attachments?: readonly SessionAttachmentSummary[];
     readonly driverAttachments?: readonly DriverTurnAttachment[];
+    readonly driverSkills?: readonly DriverTurnSkill[];
     readonly effectiveTier: PermissionTier;
     readonly onApprovalRequest: OnApprovalRequest;
     readonly omitEffortInTurnOptions?: boolean;
@@ -3218,6 +3557,7 @@ export class SessionPool {
       wirePrompt,
       attachments,
       driverAttachments,
+      driverSkills,
       effectiveTier,
       onApprovalRequest,
       omitEffortInTurnOptions,
@@ -3317,6 +3657,7 @@ export class SessionPool {
           ? { effort: session.pinnedChoices.effort }
           : {}),
         ...(driverAttachments?.length ? { attachments: driverAttachments } : {}),
+        ...(driverSkills?.length ? { skills: driverSkills } : {}),
       })
       .then(async (result) => {
         if (session.activeTurnId !== turnId) return;
@@ -4407,6 +4748,7 @@ export class SessionPool {
           activeTurnThoughtFirstSeq: new Map(),
           activeTurnUnpersistedEvents: [],
           liveCommands: [],
+          liveSkills: [],
           commandsRevision: 0,
           activeOwnerWaiterCount: 0,
           nextSeq: 1,
@@ -4695,17 +5037,39 @@ export class SessionPool {
             }
 
             const modelChangedSameAgent = !agentSwitched && nextPinnedChoices.model !== prevModel;
-            const { handle, wirePrompt, generation } = await this.prepareHandleAndPromptForTurn({
-              session,
-              userPrompt: input.prompt,
-              nextPinnedChoices,
-              explicitEffortProvided,
-              loadedConfig: loadedCfg,
-            });
+            const allowInteractiveSlashSkills = principal.kind !== 'mcp_model';
+            const preparedSlash = allowInteractiveSlashSkills
+              ? await this.prepareTurnSlashSkills({
+                  rawPrompt: input.prompt,
+                  cwd: session.launchContext.cwd,
+                  agentId: nextPinnedChoices.agentId,
+                  liveCommands: agentSwitched ? [] : session.liveCommands,
+                  liveSkills: agentSwitched ? [] : session.liveSkills,
+                  includeUserSkills:
+                    principal.kind !== 'mcp_app' || principal.appScope === 'workbench',
+                  callerEnv: session.callerEnv,
+                })
+              : undefined;
+            const { handle, wirePrompt, generation, maxWireBytes } =
+              await this.prepareHandleAndPromptForTurn({
+                session,
+                userPrompt: preparedSlash ? preparedSlash.rewrittenPrompt : input.prompt,
+                nextPinnedChoices,
+                explicitEffortProvided,
+                loadedConfig: loadedCfg,
+              });
             if (session.deleted || session.transitionGen !== startGen) {
               await this.retireDriverHandleOnly(session, 'superseded_transition');
               throw new Error(`Session "${session.sessionId}" transition was superseded or deleted.`);
             }
+            const finalizedSlash = preparedSlash
+              ? await this.finalizeTurnSlashSkills({
+                  prepared: preparedSlash,
+                  baseWirePrompt: wirePrompt,
+                  maxWireBytes,
+                  resolvedRuntime: handle.resolvedRuntime,
+                })
+              : { wirePrompt };
             if (agentSwitched && session.retainTranscripts) {
               session.transcriptFileUri = writeSubagentRoutingStub({
                 role: 'subagent',
@@ -4738,7 +5102,8 @@ export class SessionPool {
               turnNumber,
               origin,
               userPrompt: input.prompt,
-              wirePrompt,
+              wirePrompt: finalizedSlash.wirePrompt,
+              ...(finalizedSlash.driverSkills ? { driverSkills: finalizedSlash.driverSkills } : {}),
               effectiveTier,
               onApprovalRequest: approvalPolicy,
               omitEffortInTurnOptions: modelChangedSameAgent && !explicitEffortProvided,
@@ -4910,6 +5275,7 @@ export class SessionPool {
       activeTurnThoughtFirstSeq: new Map(),
       activeTurnUnpersistedEvents: [],
       liveCommands: [],
+      liveSkills: [],
       commandsRevision: 0,
       activeOwnerWaiterCount: 0,
       nextSeq: 1,
@@ -5240,7 +5606,19 @@ export class SessionPool {
               input.prompt.trim().length > 0
                 ? input.prompt
                 : 'Please inspect the attached file(s).';
-            const promptWithSeed = seededPrefix ? `${seededPrefix}${baseUserText}` : baseUserText;
+            const preparedSlash = await this.prepareTurnSlashSkills({
+              rawPrompt: baseUserText,
+              cwd: session.launchContext.cwd,
+              agentId: nextPinnedChoices.agentId,
+              liveCommands: agentSwitched ? [] : session.liveCommands,
+              liveSkills: agentSwitched ? [] : session.liveSkills,
+              includeUserSkills:
+                principal.kind !== 'mcp_app' || principal.appScope === 'workbench',
+              callerEnv: session.callerEnv,
+            });
+            const promptWithSeed = seededPrefix
+              ? `${seededPrefix}${preparedSlash.rewrittenPrompt}`
+              : preparedSlash.rewrittenPrompt;
 
             const estimatedManifestReserve =
               preparedAttachments.length > 0 ? 4 + preparedAttachments.length * 360 : 0;
@@ -5319,6 +5697,14 @@ export class SessionPool {
               }
             }
 
+            const finalizedSlash = await this.finalizeTurnSlashSkills({
+              prepared: preparedSlash,
+              baseWirePrompt: finalWirePrompt,
+              maxWireBytes,
+              resolvedRuntime: handle.resolvedRuntime,
+            });
+            finalWirePrompt = finalizedSlash.wirePrompt;
+
             if (consumedLegacySeed) {
               session.seededMainContext = undefined;
               session.revision += 1;
@@ -5337,6 +5723,7 @@ export class SessionPool {
               wirePrompt: finalWirePrompt,
               ...(attachmentSummaries ? { attachments: attachmentSummaries } : {}),
               ...(driverAttachments ? { driverAttachments } : {}),
+              ...(finalizedSlash.driverSkills ? { driverSkills: finalizedSlash.driverSkills } : {}),
               effectiveTier: resolvedForNextAgent.effectiveTier,
               onApprovalRequest: input.onApprovalRequest
                 ? assertOnApprovalRequest(input.onApprovalRequest)
@@ -6154,6 +6541,80 @@ export class SessionPool {
     });
   }
 
+  private collectFullSnapshotLiveEvents(live: LiveLogicalSession): SessionEvent[] {
+    if (live.evictedBeforeSeq <= 0 || !live.retainTranscripts) {
+      return [...live.events];
+    }
+    const pendingThoughtSeq = live.pendingThought?.seq ?? 0;
+    const pendingThoughtChunkCount = live.pendingThought?.chunks.length ?? 0;
+    const cached = live.fullSnapshotEventsCache;
+    if (
+      cached &&
+      cached.nextSeq === live.nextSeq &&
+      cached.evictedBeforeSeq === live.evictedBeforeSeq &&
+      cached.pendingThoughtSeq === pendingThoughtSeq &&
+      cached.pendingThoughtChunkCount === pendingThoughtChunkCount
+    ) {
+      return [...cached.events];
+    }
+    // When high-frequency assistant streaming deltas have overflowed the live event ring
+    // (`MAX_EVENT_RING_SIZE`), reconstruct full-snapshot structural events from the
+    // durable non-delta event log + active turn unpersisted events so early turns,
+    // thoughts, and tool calls remain intact on `afterSeq <= 0` full loads.
+    // Assistant `message_segment` text is already authoritatively delivered in `page.turns`.
+    const bySeq = new Map<number, SessionEvent>();
+    for (const ev of this.retainedStore.readEvents(live.sessionId, 0)) {
+      bySeq.set(ev.seq, ev);
+    }
+    for (const ev of live.activeTurnUnpersistedEvents) {
+      bySeq.set(ev.seq, ev);
+    }
+    const pt = live.pendingThought;
+    if (pt && pt.chunks.length > 0) {
+      const text = pt.chunks.length === 1 ? pt.chunks[0]! : pt.chunks.join('');
+      if (text.length > 0) {
+        bySeq.set(pt.seq, {
+          seq: pt.seq,
+          timestamp: pt.timestamp,
+          ...(pt.turnId ? { turnId: pt.turnId } : {}),
+          payload: {
+            type: 'message_segment',
+            segmentId: pt.segmentId,
+            role: 'thought',
+            mode: 'replace',
+            text,
+            ...(pt.phase ? { phase: pt.phase } : {}),
+            final: false,
+          },
+        });
+      }
+    }
+    for (const ev of live.events) {
+      if (
+        ev.payload.type === 'gap' ||
+        (ev.payload.type === 'message_segment' && ev.payload.role === 'assistant')
+      ) {
+        continue;
+      }
+      if (!bySeq.has(ev.seq)) {
+        bySeq.set(ev.seq, ev);
+      }
+    }
+    if (bySeq.size === 0) {
+      return [...live.events];
+    }
+    const ordered = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    const coalesced = coalesceToolSnapshotEvents(ordered);
+    live.fullSnapshotEventsCache = {
+      nextSeq: live.nextSeq,
+      evictedBeforeSeq: live.evictedBeforeSeq,
+      pendingThoughtSeq,
+      pendingThoughtChunkCount,
+      events: coalesced,
+    };
+    return [...coalesced];
+  }
+
   private boundTranscriptEventsPage(
     rawEvents: readonly SessionEvent[],
     latestSeq: number,
@@ -6339,7 +6800,9 @@ export class SessionPool {
       }
 
       const rawEvents =
-        afterSeq <= 0 ? [...live.events] : live.events.filter((e) => e.seq > afterSeq);
+        afterSeq <= 0
+          ? this.collectFullSnapshotLiveEvents(live)
+          : live.events.filter((e) => e.seq > afterSeq);
       const turnsReserveBytes = omitsTurns ? 0 : inlineTurns.length * 4_096;
       const pagedEvents = this.boundTranscriptEventsPage(rawEvents, latestSeq, turnsReserveBytes);
       const now = Date.now();
@@ -7076,6 +7539,7 @@ export class SessionPool {
         activeTurnThoughtFirstSeq: new Map(),
         activeTurnUnpersistedEvents: [],
         liveCommands: [],
+        liveSkills: [],
         commandsRevision: 0,
         activeOwnerWaiterCount: 0,
         nextSeq: 1,
@@ -7340,6 +7804,200 @@ export class SessionPool {
     return { workspace, stateRevision: this.bumpStateRevision() };
   }
 
+  /**
+   * Build a per-request workspace authorization checker shared across discovery,
+   * directory browsing, file reading, file writing, and pinned-file projection.
+   * Uses already-canonical registry keys and lazily scans live/retained/hook sources at most once.
+   */
+  private createAuthorizedWorkspaceMatcher(
+    principal: OpaqueCallerPrincipal,
+    context: {
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): (canonicalRoot: string) => boolean {
+    if (principal.kind === 'direct_cli') {
+      return (canonicalRoot) => !isFilesystemRootPath(canonicalRoot);
+    }
+
+    const registeredByKey = new Map<string, RegisteredWorkspaceRecord>();
+    for (const reg of this.workspaceRegistry.listRecords(context.pluginDataDir)) {
+      registeredByKey.set(normalizeWorkspaceIdentityKey(reg.path), reg);
+    }
+
+    let defaultKeyResolved = false;
+    let defaultKey: string | undefined;
+    const getDefaultKey = (): string | undefined => {
+      if (defaultKeyResolved) return defaultKey;
+      defaultKeyResolved = true;
+      if (
+        context.defaultWorkspaceCwd?.trim() &&
+        !isFilesystemRootPath(context.defaultWorkspaceCwd)
+      ) {
+        try {
+          const defCanon = canonicalizeExistingDirectory(
+            context.defaultWorkspaceCwd,
+            context.callerEnv,
+          );
+          defaultKey = normalizeWorkspaceIdentityKey(defCanon);
+        } catch {
+          defaultKey = undefined;
+        }
+      }
+      return defaultKey;
+    };
+
+    let liveScanned = false;
+    const liveActiveKeys = new Set<string>();
+    const liveReadableKeys = new Set<string>();
+    const ensureLiveScanned = (): void => {
+      if (liveScanned) return;
+      liveScanned = true;
+      for (const live of this.liveSessions.values()) {
+        if (!canPrincipalExecuteSessionOp(principal, this.toAuthTarget(live), 'read_transcript')) {
+          continue;
+        }
+        const k = normalizeWorkspaceIdentityKey(live.launchContext.cwd);
+        liveReadableKeys.add(k);
+        if (
+          live.state === 'running' ||
+          live.state === 'starting' ||
+          live.state === 'requires_action' ||
+          live.pendingRequests.size > 0
+        ) {
+          liveActiveKeys.add(k);
+        }
+      }
+    };
+
+    let retainedReadableKeys: Set<string> | undefined;
+    const getRetainedReadableKeys = (): Set<string> => {
+      if (retainedReadableKeys) return retainedReadableKeys;
+      retainedReadableKeys = new Set<string>();
+      for (const header of this.retainedStore.listHeaders()) {
+        if (!canPrincipalExecuteSessionOp(principal, this.toAuthTarget(header), 'read_transcript')) {
+          continue;
+        }
+        retainedReadableKeys.add(normalizeWorkspaceIdentityKey(header.launchContext.cwd));
+      }
+      return retainedReadableKeys;
+    };
+
+    let hookKeys: Set<string> | undefined;
+    const getHookKeys = (): Set<string> => {
+      if (hookKeys) return hookKeys;
+      hookKeys = new Set<string>();
+      for (const hookCwd of this.workspaceRegistry.listRecentHookWorkspaceCwds(
+        context.pluginDataDir,
+      )) {
+        hookKeys.add(normalizeWorkspaceIdentityKey(hookCwd));
+      }
+      return hookKeys;
+    };
+
+    return (canonicalRoot: string): boolean => {
+      if (isFilesystemRootPath(canonicalRoot)) return false;
+      const targetKey = normalizeWorkspaceIdentityKey(canonicalRoot);
+      const matchedReg = registeredByKey.get(targetKey);
+      if (matchedReg) {
+        if (!matchedReg.hidden) return true;
+        // "Hide from list" removes the workspace from authorization until re-added
+        // unless an active running or pending-action session keeps the bucket live.
+        ensureLiveScanned();
+        return liveActiveKeys.has(targetKey);
+      }
+
+      if (getDefaultKey() === targetKey) {
+        return true;
+      }
+
+      ensureLiveScanned();
+      if (liveReadableKeys.has(targetKey)) {
+        return true;
+      }
+
+      if (getRetainedReadableKeys().has(targetKey)) {
+        return true;
+      }
+
+      if (getHookKeys().has(targetKey)) {
+        return true;
+      }
+
+      return false;
+    };
+  }
+
+  private isAuthorizedWorkbenchWorkspace(
+    principal: OpaqueCallerPrincipal,
+    canonicalRoot: string,
+    context: {
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): boolean {
+    return this.createAuthorizedWorkspaceMatcher(principal, context)(canonicalRoot);
+  }
+
+  private resolveAuthorizedWorkbenchWorkspaceRoot(
+    principal: OpaqueCallerPrincipal,
+    rawCwd: string,
+    context: {
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): string {
+    const canonicalRoot = canonicalizeExistingDirectory(rawCwd, context.callerEnv);
+    if (!this.isAuthorizedWorkbenchWorkspace(principal, canonicalRoot, context)) {
+      throw new AuthorizationError(
+        'AUTH_POLICY_VIOLATION',
+        `Workspace "${canonicalRoot}" is not in the authorized workspace set.`,
+      );
+    }
+    return canonicalRoot;
+  }
+
+  private listAuthorizedPinnedFiles(
+    principal: OpaqueCallerPrincipal,
+    context: {
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): readonly PinnedFileRecord[] {
+    if (!context.pluginDataDir) return [];
+    const records = this.pinnedFilesStore.listRecords(context.pluginDataDir);
+    if (records.length === 0) return [];
+    const isAuthorized = this.createAuthorizedWorkspaceMatcher(principal, context);
+    const authCache = new Map<string, boolean>();
+    const out: PinnedFileRecord[] = [];
+    for (const rec of records) {
+      const wsKey = normalizeWorkspaceIdentityKey(rec.workspaceCwd);
+      let allowed = authCache.get(wsKey);
+      if (allowed === undefined) {
+        allowed = isAuthorized(rec.workspaceCwd);
+        if (!allowed) {
+          try {
+            const canonical = canonicalizeExistingDirectory(rec.workspaceCwd, context.callerEnv);
+            if (normalizeWorkspaceIdentityKey(canonical) !== wsKey) {
+              allowed = isAuthorized(canonical);
+            }
+          } catch {
+            // Directory may be temporarily unavailable
+          }
+        }
+        authCache.set(wsKey, allowed);
+      }
+      if (allowed) {
+        out.push(rec);
+      }
+    }
+    return out;
+  }
+
   private resolveAuthorizedDiscoveryContext(
     rawPrincipal: OpaqueCallerPrincipal,
     input: {
@@ -7353,6 +8011,8 @@ export class SessionPool {
     readonly canonicalRoot?: string;
     readonly includeUserSkills: boolean;
     readonly liveCommands: readonly SessionCommandDescriptor[];
+    readonly liveSkills: readonly ObservedAgentSkill[];
+    readonly sessionAgentId?: string;
   } {
     const principal = assertCallerPrincipal(rawPrincipal);
     if (principal.kind === 'file_token_readonly') {
@@ -7408,12 +8068,19 @@ export class SessionPool {
           input.callerEnv,
         );
         if (isFilesystemRootPath(canonicalRoot)) {
-          return { includeUserSkills: false, liveCommands: [...live.liveCommands] };
+          return {
+            includeUserSkills: false,
+            liveCommands: [...live.liveCommands],
+            liveSkills: [...live.liveSkills],
+            sessionAgentId: live.pinnedChoices.agentId,
+          };
         }
         return {
           canonicalRoot,
           includeUserSkills: false,
           liveCommands: [...live.liveCommands],
+          liveSkills: [...live.liveSkills],
+          sessionAgentId: live.pinnedChoices.agentId,
         };
       }
       const header = this.retainedStore.getHeader(boundId);
@@ -7434,17 +8101,26 @@ export class SessionPool {
         input.callerEnv,
       );
       if (isFilesystemRootPath(canonicalRoot)) {
-        return { includeUserSkills: false, liveCommands: [] };
+        return {
+          includeUserSkills: false,
+          liveCommands: [],
+          liveSkills: [],
+          sessionAgentId: header.pinnedChoices.agentId,
+        };
       }
       return {
         canonicalRoot,
         includeUserSkills: false,
         liveCommands: [],
+        liveSkills: [],
+        sessionAgentId: header.pinnedChoices.agentId,
       };
     }
 
     let liveCommands: readonly SessionCommandDescriptor[] = [];
+    let liveSkills: readonly ObservedAgentSkill[] = [];
     let sessionDerivedCwd: string | undefined;
+    let sessionAgentId: string | undefined;
     const rawSid = input.sessionId?.trim();
     if (rawSid) {
       const ownerId = getPrincipalOwnerId(principal);
@@ -7461,6 +8137,8 @@ export class SessionPool {
         }
         sessionDerivedCwd = live.launchContext.cwd;
         liveCommands = [...live.liveCommands];
+        liveSkills = [...live.liveSkills];
+        sessionAgentId = live.pinnedChoices.agentId;
       } else {
         const header = this.retainedStore.getHeader(resolvedSid);
         if (!header) {
@@ -7475,80 +8153,32 @@ export class SessionPool {
           );
         }
         sessionDerivedCwd = header.launchContext.cwd;
+        sessionAgentId = header.pinnedChoices.agentId;
       }
     }
 
     const candidateRawCwd = sessionDerivedCwd ?? input.cwd?.trim();
     if (!candidateRawCwd || isFilesystemRootPath(candidateRawCwd)) {
-      return { includeUserSkills: false, liveCommands };
+      return {
+        includeUserSkills: false,
+        liveCommands,
+        liveSkills,
+        ...(sessionAgentId ? { sessionAgentId } : {}),
+      };
     }
 
     const canonicalRoot = canonicalizeExistingDirectory(candidateRawCwd, input.callerEnv);
     if (isFilesystemRootPath(canonicalRoot)) {
-      return { includeUserSkills: false, liveCommands };
+      return {
+        includeUserSkills: false,
+        liveCommands,
+        liveSkills,
+        ...(sessionAgentId ? { sessionAgentId } : {}),
+      };
     }
 
     if (!sessionDerivedCwd) {
-      const targetKey = normalizeWorkspaceIdentityKey(canonicalRoot);
-      let isAuthorizedRoot = principal.kind === 'direct_cli';
-
-      if (
-        !isAuthorizedRoot &&
-        input.defaultWorkspaceCwd?.trim() &&
-        !isFilesystemRootPath(input.defaultWorkspaceCwd)
-      ) {
-        try {
-          const defCanon = canonicalizeExistingDirectory(
-            input.defaultWorkspaceCwd,
-            input.callerEnv,
-          );
-          if (normalizeWorkspaceIdentityKey(defCanon) === targetKey) {
-            isAuthorizedRoot = true;
-          }
-        } catch {}
-      }
-
-      if (!isAuthorizedRoot) {
-        for (const reg of this.workspaceRegistry.listRecords(input.pluginDataDir)) {
-          try {
-            const regCanon = canonicalizeExistingDirectory(reg.path, input.callerEnv);
-            if (normalizeWorkspaceIdentityKey(regCanon) === targetKey) {
-              isAuthorizedRoot = true;
-              break;
-            }
-          } catch {}
-        }
-      }
-
-      if (!isAuthorizedRoot) {
-        for (const live of this.liveSessions.values()) {
-          if (
-            !canPrincipalExecuteSessionOp(principal, this.toAuthTarget(live), 'read_transcript')
-          ) {
-            continue;
-          }
-          if (normalizeWorkspaceIdentityKey(live.launchContext.cwd) === targetKey) {
-            isAuthorizedRoot = true;
-            break;
-          }
-        }
-      }
-
-      if (!isAuthorizedRoot) {
-        for (const header of this.retainedStore.listHeaders()) {
-          if (
-            !canPrincipalExecuteSessionOp(principal, this.toAuthTarget(header), 'read_transcript')
-          ) {
-            continue;
-          }
-          if (normalizeWorkspaceIdentityKey(header.launchContext.cwd) === targetKey) {
-            isAuthorizedRoot = true;
-            break;
-          }
-        }
-      }
-
-      if (!isAuthorizedRoot) {
+      if (!this.isAuthorizedWorkbenchWorkspace(principal, canonicalRoot, input)) {
         throw new AuthorizationError(
           'AUTH_POLICY_VIOLATION',
           `Workspace "${canonicalRoot}" is not in the authorized workspace set.`,
@@ -7560,34 +8190,566 @@ export class SessionPool {
       canonicalRoot,
       includeUserSkills: true,
       liveCommands,
+      liveSkills,
+      ...(sessionAgentId ? { sessionAgentId } : {}),
     };
   }
 
   async searchWorkspaceFiles(
-    principal: OpaqueCallerPrincipal,
+    rawPrincipal: OpaqueCallerPrincipal,
     input: {
       readonly sessionId?: string;
       readonly cwd?: string;
       readonly query?: string;
       readonly limit?: number;
+      readonly includeHidden?: boolean;
+      readonly respectGitignore?: boolean;
+      readonly excludeRules?: readonly string[];
       readonly defaultWorkspaceCwd?: string;
       readonly pluginDataDir?: string;
       readonly callerEnv?: Readonly<Record<string, string>>;
     },
   ): Promise<SearchWorkspaceFilesResult> {
+    const principal = assertCallerPrincipal(rawPrincipal);
+    const hasCustomFilters =
+      input.includeHidden !== undefined ||
+      input.respectGitignore !== undefined ||
+      input.excludeRules !== undefined;
+    const isWorkbenchApp =
+      principal.kind === 'mcp_app' && principal.appScope === 'workbench';
+    if (!isWorkbenchApp && principal.kind !== 'direct_cli' && hasCustomFilters) {
+      throw new AuthorizationError(
+        'AUTH_ROLE_MISMATCH',
+        'Custom search filter overrides require a workbench lease.',
+      );
+    }
     const authCtx = this.resolveAuthorizedDiscoveryContext(principal, input);
     if (!authCtx.canonicalRoot) {
-      return { items: [], truncated: false };
+      return { items: [], truncated: false, indexTruncated: false };
     }
     const found = await this.discoveryCache.searchFiles(
       authCtx.canonicalRoot,
       input.query ?? '',
       input.limit ?? 24,
+      {
+        ...(input.includeHidden !== undefined ? { includeHidden: input.includeHidden } : {}),
+        ...(input.respectGitignore !== undefined
+          ? { respectGitignore: input.respectGitignore }
+          : {}),
+        ...(input.excludeRules !== undefined ? { excludeRules: input.excludeRules } : {}),
+        maxLimit: isWorkbenchApp || principal.kind === 'direct_cli' ? 200 : 48,
+      },
     );
     return {
       cwd: authCtx.canonicalRoot,
       items: found.items,
       truncated: found.truncated,
+      indexTruncated: found.indexTruncated,
+    };
+  }
+
+  async listWorkspaceDirectory(
+    rawPrincipal: OpaqueCallerPrincipal,
+    input: {
+      readonly cwd: string;
+      readonly relativePath?: string;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): Promise<ListWorkspaceDirectoryResult> {
+    const principal = assertCallerPrincipal(rawPrincipal);
+    authorizeGlobalOperation(principal, 'app_browse_workspace_files');
+    const canonicalRoot = this.resolveAuthorizedWorkbenchWorkspaceRoot(principal, input.cwd, input);
+    return listWorkspaceDirectoryFs({
+      canonicalRoot,
+      ...(input.relativePath !== undefined ? { relativePath: input.relativePath } : {}),
+    });
+  }
+
+  async readWorkspaceFile(
+    rawPrincipal: OpaqueCallerPrincipal,
+    input: {
+      readonly cwd: string;
+      readonly relativePath: string;
+      readonly mode?: ReadWorkspaceFileMode;
+      readonly offset?: number;
+      readonly maxBytes?: number;
+      readonly expectedVersion?: string;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): Promise<ReadWorkspaceFileResult> {
+    const principal = assertCallerPrincipal(rawPrincipal);
+    authorizeGlobalOperation(principal, 'app_browse_workspace_files');
+    const canonicalRoot = this.resolveAuthorizedWorkbenchWorkspaceRoot(principal, input.cwd, input);
+    return readWorkspaceFileFs({
+      canonicalRoot,
+      relativePath: input.relativePath,
+      ...(input.mode !== undefined ? { mode: input.mode } : {}),
+      ...(input.offset !== undefined ? { offset: input.offset } : {}),
+      ...(input.maxBytes !== undefined ? { maxBytes: input.maxBytes } : {}),
+      ...(input.expectedVersion !== undefined
+        ? { expectedVersion: input.expectedVersion }
+        : {}),
+    });
+  }
+
+  private async resolveCanonicalRelativePathForLock(
+    canonicalRoot: string,
+    normalizedRel: string,
+  ): Promise<string | null> {
+    if (!normalizedRel) return null;
+    const segs = normalizedRel.split('/');
+    // Walk from the deepest segment upward until we find an existing ancestor within `canonicalRoot`,
+    // then re-append the non-existent suffix so both existing and newly-created targets through
+    // symlinked directories serialize onto the same canonical physical path.
+    for (let depth = segs.length; depth >= 1; depth -= 1) {
+      const candidate = join(canonicalRoot, ...segs.slice(0, depth));
+      try {
+        const real = await realpath(candidate);
+        if (!isRealpathWithinRoot(real, canonicalRoot)) {
+          return null;
+        }
+        const resolvedBase = toPosixRelPath(relative(canonicalRoot, real));
+        const tail = segs.slice(depth).join('/');
+        if (resolvedBase && tail) return `${resolvedBase}/${tail}`;
+        return resolvedBase || tail || null;
+      } catch {
+        // Ancestor does not exist yet; step up one segment.
+      }
+    }
+    return null;
+  }
+
+  private async withWorkspaceFileLocks<T>(
+    canonicalRoot: string,
+    relativePaths: readonly string[],
+    fn: () => Promise<T>,
+    options?: {
+      readonly timeoutMs?: number;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<T> {
+    if (options?.signal?.aborted) {
+      throw new WorkspaceFileError('IO_ERROR', 'Workspace file operation was cancelled.');
+    }
+    // Expand every path (and its canonical realpath equivalent) to its full ancestor prefix chain
+    // so directory renames/deletes and symlink aliases serialize cleanly without deadlocks.
+    const rawKeys: string[] = [];
+    const addPrefixKeys = (normalized: string): void => {
+      if (!normalized) {
+        const key = `${canonicalRoot}\0`;
+        rawKeys.push(process.platform === 'win32' ? key.toLowerCase() : key);
+        return;
+      }
+      const segs = normalized.split('/');
+      let prefix = '';
+      for (const seg of segs) {
+        prefix = prefix ? `${prefix}/${seg}` : seg;
+        const rawKey = `${canonicalRoot}\0${prefix}`;
+        rawKeys.push(process.platform === 'win32' ? rawKey.toLowerCase() : rawKey);
+      }
+    };
+    for (const rel of relativePaths) {
+      const normalized = normalizeWorkspaceRelativePath(rel);
+      addPrefixKeys(normalized);
+      if (normalized) {
+        const canonicalRel = await this.resolveCanonicalRelativePathForLock(
+          canonicalRoot,
+          normalized,
+        );
+        if (canonicalRel && canonicalRel !== normalized) {
+          addPrefixKeys(canonicalRel);
+        }
+      }
+    }
+    const uniqueSorted = [...new Set(rawKeys)].sort();
+    const lockTimeoutMs = options?.timeoutMs ?? 12_000;
+    const signal = options?.signal;
+    const acquireNext = async (idx: number): Promise<T> => {
+      if (idx >= uniqueSorted.length) {
+        if (signal?.aborted) {
+          throw new WorkspaceFileError('IO_ERROR', 'Workspace file operation was cancelled.');
+        }
+        return fn();
+      }
+      const lockKey = uniqueSorted[idx]!;
+      const prev = this.workspaceFileWriteLocks.get(lockKey) ?? Promise.resolve();
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const chain = prev.then(() => gate);
+      this.workspaceFileWriteLocks.set(lockKey, chain);
+      // Clean up the map entry ONLY after `chain` itself settles (i.e. after `prev` has finished
+      // AND this waiter's `gate` is released), so timing out or aborting a waiter never deletes
+      // the lock while an earlier holder is still inside the critical section.
+      void chain.finally(() => {
+        if (this.workspaceFileWriteLocks.get(lockKey) === chain) {
+          this.workspaceFileWriteLocks.delete(lockKey);
+        }
+      });
+
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      try {
+        if (signal?.aborted) {
+          throw new WorkspaceFileError('IO_ERROR', 'Workspace file operation was cancelled.');
+        }
+        await Promise.race([
+          prev,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              reject(
+                new WorkspaceFileError(
+                  'IO_ERROR',
+                  `Timed out waiting for workspace file lock on "${lockKey}".`,
+                ),
+              );
+            }, lockTimeoutMs);
+            timer.unref?.();
+            if (signal) {
+              onAbort = () => {
+                reject(
+                  new WorkspaceFileError('IO_ERROR', 'Workspace file operation was cancelled.'),
+                );
+              };
+              signal.addEventListener('abort', onAbort, { once: true });
+            }
+          }),
+        ]);
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+        release();
+        throw err;
+      }
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+
+      try {
+        return await acquireNext(idx + 1);
+      } finally {
+        release();
+      }
+    };
+    return acquireNext(0);
+  }
+
+  async writeWorkspaceFile(
+    rawPrincipal: OpaqueCallerPrincipal,
+    input: {
+      readonly cwd: string;
+      readonly relativePath: string;
+      readonly content: string;
+      readonly expectedSha256?: string;
+      readonly force?: boolean;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<WriteWorkspaceFileResult> {
+    const principal = assertCallerPrincipal(rawPrincipal);
+    authorizeGlobalOperation(principal, 'app_write_workspace_file');
+    const canonicalRoot = this.resolveAuthorizedWorkbenchWorkspaceRoot(principal, input.cwd, input);
+    return this.withWorkspaceFileLocks(
+      canonicalRoot,
+      [input.relativePath],
+      async () => {
+        const written = await writeWorkspaceFileFs({
+          canonicalRoot,
+          relativePath: input.relativePath,
+          content: input.content,
+          ...(input.expectedSha256 !== undefined ? { expectedSha256: input.expectedSha256 } : {}),
+          ...(input.force !== undefined ? { force: input.force } : {}),
+        });
+        if (basename(written.relativePath).toLowerCase() === 'skill.md') {
+          this.discoveryCache.invalidateSkills(canonicalRoot);
+        }
+        return written;
+      },
+      { timeoutMs: 12_000, ...(input.signal ? { signal: input.signal } : {}) },
+    );
+  }
+
+  async createWorkspaceFile(
+    rawPrincipal: OpaqueCallerPrincipal,
+    input: {
+      readonly cwd: string;
+      readonly relativePath: string;
+      readonly content?: string;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<CreateWorkspaceEntryResult> {
+    const principal = assertCallerPrincipal(rawPrincipal);
+    authorizeGlobalOperation(principal, 'app_write_workspace_file');
+    const canonicalRoot = this.resolveAuthorizedWorkbenchWorkspaceRoot(principal, input.cwd, input);
+    return this.withWorkspaceFileLocks(
+      canonicalRoot,
+      [input.relativePath],
+      async () => {
+        const created = await createWorkspaceFileFs({
+          canonicalRoot,
+          relativePath: input.relativePath,
+          ...(input.content !== undefined ? { content: input.content } : {}),
+        });
+        if (basename(created.relativePath).toLowerCase() === 'skill.md') {
+          this.discoveryCache.invalidateRoot(canonicalRoot);
+        } else {
+          this.discoveryCache.invalidateFiles(canonicalRoot);
+        }
+        return created;
+      },
+      { timeoutMs: 12_000, ...(input.signal ? { signal: input.signal } : {}) },
+    );
+  }
+
+  async createWorkspaceDirectory(
+    rawPrincipal: OpaqueCallerPrincipal,
+    input: {
+      readonly cwd: string;
+      readonly relativePath: string;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<CreateWorkspaceEntryResult> {
+    const principal = assertCallerPrincipal(rawPrincipal);
+    authorizeGlobalOperation(principal, 'app_write_workspace_file');
+    const canonicalRoot = this.resolveAuthorizedWorkbenchWorkspaceRoot(principal, input.cwd, input);
+    return this.withWorkspaceFileLocks(
+      canonicalRoot,
+      [input.relativePath],
+      async () => {
+        const created = await createWorkspaceDirectoryFs({
+          canonicalRoot,
+          relativePath: input.relativePath,
+        });
+        this.discoveryCache.invalidateFiles(canonicalRoot);
+        return created;
+      },
+      { timeoutMs: 12_000, ...(input.signal ? { signal: input.signal } : {}) },
+    );
+  }
+
+  async renameWorkspaceEntry(
+    rawPrincipal: OpaqueCallerPrincipal,
+    input: {
+      readonly cwd: string;
+      readonly oldRelativePath: string;
+      readonly newRelativePath: string;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<RenameWorkspaceEntryResult> {
+    const principal = assertCallerPrincipal(rawPrincipal);
+    authorizeGlobalOperation(principal, 'app_write_workspace_file');
+    const canonicalRoot = this.resolveAuthorizedWorkbenchWorkspaceRoot(principal, input.cwd, input);
+    return this.withWorkspaceFileLocks(
+      canonicalRoot,
+      [input.oldRelativePath, input.newRelativePath],
+      async () => {
+        const renamed = await renameWorkspaceEntryFs({
+          canonicalRoot,
+          oldRelativePath: input.oldRelativePath,
+          newRelativePath: input.newRelativePath,
+        });
+        this.discoveryCache.invalidateRoot(canonicalRoot);
+        if (input.pluginDataDir) {
+          const pinsChanged = this.pinnedFilesStore.renamePathPrefix(input.pluginDataDir, {
+            workspaceCwd: canonicalRoot,
+            oldRelativePath: renamed.oldRelativePath,
+            newRelativePath: renamed.newRelativePath,
+            kind: renamed.kind,
+          });
+          if (pinsChanged) {
+            const stateRevision = this.bumpStateRevision();
+            return {
+              ...renamed,
+              pinnedFiles: this.listAuthorizedPinnedFiles(principal, input),
+              stateRevision,
+            };
+          }
+        }
+        return renamed;
+      },
+      { timeoutMs: 12_000, ...(input.signal ? { signal: input.signal } : {}) },
+    );
+  }
+
+  async revealWorkspaceEntryInFileManager(
+    rawPrincipal: OpaqueCallerPrincipal,
+    input: {
+      readonly cwd: string;
+      readonly relativePath?: string;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+    },
+  ): Promise<RevealWorkspaceEntryResult> {
+    const principal = assertCallerPrincipal(rawPrincipal);
+    authorizeGlobalOperation(principal, 'app_browse_workspace_files');
+    const canonicalRoot = this.resolveAuthorizedWorkbenchWorkspaceRoot(principal, input.cwd, input);
+    return revealWorkspaceEntryInFileManagerFs({
+      canonicalRoot,
+      ...(input.relativePath !== undefined ? { relativePath: input.relativePath } : {}),
+      hostEnv: detectHostEnvironment(),
+    });
+  }
+
+  async deleteWorkspaceEntry(
+    rawPrincipal: OpaqueCallerPrincipal,
+    input: {
+      readonly cwd: string;
+      readonly relativePath: string;
+      readonly permanent: boolean;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<DeleteWorkspaceEntryResult> {
+    const principal = assertCallerPrincipal(rawPrincipal);
+    authorizeGlobalOperation(principal, 'app_write_workspace_file');
+    const canonicalRoot = this.resolveAuthorizedWorkbenchWorkspaceRoot(principal, input.cwd, input);
+    return this.withWorkspaceFileLocks(
+      canonicalRoot,
+      [input.relativePath],
+      async () => {
+        const deleted = await deleteWorkspaceEntryFs({
+          canonicalRoot,
+          relativePath: input.relativePath,
+          permanent: input.permanent,
+          hostEnv: detectHostEnvironment(),
+        });
+        this.discoveryCache.invalidateRoot(canonicalRoot);
+        if (input.pluginDataDir) {
+          const pinsChanged = this.pinnedFilesStore.removePathPrefix(input.pluginDataDir, {
+            workspaceCwd: canonicalRoot,
+            relativePath: deleted.relativePath,
+            kind: deleted.kind,
+          });
+          if (pinsChanged) {
+            const stateRevision = this.bumpStateRevision();
+            return {
+              ...deleted,
+              pinnedFiles: this.listAuthorizedPinnedFiles(principal, input),
+              stateRevision,
+            };
+          }
+        }
+        return deleted;
+      },
+      { timeoutMs: 25_000, ...(input.signal ? { signal: input.signal } : {}) },
+    );
+  }
+
+  async updatePinnedFile(
+    rawPrincipal: OpaqueCallerPrincipal,
+    input: {
+      readonly workspaceCwd: string;
+      readonly relativePath: string;
+      readonly pinned: boolean;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir: string;
+      readonly callerEnv?: Readonly<Record<string, string>>;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<{
+    readonly pinned: boolean;
+    readonly record?: PinnedFileRecord;
+    readonly pinnedFiles: readonly PinnedFileRecord[];
+    readonly stateRevision: number;
+  }> {
+    const principal = assertCallerPrincipal(rawPrincipal);
+    authorizeGlobalOperation(principal, 'app_manage_pinned_files');
+
+    if (input.pinned) {
+      const canonicalRoot = this.resolveAuthorizedWorkbenchWorkspaceRoot(
+        principal,
+        input.workspaceCwd,
+        input,
+      );
+      let canManageWorkspaces = false;
+      try {
+        authorizeGlobalOperation(principal, 'app_manage_workspaces');
+        canManageWorkspaces = true;
+      } catch {
+        canManageWorkspaces = false;
+      }
+      return this.withWorkspaceFileLocks(
+        canonicalRoot,
+        [input.relativePath],
+        async () => {
+          const { record, changed } = await this.pinnedFilesStore.pinFile(input.pluginDataDir, {
+            canonicalWorkspaceCwd: canonicalRoot,
+            relativePath: input.relativePath,
+          });
+          // Anchor the workspace in WorkspaceRegistryStore (only when principal holds workspace-management
+          // permission) so pinning survives hook expiry without granting circular self-authorization
+          // to deregistered/hidden workspaces.
+          let anchored = false;
+          if (canManageWorkspaces) {
+            const targetKey = normalizeWorkspaceIdentityKey(canonicalRoot);
+            const alreadyRegistered = this.workspaceRegistry
+              .listRecords(input.pluginDataDir)
+              .some((reg) => normalizeWorkspaceIdentityKey(reg.path) === targetKey);
+            if (!alreadyRegistered) {
+              this.workspaceRegistry.registerWorkspace(
+                input.pluginDataDir,
+                canonicalRoot,
+                input.callerEnv,
+              );
+              anchored = true;
+            }
+          }
+          const stateRevision =
+            changed || anchored ? this.bumpStateRevision() : this.stateRevision;
+          return {
+            pinned: true,
+            record,
+            pinnedFiles: this.listAuthorizedPinnedFiles(principal, input),
+            stateRevision,
+          };
+        },
+        { timeoutMs: 12_000, ...(input.signal ? { signal: input.signal } : {}) },
+      );
+    }
+
+    // Unpinning stays callable even when a workspace was hidden or removed from disk.
+    let targetCwd = input.workspaceCwd;
+    try {
+      targetCwd = canonicalizeExistingDirectory(input.workspaceCwd, input.callerEnv);
+    } catch {
+      const expanded = expandTildePath(input.workspaceCwd, input.callerEnv);
+      targetCwd = resolve(expanded);
+    }
+    const removedCanonical = this.pinnedFilesStore.unpinFile(input.pluginDataDir, {
+      workspaceCwd: targetCwd,
+      relativePath: input.relativePath,
+    });
+    let removedRaw = false;
+    if (!removedCanonical && targetCwd !== input.workspaceCwd) {
+      removedRaw = this.pinnedFilesStore.unpinFile(input.pluginDataDir, {
+        workspaceCwd: input.workspaceCwd,
+        relativePath: input.relativePath,
+      });
+    }
+    const stateRevision =
+      removedCanonical || removedRaw ? this.bumpStateRevision() : this.stateRevision;
+    return {
+      pinned: false,
+      pinnedFiles: this.listAuthorizedPinnedFiles(principal, input),
+      stateRevision,
     };
   }
 
@@ -7596,6 +8758,7 @@ export class SessionPool {
     input: {
       readonly sessionId?: string;
       readonly cwd?: string;
+      readonly agentId?: string;
       readonly query?: string;
       readonly defaultWorkspaceCwd?: string;
       readonly pluginDataDir?: string;
@@ -7610,13 +8773,37 @@ export class SessionPool {
         truncated: false,
       };
     }
+    const effectiveAgentId = authCtx.sessionAgentId ?? input.agentId?.trim() ?? undefined;
     const foundSkills = await this.discoveryCache.listSkills({
       canonicalWorkspaceRoot: authCtx.canonicalRoot,
       includeUserSkills: authCtx.includeUserSkills,
+      allowExternalWorkspaceSkillSymlinks: authCtx.includeUserSkills,
+      ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
       callerEnv: input.callerEnv,
       query: input.query,
     });
     const q = input.query?.trim().toLowerCase() ?? '';
+    const mergedSkills = [...foundSkills.skills];
+    const seenSkillNames = new Set(mergedSkills.map((sk) => sk.name.toLowerCase()));
+    for (const liveSk of authCtx.liveSkills) {
+      const skScope = liveSk.scope ?? 'agent';
+      if (!authCtx.includeUserSkills && skScope === 'user') continue;
+      const key = liveSk.name.toLowerCase();
+      if (seenSkillNames.has(key)) continue;
+      if (
+        q &&
+        !key.includes(q) &&
+        !(liveSk.description?.toLowerCase().includes(q) ?? false)
+      ) {
+        continue;
+      }
+      seenSkillNames.add(key);
+      mergedSkills.push({
+        name: liveSk.name,
+        ...(liveSk.description ? { description: liveSk.description } : {}),
+        scope: skScope,
+      });
+    }
     const filteredCommands = q
       ? authCtx.liveCommands.filter(
           (c) =>
@@ -7627,7 +8814,7 @@ export class SessionPool {
     return {
       cwd: authCtx.canonicalRoot,
       commands: filteredCommands,
-      skills: foundSkills.skills,
+      skills: mergedSkills,
       truncated: foundSkills.truncated,
     };
   }
@@ -7853,6 +9040,7 @@ export class SessionPool {
       readonly latestAt: number;
       readonly group: WorkbenchWorkspaceGroup;
     }> = [];
+    const pinnedCandidates: WorkbenchRowCandidate[] = [];
 
     for (const [key, bucket] of buckets.entries()) {
       if (singleCwdFilter && key !== singleCwdFilter) continue;
@@ -7870,11 +9058,17 @@ export class SessionPool {
         bucket.hidden &&
         runningCount === 0 &&
         pendingActionCount === 0 &&
-        !searchNeedle &&
         !containsFocusedSession &&
+        !searchNeedle &&
         !singleCwdFilter
       ) {
         continue;
+      }
+
+      for (const c of bucket.candidates) {
+        if (c.pinned && !c.archived) {
+          pinnedCandidates.push(c);
+        }
       }
 
       bucket.candidates.sort(compareCandidatesDesc);
@@ -7922,10 +9116,33 @@ export class SessionPool {
       ? archivedCandidates.sort(compareCandidatesDesc).map(materializeSummary)
       : undefined;
 
+    // Unpaginated projection of pinned sessions derived from the exact same visible filtered buckets.
+    pinnedCandidates.sort(compareCandidatesDesc);
+    const pinnedSessions = pinnedCandidates.map(materializeSummary);
+
+    const allPinnedFiles = this.listAuthorizedPinnedFiles(principal, {
+      ...(input.defaultWorkspaceCwd ? { defaultWorkspaceCwd: input.defaultWorkspaceCwd } : {}),
+      ...(input.pluginDataDir ? { pluginDataDir: input.pluginDataDir } : {}),
+      ...(input.callerEnv ? { callerEnv: input.callerEnv } : {}),
+    });
+    const pinnedFiles = searchNeedle
+      ? allPinnedFiles.filter(
+          (f) =>
+            f.name.toLowerCase().includes(searchNeedle) ||
+            f.relativePath.toLowerCase().includes(searchNeedle) ||
+            f.workspaceCwd.toLowerCase().includes(searchNeedle),
+        )
+      : allPinnedFiles;
+
     return {
       daemonInstanceId: this.daemonInstanceId,
       stateRevision: this.stateRevision,
+      ...(input.conversationWorkspaceCwd
+        ? { conversationWorkspaceCwd: input.conversationWorkspaceCwd }
+        : {}),
       workspaceGroups,
+      pinnedSessions,
+      pinnedFiles,
       archivedCount,
       ...(includeArchived ? { archivedSessions } : {}),
     };
@@ -7948,6 +9165,7 @@ export class SessionPool {
       focusSessionId: focusedSessionId,
       defaultWorkspaceCwd: input.defaultWorkspaceCwd,
       pluginDataDir: input.pluginDataDir,
+      callerEnv: input.callerEnv,
     });
 
     const resolvedDefaultCwd =
@@ -7974,12 +9192,17 @@ export class SessionPool {
       entrypoint,
       ...(ownerConversationId ? { ownerConversationId } : {}),
       ...(resolvedDefaultCwd ? { defaultWorkspaceCwd: resolvedDefaultCwd } : {}),
+      ...(input.conversationWorkspaceCwd
+        ? { conversationWorkspaceCwd: input.conversationWorkspaceCwd }
+        : {}),
       ...(focusedSessionId ? { focusedSessionId } : {}),
       globalConfigPath: prefsBundle.globalConfigPath,
       globalConfigFileUri: prefsBundle.globalConfigFileUri,
       ...(prefsBundle.configError ? { configError: prefsBundle.configError } : {}),
       workspaces: visibleWorkspaces,
       workspaceGroups: queried.workspaceGroups,
+      pinnedSessions: queried.pinnedSessions,
+      pinnedFiles: queried.pinnedFiles,
       archivedSessionCount: queried.archivedCount ?? 0,
       agents: prefsBundle.agents,
       activeAgentId: prefsBundle.activeAgentId,
@@ -7988,6 +9211,7 @@ export class SessionPool {
       effectiveSubagent: prefsBundle.effectiveSubagent,
       preferences: prefsBundle.preferences,
       ...(input.mainContextPreview ? { mainContextPreview: input.mainContextPreview } : {}),
+      supportsRecycleBin: detectHostEnvironment().platform === 'win32',
     };
   }
 

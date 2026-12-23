@@ -223,6 +223,16 @@ describe('v2 message_segment streaming, TranscriptBaseline, isolated long-poll, 
       const fullSnap = pool1.readTranscript(appOwner, sid, 0, { scope: 'full' });
       expect(fullSnap.turnsOmitted).toBeFalsy();
       expect(fullSnap.turnsSnapshotSeq).toBe(fullSnap.cursor);
+      // Full `afterSeq: 0` snapshot after >1,024-event ring overflow MUST preserve
+      // structural events (turn_started, thought, tool_call) without synthetic gaps!
+      expect(fullSnap.events.some((ev) => ev.payload.type === 'gap')).toBe(false);
+      expect(fullSnap.events.some((ev) => ev.payload.type === 'turn_started')).toBe(true);
+      expect(fullSnap.events.some((ev) => ev.payload.type === 'tool_call')).toBe(true);
+      expect(
+        fullSnap.events.some(
+          (ev) => ev.payload.type === 'message_segment' && ev.payload.role === 'thought',
+        ),
+      ).toBe(true);
       const t1 = fullSnap.turns![0]!;
       turn1Id = t1.turnId;
       expect(t1.timingProvenance).toBe('measured');
@@ -595,6 +605,12 @@ describe('v2 message_segment streaming, TranscriptBaseline, isolated long-poll, 
       join(wsA, '.agents', 'skills', 'evil-escape'),
       process.platform === 'win32' ? 'junction' : 'dir',
     );
+    mkdirSync(join(wsA, '.agents', 'skills', 'secret-file-escape'), { recursive: true });
+    symlinkSync(
+      join(outsideSecretDir, 'leaked.txt'),
+      join(wsA, '.agents', 'skills', 'secret-file-escape', 'SKILL.md'),
+      'file',
+    );
     writeFileSync(
       join(wsA, '.agents', 'skills', 'audit-ui', 'SKILL.md'),
       '---\nname: audit-ui\ndescription: Audit UI contrast and spacing\n---\nBody ignored beyond header\n',
@@ -728,8 +744,10 @@ describe('v2 message_segment streaming, TranscriptBaseline, isolated long-poll, 
       expect(slashSessA.commands.map((c) => c.name)).toEqual(['deploy-a']);
       expect(slashSessA.skills.map((s) => s.name)).toContain('audit-ui');
       expect(slashSessA.skills.map((s) => s.name)).toContain('home-global-skill');
-      // Out-of-root symlink skill MUST be rejected!
-      expect(slashSessA.skills.map((s) => s.name)).not.toContain('evil-escape');
+      // Trusted workbench discovers direct symlinked SKILL.md workspace skill directories (e.g. hagency-cli / skills.sh)
+      expect(slashSessA.skills.map((s) => s.name)).toContain('evil-escape');
+      // Non-SKILL.md file symlink escape (`SKILL.md -> leaked.txt`) MUST still be rejected!
+      expect(slashSessA.skills.map((s) => s.name)).not.toContain('secret-file-escape');
 
       // 2. Deterministic Node BFS fallback (`disableExternalDiscoveryCli: true`) respects `.gitignore`, skips `node_modules`, and rejects symlink escape!
       const rootSearchA = await pool.searchWorkspaceFiles(workbenchPrincipal, {

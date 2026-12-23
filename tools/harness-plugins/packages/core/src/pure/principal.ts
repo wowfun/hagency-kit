@@ -279,6 +279,9 @@ export type GlobalOperation =
   | 'app_get_workbench_state'
   | 'app_query_workbench_sessions'
   | 'app_manage_workspaces'
+  | 'app_browse_workspace_files'
+  | 'app_write_workspace_file'
+  | 'app_manage_pinned_files'
   | 'app_set_global_preferences'
   | 'app_probe_catalog'
   | 'create_subagent'
@@ -355,7 +358,10 @@ export function authorizeGlobalOperation(
         operation === 'app_set_global_preferences' ||
         operation === 'app_get_workbench_state' ||
         operation === 'app_query_workbench_sessions' ||
-        operation === 'app_manage_workspaces'
+        operation === 'app_manage_workspaces' ||
+        operation === 'app_browse_workspace_files' ||
+        operation === 'app_write_workspace_file' ||
+        operation === 'app_manage_pinned_files'
       ) {
         throw new AuthorizationError(
           'AUTH_DENIED',

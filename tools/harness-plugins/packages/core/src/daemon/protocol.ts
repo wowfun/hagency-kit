@@ -360,6 +360,8 @@ export interface DaemonRpcFailure {
     readonly message: string;
     readonly data?: {
       readonly authErrorCode?: string;
+      readonly workspaceFileErrorCode?: string;
+      readonly workspaceFileErrorDetails?: Readonly<Record<string, unknown>>;
     };
   };
 }

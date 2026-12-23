@@ -33,16 +33,25 @@ import {
   type AuthorizationErrorCode,
   type CallerPrincipalPayload,
 } from '../pure/principal.js';
+import { WorkspaceFileError } from '../state/workspace-files.js';
 import type {
   CancelScope,
   ContextSeedPreview,
+  CreateWorkspaceEntryResult,
+  DeleteWorkspaceEntryResult,
   ListHostDirectoryResult,
   ListSlashItemsResult,
+  ListWorkspaceDirectoryResult,
   NativeSessionListPage,
+  PinnedFileRecord,
   QueryWorkbenchSessionsResult,
   ReadTranscriptRequestOptions,
   ReadTranscriptResult,
+  ReadWorkspaceFileMode,
+  ReadWorkspaceFileResult,
   RegisteredWorkspaceRecord,
+  RenameWorkspaceEntryResult,
+  RevealWorkspaceEntryResult,
   SearchWorkspaceFilesResult,
   SessionRole,
   SessionSummary,
@@ -51,6 +60,8 @@ import type {
   WaitSnapshot,
   WorkbenchEntrypoint,
   WorkbenchPanelSnapshot,
+  WorkspaceFileErrorCode,
+  WriteWorkspaceFileResult,
 } from '../types.js';
 import {
   isLockHolderPidAlive,
@@ -116,7 +127,11 @@ const AUTH_MESSAGE_RE = /^(AUTH_[A-Z_]+): ([\s\S]*)$/;
 function decodeRpcError(error: {
   readonly code: number;
   readonly message: string;
-  readonly data?: { readonly authErrorCode?: string };
+  readonly data?: {
+    readonly authErrorCode?: string;
+    readonly workspaceFileErrorCode?: string;
+    readonly workspaceFileErrorDetails?: Readonly<Record<string, unknown>>;
+  };
 }): Error {
   const explicitCode = error.data?.authErrorCode as AuthorizationErrorCode | undefined;
   const matched = AUTH_MESSAGE_RE.exec(error.message);
@@ -126,6 +141,14 @@ function decodeRpcError(error: {
   }
   if (matched) {
     return new AuthorizationError(matched[1] as AuthorizationErrorCode, matched[2]!);
+  }
+  const fileCode = error.data?.workspaceFileErrorCode as WorkspaceFileErrorCode | undefined;
+  if (fileCode) {
+    const prefix = `${fileCode}: `;
+    const cleanBody = error.message.startsWith(prefix)
+      ? error.message.slice(prefix.length)
+      : error.message;
+    return new WorkspaceFileError(fileCode, cleanBody, error.data?.workspaceFileErrorDetails);
   }
   return new Error(error.message);
 }
@@ -836,6 +859,9 @@ export class DaemonClient {
       readonly cwd?: string;
       readonly query?: string;
       readonly limit?: number;
+      readonly includeHidden?: boolean;
+      readonly respectGitignore?: boolean;
+      readonly excludeRules?: readonly string[];
       readonly defaultWorkspaceCwd?: string;
       readonly pluginDataDir?: string;
     },
@@ -851,10 +877,203 @@ export class DaemonClient {
     )) as SearchWorkspaceFilesResult;
   }
 
+  async listWorkspaceDirectory(
+    input: {
+      readonly cwd: string;
+      readonly relativePath?: string;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+    },
+    callOpts?: DaemonCallOptions,
+  ): Promise<ListWorkspaceDirectoryResult> {
+    const callerEnv = this.defaultCallerEnv(callOpts?.callerEnv);
+    return (await this.call(
+      'workspaces.listDirectory',
+      this.withPrincipal({ ...input, callerEnv }, callOpts),
+      undefined,
+      15_000,
+      callOpts?.signal,
+    )) as ListWorkspaceDirectoryResult;
+  }
+
+  async readWorkspaceFile(
+    input: {
+      readonly cwd: string;
+      readonly relativePath: string;
+      readonly mode?: ReadWorkspaceFileMode;
+      readonly offset?: number;
+      readonly maxBytes?: number;
+      readonly expectedVersion?: string;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+    },
+    callOpts?: DaemonCallOptions,
+  ): Promise<ReadWorkspaceFileResult> {
+    const callerEnv = this.defaultCallerEnv(callOpts?.callerEnv);
+    return (await this.call(
+      'workspaces.readFile',
+      this.withPrincipal({ ...input, callerEnv }, callOpts),
+      undefined,
+      15_000,
+      callOpts?.signal,
+    )) as ReadWorkspaceFileResult;
+  }
+
+  async writeWorkspaceFile(
+    input: {
+      readonly cwd: string;
+      readonly relativePath: string;
+      readonly content: string;
+      readonly expectedSha256?: string;
+      readonly force?: boolean;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+    },
+    callOpts?: DaemonCallOptions,
+  ): Promise<WriteWorkspaceFileResult> {
+    const callerEnv = this.defaultCallerEnv(callOpts?.callerEnv);
+    return (await this.call(
+      'workspaces.writeFile',
+      this.withPrincipal({ ...input, callerEnv }, callOpts),
+      undefined,
+      15_000,
+      callOpts?.signal,
+    )) as WriteWorkspaceFileResult;
+  }
+
+  async createWorkspaceFile(
+    input: {
+      readonly cwd: string;
+      readonly relativePath: string;
+      readonly content?: string;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+    },
+    callOpts?: DaemonCallOptions,
+  ): Promise<CreateWorkspaceEntryResult> {
+    const callerEnv = this.defaultCallerEnv(callOpts?.callerEnv);
+    return (await this.call(
+      'workspaces.createFile',
+      this.withPrincipal({ ...input, callerEnv }, callOpts),
+      undefined,
+      15_000,
+      callOpts?.signal,
+    )) as CreateWorkspaceEntryResult;
+  }
+
+  async createWorkspaceDirectory(
+    input: {
+      readonly cwd: string;
+      readonly relativePath: string;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+    },
+    callOpts?: DaemonCallOptions,
+  ): Promise<CreateWorkspaceEntryResult> {
+    const callerEnv = this.defaultCallerEnv(callOpts?.callerEnv);
+    return (await this.call(
+      'workspaces.createDirectory',
+      this.withPrincipal({ ...input, callerEnv }, callOpts),
+      undefined,
+      15_000,
+      callOpts?.signal,
+    )) as CreateWorkspaceEntryResult;
+  }
+
+  async renameWorkspaceEntry(
+    input: {
+      readonly cwd: string;
+      readonly oldRelativePath: string;
+      readonly newRelativePath: string;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+    },
+    callOpts?: DaemonCallOptions,
+  ): Promise<RenameWorkspaceEntryResult> {
+    const callerEnv = this.defaultCallerEnv(callOpts?.callerEnv);
+    return (await this.call(
+      'workspaces.renameEntry',
+      this.withPrincipal({ ...input, callerEnv }, callOpts),
+      undefined,
+      15_000,
+      callOpts?.signal,
+    )) as RenameWorkspaceEntryResult;
+  }
+
+  async revealWorkspaceEntryInFileManager(
+    input: {
+      readonly cwd: string;
+      readonly relativePath?: string;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+    },
+    callOpts?: DaemonCallOptions,
+  ): Promise<RevealWorkspaceEntryResult> {
+    const callerEnv = this.defaultCallerEnv(callOpts?.callerEnv);
+    return (await this.call(
+      'workspaces.revealInFileManager',
+      this.withPrincipal({ ...input, callerEnv }, callOpts),
+      undefined,
+      15_000,
+      callOpts?.signal,
+    )) as RevealWorkspaceEntryResult;
+  }
+
+  async deleteWorkspaceEntry(
+    input: {
+      readonly cwd: string;
+      readonly relativePath: string;
+      readonly permanent: boolean;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir?: string;
+    },
+    callOpts?: DaemonCallOptions,
+  ): Promise<DeleteWorkspaceEntryResult> {
+    const callerEnv = this.defaultCallerEnv(callOpts?.callerEnv);
+    return (await this.call(
+      'workspaces.deleteEntry',
+      this.withPrincipal({ ...input, callerEnv }, callOpts),
+      undefined,
+      30_000,
+      callOpts?.signal,
+    )) as DeleteWorkspaceEntryResult;
+  }
+
+  async updatePinnedFile(
+    input: {
+      readonly workspaceCwd: string;
+      readonly relativePath: string;
+      readonly pinned: boolean;
+      readonly defaultWorkspaceCwd?: string;
+      readonly pluginDataDir: string;
+    },
+    callOpts?: DaemonCallOptions,
+  ): Promise<{
+    readonly pinned: boolean;
+    readonly record?: PinnedFileRecord;
+    readonly pinnedFiles: readonly PinnedFileRecord[];
+    readonly stateRevision: number;
+  }> {
+    const callerEnv = this.defaultCallerEnv(callOpts?.callerEnv);
+    return (await this.call(
+      'workspaces.updatePinnedFile',
+      this.withPrincipal({ ...input, callerEnv }, callOpts),
+      undefined,
+      15_000,
+      callOpts?.signal,
+    )) as {
+      readonly pinned: boolean;
+      readonly record?: PinnedFileRecord;
+      readonly pinnedFiles: readonly PinnedFileRecord[];
+      readonly stateRevision: number;
+    };
+  }
+
   async listSlashItems(
     input: {
       readonly sessionId?: string;
       readonly cwd?: string;
+      readonly agentId?: string;
       readonly query?: string;
       readonly defaultWorkspaceCwd?: string;
       readonly pluginDataDir?: string;
@@ -866,7 +1085,7 @@ export class DaemonClient {
       'workspaces.listSlashItems',
       this.withPrincipal({ ...input, callerEnv }, callOpts),
       undefined,
-      10_000,
+      20_000,
       callOpts?.signal,
     )) as ListSlashItemsResult;
   }

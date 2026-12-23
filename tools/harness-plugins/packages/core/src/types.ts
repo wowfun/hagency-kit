@@ -434,9 +434,18 @@ export interface DriverActionRequestInput
   readonly providerRequestKey?: string;
 }
 
+export interface ObservedAgentSkill {
+  readonly name: string;
+  readonly description?: string;
+  readonly path?: string;
+  readonly scope?: 'workspace' | 'user' | 'agent';
+  readonly invokeSigil?: '$' | '/';
+}
+
 export interface DriverSessionSink {
   emit(payload: SessionEventPayload): void;
   onCommandsObserved?(commands: readonly SessionCommandDescriptor[]): void;
+  onSkillsObserved?(skills: readonly ObservedAgentSkill[]): void;
   onClosed?(diagnostic?: string): void;
   requestAction(request: DriverActionRequestInput): Promise<PendingActionResolution>;
   revokeActionByProviderKey?(providerRequestKey: string, reason?: string): boolean;
@@ -484,10 +493,16 @@ export interface DriverTurnAttachment {
   readonly dataBase64?: string;
 }
 
+export interface DriverTurnSkill {
+  readonly name: string;
+  readonly path: string;
+}
+
 export interface DriverTurnOptions {
   readonly model?: string;
   readonly effort?: string;
   readonly attachments?: readonly DriverTurnAttachment[];
+  readonly skills?: readonly DriverTurnSkill[];
 }
 
 export interface DriverTurnResult {
@@ -765,7 +780,10 @@ export interface WorkbenchWorkspaceGroup {
 export interface QueryWorkbenchSessionsResult {
   readonly daemonInstanceId?: string;
   readonly stateRevision: number;
+  readonly conversationWorkspaceCwd?: string;
   readonly workspaceGroups: readonly WorkbenchWorkspaceGroup[];
+  readonly pinnedSessions: readonly SessionSummary[];
+  readonly pinnedFiles: readonly PinnedFileRecord[];
   readonly archivedSessions?: readonly SessionSummary[];
   readonly archivedCount?: number;
 }
@@ -778,12 +796,15 @@ export interface WorkbenchPanelSnapshot {
   readonly entrypoint: WorkbenchEntrypoint;
   readonly ownerConversationId?: string;
   readonly defaultWorkspaceCwd?: string;
+  readonly conversationWorkspaceCwd?: string;
   readonly focusedSessionId?: string;
   readonly globalConfigPath: string;
   readonly globalConfigFileUri: string;
   readonly configError?: string;
   readonly workspaces: readonly RegisteredWorkspaceRecord[];
   readonly workspaceGroups: readonly WorkbenchWorkspaceGroup[];
+  readonly pinnedSessions: readonly SessionSummary[];
+  readonly pinnedFiles: readonly PinnedFileRecord[];
   readonly archivedSessionCount: number;
   readonly agents: readonly TargetDescriptor[];
   readonly activeAgentId: string;
@@ -800,6 +821,7 @@ export interface WorkbenchPanelSnapshot {
     };
   };
   readonly mainContextPreview?: ContextSeedPreview;
+  readonly supportsRecycleBin?: boolean;
 }
 
 export type PanelSnapshot = WorkbenchPanelSnapshot;
@@ -891,16 +913,126 @@ export interface WorkspaceFileSearchItem {
   readonly kind: 'file' | 'directory';
 }
 
+export interface WorkspaceFileSearchOptions {
+  readonly includeHidden?: boolean;
+  readonly respectGitignore?: boolean;
+  readonly excludeRules?: readonly string[];
+}
+
 export interface SearchWorkspaceFilesResult {
   readonly cwd?: string;
   readonly items: readonly WorkspaceFileSearchItem[];
   readonly truncated: boolean;
+  readonly indexTruncated?: boolean;
+}
+
+export type WorkspaceDirectoryEntryKind = 'directory' | 'file' | 'other';
+
+export interface WorkspaceDirectoryEntry {
+  readonly name: string;
+  readonly relativePath: string;
+  readonly kind: WorkspaceDirectoryEntryKind;
+  readonly hidden: boolean;
+}
+
+export interface ListWorkspaceDirectoryResult {
+  readonly workspaceCwd: string;
+  readonly relativePath: string;
+  readonly absolutePath: string;
+  readonly entries: readonly WorkspaceDirectoryEntry[];
+  readonly truncated: boolean;
+}
+
+export type WorkspaceFileErrorCode =
+  | 'NOT_FOUND'
+  | 'OUTSIDE_WORKSPACE'
+  | 'NOT_DIRECTORY'
+  | 'NOT_REGULAR_FILE'
+  | 'IS_DIRECTORY'
+  | 'NOT_TEXT'
+  | 'TOO_LARGE'
+  | 'PERMISSION_DENIED'
+  | 'CONFLICT_FILE_MODIFIED'
+  | 'UNSUPPORTED_HARDLINK'
+  | 'PIN_LIMIT_REACHED'
+  | 'ALREADY_EXISTS'
+  | 'INVALID_NAME'
+  | 'IO_ERROR';
+
+export type ReadWorkspaceFileMode = 'text' | 'bytes';
+
+export interface ReadWorkspaceFileResult {
+  readonly workspaceCwd: string;
+  readonly relativePath: string;
+  readonly mode: ReadWorkspaceFileMode;
+  readonly content?: string;
+  readonly base64?: string;
+  readonly mimeType: string;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly version: string;
+  readonly offset: number;
+  readonly nextOffset: number;
+  readonly eof: boolean;
+  readonly contentSha256?: string;
+  readonly editable: boolean;
+  readonly notEditableReason?: string;
+}
+
+export interface WriteWorkspaceFileResult {
+  readonly workspaceCwd: string;
+  readonly relativePath: string;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly version: string;
+  readonly contentSha256: string;
+}
+
+export interface CreateWorkspaceEntryResult {
+  readonly workspaceCwd: string;
+  readonly relativePath: string;
+  readonly kind: 'file' | 'directory';
+  readonly name: string;
+}
+
+export interface RenameWorkspaceEntryResult {
+  readonly workspaceCwd: string;
+  readonly oldRelativePath: string;
+  readonly newRelativePath: string;
+  readonly kind: 'file' | 'directory';
+  readonly name: string;
+  readonly pinnedFiles?: readonly PinnedFileRecord[];
+  readonly stateRevision?: number;
+  readonly daemonInstanceId?: string;
+}
+
+export interface RevealWorkspaceEntryResult {
+  readonly workspaceCwd: string;
+  readonly relativePath: string;
+  readonly revealedPath: string;
+}
+
+export interface DeleteWorkspaceEntryResult {
+  readonly workspaceCwd: string;
+  readonly relativePath: string;
+  readonly kind: 'file' | 'directory';
+  readonly permanent: boolean;
+  readonly pinnedFiles?: readonly PinnedFileRecord[];
+  readonly stateRevision?: number;
+  readonly daemonInstanceId?: string;
+}
+
+export interface PinnedFileRecord {
+  readonly workspaceCwd: string;
+  readonly relativePath: string;
+  readonly name: string;
+  readonly pinnedAt: number;
 }
 
 export interface SlashSkillItem {
   readonly name: string;
   readonly description?: string;
-  readonly scope: 'workspace' | 'user';
+  readonly scope: 'workspace' | 'user' | 'agent';
 }
 
 export interface ListSlashItemsResult {

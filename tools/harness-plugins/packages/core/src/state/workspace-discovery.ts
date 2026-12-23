@@ -1,36 +1,432 @@
 import { spawn } from 'node:child_process';
-import { open, opendir, readFile, realpath, lstat } from 'node:fs/promises';
-import { basename, dirname, join, posix, relative, resolve, sep } from 'node:path';
-import { resolveCallerHomeDir } from '../process/env.js';
-import type { SlashSkillItem, WorkspaceFileSearchItem } from '../types.js';
+import { createHash } from 'node:crypto';
+import { open, opendir, readFile, realpath, lstat, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { getEnvCaseInsensitive, resolveCallerHomeDir } from '../process/env.js';
+import { SKILL_BODY_MAX_BYTES, stripSkillFrontmatter } from '../pure/slash-skills.js';
+import type {
+  SlashSkillItem,
+  WorkspaceFileSearchItem,
+  WorkspaceFileSearchOptions,
+} from '../types.js';
+
+export interface DiscoveredSkillRecord extends SlashSkillItem {
+  readonly skillFilePath: string;
+  readonly skillDirPath: string;
+  readonly sourceSubpath: string;
+}
 
 export const FILE_INDEX_TIMEOUT_MS = 3_000;
 export const FILE_INDEX_MAX_ENTRIES = 20_000;
-export const FILE_INDEX_CACHE_MAX_ROOTS = 8;
+export const FILE_INDEX_CACHE_MAX_ROOTS = 16;
 export const FILE_INDEX_CACHE_TTL_MS = 10_000;
 
 export const SKILL_SCAN_MAX_DIRS_PER_ROOT = 128;
+export const SKILL_SCAN_TIMEOUT_MS = 3_000;
 export const SKILL_HEADER_MAX_BYTES = 4_096;
-export const SKILL_SCAN_MAX_CONCURRENCY = 2;
-export const SKILL_CACHE_MAX_ROOTS = 16;
-export const SKILL_CACHE_TTL_MS = 5_000;
+export const SKILL_SCAN_MAX_CONCURRENCY = 8;
+export const SKILL_SCAN_CHILD_BATCH_SIZE = 16;
+export const SKILL_CACHE_MAX_ROOTS = 32;
+export const SKILL_CACHE_TTL_MS = 60_000;
+export const SKILL_CACHE_STALE_TTL_MS = 5 * 60_000;
+export const MAX_EXCLUSION_RULES = 64;
+export const MAX_EXCLUSION_RULE_LENGTH = 256;
 
-const FIXED_IGNORED_DIR_NAMES = new Set([
+export const DEFAULT_EXCLUDED_PATHS: readonly string[] = [
   '.git',
-  'node_modules',
-  'dist',
-  'build',
-  'target',
+  '.hg',
   '.next',
+  '.pnpm-store',
+  '.svn',
+  '.turbo',
+  '.yarn',
+  'build',
+  'coverage',
+  'dist',
+  'node_modules',
+  'target',
+  '.venv',
+  '__pycache__',
+  '.DS_Store',
+  'Thumbs.db',
+];
+
+const DEFAULT_EXCLUDED_DIR_NAMES = new Set([
+  '.git',
+  '.hg',
+  '.next',
+  '.pnpm-store',
+  '.svn',
+  '.turbo',
+  '.yarn',
+  'build',
+  'coverage',
+  'dist',
+  'node_modules',
+  'target',
   '.venv',
   '__pycache__',
 ]);
 
-const WORKSPACE_SKILL_SUBPATHS = [
-  ['.agents', 'skills'],
-  ['.claude', 'skills'],
-  ['.gemini', 'skills'],
-] as const;
+const DEFAULT_EXCLUDED_SORTED: readonly string[] = [...DEFAULT_EXCLUDED_PATHS].sort();
+
+const EXCLUSION_FORBIDDEN_GLOB_RE = /[*?[\]{}!]/;
+
+interface NormalizedSearchProfile {
+  readonly profileKey: string;
+  readonly isCustom: boolean;
+  readonly includeHidden: boolean;
+  readonly respectGitignore: boolean;
+  readonly excludeRules: readonly string[];
+  readonly isExcluded: (relPosix: string, isDir: boolean) => boolean;
+}
+
+export function normalizeExclusionRuleList(rawRules: readonly string[]): readonly string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawRules) {
+    if (typeof raw !== 'string') continue;
+    const cleaned = raw
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^(?:\.\/)+/, '')
+      .replace(/^\/+|\/+$/g, '');
+    if (!cleaned) continue;
+    if (cleaned.length > MAX_EXCLUSION_RULE_LENGTH) {
+      throw new Error(
+        `Invalid exclusion rule: length exceeds ${MAX_EXCLUSION_RULE_LENGTH} characters.`,
+      );
+    }
+    if (EXCLUSION_FORBIDDEN_GLOB_RE.test(cleaned)) {
+      throw new Error(
+        `Invalid exclusion rule "${raw}": glob metacharacters (* ? [ ] { } !) are not supported.`,
+      );
+    }
+    const segs = cleaned.split('/');
+    if (segs.some((s) => !s || s === '.' || s === '..')) {
+      throw new Error(`Invalid exclusion rule "${raw}": path traversal segments are not allowed.`);
+    }
+    if (!seen.has(cleaned)) {
+      if (out.length >= MAX_EXCLUSION_RULES) {
+        throw new Error(`Too many exclusion rules (max ${MAX_EXCLUSION_RULES}).`);
+      }
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  out.sort();
+  return out;
+}
+
+function createExclusionMatcher(
+  rules: readonly string[],
+): (relPosix: string, isDir: boolean) => boolean {
+  if (rules.length === 0) return () => false;
+  const dirOnlyNames = new Set<string>();
+  const anySegmentNames = new Set<string>();
+  const pathPrefixes: string[] = [];
+  for (const rule of rules) {
+    if (rule.includes('/')) {
+      pathPrefixes.push(rule);
+    } else if (DEFAULT_EXCLUDED_DIR_NAMES.has(rule)) {
+      dirOnlyNames.add(rule);
+    } else {
+      anySegmentNames.add(rule);
+    }
+  }
+  return (relPosix: string, isDir: boolean): boolean => {
+    if (dirOnlyNames.size > 0 || anySegmentNames.size > 0) {
+      const segs = relPosix.split('/');
+      const dirLimit = isDir ? segs.length : segs.length - 1;
+      for (let i = 0; i < segs.length; i += 1) {
+        const seg = segs[i]!;
+        if (anySegmentNames.has(seg)) return true;
+        if (i < dirLimit && dirOnlyNames.has(seg)) return true;
+      }
+    }
+    for (const prefix of pathPrefixes) {
+      if (relPosix === prefix || relPosix.startsWith(`${prefix}/`)) return true;
+    }
+    return false;
+  };
+}
+
+function hasHiddenPathSegment(relPosix: string): boolean {
+  const segs = relPosix.split('/');
+  for (const seg of segs) {
+    if (seg.startsWith('.')) return true;
+  }
+  return false;
+}
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function normalizeSearchProfile(options?: WorkspaceFileSearchOptions): NormalizedSearchProfile {
+  const includeHidden = options?.includeHidden ?? true;
+  const respectGitignore = options?.respectGitignore ?? true;
+  const excludeRules =
+    options?.excludeRules !== undefined
+      ? normalizeExclusionRuleList(options.excludeRules)
+      : DEFAULT_EXCLUDED_SORTED;
+  const matchesDefault =
+    includeHidden === true &&
+    respectGitignore === true &&
+    sameStringArray(excludeRules, DEFAULT_EXCLUDED_SORTED);
+
+  if (matchesDefault) {
+    return {
+      profileKey: 'default',
+      isCustom: false,
+      includeHidden: true,
+      respectGitignore: true,
+      excludeRules: DEFAULT_EXCLUDED_SORTED,
+      isExcluded: createExclusionMatcher(DEFAULT_EXCLUDED_SORTED),
+    };
+  }
+
+  const profileKey = createHash('sha256')
+    .update(JSON.stringify({ includeHidden, respectGitignore, excludeRules }))
+    .digest('hex')
+    .slice(0, 16);
+
+  return {
+    profileKey,
+    isCustom: true,
+    includeHidden,
+    respectGitignore,
+    excludeRules,
+    isExcluded: createExclusionMatcher(excludeRules),
+  };
+}
+
+type SkillAgentBucket = 'codex' | 'dsh' | 'opencode' | 'agy' | 'gemini' | 'default';
+
+interface SkillRootCandidate {
+  readonly dirPath: string;
+  readonly sourceSubpath: string;
+}
+
+const WORKSPACE_SKILL_SUBPATHS_BY_AGENT: Readonly<
+  Record<SkillAgentBucket, readonly (readonly string[])[]>
+> = {
+  codex: [
+    ['.codex', 'skills'],
+    ['.agents', 'skills'],
+    ['.claude', 'skills'],
+    ['.opencode', 'skills'],
+    ['.opencode', 'skill'],
+    ['.dsh', 'skills'],
+    ['.gemini', 'skills'],
+    ['.agent', 'skills'],
+  ],
+  dsh: [
+    ['.dsh', 'skills'],
+    ['.agents', 'skills'],
+    ['.claude', 'skills'],
+    ['.codex', 'skills'],
+    ['.opencode', 'skills'],
+    ['.opencode', 'skill'],
+    ['.gemini', 'skills'],
+    ['.agent', 'skills'],
+  ],
+  opencode: [
+    ['.opencode', 'skills'],
+    ['.opencode', 'skill'],
+    ['.agents', 'skills'],
+    ['.claude', 'skills'],
+    ['.codex', 'skills'],
+    ['.dsh', 'skills'],
+    ['.gemini', 'skills'],
+    ['.agent', 'skills'],
+  ],
+  agy: [
+    ['.agents', 'skills'],
+    ['.agent', 'skills'],
+    ['.gemini', 'skills'],
+    ['.claude', 'skills'],
+    ['.codex', 'skills'],
+    ['.opencode', 'skills'],
+    ['.opencode', 'skill'],
+    ['.dsh', 'skills'],
+  ],
+  gemini: [
+    ['.gemini', 'skills'],
+    ['.agents', 'skills'],
+    ['.claude', 'skills'],
+    ['.codex', 'skills'],
+    ['.opencode', 'skills'],
+    ['.opencode', 'skill'],
+    ['.dsh', 'skills'],
+    ['.agent', 'skills'],
+  ],
+  default: [
+    ['.agents', 'skills'],
+    ['.claude', 'skills'],
+    ['.codex', 'skills'],
+    ['.opencode', 'skills'],
+    ['.opencode', 'skill'],
+    ['.dsh', 'skills'],
+    ['.gemini', 'skills'],
+    ['.agent', 'skills'],
+  ],
+};
+
+const USER_SKILL_SUBPATHS_BY_AGENT: Readonly<
+  Record<SkillAgentBucket, readonly (readonly string[])[]>
+> = {
+  codex: [
+    ['.codex', 'skills'],
+    ['.agents', 'skills'],
+    ['.claude', 'skills'],
+    ['.config', 'opencode', 'skills'],
+    ['.config', 'opencode', 'skill'],
+    ['.dsh', 'skills'],
+    ['.gemini', 'skills'],
+    ['.gemini', 'antigravity-cli', 'skills'],
+    ['.gemini', 'antigravity', 'skills'],
+  ],
+  dsh: [
+    ['.dsh', 'skills'],
+    ['.agents', 'skills'],
+    ['.claude', 'skills'],
+    ['.codex', 'skills'],
+    ['.config', 'opencode', 'skills'],
+    ['.config', 'opencode', 'skill'],
+    ['.gemini', 'skills'],
+    ['.gemini', 'antigravity-cli', 'skills'],
+    ['.gemini', 'antigravity', 'skills'],
+  ],
+  opencode: [
+    ['.config', 'opencode', 'skills'],
+    ['.config', 'opencode', 'skill'],
+    ['.agents', 'skills'],
+    ['.claude', 'skills'],
+    ['.codex', 'skills'],
+    ['.dsh', 'skills'],
+    ['.gemini', 'skills'],
+    ['.gemini', 'antigravity-cli', 'skills'],
+    ['.gemini', 'antigravity', 'skills'],
+  ],
+  agy: [
+    ['.agents', 'skills'],
+    ['.gemini', 'config', 'skills'],
+    ['.gemini', 'antigravity-cli', 'skills'],
+    ['.gemini', 'antigravity', 'skills'],
+    ['.gemini', 'skills'],
+    ['.claude', 'skills'],
+    ['.codex', 'skills'],
+    ['.config', 'opencode', 'skills'],
+    ['.config', 'opencode', 'skill'],
+    ['.dsh', 'skills'],
+  ],
+  gemini: [
+    ['.gemini', 'skills'],
+    ['.gemini', 'config', 'skills'],
+    ['.agents', 'skills'],
+    ['.claude', 'skills'],
+    ['.codex', 'skills'],
+    ['.config', 'opencode', 'skills'],
+    ['.config', 'opencode', 'skill'],
+    ['.dsh', 'skills'],
+    ['.gemini', 'antigravity-cli', 'skills'],
+    ['.gemini', 'antigravity', 'skills'],
+  ],
+  default: [
+    ['.agents', 'skills'],
+    ['.claude', 'skills'],
+    ['.codex', 'skills'],
+    ['.config', 'opencode', 'skills'],
+    ['.config', 'opencode', 'skill'],
+    ['.dsh', 'skills'],
+    ['.gemini', 'skills'],
+    ['.gemini', 'config', 'skills'],
+    ['.gemini', 'antigravity-cli', 'skills'],
+    ['.gemini', 'antigravity', 'skills'],
+  ],
+};
+
+function normalizeSkillAgentBucket(agentId?: string): SkillAgentBucket {
+  const lower = agentId?.trim().toLowerCase() ?? '';
+  if (lower === 'codex' || lower === 'codex-acp') return 'codex';
+  if (lower === 'dsh') return 'dsh';
+  if (lower === 'opencode') return 'opencode';
+  if (lower === 'agy') return 'agy';
+  if (lower === 'gemini') return 'gemini';
+  return 'default';
+}
+
+function buildUserSkillRootCandidates(
+  realHome: string,
+  bucket: SkillAgentBucket,
+  callerEnv?: Readonly<Record<string, string | undefined>>,
+): readonly SkillRootCandidate[] {
+  const out: SkillRootCandidate[] = [];
+  const seenDirs = new Set<string>();
+  const addCandidate = (dirPath: string, sourceSubpath: string) => {
+    const resolved = resolve(dirPath);
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (seenDirs.has(key)) return;
+    seenDirs.add(key);
+    out.push({ dirPath: resolved, sourceSubpath });
+  };
+
+  const codexHome = getEnvCaseInsensitive(callerEnv, 'CODEX_HOME')?.trim();
+  const dshHome = getEnvCaseInsensitive(callerEnv, 'DSH_HOME')?.trim();
+  const xdgConfig = getEnvCaseInsensitive(callerEnv, 'XDG_CONFIG_HOME')?.trim();
+
+  const envRoots: Array<{
+    readonly bucket: SkillAgentBucket;
+    readonly dirPath: string;
+    readonly sourceSubpath: string;
+  }> = [];
+  if (codexHome && isAbsolute(codexHome)) {
+    envRoots.push({
+      bucket: 'codex',
+      dirPath: join(codexHome, 'skills'),
+      sourceSubpath: '.codex/skills',
+    });
+  }
+  if (dshHome && isAbsolute(dshHome)) {
+    envRoots.push({
+      bucket: 'dsh',
+      dirPath: join(dshHome, 'skills'),
+      sourceSubpath: '.dsh/skills',
+    });
+  }
+  if (xdgConfig && isAbsolute(xdgConfig)) {
+    envRoots.push(
+      {
+        bucket: 'opencode',
+        dirPath: join(xdgConfig, 'opencode', 'skills'),
+        sourceSubpath: '.config/opencode/skills',
+      },
+      {
+        bucket: 'opencode',
+        dirPath: join(xdgConfig, 'opencode', 'skill'),
+        sourceSubpath: '.config/opencode/skill',
+      },
+    );
+  }
+
+  // Priority order: active agent's env override -> agent's home subpaths -> other env overrides.
+  for (const entry of envRoots) {
+    if (entry.bucket === bucket) addCandidate(entry.dirPath, entry.sourceSubpath);
+  }
+  for (const sub of USER_SKILL_SUBPATHS_BY_AGENT[bucket]) {
+    addCandidate(join(realHome, ...sub), sub.join('/'));
+  }
+  for (const entry of envRoots) {
+    if (entry.bucket !== bucket) addCandidate(entry.dirPath, entry.sourceSubpath);
+  }
+
+  return out;
+}
 
 export function isFilesystemRootPath(absPath: string): boolean {
   const trimmed = absPath.trim();
@@ -156,6 +552,8 @@ function execFileListCommand(
   cwd: string,
   timeoutMs: number,
   delimiter: '\0' | '\n',
+  profile: NormalizedSearchProfile,
+  applyJsExclusions: boolean,
 ): Promise<{ readonly files: readonly string[]; readonly truncated: boolean } | null> {
   return new Promise((resolvePromise) => {
     let settled = false;
@@ -198,8 +596,8 @@ function execFileListCommand(
       if (!withoutCr) return;
       const cleaned = toPosixRelative(withoutCr);
       if (!cleaned || cleaned.startsWith('../') || cleaned.includes('/../')) return;
-      const firstSeg = cleaned.split('/')[0] ?? '';
-      if (FIXED_IGNORED_DIR_NAMES.has(firstSeg)) return;
+      if (!profile.includeHidden && hasHiddenPathSegment(cleaned)) return;
+      if (applyJsExclusions && profile.isExcluded(cleaned, false)) return;
       if (files.length >= FILE_INDEX_MAX_ENTRIES) {
         truncated = true;
         budgetReached = true;
@@ -251,13 +649,16 @@ function execFileListCommand(
 async function scanFilesFallbackBfs(
   canonicalRoot: string,
   timeoutMs: number,
+  profile: NormalizedSearchProfile,
 ): Promise<{
   readonly files: readonly string[];
   readonly dirs: readonly string[];
   readonly truncated: boolean;
 }> {
   const deadline = Date.now() + timeoutMs;
-  const isIgnored = await loadRootGitignoreMatcher(canonicalRoot);
+  const isIgnored = profile.respectGitignore
+    ? await loadRootGitignoreMatcher(canonicalRoot)
+    : () => false;
   const visitedInodes = new Set<string>();
   try {
     const rootStat = await lstat(canonicalRoot);
@@ -293,11 +694,13 @@ async function scanFilesFallbackBfs(
         }
         const name = dirent.name;
         if (!name || name === '.' || name === '..') continue;
+        if (!profile.includeHidden && name.startsWith('.')) continue;
         const relChild = relDir ? `${relDir}/${name}` : name;
 
         let isDir = dirent.isDirectory();
         let isFile = dirent.isFile();
-        if (dirent.isSymbolicLink()) {
+        const isSymlink = dirent.isSymbolicLink();
+        if (isSymlink) {
           const fullChild = join(absDir, name);
           try {
             const realTarget = await realpath(fullChild);
@@ -317,6 +720,7 @@ async function scanFilesFallbackBfs(
             continue;
           }
         } else if (isDir) {
+          if (profile.isExcluded(relChild, true)) continue;
           try {
             const st = await lstat(join(absDir, name));
             const inodeKey = `${st.dev}:${st.ino}`;
@@ -325,10 +729,14 @@ async function scanFilesFallbackBfs(
           } catch {
             continue;
           }
+        } else if (profile.isExcluded(relChild, false)) {
+          continue;
         }
 
+        if (isSymlink && profile.isExcluded(relChild, isDir)) continue;
+
         if (isDir) {
-          if (FIXED_IGNORED_DIR_NAMES.has(name) || isIgnored(relChild, true)) {
+          if (isIgnored(relChild, true)) {
             continue;
           }
           if (files.length + dirs.length >= FILE_INDEX_MAX_ENTRIES) {
@@ -410,10 +818,7 @@ async function verifyContainedCandidate(
   const full = join(canonicalRoot, ...relPosix.split('/'));
   try {
     const real = await realpath(full);
-    if (!isRealpathWithinRoot(real, canonicalRoot)) return false;
-    // Also check parent links along the relative chain implicitly covered by realpath(full)
-    const relCheck = relative(canonicalRoot, real);
-    return !relCheck.startsWith('..');
+    return isRealpathWithinRoot(real, canonicalRoot);
   } catch {
     return false;
   }
@@ -462,26 +867,59 @@ function parseSkillFrontmatterHeader(
 ): { readonly name: string; readonly description?: string } | null {
   let name = fallbackDirName;
   let description: string | undefined;
+  let userInvocable = true;
 
   const normalized = headerText.replace(/^\uFEFF/, '');
   if (normalized.startsWith('---\n') || normalized.startsWith('---\r\n')) {
     const endMatch = /\r?\n---(?:\r?\n|$)/.exec(normalized.slice(3));
-    const fmBody = endMatch ? normalized.slice(4, 3 + endMatch.index) : normalized.slice(4, 1024);
-    for (const line of fmBody.split(/\r?\n/)) {
-      const m = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line.trim());
+    const fmBody = endMatch ? normalized.slice(4, 3 + endMatch.index) : normalized.slice(4, 2048);
+    const lines = fmBody.split(/\r?\n/);
+    let collectingDescriptionBlock = false;
+    const blockDescLines: string[] = [];
+
+    for (const rawLine of lines) {
+      if (collectingDescriptionBlock) {
+        if (/^[ \t]+/.test(rawLine)) {
+          const trimmed = rawLine.trim();
+          if (trimmed) blockDescLines.push(trimmed);
+          continue;
+        }
+        if (rawLine.trim() === '') {
+          continue;
+        }
+        collectingDescriptionBlock = false;
+      }
+
+      const m = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(rawLine.trim());
       if (!m) continue;
       const key = m[1]!.toLowerCase();
       const rawVal = m[2]!.trim().replace(/^(['"])(.*)\1$/, '$2').trim();
       if (key === 'name' && rawVal) {
         name = rawVal;
-      } else if (key === 'description' && rawVal && rawVal !== '|' && rawVal !== '>') {
-        description = rawVal;
+      } else if (key === 'description') {
+        if (rawVal === '|' || rawVal === '>' || rawVal === '|-' || rawVal === '>-') {
+          collectingDescriptionBlock = true;
+        } else if (rawVal) {
+          description = rawVal;
+        }
+      } else if (key === 'user-invocable' || key === 'user_invocable') {
+        if (rawVal.toLowerCase() === 'false') {
+          userInvocable = false;
+        }
       }
+    }
+
+    if (!description && blockDescLines.length > 0) {
+      description = blockDescLines.join(' ');
     }
   }
 
+  if (!userInvocable) {
+    return null;
+  }
+
   const sanitizedName = name.trim().replace(/^\/+/, '');
-  if (!sanitizedName || !/^[A-Za-z0-9._-]+$/.test(sanitizedName)) {
+  if (!sanitizedName || !/^[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*$/.test(sanitizedName)) {
     return null;
   }
   return {
@@ -519,55 +957,109 @@ export class WorkspaceDiscoveryCache {
   private readonly inFlightFileIndex = new Map<string, Promise<IndexedWorkspaceRoot>>();
   private readonly skillCache = new Map<
     string,
-    { readonly expiresAt: number; readonly skills: readonly SlashSkillItem[]; readonly truncated: boolean }
+    {
+      readonly expiresAt: number;
+      readonly staleUntil: number;
+      readonly skills: readonly DiscoveredSkillRecord[];
+      readonly truncated: boolean;
+    }
   >();
   private readonly inFlightSkillScan = new Map<
     string,
-    Promise<{ readonly skills: readonly SlashSkillItem[]; readonly truncated: boolean }>
+    Promise<{ readonly skills: readonly DiscoveredSkillRecord[]; readonly truncated: boolean }>
   >();
+  private readonly rootGeneration = new Map<string, number>();
   private readonly skillSemaphore = new AsyncSemaphore(SKILL_SCAN_MAX_CONCURRENCY);
 
   constructor(private readonly options: WorkspaceDiscoveryOptions = {}) {}
 
-  private async buildFileIndex(canonicalRoot: string): Promise<IndexedWorkspaceRoot> {
+  private getRootGeneration(canonicalRoot: string): number {
+    return this.rootGeneration.get(canonicalRoot) ?? 0;
+  }
+
+  invalidateFiles(canonicalRoot: string): void {
+    this.rootGeneration.set(canonicalRoot, this.getRootGeneration(canonicalRoot) + 1);
+    const prefix = `${canonicalRoot}\0`;
+    for (const key of Array.from(this.fileCache.keys())) {
+      if (key.startsWith(prefix)) {
+        this.fileCache.delete(key);
+      }
+    }
+    for (const key of Array.from(this.inFlightFileIndex.keys())) {
+      if (key.startsWith(prefix)) {
+        this.inFlightFileIndex.delete(key);
+      }
+    }
+  }
+
+  invalidateSkills(canonicalRoot: string): void {
+    const wsSuffix = `:${canonicalRoot}`;
+    for (const key of Array.from(this.skillCache.keys())) {
+      if (key.startsWith('ws:') && key.endsWith(wsSuffix)) {
+        this.skillCache.delete(key);
+      }
+    }
+    for (const key of Array.from(this.inFlightSkillScan.keys())) {
+      if (key.startsWith('ws:') && key.endsWith(wsSuffix)) {
+        this.inFlightSkillScan.delete(key);
+      }
+    }
+  }
+
+  invalidateRoot(canonicalRoot: string): void {
+    this.invalidateFiles(canonicalRoot);
+    this.invalidateSkills(canonicalRoot);
+  }
+
+  private async buildFileIndex(
+    canonicalRoot: string,
+    profile: NormalizedSearchProfile,
+  ): Promise<IndexedWorkspaceRoot> {
+    const genAtStart = this.getRootGeneration(canonicalRoot);
     let files: readonly string[] | undefined;
     let explicitDirs: readonly string[] = [];
     let truncated = false;
 
     if (!this.options.disableExternalCli) {
+      const rgArgs: string[] = ['--files', '--no-require-git', '-0', '--color=never'];
+      if (profile.includeHidden) {
+        rgArgs.push('--hidden');
+      }
+      if (!profile.respectGitignore) {
+        rgArgs.push('--no-ignore');
+      }
+      for (const rule of profile.excludeRules) {
+        if (rule.includes('/')) {
+          rgArgs.push('-g', `!${rule}`, '-g', `!${rule}/**`);
+        } else if (DEFAULT_EXCLUDED_DIR_NAMES.has(rule)) {
+          rgArgs.push('-g', `!${rule}/`, '-g', `!**/${rule}/`);
+        } else {
+          rgArgs.push('-g', `!${rule}`, '-g', `!**/${rule}`, '-g', `!**/${rule}/**`);
+        }
+      }
+
       const rgRes = await execFileListCommand(
         'rg',
-        [
-          '--files',
-          '--hidden',
-          '--no-require-git',
-          '-0',
-          '-g',
-          '!.git',
-          '-g',
-          '!node_modules',
-          '-g',
-          '!.next',
-          '-g',
-          '!.venv',
-          '-g',
-          '!__pycache__',
-          '--color=never',
-        ],
+        rgArgs,
         canonicalRoot,
         FILE_INDEX_TIMEOUT_MS,
         '\0',
+        profile,
+        false,
       );
       if (rgRes) {
         files = rgRes.files;
         truncated = rgRes.truncated;
-      } else {
+      } else if (!profile.isCustom) {
+        // Middle `git ls-files` fallback is only valid for the default gitignore-respecting profile.
         const gitRes = await execFileListCommand(
           'git',
           ['ls-files', '-co', '--exclude-standard', '-z'],
           canonicalRoot,
           FILE_INDEX_TIMEOUT_MS,
           '\0',
+          profile,
+          true,
         );
         if (gitRes) {
           files = gitRes.files;
@@ -577,7 +1069,7 @@ export class WorkspaceDiscoveryCache {
     }
 
     if (!files) {
-      const bfs = await scanFilesFallbackBfs(canonicalRoot, FILE_INDEX_TIMEOUT_MS);
+      const bfs = await scanFilesFallbackBfs(canonicalRoot, FILE_INDEX_TIMEOUT_MS, profile);
       files = bfs.files;
       explicitDirs = bfs.dirs;
       truncated = bfs.truncated;
@@ -592,32 +1084,41 @@ export class WorkspaceDiscoveryCache {
       truncated,
     };
 
-    this.fileCache.delete(canonicalRoot);
-    while (this.fileCache.size >= FILE_INDEX_CACHE_MAX_ROOTS) {
-      const oldest = this.fileCache.keys().next().value;
-      if (!oldest) break;
-      this.fileCache.delete(oldest);
+    const cacheKey = `${canonicalRoot}\0${profile.profileKey}`;
+    if (this.getRootGeneration(canonicalRoot) === genAtStart) {
+      this.fileCache.delete(cacheKey);
+      while (this.fileCache.size >= FILE_INDEX_CACHE_MAX_ROOTS) {
+        const oldest = this.fileCache.keys().next().value;
+        if (!oldest) break;
+        this.fileCache.delete(oldest);
+      }
+      this.fileCache.set(cacheKey, entry);
     }
-    this.fileCache.set(canonicalRoot, entry);
     return entry;
   }
 
-  private getOrIndexFiles(canonicalRoot: string): Promise<IndexedWorkspaceRoot> {
+  private getOrIndexFiles(
+    canonicalRoot: string,
+    profile: NormalizedSearchProfile,
+  ): Promise<IndexedWorkspaceRoot> {
+    const cacheKey = `${canonicalRoot}\0${profile.profileKey}`;
     const now = Date.now();
-    const cached = this.fileCache.get(canonicalRoot);
+    const cached = this.fileCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
       // Refresh LRU position
-      this.fileCache.delete(canonicalRoot);
-      this.fileCache.set(canonicalRoot, cached);
+      this.fileCache.delete(cacheKey);
+      this.fileCache.set(cacheKey, cached);
       return Promise.resolve(cached);
     }
-    const existing = this.inFlightFileIndex.get(canonicalRoot);
+    const existing = this.inFlightFileIndex.get(cacheKey);
     if (existing) return existing;
 
-    const promise = this.buildFileIndex(canonicalRoot).finally(() => {
-      this.inFlightFileIndex.delete(canonicalRoot);
+    const promise = this.buildFileIndex(canonicalRoot, profile).finally(() => {
+      if (this.inFlightFileIndex.get(cacheKey) === promise) {
+        this.inFlightFileIndex.delete(cacheKey);
+      }
     });
-    this.inFlightFileIndex.set(canonicalRoot, promise);
+    this.inFlightFileIndex.set(cacheKey, promise);
     return promise;
   }
 
@@ -625,34 +1126,54 @@ export class WorkspaceDiscoveryCache {
     canonicalRoot: string,
     rawQuery: string,
     limit = 24,
-  ): Promise<{ readonly items: readonly WorkspaceFileSearchItem[]; readonly truncated: boolean }> {
+    searchOptions?: WorkspaceFileSearchOptions & { readonly maxLimit?: number },
+  ): Promise<{
+    readonly items: readonly WorkspaceFileSearchItem[];
+    readonly truncated: boolean;
+    readonly indexTruncated: boolean;
+  }> {
     if (isFilesystemRootPath(canonicalRoot)) {
-      return { items: [], truncated: false };
+      return { items: [], truncated: false, indexTruncated: false };
     }
-    const safeLimit = Math.max(1, Math.min(48, Math.floor(limit)));
-    const indexed = await this.getOrIndexFiles(canonicalRoot);
+    const profile = normalizeSearchProfile(searchOptions);
+    const maxCap = Math.max(1, Math.min(200, Math.floor(searchOptions?.maxLimit ?? 48)));
+    const safeLimit = Math.max(1, Math.min(maxCap, Math.floor(limit)));
+    const indexed = await this.getOrIndexFiles(canonicalRoot, profile);
     const normalizedQuery = rawQuery.trim().replace(/\\/g, '/').replace(/^\/+/, '');
     const isDrilldown = normalizedQuery.endsWith('/') || normalizedQuery.length === 0;
 
     // Also include immediate empty subdirectories when drilling down into an existing folder prefix
     const extraDrilldownDirs: string[] = [];
+    let drilldownTruncated = false;
+    const MAX_DRILLDOWN_DIRS = 128;
+    const MAX_DRILLDOWN_RAW_SCAN = 2_048;
     if (isDrilldown) {
       const subRel = normalizedQuery.replace(/\/+$/, '');
       const targetDir = subRel ? join(canonicalRoot, ...subRel.split('/')) : canonicalRoot;
       try {
         const realDir = await realpath(targetDir);
         if (isRealpathWithinRoot(realDir, canonicalRoot)) {
-          const isIgnored = await loadRootGitignoreMatcher(canonicalRoot);
+          const isIgnored = profile.respectGitignore
+            ? await loadRootGitignoreMatcher(canonicalRoot)
+            : () => false;
           const dh = await opendir(realDir);
-          let count = 0;
+          let rawScanned = 0;
           try {
             for await (const d of dh) {
-              if (count >= 128) break;
-              count += 1;
               if (!d.name || d.name === '.' || d.name === '..') continue;
-              if (FIXED_IGNORED_DIR_NAMES.has(d.name)) continue;
+              rawScanned += 1;
+              if (rawScanned > MAX_DRILLDOWN_RAW_SCAN) {
+                drilldownTruncated = true;
+                break;
+              }
+              if (!profile.includeHidden && d.name.startsWith('.')) continue;
               const relPath = subRel ? `${subRel}/${d.name}` : d.name;
-              if (d.isDirectory() && !isIgnored(relPath, true)) {
+              if (d.isDirectory()) {
+                if (profile.isExcluded(relPath, true) || isIgnored(relPath, true)) continue;
+                if (extraDrilldownDirs.length >= MAX_DRILLDOWN_DIRS) {
+                  drilldownTruncated = true;
+                  break;
+                }
                 extraDrilldownDirs.push(relPath);
               } else if (d.isSymbolicLink()) {
                 try {
@@ -660,8 +1181,13 @@ export class WorkspaceDiscoveryCache {
                   if (
                     isRealpathWithinRoot(realSub, canonicalRoot) &&
                     (await lstat(realSub)).isDirectory() &&
+                    !profile.isExcluded(relPath, true) &&
                     !isIgnored(relPath, true)
                   ) {
+                    if (extraDrilldownDirs.length >= MAX_DRILLDOWN_DIRS) {
+                      drilldownTruncated = true;
+                      break;
+                    }
                     extraDrilldownDirs.push(relPath);
                   }
                 } catch {}
@@ -681,6 +1207,7 @@ export class WorkspaceDiscoveryCache {
       readonly kind: 'file' | 'directory';
       readonly score: number;
     }> = [];
+    let totalMatchedCount = 0;
 
     const compareCandidates = (
       a: { readonly path: string; readonly score: number },
@@ -694,6 +1221,7 @@ export class WorkspaceDiscoveryCache {
     const considerCandidate = (entry: IndexedPathEntry, kind: 'file' | 'directory'): void => {
       const score = scoreIndexedCandidate(entry, kind, lowerQuery, isDrilldown);
       if (score === null) return;
+      totalMatchedCount += 1;
       const cand = { path: entry.path, kind, score };
       if (topCandidates.length >= maxInspectionCount) {
         const worst = topCandidates[topCandidates.length - 1]!;
@@ -723,6 +1251,7 @@ export class WorkspaceDiscoveryCache {
     }
 
     const verified: WorkspaceFileSearchItem[] = [];
+    let droppedUnverified = 0;
     const batchSize = 16;
     for (
       let offset = 0;
@@ -739,155 +1268,309 @@ export class WorkspaceDiscoveryCache {
       for (let i = 0; i < slice.length && verified.length < safeLimit; i += 1) {
         if (checks[i]) {
           verified.push({ path: slice[i]!.path, kind: slice[i]!.kind });
+        } else {
+          droppedUnverified += 1;
         }
       }
     }
 
+    const validRemaining = Math.max(0, totalMatchedCount - droppedUnverified);
     return {
       items: verified,
-      truncated: indexed.truncated,
+      truncated: indexed.truncated || drilldownTruncated || verified.length < validRemaining,
+      indexTruncated: indexed.truncated,
     };
   }
 
   private async scanSingleSkillsBase(
-    containmentRoot: string,
+    containmentRoot: string | null,
     skillsBaseDir: string,
     scope: 'workspace' | 'user',
-  ): Promise<{ readonly skills: readonly SlashSkillItem[]; readonly truncated: boolean }> {
+    sourceSubpath: string,
+    allowDirectSymlinkTargets: boolean,
+    deadlineMs: number,
+  ): Promise<{ readonly skills: readonly DiscoveredSkillRecord[]; readonly truncated: boolean }> {
+    if (Date.now() >= deadlineMs) {
+      return { skills: [], truncated: true };
+    }
     let realBase: string;
     try {
       realBase = await realpath(skillsBaseDir);
     } catch {
       return { skills: [], truncated: false };
     }
-    if (!isRealpathWithinRoot(realBase, containmentRoot)) {
+    if (
+      containmentRoot !== null &&
+      !allowDirectSymlinkTargets &&
+      !isRealpathWithinRoot(realBase, containmentRoot)
+    ) {
       return { skills: [], truncated: false };
     }
+    const baseOutsideContainment =
+      containmentRoot !== null && !isRealpathWithinRoot(realBase, containmentRoot);
+
+    const isExpectedSkillFilename = (resolvedPath: string): boolean => {
+      const leaf = basename(resolvedPath);
+      return process.platform === 'win32' ? leaf.toLowerCase() === 'skill.md' : leaf === 'SKILL.md';
+    };
 
     return this.skillSemaphore.run(async () => {
-      let dh;
-      try {
-        dh = await opendir(realBase);
-      } catch {
-        return { skills: [], truncated: false };
-      }
-
-      const dirNames: string[] = [];
+      const MAX_NESTED_DEPTH = baseOutsideContainment ? 0 : 4;
+      const skills: DiscoveredSkillRecord[] = [];
+      const visitedDirs = new Set<string>();
+      let inspectedDirs = 0;
       let truncated = false;
-      try {
-        for await (const dirent of dh) {
-          if (!dirent.name || dirent.name.startsWith('.')) continue;
-          if (!dirent.isDirectory() && !dirent.isSymbolicLink()) continue;
-          if (dirNames.length >= SKILL_SCAN_MAX_DIRS_PER_ROOT) {
-            truncated = true;
-            break;
-          }
-          dirNames.push(dirent.name);
-        }
-      } finally {
-        await dh.close().catch(() => {});
-      }
 
-      dirNames.sort();
-      const skills: SlashSkillItem[] = [];
-      const buf = Buffer.allocUnsafe(SKILL_HEADER_MAX_BYTES);
-
-      for (const dirName of dirNames) {
-        const skillMdCandidate = join(realBase, dirName, 'SKILL.md');
-        let realSkillMd: string;
-        try {
-          realSkillMd = await realpath(skillMdCandidate);
-        } catch {
-          continue;
+      const tryReadSkillMd = async (
+        dirPath: string,
+        fallbackDirName: string,
+      ): Promise<{ readonly found: boolean; readonly skill?: DiscoveredSkillRecord }> => {
+        if (Date.now() >= deadlineMs) {
+          truncated = true;
+          return { found: false };
         }
-        // Reject any symlink escaping `containmentRoot` (workspace canonicalRoot or user skills base)
-        if (!isRealpathWithinRoot(realSkillMd, containmentRoot)) {
-          continue;
-        }
+        const skillMdCandidate = join(dirPath, 'SKILL.md');
+        const enforceContainment = containmentRoot !== null && !allowDirectSymlinkTargets;
         let fh;
         try {
-          fh = await open(realSkillMd, 'r');
-          const { bytesRead } = await fh.read(buf, 0, SKILL_HEADER_MAX_BYTES, 0);
-          if (bytesRead <= 0) continue;
-          const headerText = buf.subarray(0, bytesRead).toString('utf8');
-          const parsed = parseSkillFrontmatterHeader(headerText, basename(dirName));
-          if (parsed) {
-            skills.push({
-              name: parsed.name,
-              ...(parsed.description ? { description: parsed.description } : {}),
-              scope,
-            });
+          const realSkillMd = await realpath(skillMdCandidate);
+          if (enforceContainment && !isRealpathWithinRoot(realSkillMd, containmentRoot)) {
+            return { found: false };
           }
+          if (!isExpectedSkillFilename(realSkillMd)) {
+            return { found: false };
+          }
+          // Stat BEFORE opening so a crafted FIFO or device node never blocks open() inside the semaphore.
+          const preStat = await stat(realSkillMd);
+          if (!preStat.isFile()) return { found: false };
+          fh = await open(realSkillMd, 'r');
+          const st = await fh.stat();
+          if (!st.isFile()) return { found: false };
+          const buf = Buffer.allocUnsafe(SKILL_HEADER_MAX_BYTES);
+          const { bytesRead } = await fh.read(buf, 0, SKILL_HEADER_MAX_BYTES, 0);
+          if (bytesRead <= 0) return { found: true };
+          const headerText = buf.subarray(0, bytesRead).toString('utf8');
+          const parsed = parseSkillFrontmatterHeader(headerText, fallbackDirName);
+          if (parsed) {
+            return {
+              found: true,
+              skill: {
+                name: parsed.name,
+                ...(parsed.description ? { description: parsed.description } : {}),
+                scope,
+                skillFilePath: realSkillMd,
+                skillDirPath: dirname(realSkillMd),
+                sourceSubpath,
+              },
+            };
+          }
+          return { found: true };
         } catch {
-          continue;
+          return { found: false };
         } finally {
           await fh?.close().catch(() => {});
         }
-      }
+      };
 
+      const visitDir = async (dirPath: string, depth: number): Promise<void> => {
+        if (depth > MAX_NESTED_DEPTH) return;
+        if (Date.now() >= deadlineMs) {
+          truncated = true;
+          return;
+        }
+        if (inspectedDirs >= SKILL_SCAN_MAX_DIRS_PER_ROOT) {
+          truncated = true;
+          return;
+        }
+        let realDir: string;
+        try {
+          realDir = depth === 0 ? dirPath : await realpath(dirPath);
+        } catch {
+          return;
+        }
+        if (
+          containmentRoot !== null &&
+          !allowDirectSymlinkTargets &&
+          !isRealpathWithinRoot(realDir, containmentRoot)
+        ) {
+          return;
+        }
+        const visitKey = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
+        if (visitedDirs.has(visitKey)) return;
+        visitedDirs.add(visitKey);
+
+        let dh;
+        try {
+          dh = await opendir(realDir);
+        } catch {
+          return;
+        }
+
+        const remainingQuota = SKILL_SCAN_MAX_DIRS_PER_ROOT - inspectedDirs;
+        if (remainingQuota <= 0) {
+          truncated = true;
+          await dh.close().catch(() => {});
+          return;
+        }
+
+        const childEntries: Array<{ readonly name: string; readonly isSymlink: boolean }> = [];
+        try {
+          for await (const dirent of dh) {
+            if (Date.now() >= deadlineMs) {
+              truncated = true;
+              break;
+            }
+            if (!dirent.name || dirent.name.startsWith('.') || dirent.name === 'node_modules') {
+              continue;
+            }
+            const isSymlink = dirent.isSymbolicLink();
+            if (!dirent.isDirectory() && !isSymlink) continue;
+            if (childEntries.length >= remainingQuota) {
+              truncated = true;
+              break;
+            }
+            childEntries.push({ name: dirent.name, isSymlink });
+          }
+        } finally {
+          await dh.close().catch(() => {});
+        }
+
+        childEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        inspectedDirs += childEntries.length;
+
+        const subdirsToRecurse: string[] = [];
+        for (let offset = 0; offset < childEntries.length; offset += SKILL_SCAN_CHILD_BATCH_SIZE) {
+          if (Date.now() >= deadlineMs) {
+            truncated = true;
+            break;
+          }
+          const batch = childEntries.slice(offset, offset + SKILL_SCAN_CHILD_BATCH_SIZE);
+          const results = await Promise.all(
+            batch.map(async (child) => {
+              const childPath = join(realDir, child.name);
+              const readRes = await tryReadSkillMd(childPath, basename(child.name));
+              if (readRes.found || depth >= MAX_NESTED_DEPTH) {
+                return { skill: readRes.skill, recurseDir: undefined as string | undefined };
+              }
+              if (!child.isSymlink) {
+                // Direct real directory inside `realDir` (already contained within `realBase`): skip redundant realpath().
+                return { skill: undefined, recurseDir: childPath };
+              }
+              // Only recurse into symlink subdirectories that remain within `realBase` so an
+              // external symlink exposes only its own SKILL.md and never drags an unrelated tree
+              // into our scan budget.
+              try {
+                const realChild = await realpath(childPath);
+                if (isRealpathWithinRoot(realChild, realBase)) {
+                  return { skill: undefined, recurseDir: realChild };
+                }
+              } catch {}
+              return { skill: undefined, recurseDir: undefined };
+            }),
+          );
+          for (const r of results) {
+            if (r.skill) skills.push(r.skill);
+            if (r.recurseDir) subdirsToRecurse.push(r.recurseDir);
+          }
+        }
+
+        for (const subDir of subdirsToRecurse) {
+          if (Date.now() >= deadlineMs || inspectedDirs >= SKILL_SCAN_MAX_DIRS_PER_ROOT) {
+            truncated = true;
+            break;
+          }
+          await visitDir(subDir, depth + 1);
+        }
+      };
+
+      await visitDir(realBase, 0);
       return { skills, truncated };
     });
   }
 
   private getOrScanSkillsRoot(
     cacheKey: string,
-    scanFn: () => Promise<{ readonly skills: readonly SlashSkillItem[]; readonly truncated: boolean }>,
-  ): Promise<{ readonly skills: readonly SlashSkillItem[]; readonly truncated: boolean }> {
+    scanFn: () => Promise<{
+      readonly skills: readonly DiscoveredSkillRecord[];
+      readonly truncated: boolean;
+    }>,
+    canonicalRoot?: string,
+  ): Promise<{ readonly skills: readonly DiscoveredSkillRecord[]; readonly truncated: boolean }> {
     const now = Date.now();
     const cached = this.skillCache.get(cacheKey);
+    const launchRefresh = (): Promise<{
+      readonly skills: readonly DiscoveredSkillRecord[];
+      readonly truncated: boolean;
+    }> => {
+      const existing = this.inFlightSkillScan.get(cacheKey);
+      if (existing) return existing;
+      const genAtStart =
+        canonicalRoot !== undefined ? this.getRootGeneration(canonicalRoot) : undefined;
+      const promise = scanFn()
+        .then((res) => {
+          if (
+            canonicalRoot === undefined ||
+            this.getRootGeneration(canonicalRoot) === genAtStart
+          ) {
+            const finishedAt = Date.now();
+            this.skillCache.delete(cacheKey);
+            while (this.skillCache.size >= SKILL_CACHE_MAX_ROOTS) {
+              const oldest = this.skillCache.keys().next().value;
+              if (!oldest) break;
+              this.skillCache.delete(oldest);
+            }
+            this.skillCache.set(cacheKey, {
+              expiresAt: finishedAt + SKILL_CACHE_TTL_MS,
+              staleUntil: finishedAt + SKILL_CACHE_STALE_TTL_MS,
+              skills: res.skills,
+              truncated: res.truncated,
+            });
+          }
+          return res;
+        })
+        .finally(() => {
+          if (this.inFlightSkillScan.get(cacheKey) === promise) {
+            this.inFlightSkillScan.delete(cacheKey);
+          }
+        });
+      this.inFlightSkillScan.set(cacheKey, promise);
+      return promise;
+    };
+
     if (cached && cached.expiresAt > now) {
       return Promise.resolve({ skills: cached.skills, truncated: cached.truncated });
     }
-    const inFlight = this.inFlightSkillScan.get(cacheKey);
-    if (inFlight) return inFlight;
-
-    const promise = scanFn()
-      .then((res) => {
-        this.skillCache.delete(cacheKey);
-        while (this.skillCache.size >= SKILL_CACHE_MAX_ROOTS) {
-          const oldest = this.skillCache.keys().next().value;
-          if (!oldest) break;
-          this.skillCache.delete(oldest);
-        }
-        this.skillCache.set(cacheKey, {
-          expiresAt: Date.now() + SKILL_CACHE_TTL_MS,
-          skills: res.skills,
-          truncated: res.truncated,
-        });
-        return res;
-      })
-      .finally(() => {
-        this.inFlightSkillScan.delete(cacheKey);
-      });
-    this.inFlightSkillScan.set(cacheKey, promise);
-    return promise;
+    if (cached && cached.staleUntil > now) {
+      // Stale-while-revalidate: serve immediately (<1ms) and refresh silently in background.
+      void launchRefresh().catch(() => {});
+      return Promise.resolve({ skills: cached.skills, truncated: cached.truncated });
+    }
+    return launchRefresh();
   }
 
-  private async scanAndMergeSkillSubpaths(
-    rootDir: string,
+  private async scanAndMergeSkillRoots(
+    candidates: readonly SkillRootCandidate[],
     scope: 'workspace' | 'user',
-    perSubpathContainment: boolean,
-  ): Promise<{ readonly skills: readonly SlashSkillItem[]; readonly truncated: boolean }> {
-    const collected: SlashSkillItem[] = [];
+    containmentRoot: string | null,
+    allowDirectSymlinkTargets: boolean,
+  ): Promise<{ readonly skills: readonly DiscoveredSkillRecord[]; readonly truncated: boolean }> {
+    const deadlineMs = Date.now() + SKILL_SCAN_TIMEOUT_MS;
+    const collected: DiscoveredSkillRecord[] = [];
     const localSeen = new Set<string>();
     let anyTrunc = false;
     const results = await Promise.all(
-      WORKSPACE_SKILL_SUBPATHS.map(async (sub) => {
-        const candidateBase = join(rootDir, ...sub);
-        if (perSubpathContainment) {
-          let realBase: string;
-          try {
-            realBase = await realpath(candidateBase);
-          } catch {
-            return null;
-          }
-          return this.scanSingleSkillsBase(realBase, realBase, scope);
-        }
-        return this.scanSingleSkillsBase(rootDir, candidateBase, scope);
-      }),
+      candidates.map((cand) =>
+        this.scanSingleSkillsBase(
+          containmentRoot,
+          cand.dirPath,
+          scope,
+          cand.sourceSubpath,
+          allowDirectSymlinkTargets,
+          deadlineMs,
+        ),
+      ),
     );
     for (const res of results) {
-      if (!res) continue;
       if (res.truncated) anyTrunc = true;
       for (const sk of res.skills) {
         const k = sk.name.toLowerCase();
@@ -900,19 +1583,29 @@ export class WorkspaceDiscoveryCache {
     return { skills: collected, truncated: anyTrunc };
   }
 
-  async listSkills(params: {
+  async listSkillRecords(params: {
     readonly canonicalWorkspaceRoot?: string;
     readonly includeUserSkills: boolean;
+    readonly allowExternalWorkspaceSkillSymlinks?: boolean;
+    readonly agentId?: string;
     readonly callerEnv?: Readonly<Record<string, string | undefined>>;
     readonly query?: string;
-  }): Promise<{ readonly skills: readonly SlashSkillItem[]; readonly truncated: boolean }> {
-    const { canonicalWorkspaceRoot, includeUserSkills, callerEnv, query } = params;
-    const merged: SlashSkillItem[] = [];
+  }): Promise<{ readonly skills: readonly DiscoveredSkillRecord[]; readonly truncated: boolean }> {
+    const {
+      canonicalWorkspaceRoot,
+      includeUserSkills,
+      allowExternalWorkspaceSkillSymlinks,
+      agentId,
+      callerEnv,
+      query,
+    } = params;
+    const bucket = normalizeSkillAgentBucket(agentId);
+    const merged: DiscoveredSkillRecord[] = [];
     const seen = new Set<string>();
     let truncated = false;
 
     const appendDeduped = (res: {
-      readonly skills: readonly SlashSkillItem[];
+      readonly skills: readonly DiscoveredSkillRecord[];
       readonly truncated: boolean;
     }) => {
       if (res.truncated) truncated = true;
@@ -925,28 +1618,59 @@ export class WorkspaceDiscoveryCache {
       }
     };
 
-    if (canonicalWorkspaceRoot && !isFilesystemRootPath(canonicalWorkspaceRoot)) {
-      const wsRes = await this.getOrScanSkillsRoot(`ws:${canonicalWorkspaceRoot}`, () =>
-        this.scanAndMergeSkillSubpaths(canonicalWorkspaceRoot, 'workspace', false),
-      );
-      appendDeduped(wsRes);
-    }
+    // Scan workspace and user roots in parallel so DrvFs latency does not stack sequentially.
+    const wsPromise =
+      canonicalWorkspaceRoot && !isFilesystemRootPath(canonicalWorkspaceRoot)
+        ? (() => {
+            const wsCandidates: SkillRootCandidate[] = WORKSPACE_SKILL_SUBPATHS_BY_AGENT[
+              bucket
+            ].map((sub) => ({
+              dirPath: join(canonicalWorkspaceRoot, ...sub),
+              sourceSubpath: sub.join('/'),
+            }));
+            // Explicit capability flag: only trusted callers opt into direct symlinked workspace
+            // skill roots/directories (exposing direct `SKILL.md` without recursing outside base).
+            const allowDirectWsSymlinks = allowExternalWorkspaceSkillSymlinks ?? false;
+            const modeTag = allowDirectWsSymlinks ? 'linked' : 'strict';
+            return this.getOrScanSkillsRoot(
+              `ws:${modeTag}:${bucket}:${canonicalWorkspaceRoot}`,
+              () =>
+                this.scanAndMergeSkillRoots(
+                  wsCandidates,
+                  'workspace',
+                  canonicalWorkspaceRoot,
+                  allowDirectWsSymlinks,
+                ),
+              canonicalWorkspaceRoot,
+            );
+          })()
+        : Promise.resolve(null);
 
-    if (includeUserSkills) {
-      const home = resolveCallerHomeDir(callerEnv);
-      let realHome: string | undefined;
-      try {
-        realHome = await realpath(home);
-      } catch {
-        realHome = undefined;
-      }
-      if (realHome && !isFilesystemRootPath(realHome)) {
-        const userRes = await this.getOrScanSkillsRoot(`user:${realHome}`, () =>
-          this.scanAndMergeSkillSubpaths(realHome!, 'user', true),
-        );
-        appendDeduped(userRes);
-      }
-    }
+    const userPromise = includeUserSkills
+      ? (async () => {
+          const home = resolveCallerHomeDir(callerEnv);
+          let realHome: string | undefined;
+          try {
+            realHome = await realpath(home);
+          } catch {
+            realHome = undefined;
+          }
+          if (!realHome || isFilesystemRootPath(realHome)) return null;
+          const userCandidates = buildUserSkillRootCandidates(realHome, bucket, callerEnv);
+          const envSig = [
+            getEnvCaseInsensitive(callerEnv, 'CODEX_HOME')?.trim() ?? '',
+            getEnvCaseInsensitive(callerEnv, 'DSH_HOME')?.trim() ?? '',
+            getEnvCaseInsensitive(callerEnv, 'XDG_CONFIG_HOME')?.trim() ?? '',
+          ].join('\0');
+          return this.getOrScanSkillsRoot(`user:${bucket}:${realHome}:${envSig}`, () =>
+            this.scanAndMergeSkillRoots(userCandidates, 'user', null, true),
+          );
+        })()
+      : Promise.resolve(null);
+
+    const [wsRes, userRes] = await Promise.all([wsPromise, userPromise]);
+    if (wsRes) appendDeduped(wsRes);
+    if (userRes) appendDeduped(userRes);
 
     const q = query?.trim().toLowerCase() ?? '';
     const filtered = q
@@ -961,5 +1685,103 @@ export class WorkspaceDiscoveryCache {
       skills: filtered,
       truncated,
     };
+  }
+
+  async listSkills(params: {
+    readonly canonicalWorkspaceRoot?: string;
+    readonly includeUserSkills: boolean;
+    readonly allowExternalWorkspaceSkillSymlinks?: boolean;
+    readonly agentId?: string;
+    readonly callerEnv?: Readonly<Record<string, string | undefined>>;
+    readonly query?: string;
+  }): Promise<{ readonly skills: readonly SlashSkillItem[]; readonly truncated: boolean }> {
+    const res = await this.listSkillRecords(params);
+    return {
+      skills: res.skills.map(({ name, description, scope }) => ({
+        name,
+        ...(description ? { description } : {}),
+        scope,
+      })),
+      truncated: res.truncated,
+    };
+  }
+
+  async readSkillBodyForInvocation(params: {
+    readonly skill: DiscoveredSkillRecord;
+    readonly canonicalWorkspaceRoot?: string;
+    readonly allowExternalWorkspaceSkillSymlinks?: boolean;
+    readonly maxBytes?: number;
+  }): Promise<{ readonly body: string; readonly truncated: boolean } | null> {
+    const {
+      skill,
+      canonicalWorkspaceRoot,
+      allowExternalWorkspaceSkillSymlinks = false,
+      maxBytes = SKILL_BODY_MAX_BYTES,
+    } = params;
+    let realPath: string;
+    try {
+      realPath = await realpath(skill.skillFilePath);
+    } catch {
+      return null;
+    }
+    const leaf = basename(realPath);
+    if (process.platform === 'win32' ? leaf.toLowerCase() !== 'skill.md' : leaf !== 'SKILL.md') {
+      return null;
+    }
+    if (skill.scope === 'workspace' && !allowExternalWorkspaceSkillSymlinks) {
+      if (!canonicalWorkspaceRoot || !isRealpathWithinRoot(realPath, canonicalWorkspaceRoot)) {
+        return null;
+      }
+    }
+    let fh;
+    try {
+      const preStat = await stat(realPath);
+      if (!preStat.isFile()) return null;
+      fh = await open(realPath, 'r');
+      const st = await fh.stat();
+      if (!st.isFile()) return null;
+      const readLimit = Math.max(1, maxBytes) + 1;
+      const buf = Buffer.allocUnsafe(readLimit);
+      let total = 0;
+      while (total < readLimit) {
+        const { bytesRead } = await fh.read(buf, total, readLimit - total, total);
+        if (bytesRead <= 0) break;
+        total += bytesRead;
+      }
+      const truncated = total > maxBytes;
+      let sliceLen = truncated ? maxBytes : total;
+      if (truncated && sliceLen > 0) {
+        // Back off incomplete trailing multi-byte UTF-8 sequence so truncation never emits U+FFFD.
+        let idx = sliceLen - 1;
+        let cont = 0;
+        while (idx >= 0 && cont < 3 && (buf[idx]! & 0xc0) === 0x80) {
+          cont += 1;
+          idx -= 1;
+        }
+        if (idx >= 0) {
+          const lead = buf[idx]!;
+          const expected =
+            (lead & 0x80) === 0x00
+              ? 1
+              : (lead & 0xe0) === 0xc0
+                ? 2
+                : (lead & 0xf0) === 0xe0
+                  ? 3
+                  : (lead & 0xf8) === 0xf0
+                    ? 4
+                    : 1;
+          if (sliceLen - idx < expected && idx > 0) {
+            sliceLen = idx;
+          }
+        }
+      }
+      const rawText = buf.subarray(0, sliceLen).toString('utf8');
+      const body = stripSkillFrontmatter(rawText);
+      return { body, truncated };
+    } catch {
+      return null;
+    } finally {
+      await fh?.close().catch(() => {});
+    }
   }
 }

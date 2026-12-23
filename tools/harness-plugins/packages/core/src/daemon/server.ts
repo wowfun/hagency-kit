@@ -38,10 +38,13 @@ import {
   type OpaqueCallerPrincipal,
 } from '../pure/principal.js';
 import { sweepOrphanedProcesses } from '../process/supervisor.js';
+import { MAX_EXCLUSION_RULES } from '../state/workspace-discovery.js';
+import { WorkspaceFileError } from '../state/workspace-files.js';
 import type {
   ContextSeedCommit,
   ContextSeedPreview,
   PromptAttachmentInput,
+  ReadWorkspaceFileMode,
   SeededMainContextPayload,
   SessionRole,
   SubagentDriver,
@@ -981,6 +984,10 @@ export async function startDaemonServer(
           ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
             ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
             : {}),
+          ...(typeof p.conversationWorkspaceCwd === 'string' &&
+          p.conversationWorkspaceCwd.length > 0
+            ? { conversationWorkspaceCwd: p.conversationWorkspaceCwd }
+            : {}),
           ...(typeof p.agentId === 'string' && p.agentId.length > 0 ? { agentId: p.agentId } : {}),
           ...(typeof p.includeSubagents === 'boolean'
             ? { includeSubagents: p.includeSubagents }
@@ -1014,6 +1021,10 @@ export async function startDaemonServer(
             : {}),
           ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
             ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
+            : {}),
+          ...(typeof p.conversationWorkspaceCwd === 'string' &&
+          p.conversationWorkspaceCwd.length > 0
+            ? { conversationWorkspaceCwd: p.conversationWorkspaceCwd }
             : {}),
           ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
             ? { pluginDataDir: p.pluginDataDir }
@@ -1064,6 +1075,17 @@ export async function startDaemonServer(
           ...(typeof p.cwd === 'string' && p.cwd.length > 0 ? { cwd: p.cwd } : {}),
           ...(typeof p.query === 'string' ? { query: p.query } : {}),
           ...(typeof p.limit === 'number' && Number.isFinite(p.limit) ? { limit: p.limit } : {}),
+          ...(typeof p.includeHidden === 'boolean' ? { includeHidden: p.includeHidden } : {}),
+          ...(typeof p.respectGitignore === 'boolean'
+            ? { respectGitignore: p.respectGitignore }
+            : {}),
+          ...(Array.isArray(p.excludeRules)
+            ? {
+                excludeRules: p.excludeRules
+                  .filter((x): x is string => typeof x === 'string')
+                  .slice(0, MAX_EXCLUSION_RULES),
+              }
+            : {}),
           ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
             ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
             : {}),
@@ -1073,12 +1095,228 @@ export async function startDaemonServer(
           callerEnv: parseCallerEnvParam(p.callerEnv),
         });
 
+      case 'workspaces.listDirectory':
+        if (typeof p.cwd !== 'string' || p.cwd.trim().length === 0) {
+          throw new Error('workspaces.listDirectory requires cwd.');
+        }
+        return pool.listWorkspaceDirectory(principal, {
+          cwd: p.cwd,
+          ...(typeof p.relativePath === 'string' ? { relativePath: p.relativePath } : {}),
+          ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
+            ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
+            : {}),
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+        });
+
+      case 'workspaces.readFile':
+        if (
+          typeof p.cwd !== 'string' ||
+          p.cwd.trim().length === 0 ||
+          typeof p.relativePath !== 'string' ||
+          p.relativePath.trim().length === 0
+        ) {
+          throw new Error('workspaces.readFile requires cwd and relativePath.');
+        }
+        return pool.readWorkspaceFile(principal, {
+          cwd: p.cwd,
+          relativePath: p.relativePath,
+          ...(p.mode === 'text' || p.mode === 'bytes'
+            ? { mode: p.mode as ReadWorkspaceFileMode }
+            : {}),
+          ...(typeof p.offset === 'number' && Number.isFinite(p.offset)
+            ? { offset: p.offset }
+            : {}),
+          ...(typeof p.maxBytes === 'number' && Number.isFinite(p.maxBytes)
+            ? { maxBytes: p.maxBytes }
+            : {}),
+          ...(typeof p.expectedVersion === 'string' && p.expectedVersion.length > 0
+            ? { expectedVersion: p.expectedVersion }
+            : {}),
+          ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
+            ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
+            : {}),
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+        });
+
+      case 'workspaces.writeFile':
+        if (
+          typeof p.cwd !== 'string' ||
+          p.cwd.trim().length === 0 ||
+          typeof p.relativePath !== 'string' ||
+          p.relativePath.trim().length === 0 ||
+          typeof p.content !== 'string'
+        ) {
+          throw new Error('workspaces.writeFile requires cwd, relativePath, and content.');
+        }
+        return pool.writeWorkspaceFile(principal, {
+          cwd: p.cwd,
+          relativePath: p.relativePath,
+          content: p.content,
+          ...(typeof p.expectedSha256 === 'string' && p.expectedSha256.length > 0
+            ? { expectedSha256: p.expectedSha256 }
+            : {}),
+          ...(typeof p.force === 'boolean' ? { force: p.force } : {}),
+          ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
+            ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
+            : {}),
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+          signal: waitSignal,
+        });
+
+      case 'workspaces.createFile':
+        if (
+          typeof p.cwd !== 'string' ||
+          p.cwd.trim().length === 0 ||
+          typeof p.relativePath !== 'string' ||
+          p.relativePath.trim().length === 0
+        ) {
+          throw new Error('workspaces.createFile requires cwd and relativePath.');
+        }
+        return pool.createWorkspaceFile(principal, {
+          cwd: p.cwd,
+          relativePath: p.relativePath,
+          ...(typeof p.content === 'string' ? { content: p.content } : {}),
+          ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
+            ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
+            : {}),
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+          signal: waitSignal,
+        });
+
+      case 'workspaces.createDirectory':
+        if (
+          typeof p.cwd !== 'string' ||
+          p.cwd.trim().length === 0 ||
+          typeof p.relativePath !== 'string' ||
+          p.relativePath.trim().length === 0
+        ) {
+          throw new Error('workspaces.createDirectory requires cwd and relativePath.');
+        }
+        return pool.createWorkspaceDirectory(principal, {
+          cwd: p.cwd,
+          relativePath: p.relativePath,
+          ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
+            ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
+            : {}),
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+          signal: waitSignal,
+        });
+
+      case 'workspaces.renameEntry':
+        if (
+          typeof p.cwd !== 'string' ||
+          p.cwd.trim().length === 0 ||
+          typeof p.oldRelativePath !== 'string' ||
+          p.oldRelativePath.trim().length === 0 ||
+          typeof p.newRelativePath !== 'string' ||
+          p.newRelativePath.trim().length === 0
+        ) {
+          throw new Error(
+            'workspaces.renameEntry requires cwd, oldRelativePath, and newRelativePath.',
+          );
+        }
+        return pool.renameWorkspaceEntry(principal, {
+          cwd: p.cwd,
+          oldRelativePath: p.oldRelativePath,
+          newRelativePath: p.newRelativePath,
+          ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
+            ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
+            : {}),
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+          signal: waitSignal,
+        });
+
+      case 'workspaces.revealInFileManager':
+        if (typeof p.cwd !== 'string' || p.cwd.trim().length === 0) {
+          throw new Error('workspaces.revealInFileManager requires cwd.');
+        }
+        return pool.revealWorkspaceEntryInFileManager(principal, {
+          cwd: p.cwd,
+          ...(typeof p.relativePath === 'string' ? { relativePath: p.relativePath } : {}),
+          ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
+            ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
+            : {}),
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+        });
+
+      case 'workspaces.deleteEntry':
+        if (
+          typeof p.cwd !== 'string' ||
+          p.cwd.trim().length === 0 ||
+          typeof p.relativePath !== 'string' ||
+          p.relativePath.trim().length === 0 ||
+          typeof p.permanent !== 'boolean'
+        ) {
+          throw new Error('workspaces.deleteEntry requires cwd, relativePath, and boolean permanent.');
+        }
+        return pool.deleteWorkspaceEntry(principal, {
+          cwd: p.cwd,
+          relativePath: p.relativePath,
+          permanent: p.permanent,
+          ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
+            ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
+            : {}),
+          ...(typeof p.pluginDataDir === 'string' && p.pluginDataDir.length > 0
+            ? { pluginDataDir: p.pluginDataDir }
+            : {}),
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+          signal: waitSignal,
+        });
+
+      case 'workspaces.updatePinnedFile':
+        if (
+          typeof p.workspaceCwd !== 'string' ||
+          p.workspaceCwd.trim().length === 0 ||
+          typeof p.relativePath !== 'string' ||
+          p.relativePath.trim().length === 0 ||
+          typeof p.pinned !== 'boolean' ||
+          typeof p.pluginDataDir !== 'string' ||
+          p.pluginDataDir.trim().length === 0
+        ) {
+          throw new Error(
+            'workspaces.updatePinnedFile requires workspaceCwd, relativePath, pinned, and pluginDataDir.',
+          );
+        }
+        return pool.updatePinnedFile(principal, {
+          workspaceCwd: p.workspaceCwd,
+          relativePath: p.relativePath,
+          pinned: p.pinned,
+          ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
+            ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
+            : {}),
+          pluginDataDir: p.pluginDataDir,
+          callerEnv: parseCallerEnvParam(p.callerEnv),
+          signal: waitSignal,
+        });
+
       case 'workspaces.listSlashItems':
         return pool.listSlashItems(principal, {
           ...(typeof p.sessionId === 'string' && p.sessionId.length > 0
             ? { sessionId: p.sessionId }
             : {}),
           ...(typeof p.cwd === 'string' && p.cwd.length > 0 ? { cwd: p.cwd } : {}),
+          ...(typeof p.agentId === 'string' && p.agentId.length > 0 ? { agentId: p.agentId } : {}),
           ...(typeof p.query === 'string' ? { query: p.query } : {}),
           ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
             ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
@@ -1268,13 +1506,24 @@ export async function startDaemonServer(
             (err: unknown) => {
               const authCode: AuthorizationErrorCode | undefined =
                 err instanceof AuthorizationError ? err.code : undefined;
+              const fileCode = err instanceof WorkspaceFileError ? err.code : undefined;
+              const fileDetails = err instanceof WorkspaceFileError ? err.details : undefined;
               return sendWithBackpressure({
                 jsonrpc: '2.0',
                 id: reqId,
                 error: {
-                  code: authCode ? -32001 : -32000,
+                  code: authCode ? -32001 : fileCode ? -32002 : -32000,
                   message: err instanceof Error ? err.message : String(err),
-                  ...(authCode ? { data: { authErrorCode: authCode } } : {}),
+                  ...(authCode
+                    ? { data: { authErrorCode: authCode } }
+                    : fileCode
+                      ? {
+                          data: {
+                            workspaceFileErrorCode: fileCode,
+                            ...(fileDetails ? { workspaceFileErrorDetails: fileDetails } : {}),
+                          },
+                        }
+                      : {}),
                 },
               });
             },

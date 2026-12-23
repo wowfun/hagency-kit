@@ -32,6 +32,7 @@ import {
   type HydratedNativeTurn,
   type ModelOptionDescriptor,
   type NativeSessionSummary,
+  type ObservedAgentSkill,
   type PendingActionOption,
   type PermissionTier,
   type ResolvedRuntime,
@@ -280,22 +281,54 @@ function extractAcpContentText(rawContent: unknown): string {
   return '';
 }
 
-function normalizeAcpCommands(raw: unknown): SessionCommandDescriptor[] {
-  if (!Array.isArray(raw)) return [];
-  const out: SessionCommandDescriptor[] = [];
-  const seen = new Set<string>();
+export function normalizeAcpCommands(raw: unknown): {
+  readonly commands: SessionCommandDescriptor[];
+  readonly skills: ObservedAgentSkill[];
+} {
+  if (!Array.isArray(raw)) return { commands: [], skills: [] };
+  const commands: SessionCommandDescriptor[] = [];
+  const skills: ObservedAgentSkill[] = [];
+  const seenCommands = new Set<string>();
+  const seenSkills = new Set<string>();
   for (const item of raw.slice(0, 256)) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const rec = item as Record<string, unknown>;
-    const rawName = typeof rec.name === 'string' ? rec.name.trim().replace(/^\/+/, '') : '';
-    if (!rawName) continue;
-    const key = rawName.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const rawTrimmed = typeof rec.name === 'string' ? rec.name.trim() : '';
+    if (!rawTrimmed) continue;
+    const meta =
+      rec._meta && typeof rec._meta === 'object' && !Array.isArray(rec._meta)
+        ? (rec._meta as Record<string, unknown>)
+        : undefined;
+    const isDollarSkill = rawTrimmed.startsWith('$');
+    const isCategorizedSkill = meta?.['cognition.ai/category'] === 'Skills';
     const desc =
       typeof rec.description === 'string' && rec.description.trim()
         ? rec.description.trim()
         : undefined;
+
+    if (isDollarSkill || isCategorizedSkill) {
+      const skillName = rawTrimmed.replace(/^[$\/]+/, '').trim();
+      if (!skillName) continue;
+      const skKey = skillName.toLowerCase();
+      if (seenSkills.has(skKey)) continue;
+      seenSkills.add(skKey);
+      const rawPath =
+        typeof meta?.path === 'string' && meta.path.trim() ? meta.path.trim() : undefined;
+      skills.push({
+        name: skillName,
+        ...(desc !== undefined ? { description: desc } : {}),
+        ...(rawPath !== undefined ? { path: rawPath } : {}),
+        scope: 'agent',
+        invokeSigil: isDollarSkill ? '$' : '/',
+      });
+      continue;
+    }
+
+    const cmdName = rawTrimmed.replace(/^\/+/, '');
+    if (!cmdName) continue;
+    const key = cmdName.toLowerCase();
+    if (seenCommands.has(key)) continue;
+    seenCommands.add(key);
     const inputObj =
       rec.input && typeof rec.input === 'object' && !Array.isArray(rec.input)
         ? (rec.input as Record<string, unknown>)
@@ -304,13 +337,13 @@ function normalizeAcpCommands(raw: unknown): SessionCommandDescriptor[] {
       typeof inputObj?.hint === 'string' && inputObj.hint.trim()
         ? inputObj.hint.trim()
         : undefined;
-    out.push({
-      name: rawName,
+    commands.push({
+      name: cmdName,
       ...(desc !== undefined ? { description: desc } : {}),
       ...(hint !== undefined ? { inputHint: hint } : {}),
     });
   }
-  return out;
+  return { commands, skills };
 }
 
 function extractReplayContentBlockText(block: unknown): string {
@@ -960,6 +993,7 @@ interface AdvertisedModelChoice {
   readonly value: string;
   readonly name: string;
   readonly group?: string;
+  readonly groupLabel?: string;
   readonly description?: string;
 }
 
@@ -1083,6 +1117,8 @@ export function inspectSessionControls(
                   : typeof c.name === 'string'
                     ? c.name
                     : undefined;
+              const groupLabel =
+                typeof c.name === 'string' && c.name.trim() ? c.name.trim() : groupId;
               for (const nested of c.options) {
                 if (!nested || typeof nested !== 'object') continue;
                 const n = nested as Record<string, unknown>;
@@ -1091,6 +1127,7 @@ export function inspectSessionControls(
                     value: n.value,
                     name: typeof n.name === 'string' ? n.name : n.value,
                     ...(groupId ? { group: groupId } : {}),
+                    ...(groupLabel ? { groupLabel } : {}),
                     ...(typeof n.description === 'string' ? { description: n.description } : {}),
                   });
                 }
@@ -1227,8 +1264,10 @@ export function buildAcpCatalogFromControls(
   const status = origin === 'live-session' ? 'active' : 'advertised';
   const models: ModelOptionDescriptor[] = controls.modelChoices.map((c) => {
     const tuple = parseJsonTuplePair(c.value);
-    const group = c.group ?? (tuple ? tuple[0] : undefined);
-    const label = tuple ? tuple[1] : c.name;
+    const group = c.groupLabel ?? c.group ?? (tuple ? tuple[0] : undefined);
+    const trimmedName = c.name.trim();
+    const label =
+      trimmedName && trimmedName !== c.value ? trimmedName : tuple ? tuple[1] : c.name;
     return {
       id: c.value,
       label,
@@ -2222,7 +2261,9 @@ export class AcpSubagentDriver implements SubagentDriver {
         currentEffort = controls.currentEffortValue;
       }
       if (Array.isArray(obj.availableCommands) || Array.isArray(obj.commands)) {
-        sink.onCommandsObserved?.(normalizeAcpCommands(obj.availableCommands ?? obj.commands));
+        const parsed = normalizeAcpCommands(obj.availableCommands ?? obj.commands);
+        sink.onCommandsObserved?.(parsed.commands);
+        sink.onSkillsObserved?.(parsed.skills);
       }
       spec.onCatalogObserved?.(buildAcpCatalogFromControls(launch.id, controls, 'live-session'));
     };
@@ -2284,9 +2325,9 @@ export class AcpSubagentDriver implements SubagentDriver {
             return;
           }
           if (kind === 'available_commands_update') {
-            sink.onCommandsObserved?.(
-              normalizeAcpCommands(update.availableCommands ?? update.commands),
-            );
+            const parsed = normalizeAcpCommands(update.availableCommands ?? update.commands);
+            sink.onCommandsObserved?.(parsed.commands);
+            sink.onSkillsObserved?.(parsed.skills);
             return;
           }
           if (kind === 'current_mode_update') {
@@ -2662,7 +2703,10 @@ export class AcpSubagentDriver implements SubagentDriver {
                   assistantTextBySegId.set(segId, nextSeg.next);
                   if (nextSeg.truncated) turnCaptureTruncated = true;
                 }
-                if (inPostPromptBackgroundPhase) {
+                if (
+                  inPostPromptBackgroundPhase ||
+                  (awaitingParentWake && openBackgroundChildren.size === 0)
+                ) {
                   awaitingParentWake = false;
                   lastPostHoldActivityAt = Date.now();
                   notifyDeferredToolWaiters();
@@ -2686,7 +2730,11 @@ export class AcpSubagentDriver implements SubagentDriver {
                 totalTurnTextChars = Math.max(totalTurnTextChars, text.length);
                 turnCaptureTruncated = true;
               }
-              if (inPostPromptBackgroundPhase && text.length > 0) {
+              if (
+                text.length > 0 &&
+                (inPostPromptBackgroundPhase ||
+                  (awaitingParentWake && openBackgroundChildren.size === 0))
+              ) {
                 awaitingParentWake = false;
                 lastPostHoldActivityAt = Date.now();
                 notifyDeferredToolWaiters();

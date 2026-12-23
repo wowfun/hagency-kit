@@ -1943,4 +1943,175 @@ rl.on('line', (line) => {
       await pool.disposeAll();
     }
   });
+
+  it('forwards native slash skills as Codex turn/start UserInput skill items alongside rewritten $skill mentions', async () => {
+    const dir = makeTempDir('codex-skills-');
+    const stateDir = join(dir, 'state');
+    const pluginDataDir = join(dir, 'plugin-data');
+    const workspaceDir = join(dir, 'workspace');
+    const skillDir = join(workspaceDir, '.agents', 'skills', 'tdd');
+    const turnLogFile = join(dir, 'turn-start-calls.ndjson');
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(pluginDataDir, { recursive: true });
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, 'SKILL.md'),
+      '---\nname: tdd\ndescription: Red green refactor\n---\n# TDD\nWrite a failing test first.',
+    );
+
+    const mockCodexBin = createPortableMockExecutable(
+      dir,
+      'codex-skills',
+      `
+const fs = require('node:fs');
+const readline = require('node:readline');
+if (process.argv.includes('--version')) {
+  process.stdout.write('codex-cli 0.179.0\\n');
+  process.exit(0);
+}
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  } else if (msg.method === 'config/read') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { config: {} } });
+  } else if (msg.method === 'configRequirements/read') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { requirements: null } });
+  } else if (msg.method === 'thread/start') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr-skills' } } });
+  } else if (msg.method === 'skills/list') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        data: [
+          {
+            cwd: ${JSON.stringify(workspaceDir)},
+            skills: [
+              {
+                name: 'plugin:codex-live',
+                description: 'Live Codex plugin skill',
+                path: ${JSON.stringify(join(skillDir, 'SKILL.md'))},
+                scope: 'user',
+                enabled: true,
+              },
+            ],
+            errors: [],
+          },
+        ],
+      },
+    });
+  } else if (msg.method === 'thread/compact/start') {
+    fs.appendFileSync(${JSON.stringify(turnLogFile)}, JSON.stringify({ method: msg.method, ...msg.params }) + '\\n');
+    const tid = 'turn-compact-1';
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: 'thr-skills', turn: { id: tid } } });
+    send({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: {
+        threadId: 'thr-skills',
+        turnId: tid,
+        item: { id: 'cmp-1', type: 'contextCompaction' },
+      },
+    });
+    send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-skills', turn: { id: tid, status: 'completed' } } });
+  } else if (msg.method === 'turn/start') {
+    fs.appendFileSync(${JSON.stringify(turnLogFile)}, JSON.stringify({ method: msg.method, ...msg.params }) + '\\n');
+    const tid = 'turn-skills-1';
+    send({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: tid, status: 'inProgress' } } });
+    send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: 'thr-skills', turn: { id: tid } } });
+    send({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: {
+        threadId: 'thr-skills',
+        turnId: tid,
+        item: { id: 'm1', type: 'agentMessage', phase: 'final_answer', text: 'skill-ok' },
+      },
+    });
+    send({ jsonrpc: '2.0', method: 'turn/completed', params: { threadId: 'thr-skills', turn: { id: tid, status: 'completed' } } });
+  }
+});
+`,
+    );
+
+    writeFileSync(
+      join(pluginDataDir, 'config.json'),
+      JSON.stringify({
+        defaultPermissionTier: 'workspace-write',
+        codex: {
+          runtime: 'native',
+          commands: { posix: mockCodexBin, windows: mockCodexBin },
+        },
+      }),
+    );
+
+    const driver = new CodexSubagentDriver({ customStateDir: stateDir });
+    const pool = new SessionPool({
+      drivers: new Map([['codex', driver]]),
+      stateDir,
+      globalConfigPath: join(pluginDataDir, 'config.json'),
+    });
+    const wbPrincipal = mintCallerPrincipal({
+      kind: 'mcp_app',
+      appScope: 'workbench',
+      verifiedOwnerConversationId: 'conv-codex-skills',
+    });
+    try {
+      const res = await pool.sendSideChat(wbPrincipal, {
+        agent: 'codex',
+        prompt: '/tdd add tests',
+        cwd: workspaceDir,
+        pluginDataDir,
+        waitMs: 10_000,
+      });
+      expect(res.status).toBe('settled');
+
+      // Native `/compact` is advertised in slash items and routes via `thread/compact/start`
+      const slash = await pool.listSlashItems(wbPrincipal, {
+        sessionId: res.session.sessionId,
+        pluginDataDir,
+      });
+      expect(slash.commands.map((c) => c.name)).toContain('compact');
+      expect(slash.skills.map((s) => s.name)).toContain('tdd');
+      expect(slash.skills.map((s) => s.name)).toContain('plugin:codex-live');
+
+      const compactRes = await pool.sendSideChat(wbPrincipal, {
+        sessionId: res.session.sessionId,
+        prompt: '/compact',
+        pluginDataDir,
+        waitMs: 10_000,
+      });
+      expect(compactRes.status).toBe('settled');
+      expect(compactRes.output).toBe('Context compacted.');
+
+      const turnCalls = readFileSync(turnLogFile, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { method?: string; input?: Array<Record<string, unknown>> });
+      expect(turnCalls).toHaveLength(2);
+      expect(turnCalls[0]?.method).toBe('turn/start');
+      expect(turnCalls[0]?.input?.[0]).toEqual({
+        type: 'text',
+        text: '$tdd add tests',
+        text_elements: [],
+      });
+      expect(turnCalls[0]?.input?.[1]).toMatchObject({
+        type: 'skill',
+        name: 'tdd',
+      });
+      expect(String(turnCalls[0]?.input?.[1]?.path ?? '')).toMatch(/tdd[/\\]SKILL\.md$/);
+      expect(turnCalls[1]).toEqual({
+        method: 'thread/compact/start',
+        threadId: 'thr-skills',
+      });
+    } finally {
+      await pool.disposeAll();
+    }
+  });
 });

@@ -32,6 +32,7 @@ import {
   type MessageSegmentPhase,
   type MessageSegmentRole,
   type ModelOptionDescriptor,
+  type ObservedAgentSkill,
   type PendingActionOption,
   type PendingActionQuestion,
   type PermissionTier,
@@ -945,6 +946,7 @@ export class CodexSubagentDriver implements SubagentDriver {
             let readinessStatus: string | undefined;
             let isClosingHandle = false;
             let startupCompleted = false;
+            let refreshCodexSkills: ((forceReload?: boolean) => void) | undefined;
             let activeTurnExitRejecter: ((err: Error) => void) | undefined;
             let totalStreamedChars = 0;
             let turnStreamTruncated = false;
@@ -1392,6 +1394,8 @@ export class CodexSubagentDriver implements SubagentDriver {
                           queryOrUrl: query,
                         };
                       }
+                    } else if (itemType === 'contextCompaction') {
+                      title = status === 'completed' ? 'Context compacted' : 'Compacting context';
                     }
 
                     sink.emit({
@@ -1475,6 +1479,11 @@ export class CodexSubagentDriver implements SubagentDriver {
                     'Resolved by Codex serverRequest/resolved',
                   );
                 }
+                return;
+              }
+
+              if (method === 'skills/changed') {
+                refreshCodexSkills?.(true);
                 return;
               }
 
@@ -2046,6 +2055,136 @@ export class CodexSubagentDriver implements SubagentDriver {
             });
             startupCompleted = true;
 
+            const supportsThreadCompact =
+              parsedVersion === undefined || isVersionAtLeast(parsedVersion, VERSION_0_154_0);
+            if (supportsThreadCompact) {
+              sink.onCommandsObserved?.([
+                {
+                  name: 'compact',
+                  description: 'Compact conversation history to free context window',
+                },
+              ]);
+            }
+
+            let skillsRefreshInFlight = false;
+            let skillsRefreshQueued = false;
+            let skillsRefreshQueuedForce = false;
+            let skillsRefreshGen = 0;
+            let skillsRefreshDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+
+            const executeCodexSkillsRefresh = (forceReload: boolean): void => {
+              if (isClosingHandle || !sink.onSkillsObserved) return;
+              if (skillsRefreshInFlight) {
+                skillsRefreshQueued = true;
+                skillsRefreshQueuedForce = skillsRefreshQueuedForce || forceReload;
+                return;
+              }
+              skillsRefreshInFlight = true;
+              const myGen = ++skillsRefreshGen;
+              void peer
+                .request(
+                  'skills/list',
+                  {
+                    cwds: [targetCwd],
+                    ...(forceReload ? { forceReload: true } : {}),
+                  },
+                  4_000,
+                )
+                .then((rawRes) => {
+                  if (isClosingHandle || myGen !== skillsRefreshGen) return;
+                  if (!rawRes || typeof rawRes !== 'object') return;
+                  const data = (rawRes as JsonObject).data;
+                  if (!Array.isArray(data)) return;
+                  const observed: ObservedAgentSkill[] = [];
+                  const seen = new Set<string>();
+                  const MAX_INSPECTED_SKILL_GROUPS = 64;
+                  const MAX_INSPECTED_SKILL_ENTRIES = 1_024;
+                  let inspectedSkillEntries = 0;
+                  for (const entry of data.slice(0, MAX_INSPECTED_SKILL_GROUPS)) {
+                    if (observed.length >= 256 || inspectedSkillEntries >= MAX_INSPECTED_SKILL_ENTRIES) {
+                      break;
+                    }
+                    if (!entry || typeof entry !== 'object') continue;
+                    const entrySkills = (entry as JsonObject).skills;
+                    if (!Array.isArray(entrySkills)) continue;
+                    for (const rawSk of entrySkills) {
+                      if (
+                        observed.length >= 256 ||
+                        inspectedSkillEntries >= MAX_INSPECTED_SKILL_ENTRIES
+                      ) {
+                        break;
+                      }
+                      inspectedSkillEntries += 1;
+                      if (!rawSk || typeof rawSk !== 'object') continue;
+                      const sk = rawSk as JsonObject;
+                      if (sk.enabled === false) continue;
+                      const skName =
+                        typeof sk.name === 'string' ? sk.name.trim().replace(/^\/+/, '') : '';
+                      if (!skName) continue;
+                      const key = skName.toLowerCase();
+                      if (seen.has(key)) continue;
+                      seen.add(key);
+                      const iface =
+                        sk.interface && typeof sk.interface === 'object'
+                          ? (sk.interface as JsonObject)
+                          : undefined;
+                      const descRaw =
+                        (typeof sk.shortDescription === 'string' && sk.shortDescription.trim()) ||
+                        (typeof iface?.shortDescription === 'string' &&
+                          iface.shortDescription.trim()) ||
+                        (typeof sk.description === 'string' && sk.description.trim()) ||
+                        undefined;
+                      const rawPath =
+                        typeof sk.path === 'string' && sk.path.trim()
+                          ? translatePathFromTarget(sk.path.trim(), chosen.runtime, this.hostEnv)
+                          : undefined;
+                      const rawScope =
+                        typeof sk.scope === 'string' ? sk.scope.trim().toLowerCase() : '';
+                      const scope: ObservedAgentSkill['scope'] =
+                        rawScope === 'repo' || rawScope === 'project' || rawScope === 'workspace'
+                          ? 'workspace'
+                          : rawScope === 'user'
+                            ? 'user'
+                            : 'agent';
+                      observed.push({
+                        name: skName,
+                        ...(descRaw ? { description: descRaw.slice(0, 180) } : {}),
+                        ...(rawPath ? { path: rawPath } : {}),
+                        scope,
+                      });
+                    }
+                  }
+                  sink.onSkillsObserved?.(observed);
+                })
+                .catch(() => {})
+                .finally(() => {
+                  skillsRefreshInFlight = false;
+                  if (!isClosingHandle && skillsRefreshQueued) {
+                    const nextForce = skillsRefreshQueuedForce;
+                    skillsRefreshQueued = false;
+                    skillsRefreshQueuedForce = false;
+                    executeCodexSkillsRefresh(nextForce);
+                  }
+                });
+            };
+
+            refreshCodexSkills = (forceReload = false): void => {
+              if (isClosingHandle || !sink.onSkillsObserved) return;
+              if (!forceReload) {
+                executeCodexSkillsRefresh(false);
+                return;
+              }
+              if (skillsRefreshDebounceTimer) {
+                clearTimeout(skillsRefreshDebounceTimer);
+              }
+              skillsRefreshDebounceTimer = setTimeout(() => {
+                skillsRefreshDebounceTimer = undefined;
+                executeCodexSkillsRefresh(true);
+              }, 250);
+              skillsRefreshDebounceTimer.unref?.();
+            };
+            refreshCodexSkills(false);
+
             const terminateActiveTurnTerminals = async (): Promise<void> => {
               if (!threadId || activeTurnProcessIds.size === 0) return;
               const targetThreadId = threadId;
@@ -2187,6 +2326,19 @@ export class CodexSubagentDriver implements SubagentDriver {
 
                 try {
                   const cleanPrompt = sanitizeUnicodeText(prompt);
+                  const isCompactCommand =
+                    supportsThreadCompact &&
+                    cleanPrompt.trim().toLowerCase() === '/compact' &&
+                    !(turnOptions?.attachments && turnOptions.attachments.length > 0);
+                  if (
+                    !supportsThreadCompact &&
+                    cleanPrompt.trim().toLowerCase() === '/compact' &&
+                    !(turnOptions?.attachments && turnOptions.attachments.length > 0)
+                  ) {
+                    throw new Error(
+                      'This Codex version does not support /compact (thread/compact/start); upgrade Codex CLI or start a new session.',
+                    );
+                  }
                   const turnModel = turnOptions?.model ?? currentModel;
                   const turnEffort = turnOptions?.effort ?? currentEffort;
                   const turnInput: Array<Record<string, unknown>> = [
@@ -2197,21 +2349,32 @@ export class CodexSubagentDriver implements SubagentDriver {
                       turnInput.push({ type: 'localImage', path: att.targetPath });
                     }
                   }
-                  const rawTurnStart = peer.requestWithReceipt(
-                    'turn/start',
-                    {
-                      threadId: threadId!,
-                      input: turnInput,
-                      ...(turnModel ? { model: turnModel } : {}),
-                      ...(turnEffort ? { effort: turnEffort } : {}),
-                      ...mapPermissionTierToTurnStartParams(
-                        permissionTier,
-                        targetCwd,
-                        targetExtraRoots,
-                      ),
-                    },
-                    30_000,
-                  );
+                  for (const sk of turnOptions?.skills ?? []) {
+                    if (sk.name && sk.path) {
+                      turnInput.push({ type: 'skill', name: sk.name, path: sk.path });
+                    }
+                  }
+                  const rawTurnStart = isCompactCommand
+                    ? peer.requestWithReceipt(
+                        'thread/compact/start',
+                        { threadId: threadId! },
+                        30_000,
+                      )
+                    : peer.requestWithReceipt(
+                        'turn/start',
+                        {
+                          threadId: threadId!,
+                          input: turnInput,
+                          ...(turnModel ? { model: turnModel } : {}),
+                          ...(turnEffort ? { effort: turnEffort } : {}),
+                          ...mapPermissionTierToTurnStartParams(
+                            permissionTier,
+                            targetCwd,
+                            targetExtraRoots,
+                          ),
+                        },
+                        30_000,
+                      );
 
                   let turnStartTimedOut = false;
                   rawTurnStart
@@ -2229,7 +2392,7 @@ export class CodexSubagentDriver implements SubagentDriver {
                         if (signal.aborted) {
                           sendInterruptOrDisposeOnce(turnObj.id);
                         }
-                      } else {
+                      } else if (!isCompactCommand) {
                         awaitingTurnStartAck = false;
                       }
                     })
@@ -2290,7 +2453,8 @@ export class CodexSubagentDriver implements SubagentDriver {
                   const finalText =
                     usingStreamFallback && turnStreamTruncated && fallbackText.length > 0
                       ? `${fallbackText}\n\n[Output capture capped at ${fallbackText.length} of ${totalStreamedChars} chars]`
-                      : (explicitAnswer ?? fallbackText);
+                      : (explicitAnswer ?? fallbackText) ||
+                        (isCompactCommand ? 'Context compacted.' : '');
                   const terminal = classifyCodexTurnTerminal(completedTurn);
                   const diagParts = [
                     ...(terminal.diagnostic ? [terminal.diagnostic] : []),
@@ -2396,6 +2560,10 @@ export class CodexSubagentDriver implements SubagentDriver {
               },
               close: async () => {
                 isClosingHandle = true;
+                if (skillsRefreshDebounceTimer) {
+                  clearTimeout(skillsRefreshDebounceTimer);
+                  skillsRefreshDebounceTimer = undefined;
+                }
                 await terminateActiveTurnTerminals();
                 if (threadId) {
                   await peer.request('thread/unsubscribe', { threadId }, 1_000).catch(() => {});

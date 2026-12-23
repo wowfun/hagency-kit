@@ -8,9 +8,11 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { detectHostEnvironment, mintCallerPrincipal, SessionPool } from '@hagency/subagent-core';
 import {
   AcpSubagentDriver,
+  buildAcpCatalogFromControls,
   createTolerantAcpStream,
   extractVerifiedTargetScope,
   inspectSessionControls,
+  normalizeAcpCommands,
   resolveAcpTargetSpecAsync,
 } from '../src/index.js';
 
@@ -2014,6 +2016,66 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         'gemini-3-flash',
       ]);
 
+      // 7b. DSH-style grouped JSON-tuple model configOptions preserve provider group labels and human-readable model names
+      const groupedControls = inspectSessionControls({
+        sessionId: 's-dsh-grouped',
+        configOptions: [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: JSON.stringify(['opencode-go', 'muse-ember-1.1-free']),
+            options: [
+              {
+                group: 'opencode-go',
+                name: 'opencode-go',
+                options: [
+                  {
+                    value: JSON.stringify(['opencode-go', 'longcat-2.5']),
+                    name: 'LongCat-2.5',
+                  },
+                  {
+                    value: JSON.stringify(['opencode-go', 'muse-ember-1.1-free']),
+                    name: 'Muse Ember 1.1 Free',
+                  },
+                ],
+              },
+              {
+                group: 'deepseek-official',
+                name: 'DeepSeek',
+                options: [
+                  {
+                    value: JSON.stringify(['deepseek-official', 'deepseek-chat']),
+                    name: JSON.stringify(['deepseek-official', 'deepseek-chat']),
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      const groupedCatalog = buildAcpCatalogFromControls('dsh', groupedControls, 'probed');
+      expect(
+        groupedCatalog.models.map((m) => ({ id: m.id, group: m.group, label: m.label })),
+      ).toEqual([
+        {
+          id: JSON.stringify(['opencode-go', 'longcat-2.5']),
+          group: 'opencode-go',
+          label: 'LongCat-2.5',
+        },
+        {
+          id: JSON.stringify(['opencode-go', 'muse-ember-1.1-free']),
+          group: 'opencode-go',
+          label: 'Muse Ember 1.1 Free',
+        },
+        {
+          id: JSON.stringify(['deepseek-official', 'deepseek-chat']),
+          group: 'DeepSeek',
+          label: 'deepseek-chat',
+        },
+      ]);
+
       // 8. Windows OpenCode auto-injects Git Bash (`OPENCODE_GIT_BASH_PATH` + `SHELL`) while skipping `WindowsApps` aliases!
       const fakeMnt = makeTempDir('fake-win-mnt-');
       const fakeWinApps = join(fakeMnt, 'c', 'Users', 'alice', 'AppData', 'Local', 'Microsoft', 'WindowsApps');
@@ -2376,7 +2438,10 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
         prompt: 'Conduct adversarial review with subagents',
         pluginDataDir,
         callerEnv: {
-          PATH: `${binDir}:${process.env.PATH ?? ''}`,
+          PATH:
+            process.platform === 'win32'
+              ? `${binDir};${process.env.SystemRoot ?? 'C:\\Windows'}\\System32`
+              : `${binDir}:/usr/bin:/bin`,
           HOME: dir,
         },
         waitMs: 100,
@@ -2456,5 +2521,26 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
     } finally {
       await pool.disposeAll();
     }
+  });
+
+  it('splits ACP available_commands_update into native slash commands and $skill / categorized agent skills', () => {
+    const parsed = normalizeAcpCommands([
+      { name: '/compact', description: 'Compact session', input: { hint: 'preserve summary' } },
+      { name: '$tdd', description: 'Test-driven loop' },
+      {
+        name: 'deploy-check',
+        description: 'Run deploy checklist',
+        _meta: { 'cognition.ai/category': 'Skills' },
+      },
+      { name: 'review', description: 'Review diff' },
+    ]);
+    expect(parsed.commands).toEqual([
+      { name: 'compact', description: 'Compact session', inputHint: 'preserve summary' },
+      { name: 'review', description: 'Review diff' },
+    ]);
+    expect(parsed.skills).toEqual([
+      { name: 'tdd', description: 'Test-driven loop', scope: 'agent', invokeSigil: '$' },
+      { name: 'deploy-check', description: 'Run deploy checklist', scope: 'agent', invokeSigil: '/' },
+    ]);
   });
 });

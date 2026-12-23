@@ -211,13 +211,11 @@ export function createMcpAppClient(
     name === 'app_session_action' ||
     name === 'app_respond_session' ||
     name === 'open_side_chat' ||
+    name === 'open_files' ||
     name === 'view_transcript';
 
   const isBackgroundProbeAction = (name: string): boolean =>
-    name === 'app_probe_catalog' ||
-    name === 'app_list_slash_items' ||
-    name === 'app_search_workspace_files' ||
-    name === 'app_list_native_sessions';
+    name === 'app_probe_catalog' || name === 'app_list_native_sessions';
 
   const acquireActionSlot = async (
     isBackground: boolean,

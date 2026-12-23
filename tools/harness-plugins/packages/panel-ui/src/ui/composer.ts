@@ -45,6 +45,8 @@ export interface ComposerPopupTriggerMeta {
   readonly activeTurnId?: string;
   readonly workspaceKey: string;
   readonly agentId: string;
+  readonly trigger?: "slash" | "skill" | "reference";
+  readonly atPromptStart?: boolean;
 }
 
 export interface ComposerPopupItem {
@@ -600,7 +602,26 @@ export function mountComposer(options: MountComposerOptions): MountedComposer {
   let popupReqSeq = 0;
 
   const extractSlashTokenName = (raw: string): string =>
-    raw.replace(/^\/+/, "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+    raw
+      .replace(/^[/$]+/, "")
+      .trim()
+      .split(/\s+/)[0]
+      ?.toLowerCase() ?? "";
+
+  const scorePopupCandidate = (
+    nameLower: string,
+    descLower: string,
+    queryLower: string,
+  ): number | null => {
+    if (!queryLower) return 0;
+    if (nameLower === queryLower) return 0;
+    if (nameLower.startsWith(queryLower)) return 1;
+    const segments = nameLower.split(/[-_:/.]+/);
+    if (segments.some((seg) => seg.startsWith(queryLower))) return 2;
+    if (nameLower.includes(queryLower)) return 3;
+    if (descLower && descLower.includes(queryLower)) return 4;
+    return null;
+  };
 
   const isQueryContextLive = (ctx: TriggerQueryContext | null): boolean => {
     if (!ctx || bag.isDestroyed) return false;
@@ -623,15 +644,19 @@ export function mountComposer(options: MountComposerOptions): MountedComposer {
     return textarea.value === ctx.textSnapshot && caret === ctx.caretOffset;
   };
 
-  const closePopup = () => {
-    popupReqSeq += 1;
+  const hidePopupUi = () => {
     popupItems = [];
     activePopupIdx = 0;
-    activeQueryContext = null;
     popup.hidden = true;
     textarea.setAttribute("aria-expanded", "false");
     textarea.removeAttribute("aria-activedescendant");
     popup.replaceChildren();
+  };
+
+  const closePopup = () => {
+    popupReqSeq += 1;
+    activeQueryContext = null;
+    hidePopupUi();
   };
 
   const popupIconName = (
@@ -731,16 +756,31 @@ export function mountComposer(options: MountComposerOptions): MountedComposer {
     builtInCmds: readonly SessionCommandDescriptor[],
     hostItems: readonly ComposerPopupItem[],
     qLower: string,
+    triggerKind: "slash" | "skill" = "slash",
   ): readonly ComposerPopupItem[] => {
-    const actions: ComposerPopupItem[] = [];
+    const isSkillOnlyQuery =
+      triggerKind === "skill" || qLower.startsWith("skill:");
+    const skillFilterQuery = qLower.startsWith("skill:")
+      ? qLower.slice("skill:".length)
+      : qLower;
+
+    const actions: Array<{ item: ComposerPopupItem; score: number }> = [];
     const nonActions: ComposerPopupItem[] = [];
     const reservedActionNames = new Set<string>();
     for (const h of hostItems) {
       if (h.kind === "action") {
+        if (isSkillOnlyQuery) continue;
         const name = extractSlashTokenName(h.label || h.insertText);
         if (name && !reservedActionNames.has(name)) {
-          reservedActionNames.add(name);
-          actions.push(h);
+          const score = scorePopupCandidate(
+            name,
+            h.description?.toLowerCase() ?? "",
+            qLower,
+          );
+          if (score !== null) {
+            reservedActionNames.add(name);
+            actions.push({ item: h, score });
+          }
         }
       } else {
         nonActions.push(h);
@@ -748,30 +788,42 @@ export function mountComposer(options: MountComposerOptions): MountedComposer {
     }
 
     const seenCmdNames = new Set<string>(reservedActionNames);
-    const sessionMatches: ComposerPopupItem[] = [];
-    for (const c of builtInCmds) {
-      const lower = c.name.toLowerCase();
-      if (!lower || seenCmdNames.has(lower)) continue;
-      if (
-        qLower &&
-        !lower.includes(qLower) &&
-        !(c.description?.toLowerCase().includes(qLower) ?? false)
-      ) {
-        continue;
+    const sessionMatches: Array<{ item: ComposerPopupItem; score: number }> =
+      [];
+    if (!isSkillOnlyQuery) {
+      for (const c of builtInCmds) {
+        const lower = c.name.toLowerCase();
+        if (!lower || seenCmdNames.has(lower)) continue;
+        const desc =
+          c.description && c.inputHint
+            ? `${c.description} · ${c.inputHint}`
+            : (c.description ?? c.inputHint);
+        const score = scorePopupCandidate(
+          lower,
+          desc?.toLowerCase() ?? "",
+          qLower,
+        );
+        if (score === null) continue;
+        seenCmdNames.add(lower);
+        sessionMatches.push({
+          score,
+          item: {
+            id: `cmd:${c.name}`,
+            label: `/${c.name}`,
+            insertText: `/${c.name}`,
+            kind: "insert",
+            section: "Commands",
+            icon: "command",
+            ...(desc !== undefined ? { description: desc } : {}),
+          },
+        });
       }
-      seenCmdNames.add(lower);
-      sessionMatches.push({
-        id: `cmd:${c.name}`,
-        label: `/${c.name}`,
-        insertText: `/${c.name}`,
-        kind: "insert",
-        icon: "command",
-        ...(c.description !== undefined ? { description: c.description } : {}),
-      });
     }
 
     const seenSkillNames = new Set<string>();
-    const mergedTail: ComposerPopupItem[] = [];
+    const mergedCommands: Array<{ item: ComposerPopupItem; score: number }> =
+      [];
+    const mergedSkills: Array<{ item: ComposerPopupItem; score: number }> = [];
     for (const item of nonActions) {
       const safeItem: ComposerPopupItem =
         item.kind === "action" ? { ...item, kind: "insert" } : item;
@@ -780,16 +832,43 @@ export function mountComposer(options: MountComposerOptions): MountedComposer {
         safeItem.icon === "skill" || safeItem.id.startsWith("skill:");
       if (isSkill) {
         if (!name || seenSkillNames.has(name)) continue;
+        const score =
+          qLower === "skill"
+            ? 0
+            : scorePopupCandidate(
+                name,
+                safeItem.description?.toLowerCase() ?? "",
+                skillFilterQuery,
+              );
+        if (score === null) continue;
         seenSkillNames.add(name);
-        mergedTail.push(safeItem);
+        mergedSkills.push({ item: safeItem, score });
       } else {
+        if (isSkillOnlyQuery) continue;
         if (!name || seenCmdNames.has(name)) continue;
+        const score = scorePopupCandidate(
+          name,
+          safeItem.description?.toLowerCase() ?? "",
+          qLower,
+        );
+        if (score === null) continue;
         seenCmdNames.add(name);
-        mergedTail.push(safeItem);
+        mergedCommands.push({ item: safeItem, score });
       }
     }
 
-    return [...actions, ...sessionMatches, ...mergedTail].slice(0, 24);
+    const sortByScore = (
+      list: Array<{ item: ComposerPopupItem; score: number }>,
+    ): ComposerPopupItem[] => {
+      if (!qLower) return list.map((e) => e.item);
+      return [...list].sort((a, b) => a.score - b.score).map((e) => e.item);
+    };
+
+    return [
+      ...sortByScore(actions),
+      ...sortByScore([...sessionMatches, ...mergedCommands]),
+      ...sortByScore(mergedSkills),
+    ].slice(0, 128);
   };
 
   const renderPopupItems = (items: readonly ComposerPopupItem[]) => {
@@ -906,8 +985,10 @@ export function mountComposer(options: MountComposerOptions): MountedComposer {
       return;
     }
     const match = scanComposerTrigger(textarea.value, caret);
-    closePopup();
-    if (!match) return;
+    if (!match) {
+      closePopup();
+      return;
+    }
 
     const reqId = ++popupReqSeq;
     const ctx: TriggerQueryContext = {
@@ -924,6 +1005,20 @@ export function mountComposer(options: MountComposerOptions): MountedComposer {
     };
     activeQueryContext = ctx;
     const qLower = match.query.toLowerCase();
+    let atPromptStart = true;
+    for (let i = match.replaceStart - 1; i >= 0; i -= 1) {
+      const code = textarea.value.charCodeAt(i);
+      if (
+        code !== 32 &&
+        code !== 9 &&
+        code !== 10 &&
+        code !== 13 &&
+        !/\s/.test(textarea.value[i]!)
+      ) {
+        atPromptStart = false;
+        break;
+      }
+    }
     const meta: ComposerPopupTriggerMeta = {
       sessionKey: sk,
       ...(currentActiveTurnId !== undefined
@@ -931,39 +1026,71 @@ export function mountComposer(options: MountComposerOptions): MountedComposer {
         : {}),
       workspaceKey: currentWorkspaceKey,
       agentId: currentAgentId,
+      trigger: match.kind,
+      atPromptStart,
     };
 
-    if (match.kind === "slash") {
+    if (match.kind === "slash" || match.kind === "skill") {
       const currentCmds = sessionCommands;
+      const triggerKind = match.kind;
       if (!options.slashCommands) {
-        renderPopupItems(mergeSlashPopupItems(currentCmds, [], qLower));
+        renderPopupItems(
+          mergeSlashPopupItems(currentCmds, [], qLower, triggerKind),
+        );
         return;
       }
-      void Promise.resolve(options.slashCommands(match.query, meta))
-        .then((extra) => {
-          if (reqId !== popupReqSeq || !isQueryContextLive(ctx)) return;
-          renderPopupItems(mergeSlashPopupItems(currentCmds, extra, qLower));
-        })
-        .catch(() => {
-          if (reqId === popupReqSeq) closePopup();
-        });
+      try {
+        const result = options.slashCommands(match.query, meta);
+        if (Array.isArray(result)) {
+          renderPopupItems(
+            mergeSlashPopupItems(currentCmds, result, qLower, triggerKind),
+          );
+          return;
+        }
+        hidePopupUi();
+        void Promise.resolve(result)
+          .then((extra) => {
+            if (reqId !== popupReqSeq || !isQueryContextLive(ctx)) return;
+            renderPopupItems(
+              mergeSlashPopupItems(currentCmds, extra, qLower, triggerKind),
+            );
+          })
+          .catch(() => {
+            if (reqId === popupReqSeq) closePopup();
+          });
+      } catch {
+        closePopup();
+      }
       return;
     }
 
     if (match.kind === "reference" && options.references) {
-      void Promise.resolve(options.references(match.query, meta))
-        .then((refs) => {
-          if (reqId !== popupReqSeq || !isQueryContextLive(ctx)) return;
-          const safeRefs: ComposerPopupItem[] = [];
-          for (const r of refs) {
-            if (safeRefs.length >= 24) break;
-            safeRefs.push(r.kind === "action" ? { ...r, kind: "insert" } : r);
-          }
-          renderPopupItems(safeRefs);
-        })
-        .catch(() => {
-          if (reqId === popupReqSeq) closePopup();
-        });
+      const renderSafeRefs = (refs: readonly ComposerPopupItem[]) => {
+        const safeRefs: ComposerPopupItem[] = [];
+        for (const r of refs) {
+          if (safeRefs.length >= 24) break;
+          safeRefs.push(r.kind === "action" ? { ...r, kind: "insert" } : r);
+        }
+        renderPopupItems(safeRefs);
+      };
+      try {
+        const result = options.references(match.query, meta);
+        if (Array.isArray(result)) {
+          renderSafeRefs(result);
+          return;
+        }
+        hidePopupUi();
+        void Promise.resolve(result)
+          .then((refs) => {
+            if (reqId !== popupReqSeq || !isQueryContextLive(ctx)) return;
+            renderSafeRefs(refs);
+          })
+          .catch(() => {
+            if (reqId === popupReqSeq) closePopup();
+          });
+      } catch {
+        closePopup();
+      }
       return;
     }
 

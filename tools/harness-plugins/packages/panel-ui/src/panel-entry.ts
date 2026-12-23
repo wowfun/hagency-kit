@@ -10,13 +10,20 @@ import {
 import type {
   ContextSeedCommit,
   ContextSeedPreview,
+  CreateWorkspaceEntryResult,
+  DeleteWorkspaceEntryResult,
   ListHostDirectoryResult,
   ListSlashItemsResult,
+  ListWorkspaceDirectoryResult,
   NativeSessionListPage,
   NativeSessionSummary,
   PermissionTier,
+  PinnedFileRecord,
   QueryWorkbenchSessionsResult,
   ReadTranscriptResult,
+  ReadWorkspaceFileResult,
+  RenameWorkspaceEntryResult,
+  RevealWorkspaceEntryResult,
   RuntimePreference,
   ScopePreferencesView,
   SearchWorkspaceFilesResult,
@@ -26,6 +33,7 @@ import type {
   WorkbenchEntrypoint,
   WorkbenchPanelSnapshot,
   WorkbenchWorkspaceGroup,
+  WriteWorkspaceFileResult,
 } from '../../core/src/types.js';
 import {
   buildWorkbenchOrganizerData,
@@ -38,14 +46,21 @@ import {
 import { createMcpAppClient, type McpAppClient } from './mcp-app-client.js';
 import {
   claimAndSendWakeNotice,
+  classifyFileReadMode,
   computeNextPollDelayMs,
   createWakeBanner,
+  decodeBase64ToUint8Array,
   el,
   errMsg,
   formatSideChatModelContextPayload,
   formatTierDescription,
   formatTierTitle,
+  makeCanonicalFileTabId,
   mkBanner,
+  normalizeClientRelativePath,
+  normalizeClientWorkspaceKey,
+  parseWorkspaceFileError,
+  resolveMarkdownWorkspaceLink,
   resolvePollWaitMs,
 } from './panel-helpers.js';
 import type {
@@ -53,12 +68,42 @@ import type {
   ComposerPopupTriggerMeta,
 } from './ui/composer.js';
 import { createBanner, type MountedBanner } from './ui/banner.js';
-import { createButton } from './ui/button.js';
+import { copyTextWithFallback, createButton } from './ui/button.js';
+import {
+  mountCompanionDock,
+  mountCompanionGuide,
+  type CompanionGuideEntry,
+  type MountedCompanionDock,
+  type MountedCompanionGuide,
+} from './ui/companion-dock.js';
 import {
   mountDirectoryPicker,
   type MountedDirectoryPicker,
 } from './ui/directory-picker.js';
-import { createIcon, setButtonIcon } from './ui/icons.js';
+import {
+  computeDisambiguatedFileDescriptions,
+  createWorkspaceFileTreeController,
+  getTreeParentRelativePath,
+  joinWorkspaceAbsolutePath,
+  type DisambiguatableFileEntry,
+  type FileTreeEntryKind,
+  type WorkspaceFileTreeController,
+} from './ui/file-tree-controller.js';
+import {
+  mountFileNavigator,
+  mountFilesPage,
+  type FileTreeMutationCallbacks,
+  type MountedFileNavigator,
+  type MountedFilesPage,
+} from './ui/file-tree.js';
+import {
+  mountFileViewer,
+  type FileViewerDocument,
+  type FileViewerSelectionContext,
+  type MountedFileViewer,
+} from './ui/file-viewer.js';
+import { classifyFileIcon, createIcon, setButtonIcon } from './ui/icons.js';
+import type { MenuEntryDescriptor } from './ui/menu.js';
 import {
   mountSessionOrganizer,
   type MountedSessionOrganizer,
@@ -231,6 +276,8 @@ export function PanelApp(
   let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined;
   let entrypoint: WorkbenchEntrypoint = 'global';
   let workspaceGroups: WorkbenchWorkspaceGroup[] = [];
+  let pinnedSessions: SessionSummary[] = [];
+  let pinnedFiles: PinnedFileRecord[] = [];
   let archivedSessions: SessionSummary[] = [];
   let archivedLoaded = false;
   let showArchived = false;
@@ -398,6 +445,10 @@ export function PanelApp(
       queryGeneration += 1;
       nativeQueryGeneration += 1;
       archivedLoaded = false;
+      invalidateSlashItemsCache();
+      sessionCommandsRevisionSeen.clear();
+      referenceSearchCache.clear();
+      lastOrganizerSignature = '';
       primaryPane?.bridge.resetForDaemonRestart();
       companionPane?.bridge.resetForDaemonRestart();
       viewerBridge?.resetForDaemonRestart();
@@ -430,7 +481,71 @@ export function PanelApp(
   let viewerUnwaitedEmptyStreak = 0;
 
   // Workbench state (`ui://extra/workbench.html`)
+  const GUIDE_TAB_ID = 'guide';
+  const SIDE_CHAT_TAB_ID = 'side-chat';
+  const FILES_TAB_ID = 'files';
+  const MAX_MOUNTED_CLEAN_VIEWERS = 6;
+  const INITIAL_FILE_READ_BYTES = 131_072;
+  const MAX_EDITABLE_FILE_BYTES = 1_048_576;
+
+  interface OpenFileTabRecord {
+    tabId: string;
+    workspaceCwd: string;
+    relativePath: string;
+    readonly hostEl: HTMLDivElement;
+    viewer: MountedFileViewer;
+    loadGeneration: number;
+    lastAccessedAt: number;
+    needsInitialLoad?: boolean;
+    pendingRevealLine?: number;
+    pendingScrollHeading?: string;
+  }
+
+  interface SessionDockState {
+    companionOpen: boolean;
+    companionFullscreen: boolean;
+    hasExplicitOpenPreference: boolean;
+    userExplicitlyClosedDock: boolean;
+    tabOrder: string[];
+    activeTabId: string | null;
+    filesWorkspaceCwd: string | null;
+    inlineNavigatorOpen: boolean;
+    sideChatSessionId: string | null;
+    sideChatDraftCwd: string | null;
+  }
+
   let shell: MountedWorkbenchShell | undefined;
+  let companionDock: MountedCompanionDock | undefined;
+  let guideParkHost: HTMLDivElement | undefined;
+  let companionGuide: MountedCompanionGuide | undefined;
+  let companionParkHost: HTMLDivElement | undefined;
+  let filesParkHost: HTMLDivElement | undefined;
+  let fileTabsParkHost: HTMLDivElement | undefined;
+  let filesPage: MountedFilesPage | undefined;
+  let activeFilesWorkspaceCwd: string | null = null;
+  const fileControllersByWsKey = new Map<string, WorkspaceFileTreeController>();
+  let inlineNavigator: MountedFileNavigator | undefined;
+  let inlineNavigatorOpen = false;
+  let inlineNavigatorWorkspaceCwd: string | null = null;
+  const fileTabsById = new Map<string, OpenFileTabRecord>();
+  const openPinnedFileTabIds = new Set<string>();
+  const dockStateByContextKey = new Map<string, SessionDockState>();
+  let activePrimaryContextKey: string | null = null;
+  let companionBoundContextKey: string | null = null;
+  let switchingDockContext = false;
+  let fileTabAccessSeq = 0;
+  let sideChatLastSessionId: string | undefined;
+  let sideChatLastState: string | undefined;
+  let sideChatUnreadAttention = false;
+  let sideChatLastStatus: 'idle' | 'running' | 'requires_action' | 'attention' = 'idle';
+  let cachedAuthWorkspacesSnapshot: WorkbenchPanelSnapshot | undefined;
+  let cachedAuthWorkspacesGroups: readonly WorkbenchWorkspaceGroup[] | undefined;
+  let cachedAuthWorkspacesPrimaryCwd: string | undefined;
+  let cachedAuthWorkspacesCompanionCwd: string | undefined;
+  let cachedAuthWorkspaces: readonly string[] = [];
+  let userSelectedPrimaryWorkspace = false;
+  let bootedAsFilesEntrypoint = false;
+
   let organizer: MountedSessionOrganizer | undefined;
   let lastOrganizerSignature = '';
   let directoryPicker: MountedDirectoryPicker | undefined;
@@ -617,6 +732,8 @@ export function PanelApp(
       const hit = grp.sessions.find((s) => s.sessionId === sessionId);
       if (hit) return hit;
     }
+    const pinnedHit = pinnedSessions.find((s) => s.sessionId === sessionId);
+    if (pinnedHit) return pinnedHit;
     return archivedSessions.find((s) => s.sessionId === sessionId);
   }
 
@@ -719,11 +836,23 @@ export function PanelApp(
       }
     }
 
+    if (updated.pinned && !updated.archived && (includeSubagents || updated.role !== 'subagent')) {
+      const idx = pinnedSessions.findIndex((s) => s.sessionId === updated.sessionId);
+      pinnedSessions = (
+        idx >= 0
+          ? pinnedSessions.map((s, i) => (i === idx ? updated : s))
+          : [updated, ...pinnedSessions]
+      ).sort((a, b) => b.updatedAt - a.updatedAt);
+    } else {
+      pinnedSessions = pinnedSessions.filter((s) => s.sessionId !== updated.sessionId);
+    }
+
     primaryPane?.syncUpdatedSession(updated);
     if (shell?.getLayout().companionOpen || companionPane?.bridge.getActiveSessionId()) {
       companionPane?.syncUpdatedSession(updated);
     }
     syncWorkbenchOrganizer();
+    syncSideChatTabStatus();
     if (pinnedChangedInPaginatedGroup) {
       void queryWorkbenchSessions();
     }
@@ -745,10 +874,13 @@ export function PanelApp(
         ),
       };
     });
+    pinnedSessions = pinnedSessions.filter((s) => s.sessionId !== sessionId);
     archivedSessions = archivedSessions.filter((s) => s.sessionId !== sessionId);
     primaryPane?.handleSessionDeleted(sessionId);
     companionPane?.handleSessionDeleted(sessionId);
+    cleanupDeletedSessionDockState(sessionId);
     syncWorkbenchOrganizer();
+    syncSideChatTabStatus();
   }
 
   function resolveChoiceContextForSummary(summary?: SessionSummary): ChoiceContextInput {
@@ -764,6 +896,388 @@ export function PanelApp(
       catalog,
       controlsReadOnly,
     };
+  }
+
+  const SLASH_ITEMS_FRESH_TTL_MS = 30_000;
+  const SLASH_ITEMS_STALE_TTL_MS = 120_000;
+  const SLASH_ITEMS_CACHE_MAX_ENTRIES = 32;
+
+  interface CachedSlashItemsEntry {
+    readonly key: string;
+    readonly sessionId?: string;
+    readonly cwd?: string;
+    readonly data: ListSlashItemsResult;
+    readonly fetchedAt: number;
+  }
+
+  interface InFlightSlashItemsRecord {
+    readonly sessionId?: string;
+    readonly cwd?: string;
+    readonly promise: Promise<ListSlashItemsResult | undefined>;
+    invalidated: boolean;
+  }
+
+  interface SlashItemsLookupParams {
+    readonly sessionId?: string;
+    readonly cwd?: string;
+    readonly agentId?: string;
+  }
+
+  const slashItemsCache = new Map<string, CachedSlashItemsEntry>();
+  const slashItemsInFlight = new Map<string, InFlightSlashItemsRecord>();
+  const sessionCommandsRevisionSeen = new Map<string, number>();
+  const SESSION_COMMANDS_REVISION_MAX = 128;
+
+  const REFERENCE_SEARCH_DEBOUNCE_MS = 150;
+  const REFERENCE_SEARCH_CACHE_TTL_MS = 8_000;
+  const REFERENCE_SEARCH_CACHE_MAX = 16;
+  const referenceSearchCache = new Map<
+    string,
+    { readonly expiresAt: number; readonly items: readonly ComposerPopupItem[] }
+  >();
+  let referenceSearchSeq = 0;
+  let referenceSearchTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingReferenceResolve: ((items: readonly ComposerPopupItem[]) => void) | undefined;
+
+  function clearPendingReferenceSearch(): void {
+    if (referenceSearchTimer !== undefined) {
+      clearTimeout(referenceSearchTimer);
+      referenceSearchTimer = undefined;
+    }
+    if (pendingReferenceResolve) {
+      const resolvePrev = pendingReferenceResolve;
+      pendingReferenceResolve = undefined;
+      resolvePrev([]);
+    }
+  }
+
+  function mapWorkspaceSearchItemsToComposerPopup(
+    found: SearchWorkspaceFilesResult | undefined,
+  ): readonly ComposerPopupItem[] {
+    if (!found?.items?.length) return [];
+    const truncHint = found.truncated ? 'Workspace index capped at 20,000 entries' : undefined;
+    return found.items.map((entry): ComposerPopupItem =>
+      entry.kind === 'directory'
+        ? {
+            id: `dir:${entry.path}`,
+            label: `@${entry.path}/`,
+            insertText: formatComposerReferenceToken(entry.path, { drilldown: true }),
+            kind: 'drilldown',
+            icon: 'folder',
+            ...(truncHint ? { truncatedHint: truncHint } : {}),
+          }
+        : {
+            id: `file:${entry.path}`,
+            label: `@${entry.path}`,
+            insertText: formatComposerReferenceToken(entry.path),
+            kind: 'insert',
+            icon: 'file',
+            ...(truncHint ? { truncatedHint: truncHint } : {}),
+          },
+    );
+  }
+
+  function searchWorkspaceReferencesDebounced(params: {
+    readonly sessionId?: string;
+    readonly cwd?: string;
+    readonly query: string;
+  }): Promise<readonly ComposerPopupItem[]> {
+    const scopeKey = params.sessionId
+      ? `s:${params.sessionId}`
+      : params.cwd && !isFallbackRootCwd(params.cwd)
+        ? `d:${normalizeClientWorkspaceKey(params.cwd) || params.cwd}`
+        : '';
+    if (closed || !scopeKey) return Promise.resolve([]);
+
+    const cacheKey = `${scopeKey}\u0000${params.query}`;
+    const now = Date.now();
+    const cached = referenceSearchCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      referenceSearchCache.delete(cacheKey);
+      referenceSearchCache.set(cacheKey, cached);
+      clearPendingReferenceSearch();
+      return Promise.resolve(cached.items);
+    }
+
+    clearPendingReferenceSearch();
+    const mySeq = ++referenceSearchSeq;
+    const isImmediate = params.query.length === 0 || params.query.endsWith('/');
+
+    const runQuery = async (): Promise<readonly ComposerPopupItem[]> => {
+      if (closed || mySeq !== referenceSearchSeq) return [];
+      const res = await app
+        .callActionTool('app_search_workspace_files', {
+          ...(params.sessionId ? { sessionId: params.sessionId } : { cwd: params.cwd }),
+          query: params.query,
+          limit: 24,
+        })
+        .catch(() => undefined);
+      if (closed || mySeq !== referenceSearchSeq || !res || res.isError) return [];
+      const found = res.structuredContent as unknown as SearchWorkspaceFilesResult | undefined;
+      const items = mapWorkspaceSearchItemsToComposerPopup(found);
+      if (
+        !referenceSearchCache.has(cacheKey) &&
+        referenceSearchCache.size >= REFERENCE_SEARCH_CACHE_MAX
+      ) {
+        const oldest = referenceSearchCache.keys().next().value;
+        if (oldest !== undefined) referenceSearchCache.delete(oldest);
+      }
+      referenceSearchCache.set(cacheKey, {
+        expiresAt: Date.now() + REFERENCE_SEARCH_CACHE_TTL_MS,
+        items,
+      });
+      return items;
+    };
+
+    if (isImmediate) {
+      return runQuery();
+    }
+
+    return new Promise<readonly ComposerPopupItem[]>((resolve) => {
+      pendingReferenceResolve = resolve;
+      referenceSearchTimer = setTimeout(() => {
+        referenceSearchTimer = undefined;
+        if (pendingReferenceResolve === resolve) {
+          pendingReferenceResolve = undefined;
+        }
+        void runQuery().then(resolve);
+      }, REFERENCE_SEARCH_DEBOUNCE_MS);
+    });
+  }
+
+  function makeSlashCacheKey(params: SlashItemsLookupParams): string | undefined {
+    const scope = params.sessionId
+      ? `s:${params.sessionId}`
+      : params.cwd && !isFallbackRootCwd(params.cwd)
+        ? `d:${normalizeClientWorkspaceKey(params.cwd) || params.cwd}`
+        : '';
+    if (!scope) return undefined;
+    return `${scope}\u0000${params.agentId?.trim() ?? ''}`;
+  }
+
+  function matchesSlashScope(
+    entry: { readonly sessionId?: string; readonly cwd?: string },
+    scope: { readonly sessionId?: string; readonly cwd?: string },
+  ): boolean {
+    if (scope.sessionId && entry.sessionId === scope.sessionId) return true;
+    if (scope.cwd) {
+      const targetWsKey = normalizeClientWorkspaceKey(scope.cwd);
+      const entryWsKey = entry.cwd ? normalizeClientWorkspaceKey(entry.cwd) : '';
+      if (targetWsKey && entryWsKey && entryWsKey === targetWsKey) return true;
+    }
+    return false;
+  }
+
+  function hasCachedSlashItemsForSession(sessionId: string): boolean {
+    for (const entry of slashItemsCache.values()) {
+      if (entry.sessionId === sessionId) return true;
+    }
+    return false;
+  }
+
+  function invalidateSlashItemsCache(scope?: {
+    readonly sessionId?: string;
+    readonly cwd?: string;
+  }): void {
+    referenceSearchCache.clear();
+    if (!scope) {
+      slashItemsCache.clear();
+      for (const rec of slashItemsInFlight.values()) {
+        rec.invalidated = true;
+      }
+      slashItemsInFlight.clear();
+      return;
+    }
+    for (const [key, entry] of slashItemsCache) {
+      if (matchesSlashScope(entry, scope)) {
+        slashItemsCache.delete(key);
+      }
+    }
+    for (const [key, rec] of slashItemsInFlight) {
+      if (matchesSlashScope(rec, scope)) {
+        rec.invalidated = true;
+        slashItemsInFlight.delete(key);
+      }
+    }
+  }
+
+  function recordSlashItemsCache(
+    key: string,
+    params: SlashItemsLookupParams,
+    data: ListSlashItemsResult,
+  ): void {
+    if (closed) return;
+    if (slashItemsCache.has(key)) {
+      slashItemsCache.delete(key);
+    } else if (slashItemsCache.size >= SLASH_ITEMS_CACHE_MAX_ENTRIES) {
+      const oldestKey = slashItemsCache.keys().next().value;
+      if (oldestKey !== undefined) slashItemsCache.delete(oldestKey);
+    }
+    slashItemsCache.set(key, {
+      key,
+      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      ...(data.cwd || params.cwd ? { cwd: data.cwd ?? params.cwd } : {}),
+      data,
+      fetchedAt: Date.now(),
+    });
+  }
+
+  function fetchSlashItemsFromServer(
+    key: string,
+    params: SlashItemsLookupParams,
+  ): Promise<ListSlashItemsResult | undefined> {
+    const existing = slashItemsInFlight.get(key);
+    if (existing) return existing.promise;
+
+    const record: InFlightSlashItemsRecord = {
+      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      ...(params.cwd ? { cwd: params.cwd } : {}),
+      promise: Promise.resolve(undefined),
+      invalidated: false,
+    };
+
+    const task = Promise.resolve(
+      app.callActionTool('app_list_slash_items', {
+        ...(params.sessionId ? { sessionId: params.sessionId } : { cwd: params.cwd }),
+        ...(params.agentId ? { agentId: params.agentId } : {}),
+        query: '',
+      }),
+    )
+      .then((res) => {
+        if (closed || !res || res.isError) return undefined;
+        const found = res.structuredContent as unknown as ListSlashItemsResult | undefined;
+        if (!found || !Array.isArray(found.skills)) return undefined;
+        if (!record.invalidated) {
+          recordSlashItemsCache(key, params, found);
+        }
+        return found;
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (slashItemsInFlight.get(key) === record) {
+          slashItemsInFlight.delete(key);
+        }
+      });
+
+    const liveRecord: InFlightSlashItemsRecord = Object.assign(record, { promise: task });
+    slashItemsInFlight.set(key, liveRecord);
+    return task;
+  }
+
+  function lookupOrFetchSlashItems(
+    params: SlashItemsLookupParams,
+  ):
+    | { readonly hit: true; readonly data: ListSlashItemsResult }
+    | { readonly hit: false; readonly promise: Promise<ListSlashItemsResult | undefined> }
+    | undefined {
+    if (closed || viewerReadOnly) return undefined;
+    const key = makeSlashCacheKey(params);
+    if (!key) return undefined;
+    const cached = slashItemsCache.get(key);
+    if (cached) {
+      const ageMs = Date.now() - cached.fetchedAt;
+      if (ageMs < SLASH_ITEMS_FRESH_TTL_MS) {
+        return { hit: true, data: cached.data };
+      }
+      if (ageMs < SLASH_ITEMS_STALE_TTL_MS) {
+        void fetchSlashItemsFromServer(key, params);
+        return { hit: true, data: cached.data };
+      }
+      slashItemsCache.delete(key);
+    }
+    return { hit: false, promise: fetchSlashItemsFromServer(key, params) };
+  }
+
+  function prefetchSlashItems(params: SlashItemsLookupParams): void {
+    if (closed || viewerReadOnly) return;
+    const key = makeSlashCacheKey(params);
+    if (!key) return;
+    const cached = slashItemsCache.get(key);
+    if (cached && Date.now() - cached.fetchedAt < SLASH_ITEMS_FRESH_TTL_MS) {
+      return;
+    }
+    void fetchSlashItemsFromServer(key, params);
+  }
+
+  function noteSessionCommandsRevision(page: ReadTranscriptResult): void {
+    const pageSid = page.session?.sessionId;
+    if (!pageSid || page.commandsRevision === undefined) return;
+    const prevRev = sessionCommandsRevisionSeen.get(pageSid);
+    if (sessionCommandsRevisionSeen.has(pageSid)) {
+      sessionCommandsRevisionSeen.delete(pageSid);
+    } else if (sessionCommandsRevisionSeen.size >= SESSION_COMMANDS_REVISION_MAX) {
+      const oldest = sessionCommandsRevisionSeen.keys().next().value;
+      if (oldest !== undefined) sessionCommandsRevisionSeen.delete(oldest);
+    }
+    sessionCommandsRevisionSeen.set(pageSid, page.commandsRevision);
+    if (
+      (prevRev !== undefined && prevRev !== page.commandsRevision) ||
+      (prevRev === undefined &&
+        page.commandsRevision > 0 &&
+        hasCachedSlashItemsForSession(pageSid))
+    ) {
+      invalidateSlashItemsCache({ sessionId: pageSid });
+      prefetchSlashItems({
+        sessionId: pageSid,
+        ...(page.session?.cwd ? { cwd: page.session.cwd } : {}),
+        ...(page.session?.agentId ? { agentId: page.session.agentId } : {}),
+      });
+    }
+  }
+
+  function appendSlashItemsFromResult(
+    items: ComposerPopupItem[],
+    found: ListSlashItemsResult,
+    opts: {
+      readonly isSkillTrigger: boolean;
+      readonly atPromptStart: boolean;
+      readonly skillSigil: '$' | '/';
+      readonly includeScopeLabel: boolean;
+    },
+  ): void {
+    if (!opts.isSkillTrigger && opts.atPromptStart) {
+      for (const cmd of found.commands ?? []) {
+        const cmdDesc =
+          cmd.description && cmd.inputHint
+            ? `${cmd.description} · ${cmd.inputHint}`
+            : (cmd.description ?? cmd.inputHint);
+        items.push({
+          id: `cmd:${cmd.name}`,
+          label: `/${cmd.name}`,
+          insertText: `/${cmd.name}`,
+          kind: 'insert',
+          section: 'Commands',
+          icon: 'command',
+          ...(cmdDesc ? { description: cmdDesc } : {}),
+        });
+      }
+    }
+    const truncHint = found.truncated
+      ? 'Some skills omitted (128 directory limit)'
+      : undefined;
+    for (const sk of found.skills ?? []) {
+      const scopeLabel = opts.includeScopeLabel
+        ? sk.scope === 'user'
+          ? 'User skill'
+          : sk.scope === 'agent'
+            ? 'Agent skill'
+            : undefined
+        : undefined;
+      const desc =
+        sk.description && scopeLabel
+          ? `${sk.description} (${scopeLabel})`
+          : (sk.description ?? scopeLabel);
+      items.push({
+        id: `skill:${sk.name}`,
+        label: `${opts.skillSigil}${sk.name}`,
+        insertText: `${opts.skillSigil}${sk.name}`,
+        kind: 'insert',
+        section: 'Skills',
+        icon: 'skill',
+        ...(desc ? { description: desc } : {}),
+        ...(truncHint ? { truncatedHint: truncHint } : {}),
+      });
+    }
   }
 
   function ensureAgentCatalogProbed(
@@ -907,6 +1421,7 @@ export function PanelApp(
             ? Boolean(page.session.capabilities.steer)
             : page.session?.allowedActions?.canSend !== false);
         host.dataset.composerDisabled = !viewerReadOnly && !canSend ? 'true' : 'false';
+        noteSessionCommandsRevision(page);
         syncWakeBanners(page);
       },
       onError: showError,
@@ -931,14 +1446,17 @@ export function PanelApp(
         deny: 'Deny action',
         cancel: 'Cancel turn',
       },
-      slashCommands: async (
+      slashCommands: (
         query: string,
         meta: ComposerPopupTriggerMeta,
-      ): Promise<readonly ComposerPopupItem[]> => {
+      ): readonly ComposerPopupItem[] | Promise<readonly ComposerPopupItem[]> => {
         if (viewerReadOnly || !viewerBoundSessionId) return [];
+        const isSkillTrigger = meta.trigger === 'skill';
+        const atPromptStart = meta.atPromptStart !== false;
+        const skillSigil: '$' | '/' = isSkillTrigger ? '$' : '/';
         const qLower = query.trim().toLowerCase();
         const items: ComposerPopupItem[] = [];
-        if (meta.activeTurnId && 'interrupt'.includes(qLower)) {
+        if (!isSkillTrigger && atPromptStart && meta.activeTurnId && 'interrupt'.includes(qLower)) {
           const capturedTurnId = meta.activeTurnId;
           const capturedKey = meta.sessionKey;
           items.push({
@@ -956,66 +1474,42 @@ export function PanelApp(
             },
           });
         }
-        const res = await app
-          .callActionTool('app_list_slash_items', {
-            sessionId: viewerBoundSessionId,
-            query,
-          })
-          .catch(() => undefined);
-        if (!res || res.isError) return items;
-        const found = res.structuredContent as unknown as ListSlashItemsResult | undefined;
-        if (!found) return items;
-        const truncHint = found.truncated
-          ? 'Some skills omitted (128 directory limit)'
-          : undefined;
-        for (const sk of found.skills ?? []) {
-          items.push({
-            id: `skill:${sk.name}`,
-            label: `/${sk.name}`,
-            insertText: `/${sk.name}`,
-            kind: 'insert',
-            section: 'Skills',
-            icon: 'skill',
-            ...(sk.description ? { description: sk.description } : {}),
-            ...(truncHint ? { truncatedHint: truncHint } : {}),
+        const activeSummary = bridge.getActiveSummary();
+        const targetAgentId =
+          meta.agentId?.trim() || activeSummary?.agentId || snapshot?.activeAgentId;
+        const lookup = lookupOrFetchSlashItems({
+          sessionId: viewerBoundSessionId,
+          ...(activeSummary?.cwd ? { cwd: activeSummary.cwd } : {}),
+          ...(targetAgentId ? { agentId: targetAgentId } : {}),
+        });
+        if (!lookup) return items;
+        if (lookup.hit) {
+          appendSlashItemsFromResult(items, lookup.data, {
+            isSkillTrigger,
+            atPromptStart,
+            skillSigil,
+            includeScopeLabel: false,
           });
+          return items;
         }
-        return items;
+        return lookup.promise.then((found) => {
+          if (found) {
+            appendSlashItemsFromResult(items, found, {
+              isSkillTrigger,
+              atPromptStart,
+              skillSigil,
+              includeScopeLabel: false,
+            });
+          }
+          return items;
+        });
       },
-      references: async (query: string): Promise<readonly ComposerPopupItem[]> => {
-        if (viewerReadOnly || !viewerBoundSessionId) return [];
-        const res = await app
-          .callActionTool('app_search_workspace_files', {
-            sessionId: viewerBoundSessionId,
-            query,
-            limit: 24,
-          })
-          .catch(() => undefined);
-        if (!res || res.isError) return [];
-        const found = res.structuredContent as unknown as SearchWorkspaceFilesResult | undefined;
-        if (!found?.items?.length) return [];
-        const truncHint = found.truncated
-          ? 'Workspace index capped at 20,000 entries'
-          : undefined;
-        return found.items.map((entry): ComposerPopupItem =>
-          entry.kind === 'directory'
-            ? {
-                id: `dir:${entry.path}`,
-                label: `@${entry.path}/`,
-                insertText: formatComposerReferenceToken(entry.path, { drilldown: true }),
-                kind: 'drilldown',
-                icon: 'folder',
-                ...(truncHint ? { truncatedHint: truncHint } : {}),
-              }
-            : {
-                id: `file:${entry.path}`,
-                label: `@${entry.path}`,
-                insertText: formatComposerReferenceToken(entry.path),
-                kind: 'insert',
-                icon: 'file',
-                ...(truncHint ? { truncatedHint: truncHint } : {}),
-              },
-        );
+      references: (query: string): Promise<readonly ComposerPopupItem[]> => {
+        if (viewerReadOnly || !viewerBoundSessionId) return Promise.resolve([]);
+        return searchWorkspaceReferencesDebounced({
+          sessionId: viewerBoundSessionId,
+          query,
+        });
       },
       onSend: (sk) => {
         if (viewerReadOnly) return;
@@ -1214,6 +1708,13 @@ export function PanelApp(
         viewerCtx,
       );
     }
+    if (!viewerReadOnly) {
+      prefetchSlashItems({
+        sessionId: viewerBoundSessionId,
+        ...(summary?.cwd ? { cwd: summary.cwd } : {}),
+        ...(summary?.agentId ? { agentId: summary.agentId } : {}),
+      });
+    }
     const idSlot = mainEl.querySelector<HTMLElement>('.panel-identity-slot');
     if (idSlot) {
       const titleText =
@@ -1239,6 +1740,7 @@ export function PanelApp(
     readonly historyTriggerHost: HTMLElement;
     getCurrentCwd(): string;
     getActiveAgentId(): string | undefined;
+    hasActiveDraftContent(): boolean;
     attachDraftSeedIfUnstarted(cwd: string, seed: ContextSeedPreview | null): void;
     openOrReuseDraft(cwd?: string, explicitSeed?: ContextSeedPreview | null): void;
     openSession(sessionId: string): void;
@@ -1253,6 +1755,7 @@ export function PanelApp(
     syncHeaderVisibility(layout: WorkbenchLayoutSnapshot): void;
     refreshDraftContextSeed(draft: EphemeralDraftRecord): Promise<void>;
     dismissDraftContextSeed(draft: EphemeralDraftRecord): void;
+    migrateDraftScope(fromScope: string, toScope: string): void;
     pausePolling(): void;
     resumePolling(): void;
     destroy(): void;
@@ -1427,6 +1930,8 @@ export function PanelApp(
     mountHost.appendChild(paneEl);
 
     const draftsByCwd = new Map<string, EphemeralDraftRecord>();
+    const draftMapKey = (cwd: string): string =>
+      paneId === 'companion' ? `${activePrimaryContextKey ?? 'global'}\u0000${cwd}` : cwd;
     let currentCwd = '';
     let activeDraft: EphemeralDraftRecord | undefined;
     let pollTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1472,14 +1977,14 @@ export function PanelApp(
 
     if (paneId === 'primary') {
       const splitBtn = createButton({
-        label: 'Extra Side Chat',
+        label: '',
         variant: 'ghost',
         onClick: () => {
           void toggleCompanionSplitFromPrimary();
         },
       });
-      splitBtn.prepend(createIcon({ doc, name: 'panel-right', size: 14 }));
-      splitBtn.title = 'Toggle Extra Side Chat split';
+      setButtonIcon(splitBtn, 'panel-right', 'Toggle right panel');
+      splitBtn.title = 'Toggle right panel';
       splitBtn.dataset.action = 'toggle-companion-split';
       splitBtn.classList.add('panel-split-toggle');
       splitToggleBtn = splitBtn;
@@ -1494,19 +1999,7 @@ export function PanelApp(
       prefsBtn.dataset.action = 'open-preferences';
       primaryPrefsBtn = prefsBtn;
 
-      headerTrailing.append(splitBtn, prefsBtn);
-    } else {
-      const closeSplitBtn = createButton({
-        label: '',
-        variant: 'ghost',
-        onClick: () => {
-          shell?.setCompanionOpen(false);
-        },
-      });
-      setButtonIcon(closeSplitBtn, 'close', 'Close Extra Side Chat split');
-      closeSplitBtn.title = 'Close Extra Side Chat split';
-      closeSplitBtn.dataset.action = 'close-companion-split';
-      headerTrailing.appendChild(closeSplitBtn);
+      headerTrailing.append(prefsBtn, splitBtn);
     }
 
     const bridge = createPanelConversationBridge({
@@ -1522,6 +2015,7 @@ export function PanelApp(
         if (paneId === 'primary') {
           syncWakeBanners(page);
         }
+        noteSessionCommandsRevision(page);
         syncPaneChrome(false);
       },
       onError: showError,
@@ -1531,10 +2025,16 @@ export function PanelApp(
       doc,
       items: [],
       onSelect(item) {
+        if (paneId === 'primary') {
+          userSelectedPrimaryWorkspace = true;
+        }
         switchDraftWorkspace(item.path);
       },
       onAddWorkspace() {
         openDirectoryModal(currentCwd || snapshot?.defaultWorkspaceCwd, wsPicker.trigger, (picked) => {
+          if (paneId === 'primary') {
+            userSelectedPrimaryWorkspace = true;
+          }
           switchDraftWorkspace(picked);
         });
       },
@@ -1579,6 +2079,24 @@ export function PanelApp(
         composerWorkspace: wsPicker.element,
         composerAccessory,
       },
+      markdownDelegates: {
+        isWorkspacePath: (candidate) => {
+          const baseCwd =
+            bridge.getActiveSummary()?.cwd || currentCwd || snapshot?.defaultWorkspaceCwd;
+          return (
+            resolveMarkdownWorkspaceLink({
+              rawUri: candidate,
+              ...(baseCwd ? { baseWorkspaceCwd: baseCwd } : {}),
+              authorizedWorkspaces: getAuthorizedWorkspacesForLinks(),
+            })?.kind === 'file'
+          );
+        },
+        onOpenFile: (uri) => {
+          const baseCwd =
+            bridge.getActiveSummary()?.cwd || currentCwd || snapshot?.defaultWorkspaceCwd;
+          handleMarkdownLinkClick(uri, baseCwd, undefined);
+        },
+      },
       labels: {
         placeholder: 'Message extra agent…',
         emptyHeroTitle: paneId === 'companion' ? 'Extra Side Chat' : 'Extra Harness',
@@ -1596,100 +2114,153 @@ export function PanelApp(
                 ? 'Model'
                 : cfg.name,
       },
-      slashCommands: async (
+      slashCommands: (
         query: string,
         meta: ComposerPopupTriggerMeta,
-      ): Promise<readonly ComposerPopupItem[]> => {
+      ): readonly ComposerPopupItem[] | Promise<readonly ComposerPopupItem[]> => {
+        const isSkillTrigger = meta.trigger === 'skill';
+        const atPromptStart = meta.atPromptStart !== false;
+        const skillSigil: '$' | '/' = isSkillTrigger ? '$' : '/';
         const qLower = query.trim().toLowerCase();
         const items: ComposerPopupItem[] = [];
-        if ('new'.includes(qLower)) {
-          items.push({
-            id: 'act:new',
-            label: '/new',
-            insertText: '/new',
-            kind: 'action',
-            section: 'Actions',
-            icon: 'command',
-            description: 'Start a new session in this workspace',
-            onSelect: () => {
-              void startFreshPaneDraft();
-            },
-          });
-        }
-        if (entrypoint === 'aux_pane' && activeDraft && bridge.isShowingDraft() && 'context'.includes(qLower)) {
-          const capturedDraft = activeDraft;
-          items.push({
-            id: 'act:context',
-            label: '/context',
-            insertText: '/context',
-            kind: 'action',
-            section: 'Actions',
-            icon: 'command',
-            description: 'Include recent main chat context in this draft',
-            onSelect: () => {
-              capturedDraft.contextAffirmativelyChosen = true;
-              void refreshDraftContextSeed(capturedDraft);
-            },
-          });
-        }
-        if (meta.activeTurnId && 'interrupt'.includes(qLower)) {
-          const capturedTurnId = meta.activeTurnId;
-          const capturedKey = meta.sessionKey;
-          items.push({
-            id: 'act:interrupt',
-            label: '/interrupt',
-            insertText: '/interrupt',
-            kind: 'action',
-            section: 'Actions',
-            icon: 'command',
-            description: 'Stop active turn',
-            onSelect: () => {
-              void bridge.interruptTurn(capturedKey, capturedTurnId).then(() => {
-                void pollPane();
-              });
-            },
-          });
+        const sid = bridge.getSessionIdForKey(meta.sessionKey);
+        const knownSession = sid ? findKnownSession(sid) : undefined;
+        const canEditChoices = !meta.activeTurnId && knownSession?.allowedActions?.canEditChoices !== false;
+
+        if (!isSkillTrigger && atPromptStart) {
+          if ('new'.includes(qLower)) {
+            items.push({
+              id: 'act:new',
+              label: '/new',
+              insertText: '/new',
+              kind: 'action',
+              section: 'Actions',
+              icon: 'command',
+              description: 'Start a new session in this workspace',
+              onSelect: () => {
+                void startFreshPaneDraft();
+              },
+            });
+          }
+          if (entrypoint === 'aux_pane' && activeDraft && bridge.isShowingDraft() && 'context'.includes(qLower)) {
+            const capturedDraft = activeDraft;
+            items.push({
+              id: 'act:context',
+              label: '/context',
+              insertText: '/context',
+              kind: 'action',
+              section: 'Actions',
+              icon: 'command',
+              description: 'Include recent main chat context in this draft',
+              onSelect: () => {
+                capturedDraft.contextAffirmativelyChosen = true;
+                void refreshDraftContextSeed(capturedDraft);
+              },
+            });
+          }
+          if (meta.activeTurnId && 'interrupt'.includes(qLower)) {
+            const capturedTurnId = meta.activeTurnId;
+            const capturedKey = meta.sessionKey;
+            items.push({
+              id: 'act:interrupt',
+              label: '/interrupt',
+              insertText: '/interrupt',
+              kind: 'action',
+              section: 'Actions',
+              icon: 'command',
+              description: 'Stop active turn',
+              onSelect: () => {
+                void bridge.interruptTurn(capturedKey, capturedTurnId).then(() => {
+                  void pollPane();
+                });
+              },
+            });
+          }
+          if (canEditChoices && 'model'.includes(qLower)) {
+            items.push({
+              id: 'act:model',
+              label: '/model',
+              insertText: '/model',
+              kind: 'action',
+              section: 'Actions',
+              icon: 'command',
+              description: 'Switch model for this session',
+              onSelect: () => {
+                const btn = paneEl.querySelector<HTMLButtonElement>('.aui-composer__model > button');
+                btn?.click();
+              },
+            });
+          }
+          if (canEditChoices && 'plan'.includes(qLower)) {
+            const capturedKey = meta.sessionKey;
+            items.push({
+              id: 'act:plan',
+              label: '/plan',
+              insertText: '/plan',
+              kind: 'action',
+              section: 'Actions',
+              icon: 'command',
+              description: 'Switch permissions to Read-only (Plan)',
+              onSelect: () => {
+                void handlePaneConfigChange(capturedKey, 'mode', 'read-only');
+              },
+            });
+          }
+          if (canEditChoices && !knownSession?.reviewLocked && 'full-access'.includes(qLower)) {
+            const capturedKey = meta.sessionKey;
+            items.push({
+              id: 'act:full-access',
+              label: '/full-access',
+              insertText: '/full-access',
+              kind: 'action',
+              section: 'Actions',
+              icon: 'command',
+              description: 'Switch permissions to Full Access',
+              onSelect: () => {
+                void handlePaneConfigChange(capturedKey, 'mode', 'full-access');
+              },
+            });
+          }
         }
 
-        const sid = bridge.getSessionIdForKey(meta.sessionKey);
         const targetCwd = sid
-          ? (findKnownSession(sid)?.cwd ?? meta.workspaceKey ?? currentCwd)
+          ? (knownSession?.cwd ?? meta.workspaceKey ?? currentCwd)
           : (meta.workspaceKey || currentCwd);
         if (!sid && isFallbackRootCwd(targetCwd)) {
           return items;
         }
-        const res = await app
-          .callActionTool('app_list_slash_items', {
-            ...(sid ? { sessionId: sid } : { cwd: targetCwd }),
-            query,
-          })
-          .catch(() => undefined);
-        if (!res || res.isError) return items;
-        const found = res.structuredContent as unknown as ListSlashItemsResult | undefined;
-        if (!found) return items;
-        const truncHint = found.truncated
-          ? 'Some skills omitted (128 directory limit)'
-          : undefined;
-        for (const sk of found.skills ?? []) {
-          const scopeLabel = sk.scope === 'user' ? 'User skill' : undefined;
-          const desc =
-            sk.description && scopeLabel
-              ? `${sk.description} (${scopeLabel})`
-              : (sk.description ?? scopeLabel);
-          items.push({
-            id: `skill:${sk.name}`,
-            label: `/${sk.name}`,
-            insertText: `/${sk.name}`,
-            kind: 'insert',
-            section: 'Skills',
-            icon: 'skill',
-            ...(desc ? { description: desc } : {}),
-            ...(truncHint ? { truncatedHint: truncHint } : {}),
+        const targetAgentId =
+          meta.agentId?.trim() ||
+          (sid ? knownSession?.agentId : activeDraft ? draftToSelection(activeDraft).agentId : undefined) ||
+          snapshot?.activeAgentId;
+        const lookup = lookupOrFetchSlashItems({
+          ...(sid ? { sessionId: sid } : { cwd: targetCwd }),
+          ...(sid && targetCwd ? { cwd: targetCwd } : {}),
+          ...(targetAgentId ? { agentId: targetAgentId } : {}),
+        });
+        if (!lookup) return items;
+        if (lookup.hit) {
+          appendSlashItemsFromResult(items, lookup.data, {
+            isSkillTrigger,
+            atPromptStart,
+            skillSigil,
+            includeScopeLabel: true,
           });
+          return items;
         }
-        return items;
+        return lookup.promise.then((found) => {
+          if (found) {
+            appendSlashItemsFromResult(items, found, {
+              isSkillTrigger,
+              atPromptStart,
+              skillSigil,
+              includeScopeLabel: true,
+            });
+          }
+          return items;
+        });
       },
-      references: async (
+      references: (
         query: string,
         meta: ComposerPopupTriggerMeta,
       ): Promise<readonly ComposerPopupItem[]> => {
@@ -1698,40 +2269,12 @@ export function PanelApp(
           ? (findKnownSession(sid)?.cwd ?? meta.workspaceKey ?? currentCwd)
           : (meta.workspaceKey || currentCwd);
         if (!sid && isFallbackRootCwd(targetCwd)) {
-          return [];
+          return Promise.resolve([]);
         }
-        const res = await app
-          .callActionTool('app_search_workspace_files', {
-            ...(sid ? { sessionId: sid } : { cwd: targetCwd }),
-            query,
-            limit: 24,
-          })
-          .catch(() => undefined);
-        if (!res || res.isError) return [];
-        const found = res.structuredContent as unknown as SearchWorkspaceFilesResult | undefined;
-        if (!found?.items?.length) return [];
-        const truncHint = found.truncated
-          ? 'Workspace index capped at 20,000 entries'
-          : undefined;
-        return found.items.map((entry): ComposerPopupItem =>
-          entry.kind === 'directory'
-            ? {
-                id: `dir:${entry.path}`,
-                label: `@${entry.path}/`,
-                insertText: formatComposerReferenceToken(entry.path, { drilldown: true }),
-                kind: 'drilldown',
-                icon: 'folder',
-                ...(truncHint ? { truncatedHint: truncHint } : {}),
-              }
-            : {
-                id: `file:${entry.path}`,
-                label: `@${entry.path}`,
-                insertText: formatComposerReferenceToken(entry.path),
-                kind: 'insert',
-                icon: 'file',
-                ...(truncHint ? { truncatedHint: truncHint } : {}),
-              },
-        );
+        return searchWorkspaceReferencesDebounced({
+          ...(sid ? { sessionId: sid } : { cwd: targetCwd }),
+          query,
+        });
       },
       onNewSession: () => {
         void startFreshPaneDraft();
@@ -1771,9 +2314,11 @@ export function PanelApp(
       affirmativeSeed = false,
     ): EphemeralDraftRecord {
       const key = cwd || snapshot?.defaultWorkspaceCwd || '/';
-      let rec = draftsByCwd.get(key);
+      const mapKey = draftMapKey(key);
+      let rec = draftsByCwd.get(mapKey);
       if (!rec) {
         const canAutoSeedMainChat =
+          paneId === 'primary' &&
           entrypoint === 'aux_pane' &&
           Boolean(snapshot?.mainContextPreview) &&
           (!snapshot?.defaultWorkspaceCwd || key === snapshot.defaultWorkspaceCwd);
@@ -1784,7 +2329,7 @@ export function PanelApp(
               ? (snapshot?.mainContextPreview ?? null)
               : null;
         rec = {
-          draftId: `draft:${paneId}:${key}`,
+          draftId: `draft:${paneId}:${mapKey}`,
           cwd: key,
           overrides: {},
           contextSeed: initialSeed,
@@ -1793,7 +2338,7 @@ export function PanelApp(
           submissionId: makeSubmissionId(),
           submitting: false,
         };
-        draftsByCwd.set(key, rec);
+        draftsByCwd.set(mapKey, rec);
       } else if (explicitSeed !== undefined) {
         rec.contextSeed = explicitSeed;
         rec.contextDismissed = explicitSeed === null;
@@ -1930,7 +2475,7 @@ export function PanelApp(
       clearTimeout(pollTimer);
       const prevDraft = activeDraft;
       const prevCwd = currentCwd;
-      const hadExistingTargetDraft = draftsByCwd.has(nextCwd);
+      const hadExistingTargetDraft = draftsByCwd.has(draftMapKey(nextCwd));
       const targetDraft = ensureDraftRecord(nextCwd);
       const targetAlreadyEdited =
         hadExistingTargetDraft &&
@@ -1992,7 +2537,11 @@ export function PanelApp(
         void refreshWorkspaceEffectiveDefaults(nextCwd);
       }
       void ensureAgentCatalogProbed(sel.agentId, nextCwd);
+      prefetchSlashItems({ cwd: nextCwd, agentId: sel.agentId });
       syncPaneChrome();
+      if (paneId === 'primary') {
+        switchPrimaryDockContext(makePrimaryDraftContextKey(nextCwd));
+      }
       panel.focusComposer();
     }
 
@@ -2054,7 +2603,13 @@ export function PanelApp(
         void refreshWorkspaceEffectiveDefaults(resolvedCwd);
       }
       void ensureAgentCatalogProbed(sel.agentId, resolvedCwd);
+      prefetchSlashItems({ cwd: resolvedCwd, agentId: sel.agentId });
       syncPaneChrome();
+      if (paneId === 'primary') {
+        switchPrimaryDockContext(makePrimaryDraftContextKey(resolvedCwd));
+      } else {
+        syncSideChatTabStatus();
+      }
     }
 
     function openSession(sessionId: string) {
@@ -2074,7 +2629,17 @@ export function PanelApp(
       });
       panel.flushNow();
       void ensureAgentCatalogProbed(summary?.agentId, summary?.cwd);
+      prefetchSlashItems({
+        sessionId,
+        ...(summary?.cwd ? { cwd: summary.cwd } : {}),
+        ...(summary?.agentId ? { agentId: summary.agentId } : {}),
+      });
       syncPaneChrome();
+      if (paneId === 'primary') {
+        switchPrimaryDockContext(makePrimarySessionContextKey(sessionId));
+      } else {
+        syncSideChatTabStatus();
+      }
       void pollPane();
     }
 
@@ -2135,10 +2700,11 @@ export function PanelApp(
           if (paneId === 'primary' && nativeScopeAgentId && nativeScopeAgentId !== requestedAgent) {
             nativeNextCursor = undefined;
           }
+          prefetchSlashItems({ cwd: targetDraft.cwd, agentId: requestedAgent });
           void ensureAgentCatalogProbed(requestedAgent, targetDraft.cwd).then(() => {
             if (
               closed ||
-              draftsByCwd.get(targetDraft.cwd) !== targetDraft ||
+              draftsByCwd.get(draftMapKey(targetDraft.cwd)) !== targetDraft ||
               draftToSelection(targetDraft).agentId !== requestedAgent
             ) {
               return;
@@ -2241,6 +2807,11 @@ export function PanelApp(
       if (updated) {
         if (configId === 'agent') {
           await ensureAgentCatalogProbed(updated.agentId, updated.cwd);
+          prefetchSlashItems({
+            sessionId: updated.sessionId,
+            cwd: updated.cwd,
+            agentId: updated.agentId,
+          });
         }
         upsertSessionInWorkbenchState(updated);
       }
@@ -2308,9 +2879,17 @@ export function PanelApp(
             },
           });
           if (created) {
-            draftsByCwd.delete(sendingDraft.cwd);
+            for (const [k, v] of Array.from(draftsByCwd.entries())) {
+              if (v === sendingDraft) draftsByCwd.delete(k);
+            }
             if (activeDraft === sendingDraft) {
               activeDraft = undefined;
+            }
+            if (paneId === 'primary') {
+              migratePrimaryDockContext(
+                makePrimaryDraftContextKey(sendingDraft.cwd),
+                makePrimarySessionContextKey(created.sessionId),
+              );
             }
             upsertSessionInWorkbenchState(created);
             syncPaneChrome();
@@ -2455,12 +3034,12 @@ export function PanelApp(
           source: 'peer_session',
           sourceSessionId: draft.contextSeed.sourceSessionId,
         });
-        if (closed || draftsByCwd.get(draft.cwd) !== draft) return;
+        if (closed || draftsByCwd.get(draftMapKey(draft.cwd)) !== draft) return;
         draft.contextSeed = next;
         draft.contextDismissed = !next;
       } else {
         const next = await fetchContextSeedPreview({ source: 'main_chat' });
-        if (closed || draftsByCwd.get(draft.cwd) !== draft) return;
+        if (closed || draftsByCwd.get(draftMapKey(draft.cwd)) !== draft) return;
         draft.contextSeed = next;
         draft.contextDismissed = !next;
       }
@@ -2492,8 +3071,10 @@ export function PanelApp(
         bridge.isShowingDraft() && activeDraft
           ? draftToSelection(activeDraft).agentId
           : bridge.getActiveSummary()?.agentId,
+      hasActiveDraftContent: () =>
+        Boolean(activeDraft && bridge.hasNonEmptyDraftContent(activeDraft.draftId)),
       attachDraftSeedIfUnstarted(cwd, seed) {
-        const rec = draftsByCwd.get(cwd);
+        const rec = draftsByCwd.get(draftMapKey(cwd));
         if (!rec || rec.contextDismissed || rec.contextSeed) return;
         rec.contextSeed = seed;
         if (activeDraft === rec) {
@@ -2529,6 +3110,7 @@ export function PanelApp(
         const activeSummary = bridge.getActiveSummary();
         const allKnown = [
           ...workspaceGroups.flatMap((g) => g.sessions),
+          ...pinnedSessions,
           ...archivedSessions,
         ];
         if (activeSummary && !allKnown.some((s) => s.sessionId === activeSummary.sessionId)) {
@@ -2576,15 +3158,18 @@ export function PanelApp(
             sidebarExpandBtn.hidden = layout.isNarrow || layout.sidebarOpen;
           }
           if (splitToggleBtn) {
-            splitToggleBtn.hidden = layout.isNarrow;
+            splitToggleBtn.hidden = bootedAsFilesEntrypoint;
             splitToggleBtn.setAttribute('aria-pressed', String(layout.companionOpen));
+            splitToggleBtn.setAttribute('aria-expanded', String(layout.companionOpen));
           }
           if (primaryPrefsBtn) {
             primaryPrefsBtn.hidden = !layout.isNarrow && layout.sidebarOpen;
           }
         } else {
           const wasPaused = pollPausedForVisibility;
-          pollPausedForVisibility = !layout.companionOpen;
+          const visible =
+            layout.companionOpen && companionDock?.getActiveTabId() === SIDE_CHAT_TAB_ID;
+          pollPausedForVisibility = !visible;
           if (wasPaused && !pollPausedForVisibility) {
             void pollPane();
           } else if (pollPausedForVisibility) {
@@ -2595,6 +3180,17 @@ export function PanelApp(
       },
       refreshDraftContextSeed,
       dismissDraftContextSeed,
+      migrateDraftScope(fromScope, toScope) {
+        if (paneId !== 'companion' || fromScope === toScope) return;
+        const fromPrefix = `${fromScope}\u0000`;
+        const toPrefix = `${toScope}\u0000`;
+        for (const [k, rec] of Array.from(draftsByCwd.entries())) {
+          if (!k.startsWith(fromPrefix)) continue;
+          const suffix = k.slice(fromPrefix.length);
+          draftsByCwd.delete(k);
+          draftsByCwd.set(`${toPrefix}${suffix}`, rec);
+        }
+      },
       pausePolling() {
         viewGeneration += 1;
         clearTimeout(pollTimer);
@@ -2633,10 +3229,1958 @@ export function PanelApp(
     return preview && preview.messageCount > 0 ? preview : null;
   }
 
-  async function toggleCompanionSplitFromPrimary() {
-    if (!shell || !primaryPane || !companionPane) return;
-    const nextOpen = shell.toggleCompanion();
-    if (!nextOpen) return;
+  function getAuthorizedWorkspacesForLinks(): readonly string[] {
+    const primaryCwd = primaryPane?.getCurrentCwd();
+    const companionCwd = companionPane?.getCurrentCwd();
+    if (
+      cachedAuthWorkspacesGroups === workspaceGroups &&
+      cachedAuthWorkspacesSnapshot === snapshot &&
+      cachedAuthWorkspacesPrimaryCwd === primaryCwd &&
+      cachedAuthWorkspacesCompanionCwd === companionCwd
+    ) {
+      return cachedAuthWorkspaces;
+    }
+    const seen = new Set<string>();
+    const out: string[] = [];
+    const add = (p: string | undefined) => {
+      if (!p || isFallbackRootCwd(p)) return;
+      const key = normalizeClientWorkspaceKey(p);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      out.push(p);
+    };
+    add(snapshot?.defaultWorkspaceCwd);
+    for (const ws of snapshot?.workspaces ?? []) {
+      if (!ws.hidden) add(ws.path);
+    }
+    for (const grp of workspaceGroups) {
+      if (!grp.hidden || grp.sessions.length > 0) add(grp.cwd);
+    }
+    add(primaryCwd);
+    add(companionCwd);
+    cachedAuthWorkspacesSnapshot = snapshot;
+    cachedAuthWorkspacesGroups = workspaceGroups;
+    cachedAuthWorkspacesPrimaryCwd = primaryCwd;
+    cachedAuthWorkspacesCompanionCwd = companionCwd;
+    cachedAuthWorkspaces = out;
+    return out;
+  }
+
+  function isWorkspaceFilePinned(workspaceCwd: string, relativePath: string): boolean {
+    const wsKey = normalizeClientWorkspaceKey(workspaceCwd);
+    const rel = normalizeClientRelativePath(relativePath);
+    if (!wsKey || !rel) return false;
+    return pinnedFiles.some(
+      (pf) =>
+        normalizeClientWorkspaceKey(pf.workspaceCwd) === wsKey &&
+        normalizeClientRelativePath(pf.relativePath) === rel,
+    );
+  }
+
+  function getPinnedPathsForWorkspace(workspaceCwd: string | null): ReadonlySet<string> {
+    const set = new Set<string>();
+    if (!workspaceCwd) return set;
+    const wsKey = normalizeClientWorkspaceKey(workspaceCwd);
+    for (const pf of pinnedFiles) {
+      if (normalizeClientWorkspaceKey(pf.workspaceCwd) === wsKey) {
+        const rel = normalizeClientRelativePath(pf.relativePath);
+        if (rel) set.add(rel);
+      }
+    }
+    return set;
+  }
+
+  function getActiveFileTabRecord(): OpenFileTabRecord | undefined {
+    const activeId = companionDock?.getActiveTabId();
+    return activeId ? fileTabsById.get(activeId) : undefined;
+  }
+
+  function getActiveFileRelForWorkspace(workspaceCwd: string): string | null {
+    const active = getActiveFileTabRecord();
+    if (!active) return null;
+    return normalizeClientWorkspaceKey(active.workspaceCwd) ===
+      normalizeClientWorkspaceKey(workspaceCwd)
+      ? active.relativePath
+      : null;
+  }
+
+  function reconcileOpenPinnedFileTabs() {
+    const mountedIds = new Set(companionDock?.getTabIds() ?? []);
+    for (const tabId of mountedIds) {
+      const rec = fileTabsById.get(tabId);
+      if (rec && isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath)) {
+        openPinnedFileTabIds.add(tabId);
+      }
+    }
+    for (const tabId of Array.from(openPinnedFileTabIds)) {
+      const rec = fileTabsById.get(tabId);
+      if (!rec || !isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath)) {
+        openPinnedFileTabIds.delete(tabId);
+        // Keep unpinned file open in the current session's tabOrder if it was visible here
+        if (mountedIds.has(tabId) && activePrimaryContextKey) {
+          const curState = getOrCreateDockState(activePrimaryContextKey);
+          if (!curState.tabOrder.includes(tabId)) {
+            curState.tabOrder.push(tabId);
+          }
+        }
+      }
+    }
+  }
+
+  function syncPinnedFilesUi() {
+    reconcileOpenPinnedFileTabs();
+    syncWorkbenchOrganizer();
+    if (filesPage && activeFilesWorkspaceCwd) {
+      filesPage.setPinnedPaths(getPinnedPathsForWorkspace(activeFilesWorkspaceCwd));
+    }
+    if (inlineNavigator && inlineNavigatorWorkspaceCwd) {
+      inlineNavigator.setPinnedPaths(getPinnedPathsForWorkspace(inlineNavigatorWorkspaceCwd));
+    }
+    for (const rec of fileTabsById.values()) {
+      companionDock?.updateTab(rec.tabId, {
+        pinned: isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath),
+      });
+    }
+  }
+
+  async function togglePinWorkspaceFile(
+    workspaceCwd: string,
+    relativePath: string,
+    nextPinned: boolean,
+  ): Promise<void> {
+    const res = await app.callActionTool('app_update_pinned_file', {
+      workspaceCwd,
+      relativePath,
+      pinned: nextPinned,
+    });
+    if (res.isError) {
+      const parsed = parseWorkspaceFileError(res);
+      showError(parsed.message);
+      return;
+    }
+    const sc = res.structuredContent as
+      | {
+          readonly stateRevision?: number;
+          readonly daemonInstanceId?: string;
+          readonly pinnedFiles?: readonly PinnedFileRecord[];
+        }
+      | undefined;
+    if (typeof sc?.stateRevision === 'number') {
+      acceptDaemonRevision(sc.daemonInstanceId, sc.stateRevision);
+    }
+    if (Array.isArray(sc?.pinnedFiles)) {
+      pinnedFiles = [...sc.pinnedFiles];
+    }
+    syncPinnedFilesUi();
+  }
+
+  function remapOpenFileTabsForRename(
+    workspaceCwd: string,
+    oldRelativePath: string,
+    newRelativePath: string,
+    kind: 'file' | 'directory',
+  ): void {
+    const wsKey = normalizeClientWorkspaceKey(workspaceCwd);
+    const oldRel = normalizeClientRelativePath(oldRelativePath);
+    const newRel = normalizeClientRelativePath(newRelativePath);
+    if (!wsKey || !oldRel || !newRel || oldRel === newRel) return;
+
+    const affected: Array<{
+      readonly rec: OpenFileTabRecord;
+      readonly nextRel: string;
+    }> = [];
+    for (const rec of fileTabsById.values()) {
+      if (normalizeClientWorkspaceKey(rec.workspaceCwd) !== wsKey) continue;
+      if (rec.relativePath === oldRel) {
+        affected.push({ rec, nextRel: newRel });
+      } else if (kind === 'directory' && rec.relativePath.startsWith(`${oldRel}/`)) {
+        affected.push({
+          rec,
+          nextRel: `${newRel}${rec.relativePath.slice(oldRel.length)}`,
+        });
+      }
+    }
+    if (affected.length === 0) return;
+
+    for (const { rec, nextRel } of affected) {
+      const oldTabId = rec.tabId;
+      const nextTabId = makeCanonicalFileTabId(rec.workspaceCwd, nextRel);
+      const wasMounted = companionDock?.getTabIds().includes(oldTabId) ?? false;
+      const wasActive = companionDock?.getActiveTabId() === oldTabId;
+      const wasPinnedOpen = openPinnedFileTabIds.has(oldTabId);
+
+      if (oldTabId !== nextTabId) {
+        fileTabsById.delete(oldTabId);
+        openPinnedFileTabIds.delete(oldTabId);
+        for (const st of dockStateByContextKey.values()) {
+          const seen = new Set<string>();
+          const remappedOrder: string[] = [];
+          for (const id of st.tabOrder) {
+            const mapped = id === oldTabId ? nextTabId : id;
+            if (!seen.has(mapped)) {
+              seen.add(mapped);
+              remappedOrder.push(mapped);
+            }
+          }
+          st.tabOrder = remappedOrder;
+          if (st.activeTabId === oldTabId) {
+            st.activeTabId = nextTabId;
+          }
+        }
+        if (wasMounted) {
+          companionDock?.removeTab(oldTabId);
+        }
+        rec.tabId = nextTabId;
+        rec.relativePath = nextRel;
+        fileTabsById.set(nextTabId, rec);
+        if (wasPinnedOpen || isWorkspaceFilePinned(rec.workspaceCwd, nextRel)) {
+          openPinnedFileTabIds.add(nextTabId);
+        }
+        rec.viewer.setRelativePath(nextRel);
+        if (wasMounted) {
+          mountFileRecordInDock(rec, wasActive);
+        } else if (fileTabsParkHost) {
+          fileTabsParkHost.appendChild(rec.hostEl);
+        }
+      } else {
+        rec.relativePath = nextRel;
+        rec.viewer.setRelativePath(nextRel);
+        if (wasMounted) {
+          const fileName = nextRel.split('/').at(-1) || nextRel;
+          companionDock?.updateTab(nextTabId, {
+            label: fileName,
+            title: `${nextRel} · ${rec.workspaceCwd}`,
+            icon: classifyFileIcon(fileName),
+            pinned: isWorkspaceFilePinned(rec.workspaceCwd, nextRel),
+          });
+        }
+      }
+    }
+
+    if (filesPage && activeFilesWorkspaceCwd) {
+      filesPage.setActivePath(getActiveFileRelForWorkspace(activeFilesWorkspaceCwd));
+    }
+    if (inlineNavigator && inlineNavigatorWorkspaceCwd) {
+      inlineNavigator.setActivePath(getActiveFileRelForWorkspace(inlineNavigatorWorkspaceCwd));
+    }
+    syncCompanionDockVisibility();
+    syncWorkbenchOrganizer();
+  }
+
+  async function revealWorkspaceEntryInHostFileManager(
+    workspaceCwd: string,
+    relativePath?: string,
+  ): Promise<void> {
+    const res = await app.callActionTool('app_reveal_in_file_manager', {
+      cwd: workspaceCwd,
+      ...(relativePath ? { relativePath } : {}),
+    });
+    if (res.isError) {
+      showError(parseWorkspaceFileError(res).message);
+      return;
+    }
+    const revealed = res.structuredContent as unknown as RevealWorkspaceEntryResult | undefined;
+    if (!revealed) return;
+  }
+
+  async function renameOrMoveWorkspaceEntry(
+    workspaceCwd: string,
+    oldRelativePath: string,
+    newRelativePath: string,
+    kind: FileTreeEntryKind,
+  ): Promise<string> {
+    const res = await app.callActionTool('app_rename_workspace_entry', {
+      cwd: workspaceCwd,
+      oldRelativePath,
+      newRelativePath,
+    });
+    if (res.isError) {
+      throw new Error(parseWorkspaceFileError(res).message);
+    }
+    const renamed = res.structuredContent as unknown as RenameWorkspaceEntryResult | undefined;
+    const effectiveWs = renamed?.workspaceCwd ?? workspaceCwd;
+    const effectiveOld = renamed?.oldRelativePath ?? oldRelativePath;
+    const effectiveNew = renamed?.newRelativePath ?? newRelativePath;
+    const effectiveKind = renamed?.kind ?? (kind === 'directory' ? 'directory' : 'file');
+
+    if (typeof renamed?.stateRevision === 'number') {
+      acceptDaemonRevision(renamed.daemonInstanceId, renamed.stateRevision);
+    }
+    if (Array.isArray(renamed?.pinnedFiles)) {
+      pinnedFiles = [...renamed.pinnedFiles];
+    }
+
+    remapOpenFileTabsForRename(effectiveWs, effectiveOld, effectiveNew, effectiveKind);
+
+    const controller = getOrCreateFileController(workspaceCwd);
+    const oldParent = getTreeParentRelativePath(effectiveOld);
+    const newParent = getTreeParentRelativePath(effectiveNew);
+    if (effectiveKind === 'directory') {
+      controller.renameDirectoryPrefix(effectiveOld, effectiveNew);
+    }
+    await controller.loadDirectory(oldParent, { force: true });
+    if (newParent !== oldParent) {
+      if (newParent) {
+        await controller.setDirectoryExpanded(newParent, true);
+      }
+      await controller.loadDirectory(newParent, { force: true });
+    }
+    if (
+      effectiveKind === 'directory' &&
+      controller.getState().expandedDirs.has(effectiveNew)
+    ) {
+      await controller.refreshAllExpanded();
+    }
+    syncPinnedFilesUi();
+    invalidateSlashItemsCache({ cwd: effectiveWs });
+    return effectiveNew;
+  }
+
+  function findOpenFileTabsMatchingPath(
+    workspaceCwd: string,
+    targetRelativePath: string,
+    kind: 'file' | 'directory',
+  ): OpenFileTabRecord[] {
+    const wsKey = normalizeClientWorkspaceKey(workspaceCwd);
+    const targetRel = normalizeClientRelativePath(targetRelativePath);
+    if (!wsKey || !targetRel) return [];
+    const matched: OpenFileTabRecord[] = [];
+    for (const rec of fileTabsById.values()) {
+      if (normalizeClientWorkspaceKey(rec.workspaceCwd) !== wsKey) continue;
+      if (
+        rec.relativePath === targetRel ||
+        (kind === 'directory' && rec.relativePath.startsWith(`${targetRel}/`))
+      ) {
+        matched.push(rec);
+      }
+    }
+    return matched;
+  }
+
+  function closeOpenFileTabsForDeletedPath(
+    workspaceCwd: string,
+    deletedRelativePath: string,
+    kind: 'file' | 'directory',
+  ): void {
+    const toClose = findOpenFileTabsMatchingPath(workspaceCwd, deletedRelativePath, kind);
+    if (toClose.length === 0) return;
+
+    for (const rec of toClose) {
+      const tabId = rec.tabId;
+      openPinnedFileTabIds.delete(tabId);
+      for (const st of dockStateByContextKey.values()) {
+        st.tabOrder = st.tabOrder.filter((id) => id !== tabId);
+        if (st.activeTabId === tabId) st.activeTabId = null;
+      }
+      destroyFileTabRecord(rec);
+    }
+
+    if (companionDock && companionDock.getTabIds().length === 0) {
+      if (bootedAsFilesEntrypoint) {
+        const targetWs = resolveActiveWorkspaceForDock();
+        if (targetWs && !isFallbackRootCwd(targetWs)) {
+          void openWorkspaceFilesTab(targetWs);
+        }
+      } else {
+        markCurrentDockOpenPreference(false, true);
+        shell?.setCompanionOpen(false);
+      }
+    }
+  }
+
+  async function deleteWorkspaceEntry(
+    workspaceCwd: string,
+    relativePath: string,
+    kind: FileTreeEntryKind,
+    opts: { readonly permanent: boolean },
+  ): Promise<void> {
+    const effectiveMatchKind: 'file' | 'directory' = kind === 'directory' ? 'directory' : 'file';
+    const dirtyTabs = findOpenFileTabsMatchingPath(
+      workspaceCwd,
+      relativePath,
+      effectiveMatchKind,
+    ).filter((rec) => rec.viewer.isDirty());
+    const prevActiveTabId = companionDock?.getActiveTabId() ?? null;
+    for (const rec of dirtyTabs) {
+      if (companionDock && !companionDock.getTabIds().includes(rec.tabId)) {
+        mountFileRecordInDock(rec, true);
+      } else {
+        companionDock?.selectTab(rec.tabId);
+      }
+      const decision = await rec.viewer.confirmClose('close');
+      if (decision === 'cancel') {
+        throw new Error(`Deletion cancelled — unsaved changes in "${rec.relativePath}" were kept.`);
+      }
+    }
+
+    const res = await app.callActionTool('app_delete_workspace_entry', {
+      cwd: workspaceCwd,
+      relativePath,
+      permanent: opts.permanent,
+    });
+    if (res.isError) {
+      throw new Error(parseWorkspaceFileError(res).message);
+    }
+    const deleted = res.structuredContent as unknown as DeleteWorkspaceEntryResult | undefined;
+    const effectiveWs = deleted?.workspaceCwd ?? workspaceCwd;
+    const effectiveRel = deleted?.relativePath ?? relativePath;
+    const effectiveKind = deleted?.kind ?? effectiveMatchKind;
+
+    if (typeof deleted?.stateRevision === 'number') {
+      acceptDaemonRevision(deleted.daemonInstanceId, deleted.stateRevision);
+    }
+    if (Array.isArray(deleted?.pinnedFiles)) {
+      pinnedFiles = [...deleted.pinnedFiles];
+    }
+
+    closeOpenFileTabsForDeletedPath(effectiveWs, effectiveRel, effectiveKind);
+    if (
+      dirtyTabs.length > 0 &&
+      prevActiveTabId &&
+      companionDock &&
+      companionDock.getTabIds().includes(prevActiveTabId) &&
+      companionDock.getActiveTabId() !== prevActiveTabId
+    ) {
+      companionDock.selectTab(prevActiveTabId);
+    }
+
+    const controller =
+      fileControllersByWsKey.get(normalizeClientWorkspaceKey(effectiveWs)) ??
+      fileControllersByWsKey.get(normalizeClientWorkspaceKey(workspaceCwd));
+    if (controller) {
+      if (effectiveKind === 'directory') {
+        controller.removeDirectoryPrefix(effectiveRel);
+      }
+      await controller.loadDirectory(getTreeParentRelativePath(effectiveRel), { force: true });
+    }
+
+    syncPinnedFilesUi();
+    syncCompanionDockVisibility();
+    syncWorkbenchOrganizer();
+    invalidateSlashItemsCache({ cwd: effectiveWs });
+  }
+
+  function buildFileTreeMutationHandlers(
+    getTargetWorkspaceCwd: () => string,
+  ): FileTreeMutationCallbacks {
+    return {
+      supportsTrash: Boolean(snapshot?.supportsRecycleBin),
+      onTogglePinFile: (rel, nextPinned) =>
+        togglePinWorkspaceFile(getTargetWorkspaceCwd(), rel, nextPinned),
+      onCopyPath: (_copiedPath, copied) => {
+        if (!copied) showError('Could not copy file path.');
+      },
+      onDelete: (rel, kind, opts) =>
+        deleteWorkspaceEntry(getTargetWorkspaceCwd(), rel, kind, opts),
+      onCreateFile: async (parentRel, name) => {
+        const ws = getTargetWorkspaceCwd();
+        const relativePath = parentRel ? `${parentRel}/${name}` : name;
+        const res = await app.callActionTool('app_create_workspace_file', {
+          cwd: ws,
+          relativePath,
+        });
+        if (res.isError) {
+          throw new Error(parseWorkspaceFileError(res).message);
+        }
+        const created = res.structuredContent as unknown as CreateWorkspaceEntryResult | undefined;
+        const createdRel = created?.relativePath ?? relativePath;
+        const controller = getOrCreateFileController(ws);
+        await controller.loadDirectory(parentRel, { force: true });
+        if (name.includes('/')) {
+          await controller.revealPath(createdRel);
+        }
+        void openWorkspaceFileTab(ws, createdRel);
+        invalidateSlashItemsCache({ cwd: ws });
+        return createdRel;
+      },
+      onCreateFolder: async (parentRel, name) => {
+        const ws = getTargetWorkspaceCwd();
+        const relativePath = parentRel ? `${parentRel}/${name}` : name;
+        const res = await app.callActionTool('app_create_workspace_directory', {
+          cwd: ws,
+          relativePath,
+        });
+        if (res.isError) {
+          throw new Error(parseWorkspaceFileError(res).message);
+        }
+        const created = res.structuredContent as unknown as CreateWorkspaceEntryResult | undefined;
+        const createdRel = created?.relativePath ?? relativePath;
+        const controller = getOrCreateFileController(ws);
+        await controller.loadDirectory(parentRel, { force: true });
+        if (name.includes('/')) {
+          await controller.revealPath(createdRel);
+        }
+        invalidateSlashItemsCache({ cwd: ws });
+        return createdRel;
+      },
+      onRename: (oldRel, newRel, kind) =>
+        renameOrMoveWorkspaceEntry(getTargetWorkspaceCwd(), oldRel, newRel, kind),
+      onMove: (srcRel, dstRel, kind) =>
+        renameOrMoveWorkspaceEntry(getTargetWorkspaceCwd(), srcRel, dstRel, kind),
+      onRevealInFileManager: (rel) =>
+        revealWorkspaceEntryInHostFileManager(getTargetWorkspaceCwd(), rel),
+    };
+  }
+
+  async function runInlineTreeActionForFileTab(
+    rec: OpenFileTabRecord,
+    action: 'rename' | 'new-file' | 'new-folder',
+  ): Promise<void> {
+    if (!companionDock) return;
+    if (companionDock.getActiveTabId() !== rec.tabId) {
+      companionDock.selectTab(rec.tabId);
+    }
+    inlineNavigatorOpen = true;
+    syncInlineNavigatorForActiveTab();
+    const ctrl = getOrCreateFileController(rec.workspaceCwd);
+    await ctrl.revealPath(rec.relativePath);
+    if (closed || !inlineNavigator) return;
+    inlineNavigator.syncNow();
+    if (action === 'rename') {
+      inlineNavigator.tree.startRename(rec.relativePath);
+    } else if (action === 'new-file') {
+      inlineNavigator.tree.startCreate('file', getTreeParentRelativePath(rec.relativePath));
+    } else {
+      inlineNavigator.tree.startCreate('directory', getTreeParentRelativePath(rec.relativePath));
+    }
+  }
+
+  function resolveWorkspaceLabel(workspaceCwd: string): string {
+    const known = [...getAuthorizedWorkspacesForLinks()];
+    if (!known.some((p) => normalizeClientWorkspaceKey(p) === normalizeClientWorkspaceKey(workspaceCwd))) {
+      known.push(workspaceCwd);
+    }
+    const dist = distinguishingPathSuffixes(known.map((path) => ({ id: path, path })));
+    const match = dist.find(
+      (d) => normalizeClientWorkspaceKey(d.path) === normalizeClientWorkspaceKey(workspaceCwd),
+    );
+    return match?.distinguishingSuffix || match?.name || workspaceCwd;
+  }
+
+  function getOrCreateFileController(workspaceCwd: string): WorkspaceFileTreeController {
+    const wsKey = normalizeClientWorkspaceKey(workspaceCwd);
+    const existing = fileControllersByWsKey.get(wsKey);
+    if (existing) return existing;
+
+    let searchChain: Promise<void> = Promise.resolve();
+    const controller = createWorkspaceFileTreeController({
+      workspaceCwd,
+      workspaceLabel: resolveWorkspaceLabel(workspaceCwd),
+      initialPrefs: {
+        showHidden: true,
+        respectGitignore: false,
+      },
+      listDirectory: async (relativePath) => {
+        const res = await app.callActionTool('app_list_workspace_directory', {
+          cwd: workspaceCwd,
+          ...(relativePath ? { relativePath } : {}),
+        });
+        if (res.isError) {
+          throw new Error(parseWorkspaceFileError(res).message);
+        }
+        const raw = res.structuredContent as unknown as ListWorkspaceDirectoryResult | undefined;
+        return {
+          workspaceCwd: raw?.workspaceCwd ?? workspaceCwd,
+          relativePath: raw?.relativePath ?? relativePath,
+          entries: (raw?.entries ?? []).map((entry) => ({
+            name: entry.name,
+            relativePath: entry.relativePath,
+            kind: entry.kind,
+            hidden: entry.hidden,
+          })),
+          truncated: Boolean(raw?.truncated),
+        };
+      },
+      searchFiles: async (query, prefs, signal) => {
+        // Serialize per-workspace search IPCs so rapid typing never spawns overlapping daemon searches;
+        // aborted queries bail out before touching IPC once the previous call settles.
+        const prev = searchChain;
+        let releaseSearch!: () => void;
+        searchChain = new Promise<void>((r) => {
+          releaseSearch = r;
+        });
+        try {
+          await prev;
+          if (signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          const excludeRules = prefs.rules.filter((r) => r.enabled).map((r) => r.pattern);
+          const res = await app.callActionTool('app_search_workspace_files', {
+            cwd: workspaceCwd,
+            query,
+            limit: 150,
+            includeHidden: prefs.showHidden,
+            respectGitignore: prefs.respectGitignore,
+            excludeRules,
+          });
+          if (signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          if (res.isError) {
+            throw new Error(parseWorkspaceFileError(res).message);
+          }
+          const found = res.structuredContent as unknown as SearchWorkspaceFilesResult | undefined;
+          return {
+            matches: (found?.items ?? [])
+              .filter((item) => item.kind !== 'directory')
+              .map((item) => ({
+                relativePath: item.path,
+                name: item.path.split('/').at(-1) || item.path,
+              })),
+            truncated: Boolean(found?.truncated),
+            indexTruncated: Boolean(found?.indexTruncated),
+          };
+        } finally {
+          releaseSearch();
+        }
+      },
+    });
+    fileControllersByWsKey.set(wsKey, controller);
+    return controller;
+  }
+
+  function syncInlineNavigatorForActiveTab() {
+    const layout = shell?.getLayout();
+    const activeRec = getActiveFileTabRecord();
+
+    for (const rec of fileTabsById.values()) {
+      if (rec !== activeRec) {
+        rec.viewer.setNavigatorOpen(false);
+        rec.viewer.setBodyInert(false);
+      }
+    }
+
+    if (!inlineNavigatorOpen || !activeRec || !layout?.companionOpen) {
+      if (inlineNavigator?.root.parentElement) {
+        inlineNavigator.root.remove();
+      }
+      if (activeRec) {
+        activeRec.viewer.setNavigatorOpen(false);
+        activeRec.viewer.setBodyInert(false);
+      }
+      return;
+    }
+
+    const controller = getOrCreateFileController(activeRec.workspaceCwd);
+    inlineNavigatorWorkspaceCwd = activeRec.workspaceCwd;
+    if (!inlineNavigator) {
+      inlineNavigator = mountFileNavigator({
+        container: activeRec.viewer.navigatorHost,
+        doc,
+        controller,
+        page: false,
+        searchBarVisible: true,
+        activeRelativePath: activeRec.relativePath,
+        pinnedPaths: getPinnedPathsForWorkspace(activeRec.workspaceCwd),
+        onSelectFile: (rel) => {
+          const targetWs = inlineNavigatorWorkspaceCwd ?? activeRec.workspaceCwd;
+          void openWorkspaceFileTab(targetWs, rel);
+        },
+        ...buildFileTreeMutationHandlers(
+          () => inlineNavigatorWorkspaceCwd ?? activeRec.workspaceCwd,
+        ),
+        onClose: () => {
+          inlineNavigatorOpen = false;
+          syncInlineNavigatorForActiveTab();
+        },
+        onModeChange: (mode) => {
+          const cur = getActiveFileTabRecord();
+          cur?.viewer.setBodyInert(inlineNavigatorOpen && mode === 'fill');
+        },
+        getReturnFocusTarget: () => getActiveFileTabRecord()?.viewer.navigatorToggleBtn ?? null,
+      });
+    } else {
+      if (inlineNavigator.root.parentElement !== activeRec.viewer.navigatorHost) {
+        activeRec.viewer.navigatorHost.appendChild(inlineNavigator.root);
+      }
+      inlineNavigator.setController(controller);
+      inlineNavigator.setActivePath(activeRec.relativePath);
+      inlineNavigator.setPinnedPaths(getPinnedPathsForWorkspace(activeRec.workspaceCwd));
+    }
+
+    activeRec.viewer.setNavigatorOpen(true);
+    void controller.loadDirectory('');
+    const mode = inlineNavigator.measureLayout();
+    activeRec.viewer.setBodyInert(mode === 'fill');
+    inlineNavigator.syncNow();
+  }
+
+  function syncSideChatTabStatus() {
+    if (!companionDock || !companionDock.getTabIds().includes(SIDE_CHAT_TAB_ID)) {
+      sideChatLastStatus = 'idle';
+      sideChatUnreadAttention = false;
+      return;
+    }
+    const sideChatActive =
+      Boolean(shell?.getLayout().companionOpen) &&
+      companionDock.getActiveTabId() === SIDE_CHAT_TAB_ID;
+    const sideSessionId = companionPane?.bridge.getActiveSessionId();
+    const summary = sideSessionId ? findKnownSession(sideSessionId) : undefined;
+    if (sideSessionId !== sideChatLastSessionId) {
+      sideChatLastSessionId = sideSessionId;
+      sideChatLastState = summary?.state;
+      sideChatUnreadAttention = false;
+    } else if (sideChatActive) {
+      sideChatUnreadAttention = false;
+      sideChatLastState = summary?.state;
+    } else if (summary) {
+      const wasActive =
+        sideChatLastState === 'running' ||
+        sideChatLastState === 'starting' ||
+        sideChatLastState === 'requires_action';
+      const nowSettled =
+        summary.state === 'idle' ||
+        summary.state === 'failed' ||
+        summary.state === 'closed';
+      if (wasActive && nowSettled) {
+        sideChatUnreadAttention = true;
+      }
+      sideChatLastState = summary.state;
+    }
+
+    let nextStatus: 'idle' | 'running' | 'requires_action' | 'attention' = 'idle';
+    if (
+      summary &&
+      ((summary.pendingRequestCount ?? 0) > 0 || summary.state === 'requires_action')
+    ) {
+      nextStatus = 'requires_action';
+    } else if (
+      summary &&
+      (summary.state === 'running' || summary.state === 'starting')
+    ) {
+      nextStatus = 'running';
+    } else if (sideChatUnreadAttention && !sideChatActive) {
+      nextStatus = 'attention';
+    }
+
+    if (nextStatus !== sideChatLastStatus) {
+      sideChatLastStatus = nextStatus;
+      companionDock.updateTab(SIDE_CHAT_TAB_ID, { status: nextStatus });
+    }
+  }
+
+  function syncOpenFileTabDescriptions() {
+    if (!companionDock) return;
+    const mountedRecords: OpenFileTabRecord[] = [];
+    for (const tabId of companionDock.getTabIds()) {
+      const rec = fileTabsById.get(tabId);
+      if (rec) mountedRecords.push(rec);
+    }
+    if (mountedRecords.length === 0) return;
+
+    const allWsPaths: string[] = [...getAuthorizedWorkspacesForLinks()];
+    const seenWsKeys = new Set(allWsPaths.map((p) => normalizeClientWorkspaceKey(p)));
+    for (const rec of mountedRecords) {
+      const k = normalizeClientWorkspaceKey(rec.workspaceCwd);
+      if (k && !seenWsKeys.has(k)) {
+        seenWsKeys.add(k);
+        allWsPaths.push(rec.workspaceCwd);
+      }
+    }
+    const dist = distinguishingPathSuffixes(allWsPaths.map((path) => ({ id: path, path })));
+    const labelByWsKey = new Map(
+      dist.map((d) => [normalizeClientWorkspaceKey(d.path), d.distinguishingSuffix || d.name]),
+    );
+
+    const entries: DisambiguatableFileEntry[] = mountedRecords.map((rec) => ({
+      id: rec.tabId,
+      workspaceCwd: rec.workspaceCwd,
+      relativePath: rec.relativePath,
+      name: rec.relativePath.split('/').at(-1) || rec.relativePath,
+      workspaceLabel:
+        labelByWsKey.get(normalizeClientWorkspaceKey(rec.workspaceCwd)) ||
+        resolveWorkspaceLabel(rec.workspaceCwd),
+    }));
+    const descById = computeDisambiguatedFileDescriptions(entries);
+    for (const rec of mountedRecords) {
+      companionDock.updateTab(rec.tabId, {
+        description: descById.get(rec.tabId) ?? '',
+      });
+    }
+  }
+
+  function syncCompanionDockVisibility() {
+    if (!shell) return;
+    const layout = shell.getLayout();
+    primaryPane?.syncHeaderVisibility(layout);
+    companionPane?.syncHeaderVisibility(layout);
+    companionDock?.setCloseDockLabel(
+      layout.companionMode === 'takeover' ? 'Back to conversation' : 'Close panel',
+    );
+    companionDock?.setFullscreenState(layout.companionMode === 'fullscreen', {
+      hidden: layout.isNarrow || bootedAsFilesEntrypoint,
+    });
+    if (companionDock) {
+      companionDock.closeDockBtn.hidden = bootedAsFilesEntrypoint;
+    }
+    companionDock?.setAddTabVisible(
+      !companionDock.getTabIds().includes(GUIDE_TAB_ID),
+    );
+    syncOpenFileTabDescriptions();
+    syncCompanionGuideEntries();
+    syncInlineNavigatorForActiveTab();
+    syncSideChatTabStatus();
+  }
+
+  function resolveActiveWorkspaceForDock(): string {
+    return (
+      primaryPane?.bridge.getActiveSummary()?.cwd ||
+      primaryPane?.getCurrentCwd() ||
+      snapshot?.defaultWorkspaceCwd ||
+      listSelectableWorkspacePaths()[0] ||
+      ''
+    );
+  }
+
+  function buildCompanionGuideEntries(): CompanionGuideEntry[] {
+    const activeWs = resolveActiveWorkspaceForDock();
+    const wsLabel =
+      activeWs && !isFallbackRootCwd(activeWs) ? resolveWorkspaceLabel(activeWs) : undefined;
+    return [
+      {
+        id: 'side-chat',
+        title: 'Side Chat',
+        description: 'Open an isolated companion conversation alongside the main chat',
+        icon: 'chat',
+      },
+      {
+        id: 'files',
+        title: 'Files',
+        description: wsLabel
+          ? `Browse, search, and edit files in ${wsLabel}`
+          : 'Browse, search, and edit workspace files',
+        icon: 'files',
+      },
+    ];
+  }
+
+  function syncCompanionGuideEntries() {
+    companionGuide?.setEntries(buildCompanionGuideEntries());
+  }
+
+  function parkCompanionGuideTab() {
+    if (!companionDock) return;
+    if (companionDock.getTabIds().includes(GUIDE_TAB_ID)) {
+      companionDock.removeTab(GUIDE_TAB_ID);
+    }
+    if (companionGuide && guideParkHost) {
+      guideParkHost.appendChild(companionGuide.root);
+    }
+  }
+
+  function makePrimaryDraftContextKey(cwd: string): string {
+    return `draft:${normalizeClientWorkspaceKey(cwd || '/') || '/'}`;
+  }
+
+  function makePrimarySessionContextKey(sessionId: string): string {
+    return `session:${sessionId}`;
+  }
+
+  function getOrCreateDockState(contextKey: string): SessionDockState {
+    let st = dockStateByContextKey.get(contextKey);
+    if (!st) {
+      st = {
+        companionOpen: false,
+        companionFullscreen: false,
+        hasExplicitOpenPreference: false,
+        userExplicitlyClosedDock: false,
+        tabOrder: [],
+        activeTabId: null,
+        filesWorkspaceCwd: null,
+        inlineNavigatorOpen: false,
+        sideChatSessionId: null,
+        sideChatDraftCwd: null,
+      };
+      dockStateByContextKey.set(contextKey, st);
+    }
+    return st;
+  }
+
+  function markCurrentDockOpenPreference(open: boolean, explicitClose = false): void {
+    if (!activePrimaryContextKey) return;
+    const st = getOrCreateDockState(activePrimaryContextKey);
+    st.companionOpen = open;
+    st.hasExplicitOpenPreference = true;
+    st.userExplicitlyClosedDock = explicitClose;
+  }
+
+  function mountFileRecordInDock(rec: OpenFileTabRecord, activate: boolean): void {
+    if (!companionDock) return;
+    const fileName = rec.relativePath.split('/').at(-1) || rec.relativePath;
+    companionDock.upsertTab(
+      {
+        id: rec.tabId,
+        label: fileName,
+        title: `${rec.relativePath} · ${rec.workspaceCwd}`,
+        icon: classifyFileIcon(fileName),
+        closable: true,
+        dirty: rec.viewer.isDirty(),
+        pinned: isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath),
+        content: rec.hostEl,
+      },
+      { activate },
+    );
+    if (!switchingDockContext) {
+      syncOpenFileTabDescriptions();
+    }
+  }
+
+  function parkFileRecord(rec: OpenFileTabRecord): void {
+    if (inlineNavigator?.root.parentElement === rec.viewer.navigatorHost) {
+      inlineNavigator.root.remove();
+    }
+    companionDock?.removeTab(rec.tabId);
+    if (fileTabsParkHost) {
+      fileTabsParkHost.appendChild(rec.hostEl);
+    }
+  }
+
+  function isFileTabReferencedByOtherSession(
+    tabId: string,
+    excludeContextKey: string | null,
+  ): boolean {
+    for (const [key, st] of dockStateByContextKey.entries()) {
+      if (key === excludeContextKey) continue;
+      if (st.tabOrder.includes(tabId)) return true;
+    }
+    return false;
+  }
+
+  function saveActiveDockState(contextKey: string): void {
+    if (!shell || !companionDock) return;
+    const layout = shell.getLayout();
+    const st = getOrCreateDockState(contextKey);
+    st.companionOpen = layout.desiredCompanionOpen;
+    st.companionFullscreen = layout.companionFullscreen;
+    const currentTabs = companionDock.getTabIds();
+    // Keep session-local tabs in st.tabOrder; globally pinned open files live in openPinnedFileTabIds
+    st.tabOrder = currentTabs.filter((id) => !openPinnedFileTabIds.has(id));
+    st.activeTabId = companionDock.getActiveTabId();
+    st.filesWorkspaceCwd = activeFilesWorkspaceCwd;
+    st.inlineNavigatorOpen = inlineNavigatorOpen;
+    if (companionBoundContextKey === contextKey) {
+      st.sideChatSessionId = companionPane?.bridge.getActiveSessionId() ?? null;
+      st.sideChatDraftCwd = companionPane?.getCurrentCwd() ?? null;
+    }
+  }
+
+  function parkAllMountedDockTabs(): void {
+    if (!companionDock) return;
+    for (const id of companionDock.getTabIds()) {
+      if (id === GUIDE_TAB_ID) {
+        parkCompanionGuideTab();
+      } else if (id === SIDE_CHAT_TAB_ID) {
+        companionDock.removeTab(SIDE_CHAT_TAB_ID);
+        if (companionPane && companionParkHost) {
+          companionParkHost.appendChild(companionPane.rootEl);
+        }
+      } else if (id === FILES_TAB_ID) {
+        companionDock.removeTab(FILES_TAB_ID);
+        if (filesPage && filesParkHost) {
+          filesParkHost.appendChild(filesPage.root);
+        }
+      } else {
+        const rec = fileTabsById.get(id);
+        if (rec) {
+          parkFileRecord(rec);
+        } else {
+          companionDock.removeTab(id);
+        }
+      }
+    }
+  }
+
+  function switchPrimaryDockContext(nextKey: string): void {
+    if (!shell || !companionDock) {
+      activePrimaryContextKey = nextKey;
+      return;
+    }
+    if (activePrimaryContextKey === nextKey) {
+      syncCompanionGuideEntries();
+      return;
+    }
+
+    const prevKey = activePrimaryContextKey;
+    const prevDockWasOpen = shell.getLayout().desiredCompanionOpen;
+    const prevActiveTabId = companionDock.getActiveTabId();
+
+    reconcileOpenPinnedFileTabs();
+    if (prevKey) {
+      saveActiveDockState(prevKey);
+    }
+
+    switchingDockContext = true;
+    try {
+      parkAllMountedDockTabs();
+      activePrimaryContextKey = nextKey;
+
+      const hadExistingState = dockStateByContextKey.has(nextKey);
+      const nextState = getOrCreateDockState(nextKey);
+
+      // Clean out any stale session-local file tabs that were destroyed
+      nextState.tabOrder = nextState.tabOrder.filter((id) => {
+        if (id === GUIDE_TAB_ID || id === SIDE_CHAT_TAB_ID || id === FILES_TAB_ID) return true;
+        return fileTabsById.has(id);
+      });
+
+      const carriedPinnedTabIds: string[] = [];
+      for (const pinnedTabId of openPinnedFileTabIds) {
+        const rec = fileTabsById.get(pinnedTabId);
+        if (rec && isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath)) {
+          carriedPinnedTabIds.push(pinnedTabId);
+        } else {
+          openPinnedFileTabIds.delete(pinnedTabId);
+        }
+      }
+
+      const combinedTabIds: string[] = [];
+      const seenTabs = new Set<string>();
+      for (const id of nextState.tabOrder) {
+        if (!seenTabs.has(id)) {
+          seenTabs.add(id);
+          combinedTabIds.push(id);
+        }
+      }
+      for (const id of carriedPinnedTabIds) {
+        if (!seenTabs.has(id)) {
+          seenTabs.add(id);
+          combinedTabIds.push(id);
+        }
+      }
+
+      let nextActiveTabId: string | null =
+        nextState.activeTabId && combinedTabIds.includes(nextState.activeTabId)
+          ? nextState.activeTabId
+          : null;
+      if (
+        !nextActiveTabId &&
+        prevActiveTabId &&
+        carriedPinnedTabIds.includes(prevActiveTabId)
+      ) {
+        nextActiveTabId = prevActiveTabId;
+      }
+      if (!nextActiveTabId) {
+        nextActiveTabId = combinedTabIds[0] ?? null;
+      }
+
+      // Restore Files workspace and Side Chat pane bindings for the target session
+      activeFilesWorkspaceCwd = nextState.filesWorkspaceCwd;
+      inlineNavigatorOpen = nextState.inlineNavigatorOpen;
+
+      for (const id of combinedTabIds) {
+        const shouldActivate = id === nextActiveTabId;
+        if (id === GUIDE_TAB_ID) {
+          if (!companionGuide && guideParkHost) {
+            openCompanionGuideTab(shouldActivate);
+          } else if (companionGuide) {
+            syncCompanionGuideEntries();
+            companionDock.upsertTab(
+              {
+                id: GUIDE_TAB_ID,
+                label: 'Start',
+                title: 'Start',
+                icon: 'compass',
+                closable: true,
+                content: companionGuide.root,
+              },
+              { activate: shouldActivate },
+            );
+          }
+        } else if (id === SIDE_CHAT_TAB_ID && companionPane) {
+          companionBoundContextKey = nextKey;
+          if (nextState.sideChatSessionId && findKnownSession(nextState.sideChatSessionId)) {
+            if (companionPane.bridge.getActiveSessionId() !== nextState.sideChatSessionId) {
+              companionPane.openSession(nextState.sideChatSessionId);
+            }
+          } else {
+            const draftCwd = nextState.sideChatDraftCwd || resolveActiveWorkspaceForDock() || '/';
+            companionPane.openOrReuseDraft(draftCwd);
+          }
+          companionDock.upsertTab(
+            {
+              id: SIDE_CHAT_TAB_ID,
+              label: 'Side Chat',
+              title: 'Extra Side Chat',
+              icon: 'chat',
+              closable: true,
+              content: companionPane.rootEl,
+            },
+            { activate: shouldActivate },
+          );
+        } else if (id === FILES_TAB_ID) {
+          const wsForFiles = nextState.filesWorkspaceCwd || resolveActiveWorkspaceForDock();
+          if (wsForFiles && !isFallbackRootCwd(wsForFiles)) {
+            const ctrl = ensureWorkspaceFilesDockTab(wsForFiles, { activate: shouldActivate });
+            if (ctrl) {
+              void ctrl.loadDirectory('');
+            }
+          }
+        } else {
+          const rec = fileTabsById.get(id);
+          if (rec) {
+            mountFileRecordInDock(rec, shouldActivate);
+          }
+        }
+      }
+
+      if (nextActiveTabId && companionDock.getTabIds().includes(nextActiveTabId)) {
+        companionDock.selectTab(nextActiveTabId);
+        const activeFile = fileTabsById.get(nextActiveTabId);
+        if (activeFile?.viewer.isDehydrated()) {
+          void activeFile.viewer.rehydrate();
+        }
+      }
+
+      let nextCompanionOpen = false;
+      if (hadExistingState && nextState.hasExplicitOpenPreference) {
+        if (nextState.companionOpen && combinedTabIds.length > 0) {
+          nextCompanionOpen = true;
+        } else if (
+          !nextState.userExplicitlyClosedDock &&
+          carriedPinnedTabIds.length > 0 &&
+          prevDockWasOpen
+        ) {
+          nextCompanionOpen = true;
+        }
+      } else if (carriedPinnedTabIds.length > 0 && prevDockWasOpen) {
+        nextCompanionOpen = true;
+      }
+
+      shell.setCompanionOpen(nextCompanionOpen);
+      shell.setCompanionFullscreen(nextCompanionOpen ? nextState.companionFullscreen : false);
+    } finally {
+      switchingDockContext = false;
+    }
+
+    syncCompanionDockVisibility();
+    syncWorkbenchOrganizer();
+  }
+
+  function migratePrimaryDockContext(fromKey: string, toKey: string): void {
+    if (fromKey === toKey) return;
+    if (activePrimaryContextKey === fromKey) {
+      saveActiveDockState(fromKey);
+      activePrimaryContextKey = toKey;
+    }
+    if (companionBoundContextKey === fromKey) {
+      companionBoundContextKey = toKey;
+    }
+    const existing = dockStateByContextKey.get(fromKey);
+    if (existing) {
+      dockStateByContextKey.delete(fromKey);
+      dockStateByContextKey.set(toKey, existing);
+    }
+    companionPane?.migrateDraftScope(fromKey, toKey);
+  }
+
+  function cleanupDeletedSessionDockState(sessionId: string): void {
+    const deletedKey = makePrimarySessionContextKey(sessionId);
+    const removed = dockStateByContextKey.get(deletedKey);
+    dockStateByContextKey.delete(deletedKey);
+    for (const st of dockStateByContextKey.values()) {
+      if (st.sideChatSessionId === sessionId) {
+        st.sideChatSessionId = null;
+      }
+    }
+    if (removed) {
+      const mountedIds = new Set(companionDock?.getTabIds() ?? []);
+      for (const tabId of removed.tabOrder) {
+        if (
+          tabId === GUIDE_TAB_ID ||
+          tabId === SIDE_CHAT_TAB_ID ||
+          tabId === FILES_TAB_ID ||
+          openPinnedFileTabIds.has(tabId) ||
+          mountedIds.has(tabId)
+        ) {
+          continue;
+        }
+        if (!isFileTabReferencedByOtherSession(tabId, null)) {
+          const rec = fileTabsById.get(tabId);
+          if (rec && !rec.viewer.isDirty()) {
+            destroyFileTabRecord(rec);
+          }
+        }
+      }
+    }
+  }
+
+  function openCompanionGuideTab(activate = true) {
+    if (!shell || !companionDock || !guideParkHost) return;
+    if (!companionGuide) {
+      companionGuide = mountCompanionGuide({
+        container: guideParkHost,
+        doc,
+        ariaLabel: 'Right panel navigation',
+        entries: buildCompanionGuideEntries(),
+        onSelect: (entryId) => {
+          if (entryId === 'side-chat') {
+            void openSideChatFromPrimary();
+            parkCompanionGuideTab();
+            syncCompanionDockVisibility();
+            return;
+          }
+          if (entryId === 'files') {
+            const targetWs = resolveActiveWorkspaceForDock();
+            if (!targetWs || isFallbackRootCwd(targetWs)) {
+              showNotice('Select a workspace first to browse files.');
+              return;
+            }
+            parkCompanionGuideTab();
+            void openFilesForWorkspace(targetWs);
+          }
+        },
+      });
+    } else {
+      syncCompanionGuideEntries();
+    }
+    companionDock.upsertTab(
+      {
+        id: GUIDE_TAB_ID,
+        label: 'Start',
+        title: 'Start',
+        icon: 'compass',
+        closable: true,
+        content: companionGuide.root,
+      },
+      { activate },
+    );
+    markCurrentDockOpenPreference(true, false);
+    shell.setCompanionOpen(true);
+    syncCompanionDockVisibility();
+    syncWorkbenchOrganizer();
+  }
+
+  function ensureSideChatDockTab(activate = true) {
+    if (!companionDock || !companionPane) return;
+    companionDock.upsertTab(
+      {
+        id: SIDE_CHAT_TAB_ID,
+        label: 'Side Chat',
+        title: 'Extra Side Chat',
+        icon: 'chat',
+        closable: true,
+        content: companionPane.rootEl,
+      },
+      { activate },
+    );
+    syncCompanionDockVisibility();
+  }
+
+  function enforceCleanViewerLruLimit(activeTabId: string | null) {
+    const cleanMounted = Array.from(fileTabsById.values()).filter(
+      (rec) => !rec.needsInitialLoad && !rec.viewer.isDehydrated() && !rec.viewer.isDirty(),
+    );
+    if (cleanMounted.length <= MAX_MOUNTED_CLEAN_VIEWERS) return;
+    const evictable = cleanMounted
+      .filter((rec) => rec.tabId !== activeTabId)
+      .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
+    let excess = cleanMounted.length - MAX_MOUNTED_CLEAN_VIEWERS;
+    for (const candidate of evictable) {
+      if (excess <= 0) break;
+      if (candidate.viewer.dehydrate()) {
+        excess -= 1;
+      }
+    }
+  }
+
+  function ensureWorkspaceFilesDockTab(
+    workspaceCwd: string,
+    opts?: { readonly activate?: boolean },
+  ): WorkspaceFileTreeController | undefined {
+    if (!shell || !companionDock || !filesParkHost || !workspaceCwd) return undefined;
+    const controller = getOrCreateFileController(workspaceCwd);
+    activeFilesWorkspaceCwd = workspaceCwd;
+    const pinnedPaths = getPinnedPathsForWorkspace(workspaceCwd);
+    const activeRel = getActiveFileRelForWorkspace(workspaceCwd);
+
+    if (!filesPage) {
+      filesPage = mountFilesPage({
+        container: filesParkHost,
+        doc,
+        controller,
+        activeRelativePath: activeRel,
+        pinnedPaths,
+        onSelectFile: (rel) => {
+          const targetWs = activeFilesWorkspaceCwd ?? workspaceCwd;
+          void openWorkspaceFileTab(targetWs, rel);
+        },
+        ...buildFileTreeMutationHandlers(() => activeFilesWorkspaceCwd ?? workspaceCwd),
+      });
+    } else {
+      filesPage.setController(controller);
+      filesPage.setPinnedPaths(pinnedPaths);
+      filesPage.setActivePath(activeRel);
+    }
+
+    companionDock.upsertTab(
+      {
+        id: FILES_TAB_ID,
+        label: 'Files',
+        title: `Files · ${workspaceCwd}`,
+        icon: 'files',
+        closable: true,
+        content: filesPage.root,
+      },
+      { activate: opts?.activate !== false },
+    );
+    return controller;
+  }
+
+  async function openWorkspaceFilesTab(workspaceCwd: string, revealPath?: string): Promise<void> {
+    if (!shell || !companionDock || !filesParkHost || !workspaceCwd) return;
+    const controller = ensureWorkspaceFilesDockTab(workspaceCwd, { activate: true });
+    if (!controller || !filesPage) return;
+    markCurrentDockOpenPreference(true, false);
+    shell.setCompanionOpen(true);
+    syncCompanionDockVisibility();
+    syncWorkbenchOrganizer();
+    filesPage.syncNow();
+
+    if (revealPath) {
+      await filesPage.revealPath(revealPath);
+    } else {
+      await controller.loadDirectory('');
+    }
+    filesPage.syncNow();
+  }
+
+  async function openFilesForWorkspace(
+    workspaceCwd: string,
+    opts?: { readonly fullscreen?: boolean },
+  ): Promise<void> {
+    if (!shell || !companionDock || !workspaceCwd || isFallbackRootCwd(workspaceCwd)) return;
+    const wsKey = normalizeClientWorkspaceKey(workspaceCwd);
+    const wsPinned = pinnedFiles.filter(
+      (pf) => normalizeClientWorkspaceKey(pf.workspaceCwd) === wsKey,
+    );
+
+    if (wsPinned.length === 0) {
+      if (opts?.fullscreen) {
+        shell.setCompanionFullscreen(true);
+      }
+      await openWorkspaceFilesTab(workspaceCwd);
+      syncCompanionDockVisibility();
+      return;
+    }
+
+    inlineNavigatorOpen = true;
+    if (opts?.fullscreen) {
+      shell.setCompanionFullscreen(true);
+    }
+    // Mount all workspace pinned tabs immediately in the tab bar, eagerly loading only the active
+    // first tab while keeping the remaining pinned tabs lazy until clicked.
+    const firstPin = wsPinned[0]!;
+    const firstLoad = openWorkspaceFileTab(firstPin.workspaceCwd, firstPin.relativePath, {
+      activate: true,
+    });
+    for (let idx = 1; idx < wsPinned.length; idx += 1) {
+      const pf = wsPinned[idx]!;
+      void openWorkspaceFileTab(pf.workspaceCwd, pf.relativePath, {
+        activate: false,
+        lazy: true,
+      });
+    }
+    syncInlineNavigatorForActiveTab();
+    if (inlineNavigator && inlineNavigator.getMode() === 'fill') {
+      // On ultra-narrow (<400px) panes, auto-opening inline file tree in fill mode would completely cover the pinned file content.
+      inlineNavigatorOpen = false;
+      syncInlineNavigatorForActiveTab();
+    }
+    syncCompanionDockVisibility();
+    syncWorkbenchOrganizer();
+    await firstLoad;
+  }
+
+  function destroyFileTabRecord(record: OpenFileTabRecord) {
+    if (inlineNavigator?.root.parentElement === record.viewer.navigatorHost) {
+      inlineNavigator.root.remove();
+    }
+    fileTabsById.delete(record.tabId);
+    companionDock?.removeTab(record.tabId);
+    record.viewer.destroy();
+    record.hostEl.remove();
+  }
+
+  async function loadFileRecordFromDisk(record: OpenFileTabRecord): Promise<void> {
+    const gen = ++record.loadGeneration;
+    record.viewer.setLoading(true);
+    const { readMode, viewerKindHint } = classifyFileReadMode(record.relativePath);
+    const res: {
+      readonly isError?: boolean;
+      readonly content?: ReadonlyArray<{ readonly text?: string }>;
+      readonly structuredContent?: Record<string, unknown>;
+    } = await app
+      .callActionTool('app_read_workspace_file', {
+        cwd: record.workspaceCwd,
+        relativePath: record.relativePath,
+        mode: readMode,
+        offset: 0,
+        ...(readMode === 'text' ? { maxBytes: INITIAL_FILE_READ_BYTES } : {}),
+      })
+      .catch((e) => ({
+        isError: true,
+        content: [{ type: 'text', text: errMsg(e) }],
+      }));
+    if (closed || gen !== record.loadGeneration || fileTabsById.get(record.tabId) !== record) {
+      return;
+    }
+
+    if (res.isError) {
+      const err = parseWorkspaceFileError(res);
+      if (err.code === 'IS_DIRECTORY') {
+        const ws = record.workspaceCwd;
+        const rel = record.relativePath;
+        const wasMounted = companionDock?.getTabIds().includes(record.tabId) ?? false;
+        openPinnedFileTabIds.delete(record.tabId);
+        for (const st of dockStateByContextKey.values()) {
+          st.tabOrder = st.tabOrder.filter((id) => id !== record.tabId);
+          if (st.activeTabId === record.tabId) st.activeTabId = null;
+        }
+        destroyFileTabRecord(record);
+        if (wasMounted) {
+          void openWorkspaceFilesTab(ws, rel);
+        }
+        return;
+      }
+      if (err.code === 'NOT_TEXT') {
+        const size = typeof err.details?.size === 'number' ? err.details.size : 0;
+        const mimeType =
+          typeof err.details?.mimeType === 'string' ? err.details.mimeType : undefined;
+        record.viewer.setDocument({
+          kind: 'binary',
+          relativePath: record.relativePath,
+          size,
+          ...(mimeType ? { mimeType } : {}),
+          message: err.message,
+        });
+        return;
+      }
+      record.viewer.setDocument({
+        kind: 'error',
+        relativePath: record.relativePath,
+        ...(err.code ? { code: err.code } : {}),
+        message: err.message,
+      });
+      return;
+    }
+
+    const data = res.structuredContent as unknown as ReadWorkspaceFileResult | undefined;
+    if (!data) {
+      record.viewer.setDocument({
+        kind: 'error',
+        relativePath: record.relativePath,
+        message: 'Empty response while reading file.',
+      });
+      return;
+    }
+
+    // Re-key provisional tab if server returned a different canonical (workspaceCwd, relativePath)
+    const canonicalTabId = makeCanonicalFileTabId(data.workspaceCwd, data.relativePath);
+    if (canonicalTabId !== record.tabId && companionDock) {
+      const wasMounted = companionDock.getTabIds().includes(record.tabId);
+      const existingCanonical = fileTabsById.get(canonicalTabId);
+      if (existingCanonical && existingCanonical !== record) {
+        const pendingLine = record.pendingRevealLine;
+        const pendingHeading = record.pendingScrollHeading;
+        const oldId = record.tabId;
+        openPinnedFileTabIds.delete(oldId);
+        for (const st of dockStateByContextKey.values()) {
+          st.tabOrder = st.tabOrder.map((id) => (id === oldId ? canonicalTabId : id));
+          if (st.activeTabId === oldId) st.activeTabId = canonicalTabId;
+        }
+        destroyFileTabRecord(record);
+        if (wasMounted) {
+          existingCanonical.lastAccessedAt = ++fileTabAccessSeq;
+          if (!companionDock.getTabIds().includes(existingCanonical.tabId)) {
+            mountFileRecordInDock(existingCanonical, true);
+          } else {
+            companionDock.selectTab(existingCanonical.tabId);
+          }
+          companionDock.flashActivePane();
+        }
+        if (pendingLine !== undefined) existingCanonical.viewer.revealLine(pendingLine);
+        if (pendingHeading !== undefined) existingCanonical.viewer.scrollToHeading(pendingHeading);
+        syncWorkbenchOrganizer();
+        return;
+      }
+      const oldTabId = record.tabId;
+      const wasActive = companionDock.getActiveTabId() === oldTabId;
+      const wasPinnedOpen = openPinnedFileTabIds.has(oldTabId);
+      fileTabsById.delete(oldTabId);
+      openPinnedFileTabIds.delete(oldTabId);
+      for (const st of dockStateByContextKey.values()) {
+        st.tabOrder = st.tabOrder.map((id) => (id === oldTabId ? canonicalTabId : id));
+        if (st.activeTabId === oldTabId) st.activeTabId = canonicalTabId;
+      }
+      companionDock.removeTab(oldTabId);
+      record.tabId = canonicalTabId;
+      record.workspaceCwd = data.workspaceCwd;
+      record.relativePath = data.relativePath;
+      fileTabsById.set(canonicalTabId, record);
+      if (wasPinnedOpen || isWorkspaceFilePinned(data.workspaceCwd, data.relativePath)) {
+        openPinnedFileTabIds.add(canonicalTabId);
+      }
+      if (wasMounted) {
+        mountFileRecordInDock(record, wasActive);
+      } else if (fileTabsParkHost) {
+        fileTabsParkHost.appendChild(record.hostEl);
+      }
+      record.viewer.setRelativePath(data.relativePath);
+    }
+
+    let viewerDoc: FileViewerDocument;
+    if (
+      data.mode === 'bytes' &&
+      viewerKindHint === 'image' &&
+      typeof data.base64 === 'string'
+    ) {
+      viewerDoc = {
+        kind: 'image',
+        relativePath: data.relativePath,
+        bytes: decodeBase64ToUint8Array(data.base64),
+        mimeType: data.mimeType || 'application/octet-stream',
+        size: data.size,
+        version: data.version,
+      };
+    } else if (data.mode === 'text' && typeof data.content === 'string') {
+      viewerDoc = {
+        kind: viewerKindHint === 'markdown' ? 'markdown' : 'text',
+        relativePath: data.relativePath,
+        content: data.content,
+        size: data.size,
+        eof: data.eof,
+        ...(data.nextOffset !== undefined ? { nextOffset: data.nextOffset } : {}),
+        version: data.eof && data.contentSha256 ? data.contentSha256 : data.version,
+        editable: data.editable,
+        ...(data.notEditableReason ? { notEditableReason: data.notEditableReason } : {}),
+      };
+    } else {
+      viewerDoc = {
+        kind: 'binary',
+        relativePath: data.relativePath,
+        size: data.size,
+        mimeType: data.mimeType,
+      };
+    }
+
+    record.viewer.setDocument(viewerDoc);
+    if (record.pendingRevealLine !== undefined) {
+      const line = record.pendingRevealLine;
+      record.pendingRevealLine = undefined;
+      record.viewer.revealLine(line);
+    } else if (record.pendingScrollHeading !== undefined) {
+      const heading = record.pendingScrollHeading;
+      record.pendingScrollHeading = undefined;
+      record.viewer.scrollToHeading(heading);
+    }
+    if (filesPage && activeFilesWorkspaceCwd) {
+      filesPage.setActivePath(getActiveFileRelForWorkspace(activeFilesWorkspaceCwd));
+    }
+    syncWorkbenchOrganizer();
+  }
+
+  function handleMarkdownLinkClick(
+    rawUri: string,
+    baseWorkspaceCwd: string | undefined,
+    baseRelativeFilePath: string | undefined,
+    sourceViewer?: MountedFileViewer,
+  ) {
+    const resolved = resolveMarkdownWorkspaceLink({
+      rawUri,
+      ...(baseWorkspaceCwd ? { baseWorkspaceCwd } : {}),
+      ...(baseRelativeFilePath ? { baseRelativeFilePath } : {}),
+      authorizedWorkspaces: getAuthorizedWorkspacesForLinks(),
+    });
+    if (!resolved) {
+      showNotice('Link target is outside authorized workspaces.');
+      return;
+    }
+    if (resolved.kind === 'external') {
+      void app.openExternalUrl(resolved.url);
+      return;
+    }
+    if (resolved.kind === 'heading') {
+      sourceViewer?.scrollToHeading(resolved.slug);
+      return;
+    }
+    if (!resolved.relativePath) {
+      void openWorkspaceFilesTab(resolved.workspaceCwd);
+      return;
+    }
+    void openWorkspaceFileTab(resolved.workspaceCwd, resolved.relativePath, {
+      ...(resolved.line !== undefined ? { line: resolved.line } : {}),
+      ...(resolved.heading ? { heading: resolved.heading } : {}),
+    });
+  }
+
+  async function openWorkspaceFileTab(
+    workspaceCwd: string,
+    relativePath: string,
+    opts?: {
+      readonly line?: number;
+      readonly heading?: string;
+      readonly activate?: boolean;
+      readonly lazy?: boolean;
+    },
+  ): Promise<void> {
+    if (!shell || !companionDock || !workspaceCwd) return;
+    const shouldActivate = opts?.activate !== false;
+    const isLazy = Boolean(opts?.lazy) && !shouldActivate;
+    const reqRel = normalizeClientRelativePath(relativePath);
+    if (reqRel === null) {
+      showError('Cannot open file outside the workspace.');
+      return;
+    }
+    if (!reqRel) {
+      await openWorkspaceFilesTab(workspaceCwd);
+      return;
+    }
+
+    const tabId = makeCanonicalFileTabId(workspaceCwd, reqRel);
+    const existing = fileTabsById.get(tabId);
+    if (existing) {
+      if (shouldActivate) {
+        existing.lastAccessedAt = ++fileTabAccessSeq;
+      }
+      if (opts?.line !== undefined) existing.pendingRevealLine = opts.line;
+      if (opts?.heading !== undefined) existing.pendingScrollHeading = opts.heading;
+      if (isWorkspaceFilePinned(existing.workspaceCwd, existing.relativePath)) {
+        openPinnedFileTabIds.add(existing.tabId);
+      }
+      if (!companionDock.getTabIds().includes(existing.tabId)) {
+        mountFileRecordInDock(existing, shouldActivate);
+      } else if (shouldActivate) {
+        companionDock.selectTab(existing.tabId);
+      }
+      if (shouldActivate) {
+        markCurrentDockOpenPreference(true, false);
+        shell.setCompanionOpen(true);
+        companionDock.flashActivePane();
+      }
+      syncCompanionDockVisibility();
+      syncWorkbenchOrganizer();
+      if (shouldActivate) {
+        if (existing.needsInitialLoad) {
+          existing.needsInitialLoad = false;
+          await loadFileRecordFromDisk(existing);
+        } else if (existing.viewer.isDehydrated()) {
+          await existing.viewer.rehydrate();
+        } else {
+          if (existing.pendingRevealLine !== undefined) {
+            const line = existing.pendingRevealLine;
+            existing.pendingRevealLine = undefined;
+            existing.viewer.revealLine(line);
+          }
+          if (existing.pendingScrollHeading !== undefined) {
+            const heading = existing.pendingScrollHeading;
+            existing.pendingScrollHeading = undefined;
+            existing.viewer.scrollToHeading(heading);
+          }
+        }
+        enforceCleanViewerLruLimit(existing.tabId);
+      }
+      return;
+    }
+
+    const hostEl = el('div', 'panel-file-tab-host');
+    const fileName = reqRel.split('/').at(-1) || reqRel;
+    const record: OpenFileTabRecord = {
+      tabId,
+      workspaceCwd,
+      relativePath: reqRel,
+      hostEl,
+      viewer: undefined as unknown as MountedFileViewer,
+      loadGeneration: 0,
+      lastAccessedAt: ++fileTabAccessSeq,
+      ...(isLazy ? { needsInitialLoad: true } : {}),
+      ...(opts?.line !== undefined ? { pendingRevealLine: opts.line } : {}),
+      ...(opts?.heading !== undefined ? { pendingScrollHeading: opts.heading } : {}),
+    };
+
+    const quoteSelectionToPrimaryChat = (selection: FileViewerSelectionContext) => {
+      if (bootedAsFilesEntrypoint || !primaryPane) return;
+      const activeKey = primaryPane.bridge.store.activeSessionKey;
+      if (!activeKey) return;
+      const snap = primaryPane.bridge.store.composer.getSnapshot(activeKey);
+      if (snap.locked) return;
+      const lineSuffix =
+        selection.startLine !== undefined
+          ? selection.endLine !== undefined && selection.endLine > selection.startLine
+            ? `:${selection.startLine}-${selection.endLine}`
+            : `:${selection.startLine}`
+          : '';
+      const header = `\`${selection.relativePath}${lineSuffix}\``;
+      const fence = selection.selectedText.includes('```') ? '````' : '```';
+      const snippet = `${header}\n${fence}\n${selection.selectedText}\n${fence}`;
+      const existing = snap.text;
+      const nextText =
+        existing.trim().length > 0
+          ? `${existing.replace(/\s+$/, '')}\n\n${snippet}\n`
+          : `${snippet}\n`;
+      primaryPane.bridge.store.composer.setText(activeKey, nextText);
+      primaryPane.panel.flushNow();
+      const layout = shell?.getLayout();
+      if (layout?.companionFullscreen) {
+        shell?.setCompanionFullscreen(false);
+      } else if (layout?.isNarrow && layout.companionOpen) {
+        shell?.setCompanionOpen(false);
+      }
+      primaryPane.panel.focusComposer();
+    };
+
+    const viewer = mountFileViewer({
+      container: hostEl,
+      doc,
+      relativePath: reqRel,
+      getAbsolutePath: () => joinWorkspaceAbsolutePath(record.workspaceCwd, record.relativePath),
+      defaultMode: 'edit',
+      ...(!bootedAsFilesEntrypoint ? { onQuoteSelection: quoteSelectionToPrimaryChat } : {}),
+      isWorkspacePath: (candidate) =>
+        resolveMarkdownWorkspaceLink({
+          rawUri: candidate,
+          baseWorkspaceCwd: record.workspaceCwd,
+          baseRelativeFilePath: record.relativePath,
+          authorizedWorkspaces: getAuthorizedWorkspacesForLinks(),
+        })?.kind === 'file',
+      onOpenFile: (uri) => {
+        handleMarkdownLinkClick(uri, record.workspaceCwd, record.relativePath, record.viewer);
+      },
+      onReload: () => loadFileRecordFromDisk(record),
+      onLoadMore: async ({ offset, expectedVersion }) => {
+        const res = await app.callActionTool('app_read_workspace_file', {
+          cwd: record.workspaceCwd,
+          relativePath: record.relativePath,
+          mode: 'text',
+          offset,
+          maxBytes: INITIAL_FILE_READ_BYTES,
+          ...(expectedVersion ? { expectedVersion } : {}),
+        });
+        if (res.isError) {
+          const parsed = parseWorkspaceFileError(res);
+          if (parsed.code === 'CONFLICT_FILE_MODIFIED') {
+            showNotice('File changed on disk — reloading.');
+            void loadFileRecordFromDisk(record);
+          }
+          throw new Error(parsed.message);
+        }
+        const chunk = res.structuredContent as unknown as ReadWorkspaceFileResult;
+        return {
+          content: chunk.content ?? '',
+          eof: chunk.eof,
+          ...(chunk.nextOffset !== undefined ? { nextOffset: chunk.nextOffset } : {}),
+          version: chunk.eof && chunk.contentSha256 ? chunk.contentSha256 : chunk.version,
+          editable: chunk.editable,
+          ...(chunk.notEditableReason ? { notEditableReason: chunk.notEditableReason } : {}),
+        };
+      },
+      loadFullForEdit: async () => {
+        const res = await app.callActionTool('app_read_workspace_file', {
+          cwd: record.workspaceCwd,
+          relativePath: record.relativePath,
+          mode: 'text',
+          offset: 0,
+          maxBytes: MAX_EDITABLE_FILE_BYTES,
+        });
+        if (res.isError) {
+          throw new Error(parseWorkspaceFileError(res).message);
+        }
+        const full = res.structuredContent as unknown as ReadWorkspaceFileResult;
+        if (full.mode !== 'text' || typeof full.content !== 'string' || !full.eof) {
+          throw new Error(full.notEditableReason ?? 'This file is read-only.');
+        }
+        const { viewerKindHint } = classifyFileReadMode(record.relativePath);
+        return {
+          kind: viewerKindHint === 'markdown' ? 'markdown' : 'text',
+          relativePath: full.relativePath,
+          content: full.content,
+          size: full.size,
+          eof: true,
+          version: full.contentSha256 ?? full.version,
+          editable: full.editable,
+          ...(full.notEditableReason ? { notEditableReason: full.notEditableReason } : {}),
+        };
+      },
+      onSave: async ({ content, expectedVersion, force }) => {
+        const res = await app.callActionTool('app_write_workspace_file', {
+          cwd: record.workspaceCwd,
+          relativePath: record.relativePath,
+          content,
+          ...(expectedVersion ? { expectedSha256: expectedVersion } : {}),
+          ...(force ? { force: true } : {}),
+        });
+        if (res.isError) {
+          const parsed = parseWorkspaceFileError(res);
+          return {
+            ok: false,
+            ...(parsed.code === 'CONFLICT_FILE_MODIFIED' ? { conflict: true } : {}),
+            message: parsed.message,
+          };
+        }
+        const saved = res.structuredContent as unknown as WriteWorkspaceFileResult;
+        return {
+          ok: true,
+          version: saved.contentSha256,
+          size: saved.size,
+        };
+      },
+      onDirtyChange: (dirty) => {
+        companionDock?.updateTab(record.tabId, { dirty });
+      },
+      onToggleNavigator: () => {
+        inlineNavigatorOpen = !inlineNavigatorOpen;
+        syncInlineNavigatorForActiveTab();
+      },
+    });
+    record.viewer = viewer;
+    fileTabsById.set(tabId, record);
+    if (isWorkspaceFilePinned(workspaceCwd, reqRel)) {
+      openPinnedFileTabIds.add(tabId);
+    }
+
+    mountFileRecordInDock(record, shouldActivate);
+    if (shouldActivate) {
+      markCurrentDockOpenPreference(true, false);
+      shell.setCompanionOpen(true);
+    }
+    syncCompanionDockVisibility();
+    syncWorkbenchOrganizer();
+    if (isLazy) {
+      return;
+    }
+    enforceCleanViewerLruLimit(companionDock.getActiveTabId());
+    await loadFileRecordFromDisk(record);
+  }
+
+  async function handleRequestCloseDockTab(tabId: string): Promise<void> {
+    if (!companionDock) return;
+    if (tabId === GUIDE_TAB_ID) {
+      parkCompanionGuideTab();
+    } else if (tabId === SIDE_CHAT_TAB_ID) {
+      companionDock.removeTab(SIDE_CHAT_TAB_ID);
+      if (companionPane && companionParkHost) {
+        companionParkHost.appendChild(companionPane.rootEl);
+      }
+    } else if (tabId === FILES_TAB_ID) {
+      companionDock.removeTab(FILES_TAB_ID);
+      if (filesPage && filesParkHost) {
+        filesParkHost.appendChild(filesPage.root);
+      }
+    } else {
+      const rec = fileTabsById.get(tabId);
+      if (rec) {
+        const isPinnedOpen =
+          openPinnedFileTabIds.has(tabId) ||
+          isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath);
+        const ownedByOtherSession = isFileTabReferencedByOtherSession(
+          tabId,
+          activePrimaryContextKey,
+        );
+        if (!isPinnedOpen && ownedByOtherSession) {
+          parkFileRecord(rec);
+        } else {
+          if (rec.viewer.isDirty()) {
+            const decision = await rec.viewer.confirmClose();
+            if (decision === 'cancel') return;
+          }
+          openPinnedFileTabIds.delete(tabId);
+          for (const st of dockStateByContextKey.values()) {
+            st.tabOrder = st.tabOrder.filter((id) => id !== tabId);
+            if (st.activeTabId === tabId) st.activeTabId = null;
+          }
+          destroyFileTabRecord(rec);
+        }
+      } else {
+        companionDock.removeTab(tabId);
+      }
+    }
+
+    if (companionDock.getTabIds().length === 0) {
+      if (bootedAsFilesEntrypoint) {
+        const targetWs = resolveActiveWorkspaceForDock();
+        if (targetWs && !isFallbackRootCwd(targetWs)) {
+          await openWorkspaceFilesTab(targetWs);
+          return;
+        }
+      }
+      if (activePrimaryContextKey) {
+        const st = getOrCreateDockState(activePrimaryContextKey);
+        st.companionOpen = false;
+        st.hasExplicitOpenPreference = false;
+        st.userExplicitlyClosedDock = false;
+      }
+      shell?.setCompanionOpen(false);
+    }
+    syncCompanionDockVisibility();
+    syncWorkbenchOrganizer();
+  }
+
+  function evictHiddenWorkspaceFiles(hiddenCwd: string) {
+    const hiddenKey = normalizeClientWorkspaceKey(hiddenCwd);
+    const ctrl = fileControllersByWsKey.get(hiddenKey);
+    if (ctrl) {
+      ctrl.destroy();
+      fileControllersByWsKey.delete(hiddenKey);
+    }
+    for (const st of dockStateByContextKey.values()) {
+      if (
+        st.filesWorkspaceCwd &&
+        normalizeClientWorkspaceKey(st.filesWorkspaceCwd) === hiddenKey
+      ) {
+        st.filesWorkspaceCwd = null;
+        st.tabOrder = st.tabOrder.filter((id) => id !== FILES_TAB_ID);
+        if (st.activeTabId === FILES_TAB_ID) st.activeTabId = null;
+      }
+    }
+    if (
+      activeFilesWorkspaceCwd &&
+      normalizeClientWorkspaceKey(activeFilesWorkspaceCwd) === hiddenKey
+    ) {
+      activeFilesWorkspaceCwd = null;
+      if (companionDock?.getTabIds().includes(FILES_TAB_ID)) {
+        companionDock.removeTab(FILES_TAB_ID);
+        if (filesPage && filesParkHost) {
+          filesParkHost.appendChild(filesPage.root);
+        }
+      }
+    }
+    for (const rec of Array.from(fileTabsById.values())) {
+      if (
+        normalizeClientWorkspaceKey(rec.workspaceCwd) === hiddenKey &&
+        !rec.viewer.isDirty()
+      ) {
+        openPinnedFileTabIds.delete(rec.tabId);
+        for (const st of dockStateByContextKey.values()) {
+          st.tabOrder = st.tabOrder.filter((id) => id !== rec.tabId);
+          if (st.activeTabId === rec.tabId) st.activeTabId = null;
+        }
+        destroyFileTabRecord(rec);
+      }
+    }
+    if (companionDock && companionDock.getTabIds().length === 0) {
+      shell?.setCompanionOpen(false);
+    }
+    syncCompanionDockVisibility();
+  }
+
+  async function openSideChatFromPrimary() {
+    if (!shell || !primaryPane || !companionPane || !companionDock) return;
+    const targetCwd = resolveActiveWorkspaceForDock() || '/';
+    if (companionBoundContextKey !== activePrimaryContextKey) {
+      const ctxState = activePrimaryContextKey
+        ? getOrCreateDockState(activePrimaryContextKey)
+        : undefined;
+      companionBoundContextKey = activePrimaryContextKey;
+      if (ctxState?.sideChatSessionId && findKnownSession(ctxState.sideChatSessionId)) {
+        companionPane.openSession(ctxState.sideChatSessionId);
+      } else {
+        companionPane.openOrReuseDraft(ctxState?.sideChatDraftCwd || targetCwd);
+      }
+    }
+    ensureSideChatDockTab(true);
+    markCurrentDockOpenPreference(true, false);
+    shell.setCompanionOpen(true);
+    syncCompanionDockVisibility();
+    syncWorkbenchOrganizer();
 
     const compBridge = companionPane.bridge;
     const existingDraftId = compBridge.getActiveDraftId();
@@ -2645,15 +5189,12 @@ export function PanelApp(
       Boolean(existingDraftId && compBridge.hasNonEmptyDraftContent(existingDraftId));
 
     if (!hasExistingWork) {
-      const targetCwd =
-        primaryPane.bridge.getActiveSummary()?.cwd ||
-        primaryPane.getCurrentCwd() ||
-        snapshot?.defaultWorkspaceCwd ||
-        '/';
       const primarySid = primaryPane.bridge.getActiveSessionId();
       // Mount empty draft synchronously before awaiting preview so user typing during preview is preserved
-      companionPane.openOrReuseDraft(targetCwd, null);
-      companionPane.panel.focusComposer();
+      companionPane.openOrReuseDraft(targetCwd);
+      if (companionDock.getActiveTabId() === SIDE_CHAT_TAB_ID) {
+        companionPane.panel.focusComposer();
+      }
       if (!primarySid) return;
       const peerSeed = await fetchContextSeedPreview({
         source: 'peer_session',
@@ -2680,11 +5221,34 @@ export function PanelApp(
       }
       return;
     }
-    companionPane.panel.focusComposer();
+    if (companionDock.getActiveTabId() === SIDE_CHAT_TAB_ID) {
+      companionPane.panel.focusComposer();
+    }
+  }
+
+  function toggleCompanionSplitFromPrimary() {
+    if (!shell || !companionDock || bootedAsFilesEntrypoint) return;
+    const layout = shell.getLayout();
+    if (layout.companionOpen) {
+      markCurrentDockOpenPreference(false, true);
+      shell.setCompanionOpen(false);
+      return;
+    }
+    if (companionDock.getTabIds().length === 0) {
+      openCompanionGuideTab(true);
+      return;
+    }
+    markCurrentDockOpenPreference(true, false);
+    shell.setCompanionOpen(true);
+    syncCompanionDockVisibility();
+    syncWorkbenchOrganizer();
   }
 
   function openSessionInCompanionSplit(sessionId: string) {
-    if (!shell || !companionPane) return;
+    if (!shell || !companionPane || !companionDock) return;
+    companionBoundContextKey = activePrimaryContextKey;
+    ensureSideChatDockTab(true);
+    markCurrentDockOpenPreference(true, false);
     shell.setCompanionOpen(true);
     companionPane.openSession(sessionId);
   }
@@ -2703,11 +5267,186 @@ export function PanelApp(
       container: mainEl,
       doc,
       onLayoutChange(layout) {
-        primaryPane?.syncHeaderVisibility(layout);
-        companionPane?.syncHeaderVisibility(layout);
+        if (switchingDockContext) return;
+        if (bootedAsFilesEntrypoint && shell && companionDock) {
+          if (!layout.companionOpen) {
+            if (companionDock.getTabIds().length === 0) {
+              const targetWs = resolveActiveWorkspaceForDock();
+              if (targetWs && !isFallbackRootCwd(targetWs)) {
+                void openFilesForWorkspace(targetWs, { fullscreen: true });
+                return;
+              }
+            }
+            shell.setCompanionOpen(true);
+            if (!layout.isNarrow) {
+              shell.setCompanionFullscreen(true);
+            }
+            return;
+          }
+          if (!layout.isNarrow && !layout.companionFullscreen) {
+            shell.setCompanionFullscreen(true);
+            return;
+          }
+        }
+        syncCompanionDockVisibility();
         syncWorkbenchOrganizer();
       },
     });
+
+    guideParkHost = doc.createElement('div');
+    companionParkHost = doc.createElement('div');
+    filesParkHost = doc.createElement('div');
+    fileTabsParkHost = doc.createElement('div');
+    companionDock = mountCompanionDock({
+      container: shell.companionHost,
+      doc,
+      onActiveTabChange(tabId) {
+        if (switchingDockContext) return;
+        if (tabId === FILES_TAB_ID) {
+          filesPage?.syncNow();
+        } else if (tabId === GUIDE_TAB_ID) {
+          syncCompanionGuideEntries();
+        } else if (tabId) {
+          const rec = fileTabsById.get(tabId);
+          if (rec) {
+            rec.lastAccessedAt = ++fileTabAccessSeq;
+            if (rec.needsInitialLoad) {
+              rec.needsInitialLoad = false;
+              void loadFileRecordFromDisk(rec);
+            } else if (rec.viewer.isDehydrated()) {
+              void rec.viewer.rehydrate();
+            }
+            enforceCleanViewerLruLimit(tabId);
+            if (filesPage && activeFilesWorkspaceCwd) {
+              filesPage.setActivePath(getActiveFileRelForWorkspace(activeFilesWorkspaceCwd));
+            }
+          }
+        }
+        syncCompanionDockVisibility();
+        syncWorkbenchOrganizer();
+      },
+      onRequestAddTab() {
+        openCompanionGuideTab(true);
+      },
+      onRequestCloseTab(tabId) {
+        return handleRequestCloseDockTab(tabId);
+      },
+      onRequestCloseDock() {
+        if (bootedAsFilesEntrypoint) return;
+        markCurrentDockOpenPreference(false, true);
+        shell?.setCompanionOpen(false);
+      },
+      onRequestToggleFullscreen() {
+        shell?.toggleCompanionFullscreen();
+      },
+      getTabContextMenuItems(tabId): readonly MenuEntryDescriptor[] {
+        if (tabId === FILES_TAB_ID && activeFilesWorkspaceCwd) {
+          return [
+            { id: 'new-file', label: 'New File…' },
+            { id: 'new-folder', label: 'New Folder…' },
+            { kind: 'separator' },
+            { id: 'reveal-in-file-manager', label: 'Reveal in File Manager' },
+            { kind: 'separator' },
+            { id: 'copy-absolute-path', label: 'Copy Path' },
+          ];
+        }
+        const rec = fileTabsById.get(tabId);
+        if (!rec) return [];
+        const isPinned = isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath);
+        return [
+          {
+            id: 'save',
+            label: rec.viewer.isSaving() ? 'Saving…' : 'Save',
+            disabled: !rec.viewer.canSave(),
+          },
+          {
+            id: 'toggle-pin',
+            label: isPinned ? 'Unpin' : 'Pin',
+          },
+          { kind: 'separator' },
+          { id: 'new-file', label: 'New File…' },
+          { id: 'new-folder', label: 'New Folder…' },
+          { kind: 'separator' },
+          { id: 'reveal-in-file-manager', label: 'Reveal in File Manager' },
+          { id: 'reveal-in-files', label: 'Reveal in Files' },
+          { kind: 'separator' },
+          { id: 'copy-absolute-path', label: 'Copy Path' },
+          { id: 'copy-relative-path', label: 'Copy Relative Path' },
+          { kind: 'separator' },
+          { id: 'rename', label: 'Rename' },
+        ];
+      },
+      onTabContextMenuAction(tabId, actionId) {
+        if (tabId === FILES_TAB_ID && activeFilesWorkspaceCwd) {
+          const targetWs = activeFilesWorkspaceCwd;
+          if (actionId === 'new-file' || actionId === 'new-folder') {
+            companionDock?.selectTab(FILES_TAB_ID);
+            filesPage?.navigator.tree.startCreate(
+              actionId === 'new-file' ? 'file' : 'directory',
+              '',
+            );
+          } else if (actionId === 'reveal-in-file-manager') {
+            void revealWorkspaceEntryInHostFileManager(targetWs).catch((e) => showError(errMsg(e)));
+          } else if (actionId === 'copy-absolute-path') {
+            void copyTextWithFallback(targetWs, doc).then((copied) => {
+              if (!copied) showError('Could not copy file path.');
+            });
+          }
+          return;
+        }
+        const rec = fileTabsById.get(tabId);
+        if (!rec) return;
+        if (actionId === 'save') {
+          void rec.viewer
+            .save()
+            .then((ok) => {
+              if (!ok && !closed && companionDock?.getTabIds().includes(tabId)) {
+                companionDock.selectTab(tabId);
+              }
+            })
+            .catch((e) => showError(errMsg(e)));
+          return;
+        }
+        if (actionId === 'toggle-pin') {
+          const isPinned = isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath);
+          void togglePinWorkspaceFile(rec.workspaceCwd, rec.relativePath, !isPinned).catch((e) =>
+            showError(errMsg(e)),
+          );
+          return;
+        }
+        if (actionId === 'new-file' || actionId === 'new-folder' || actionId === 'rename') {
+          void runInlineTreeActionForFileTab(rec, actionId).catch((e) => showError(errMsg(e)));
+          return;
+        }
+        if (actionId === 'reveal-in-file-manager') {
+          void revealWorkspaceEntryInHostFileManager(rec.workspaceCwd, rec.relativePath).catch(
+            (e) => showError(errMsg(e)),
+          );
+          return;
+        }
+        if (actionId === 'reveal-in-files') {
+          void openWorkspaceFilesTab(rec.workspaceCwd, rec.relativePath).catch((e) =>
+            showError(errMsg(e)),
+          );
+          return;
+        }
+        if (actionId === 'copy-absolute-path') {
+          const absPath = joinWorkspaceAbsolutePath(rec.workspaceCwd, rec.relativePath);
+          void copyTextWithFallback(absPath, doc).then((copied) => {
+            if (!copied) showError('Could not copy file path.');
+          });
+          return;
+        }
+        if (actionId === 'copy-relative-path') {
+          void copyTextWithFallback(rec.relativePath, doc).then((copied) => {
+            if (!copied) showError('Could not copy file path.');
+          });
+        }
+      },
+    });
+    companionDock.addTabBtn.dataset.action = 'add-companion-tab';
+    companionDock.fullscreenBtn.dataset.action = 'toggle-companion-fullscreen';
+    companionDock.closeDockBtn.dataset.action = 'close-companion-split';
 
     // Left Sidebar Top Controls (DSH layout): Row 1 right-aligned `[Collapse]`, Row 2 full-width `[+ New session]`
     const topBarRow = el('div', 'aui-workbench__sidebar-topbar');
@@ -2746,7 +5485,7 @@ export function PanelApp(
     shell.sidebarFooterHost.appendChild(footerSettingsBtn);
 
     primaryPane = createWorkbenchPane('primary', shell.primaryHost);
-    companionPane = createWorkbenchPane('companion', shell.companionHost);
+    companionPane = createWorkbenchPane('companion', companionParkHost);
 
     organizer = mountSessionOrganizer({
       doc,
@@ -2772,6 +5511,7 @@ export function PanelApp(
           dialogTargetPane === 'companion' && Boolean(dialogEl?.hasAttribute('open'));
         dialogTargetPane = 'primary';
         if (fromCompanionDialog && companionPane) {
+          companionBoundContextKey = activePrimaryContextKey;
           companionPane.openSession(id);
         } else {
           primaryPane?.openSession(id);
@@ -2809,12 +5549,22 @@ export function PanelApp(
           primaryPane?.getCurrentCwd() ?? snapshot?.defaultWorkspaceCwd,
           triggerBtn,
           (pickedPath) => {
+            userSelectedPrimaryWorkspace = true;
             primaryPane?.openOrReuseDraft(pickedPath);
             primaryPane?.panel.focusComposer();
           },
         );
       },
+      onSelectPinnedFile: (file) => {
+        void openWorkspaceFileTab(file.workspaceCwd, file.relativePath);
+      },
+      onUnpinFile: (file) =>
+        togglePinWorkspaceFile(file.workspaceCwd, file.relativePath, false),
+      onRevealPinnedFile: (file) => {
+        void openWorkspaceFilesTab(file.workspaceCwd, file.relativePath);
+      },
       onNewInGroup: (groupCwd) => {
+        userSelectedPrimaryWorkspace = true;
         primaryPane?.openOrReuseDraft(groupCwd);
         primaryPane?.panel.focusComposer();
       },
@@ -2823,6 +5573,7 @@ export function PanelApp(
         if (res.isError) {
           throw new Error(res.content?.[0]?.text ?? 'Could not hide workspace.');
         }
+        evictHiddenWorkspaceFiles(groupCwd);
         await refreshWorkbenchState();
       },
       onLoadMoreGroup: async (groupCwd) => {
@@ -2953,6 +5704,7 @@ export function PanelApp(
   }
 
   function syncWorkbenchOrganizer() {
+    syncSideChatTabStatus();
     if (!organizer || !primaryPane || !shell) return;
     const layout = shell.getLayout();
     const activeSid = primaryPane.bridge.getActiveSessionId();
@@ -2964,29 +5716,111 @@ export function PanelApp(
     const activeGroupKey = isFallbackRootCwd(rawGroupCwd) ? '' : rawGroupCwd;
     const activeTitle = isDraft ? 'New session' : activeSummary?.title;
 
+    const activeDockTabId = layout.companionOpen ? (companionDock?.getActiveTabId() ?? null) : null;
+    const activeFilesGroupKey =
+      activeDockTabId === FILES_TAB_ID ? activeFilesWorkspaceCwd : null;
+    const activeFileTabKey =
+      activeDockTabId && fileTabsById.has(activeDockTabId) ? activeDockTabId : null;
+    const openFiles: Array<{
+      readonly workspaceCwd: string;
+      readonly relativePath: string;
+      readonly name: string;
+    }> = [];
+    for (const tabId of companionDock?.getTabIds() ?? []) {
+      const rec = fileTabsById.get(tabId);
+      if (rec) {
+        openFiles.push({
+          workspaceCwd: rec.workspaceCwd,
+          relativePath: rec.relativePath,
+          name: rec.relativePath.split('/').at(-1) || rec.relativePath,
+        });
+      }
+    }
+
+    const activeAgentId =
+      nativeScopeAgentId ?? primaryPane.getActiveAgentId() ?? snapshot?.activeAgentId ?? '';
+    const filterKey = `${includeSubagents ? 1 : 0}:${showArchived ? 1 : 0}:${searchQuery.trim()}`;
+    const hideTrigger = !layout.isNarrow && layout.sidebarOpen;
+    const allowOpenInSplit = !layout.isNarrow;
+    const readOnlyIdentity = isDraft || activeSummary?.role === 'subagent';
+    const wsList = snapshot?.workspaces ?? [];
+    const orgSig = [
+      activeSid ?? '',
+      activeGroupKey,
+      activeFilesGroupKey ?? '',
+      activeFileTabKey ?? '',
+      activeTitle ?? '',
+      isDraft ? '1' : '0',
+      activeSummary?.role ?? '',
+      filterKey,
+      searchQuery,
+      readOnlyIdentity ? '1' : '0',
+      hideTrigger ? '1' : '0',
+      allowOpenInSplit ? '1' : '0',
+      activeAgentId,
+      nativeScopeHint ?? '',
+      nativeNextCursor ?? '',
+      includeDeletedNative ? '1' : '0',
+      wsList.map((w) => `${w.path}\x1f${w.hidden ? 1 : 0}`).join('\x1e'),
+      workspaceGroups
+        .map(
+          (g) =>
+            `${g.cwd}\x1f${g.hidden ? 1 : 0}\x1f${g.sessionCount}\x1f${g.runningCount}\x1f${g.pendingActionCount}\x1f${g.hasMore ? 1 : 0}\x1f${g.nextCursor ?? ''}\x1f${g.sessions
+              .map(
+                (s) =>
+                  `${s.sessionId}:${s.state}:${s.updatedAt}:${s.pinned ? 1 : 0}:${s.archived ? 1 : 0}:${s.pendingRequestCount}:${s.title ?? ''}:${s.agentId}:${s.role}:${s.turnCount}`,
+              )
+              .join(',')}`,
+        )
+        .join('\x1e'),
+      pinnedSessions
+        .map(
+          (s) =>
+            `${s.sessionId}:${s.state}:${s.updatedAt}:${s.pendingRequestCount}:${s.title ?? ''}:${s.cwd}:${s.agentId}:${s.role}:${s.turnCount}`,
+        )
+        .join('\x1e'),
+      pinnedFiles.map((f) => `${f.workspaceCwd}\x1f${f.relativePath}\x1f${f.name}`).join('\x1e'),
+      openFiles.map((f) => `${f.workspaceCwd}\x1f${f.relativePath}`).join('\x1e'),
+      archivedSessions
+        .map((s) => `${s.sessionId}:${s.updatedAt}:${s.title ?? ''}:${s.cwd}:${s.agentId}`)
+        .join('\x1e'),
+      nativeSessions
+        .map(
+          (n) =>
+            `${n.targetId}:${n.nativeSessionId}:${n.updatedAt ?? ''}:${n.title ?? ''}:${n.cwd}:${n.deletedByUser ? 1 : 0}:${n.boundSessionId ?? ''}`,
+        )
+        .join('\x1e'),
+    ].join('\x1d');
+    if (orgSig === lastOrganizerSignature) {
+      return;
+    }
+    lastOrganizerSignature = orgSig;
+
     organizer.update(
       buildWorkbenchOrganizerData({
         activeSessionId: activeSid,
         ...(activeGroupKey ? { activeGroupKey } : {}),
+        activeFilesGroupKey,
+        activeFileTabKey,
         activeTitle,
         activeBadges:
           !isDraft && activeSummary?.role === 'subagent' ? ['Subagent'] : undefined,
-        filterKey: `${includeSubagents ? 1 : 0}:${showArchived ? 1 : 0}:${searchQuery.trim()}`,
+        filterKey,
         searchQuery,
-        readOnlyIdentity: isDraft || activeSummary?.role === 'subagent',
-        hideTrigger: !layout.isNarrow && layout.sidebarOpen,
-        allowOpenInSplit: !layout.isNarrow,
-        workspaces: snapshot?.workspaces ?? [],
+        readOnlyIdentity,
+        hideTrigger,
+        allowOpenInSplit,
+        workspaces: wsList,
         workspaceGroups,
+        pinnedSessions,
+        pinnedFiles,
+        openFiles,
         archivedSessions,
         nativeSessions,
         ...(nativeScopeHint ? { nativeScopeHint } : {}),
         nativeHasMore: Boolean(nativeNextCursor),
         includeDeletedNative,
-        activeAgentId:
-          nativeScopeAgentId ??
-          primaryPane.getActiveAgentId() ??
-          snapshot?.activeAgentId,
+        activeAgentId: activeAgentId || undefined,
         filterToggle: {
           label: 'Subagents',
           active: includeSubagents,
@@ -3023,11 +5857,17 @@ export function PanelApp(
       return false;
     }
     workspaceGroups = [...page.workspaceGroups];
+    pinnedSessions = [...page.pinnedSessions];
+    pinnedFiles = [...page.pinnedFiles];
     if (page.archivedSessions) {
       archivedSessions = [...page.archivedSessions];
       if (includeArchived) archivedLoaded = true;
     }
-    syncWorkbenchOrganizer();
+    if (page.conversationWorkspaceCwd) {
+      maybeAutoAlignConversationWorkspace(page.conversationWorkspaceCwd);
+    }
+    syncPinnedFilesUi();
+    syncSideChatTabStatus();
     return true;
   }
 
@@ -3168,6 +6008,7 @@ export function PanelApp(
       models: (cat?.models ?? []).map((m) => ({
         id: m.id,
         label: m.label || m.id,
+        ...(m.group ? { group: m.group } : {}),
         ...(m.description ? { description: m.description } : {}),
         ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
         efforts: m.efforts.map((e) => ({
@@ -3389,6 +6230,154 @@ export function PanelApp(
     }
   }
 
+  function decodeHostWorkspacePath(raw: unknown): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.startsWith('file://')) {
+      try {
+        const u = new URL(trimmed);
+        let p = decodeURIComponent(u.pathname);
+        if (/^\/[a-zA-Z]:\//.test(p)) p = p.slice(1);
+        return p || undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    return trimmed;
+  }
+
+  function extractWorkspaceFromHostContext(rawCtx: unknown): string | undefined {
+    if (!rawCtx || typeof rawCtx !== 'object' || Array.isArray(rawCtx)) return undefined;
+    const ctxObj = rawCtx as Record<string, unknown>;
+    const pickArray = (list: unknown): string | undefined => {
+      if (!Array.isArray(list)) return undefined;
+      for (const item of list) {
+        const direct = decodeHostWorkspacePath(item);
+        if (direct) return direct;
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          const rec = item as Record<string, unknown>;
+          for (const v of [rec.uri, rec.path, rec.cwd, rec.rootUri]) {
+            const p = decodeHostWorkspacePath(v);
+            if (p) return p;
+          }
+        }
+      }
+      return undefined;
+    };
+    const pickRec = (rec: Record<string, unknown>): string | undefined => {
+      for (const v of [
+        rec['antigravity.google/cwd'],
+        rec['com.google.antigravity/cwd'],
+        rec['antigravity.google/workspace_path'],
+        rec['com.google.antigravity/workspace_path'],
+        rec['antigravity.google/workspace_uri'],
+        rec['com.google.antigravity/workspace_uri'],
+        rec.cwd,
+        rec.workspacePath,
+        rec.workspaceUri,
+        rec.workspaceRoot,
+        rec.projectPath,
+        rec.path,
+        rec.uri,
+      ]) {
+        const p = decodeHostWorkspacePath(v);
+        if (p) return p;
+      }
+      for (const list of [
+        rec['antigravity.google/workspace_paths'],
+        rec['com.google.antigravity/workspace_paths'],
+        rec['antigravity.google/workspace_uris'],
+        rec['com.google.antigravity/workspace_uris'],
+        rec.workspacePaths,
+        rec.workspaceUris,
+        rec.workspaceRoots,
+        rec.roots,
+      ]) {
+        const p = pickArray(list);
+        if (p) return p;
+      }
+      return undefined;
+    };
+    const direct = pickRec(ctxObj);
+    if (direct) return direct;
+    for (const key of [
+      'com.google.antigravity/workspace',
+      'antigravity.google/workspace',
+      'workspace',
+      'project',
+    ]) {
+      const nested = ctxObj[key];
+      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+        const p = pickRec(nested as Record<string, unknown>);
+        if (p) return p;
+      }
+    }
+    return undefined;
+  }
+
+  function resolveAuthorizedWorkspaceMatch(
+    candidatePath: string | undefined,
+    snapRef: WorkbenchPanelSnapshot | undefined = snapshot,
+  ): string | undefined {
+    if (!candidatePath || !snapRef) return undefined;
+    const targetKey = normalizeClientWorkspaceKey(candidatePath);
+    if (!targetKey) return undefined;
+    if (
+      snapRef.defaultWorkspaceCwd &&
+      normalizeClientWorkspaceKey(snapRef.defaultWorkspaceCwd) === targetKey
+    ) {
+      return snapRef.defaultWorkspaceCwd;
+    }
+    for (const w of snapRef.workspaces) {
+      if (!w.hidden && normalizeClientWorkspaceKey(w.path) === targetKey) {
+        return w.path;
+      }
+    }
+    for (const g of snapRef.workspaceGroups) {
+      if (!g.hidden && normalizeClientWorkspaceKey(g.cwd) === targetKey) {
+        return g.cwd;
+      }
+    }
+    return undefined;
+  }
+
+  function maybeAutoAlignConversationWorkspace(authoritativeCwd: string | undefined): void {
+    if (closed || entrypoint !== 'aux_pane' || !snapshot || !primaryPane) return;
+    if (!authoritativeCwd || isFallbackRootCwd(authoritativeCwd)) return;
+    const nextKey = normalizeClientWorkspaceKey(authoritativeCwd);
+    if (!nextKey) return;
+
+    const prevCwd = primaryPane.getCurrentCwd();
+    const prevKey = normalizeClientWorkspaceKey(prevCwd);
+    const prevKnownConvKey = normalizeClientWorkspaceKey(snapshot.conversationWorkspaceCwd ?? '');
+    if (nextKey === prevKnownConvKey && nextKey === prevKey) return;
+
+    snapshot = {
+      ...snapshot,
+      defaultWorkspaceCwd: authoritativeCwd,
+      conversationWorkspaceCwd: authoritativeCwd,
+    };
+
+    if (userSelectedPrimaryWorkspace) return;
+    if (!primaryPane.bridge.isShowingDraft()) return;
+    if (primaryPane.hasActiveDraftContent()) return;
+
+    if (nextKey !== prevKey) {
+      const hadFilesOpenForPrev = Boolean(
+        companionDock?.getTabIds().includes(FILES_TAB_ID) &&
+          activeFilesWorkspaceCwd &&
+          normalizeClientWorkspaceKey(activeFilesWorkspaceCwd) === prevKey,
+      );
+      primaryPane.openOrReuseDraft(authoritativeCwd, snapshot.mainContextPreview ?? null);
+      if (bootedAsFilesEntrypoint) {
+        void openFilesForWorkspace(authoritativeCwd, { fullscreen: true });
+      } else if (hadFilesOpenForPrev) {
+        void openWorkspaceFilesTab(authoritativeCwd);
+      }
+    }
+  }
+
   function applyWorkbenchSnapshot(
     nextSnap: WorkbenchPanelSnapshot,
     preserveActiveSelection = false,
@@ -3412,12 +6401,15 @@ export function PanelApp(
       nextSnap.defaultWorkspaceCwd,
     );
     workspaceGroups = [...nextSnap.workspaceGroups];
+    pinnedSessions = [...nextSnap.pinnedSessions];
+    pinnedFiles = [...nextSnap.pinnedFiles];
 
     ensureWorkbenchMounted();
     if (!primaryPane || !companionPane) return;
 
     const allKnown = [
       ...workspaceGroups.flatMap((g) => g.sessions),
+      ...pinnedSessions,
       ...archivedSessions,
     ];
     primaryPane.bridge.upsertSessions(allKnown, (s) => resolveChoiceContextForSummary(s));
@@ -3430,10 +6422,20 @@ export function PanelApp(
       (Boolean(primaryPane.bridge.getActiveSessionId()) || primaryPane.bridge.isShowingDraft());
 
     if (!hasActiveSelection) {
+      userSelectedPrimaryWorkspace = false;
       if (nextSnap.focusedSessionId && findKnownSession(nextSnap.focusedSessionId)) {
         primaryPane.openSession(nextSnap.focusedSessionId);
       } else {
+        const hostContextCwd =
+          nextSnap.entrypoint === 'aux_pane'
+            ? resolveAuthorizedWorkspaceMatch(
+                extractWorkspaceFromHostContext(app.getHostContext()),
+                nextSnap,
+              )
+            : undefined;
         const initialCwd =
+          nextSnap.conversationWorkspaceCwd ??
+          hostContextCwd ??
           nextSnap.defaultWorkspaceCwd ??
           nextSnap.workspaces.find((w) => !w.hidden)?.path ??
           nextSnap.workspaceGroups[0]?.cwd ??
@@ -3454,18 +6456,32 @@ export function PanelApp(
       companionPane.syncWorkspaceItems();
       companionPane.refreshChoiceOptions();
     }
-    syncWorkbenchOrganizer();
+    const trashSupported = Boolean(nextSnap.supportsRecycleBin);
+    filesPage?.setSupportsTrash(trashSupported);
+    inlineNavigator?.setSupportsTrash(trashSupported);
+    syncPinnedFilesUi();
+    syncSideChatTabStatus();
     syncSettingsDialog();
 
     void ensureAgentCatalogProbed(
       primaryPane.getActiveAgentId() ?? nextSnap.preferences.global.effectiveDefaultAgent,
       primaryPane.getCurrentCwd() || nextSnap.defaultWorkspaceCwd,
     );
+    const primaryActiveSid = primaryPane.bridge.getActiveSessionId();
+    const primaryCwd = primaryPane.getCurrentCwd() || nextSnap.defaultWorkspaceCwd;
+    const primaryAgentId =
+      primaryPane.getActiveAgentId() ?? nextSnap.preferences.global.effectiveDefaultAgent;
+    prefetchSlashItems({
+      ...(primaryActiveSid ? { sessionId: primaryActiveSid } : {}),
+      ...(primaryCwd ? { cwd: primaryCwd } : {}),
+      ...(primaryAgentId ? { agentId: primaryAgentId } : {}),
+    });
   }
 
   async function activateWorkbenchWithTicket(
     launchTicket: string,
     preserveActiveSelection = false,
+    initialView?: 'files',
   ) {
     const epoch = ++activationEpoch;
     await connectedPromise;
@@ -3480,7 +6496,14 @@ export function PanelApp(
     const sc = actRes.structuredContent;
     const snap = sc?.snapshot as WorkbenchPanelSnapshot | undefined;
     if (snap && snap.scopeMode === 'workbench') {
+      bootedAsFilesEntrypoint = initialView === 'files';
       applyWorkbenchSnapshot(snap, preserveActiveSelection);
+      if (initialView === 'files') {
+        const targetWs = resolveActiveWorkspaceForDock();
+        if (targetWs && !isFallbackRootCwd(targetWs)) {
+          await openFilesForWorkspace(targetWs, { fullscreen: true });
+        }
+      }
     }
   }
 
@@ -3510,17 +6533,45 @@ export function PanelApp(
     }
   }
 
+  const onBeforeUnload = (event: BeforeUnloadEvent) => {
+    if (closed) return;
+    for (const rec of fileTabsById.values()) {
+      if (rec.viewer.isDirty()) {
+        event.preventDefault();
+        event.returnValue = '';
+        return;
+      }
+    }
+  };
+
   function destroy() {
     closed = true;
     clearTimeout(viewerPollTimer);
     clearTimeout(searchDebounceTimer);
+    clearPendingReferenceSearch();
+    sessionCommandsRevisionSeen.clear();
+    referenceSearchCache.clear();
+    lastOrganizerSignature = '';
     doc.removeEventListener('visibilitychange', onVisibilityChange);
     if (typeof window !== 'undefined') {
+      window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('pagehide', destroy);
     }
     infoBanner?.destroy();
     settingsDialog?.destroy();
     directoryPicker?.destroy();
+    inlineNavigator?.destroy();
+    companionGuide?.destroy();
+    filesPage?.destroy();
+    for (const ctrl of fileControllersByWsKey.values()) {
+      ctrl.destroy();
+    }
+    fileControllersByWsKey.clear();
+    for (const rec of fileTabsById.values()) {
+      rec.viewer.destroy();
+    }
+    fileTabsById.clear();
+    companionDock?.destroy();
     organizer?.destroy();
     primaryPane?.destroy();
     companionPane?.destroy();
@@ -3533,6 +6584,13 @@ export function PanelApp(
   app.reconnectLease = () => silentReconnectLease();
   app.onleaseexpired = () => {
     void silentReconnectLease();
+  };
+  app.onhostcontextchanged = (nextCtx) => {
+    if (closed || activeViewClass !== 'workbench' || entrypoint !== 'aux_pane') return;
+    const hostWs = resolveAuthorizedWorkspaceMatch(extractWorkspaceFromHostContext(nextCtx));
+    if (hostWs) {
+      maybeAutoAlignConversationWorkspace(hostWs);
+    }
   };
 
   let pendingViewerInput:
@@ -3554,7 +6612,8 @@ export function PanelApp(
 
     if (data.mode === 'boot' && typeof data.launchTicket === 'string') {
       pendingViewerInput = undefined;
-      void activateWorkbenchWithTicket(data.launchTicket, false).catch((e) => {
+      const initialView = data.initialView === 'files' ? 'files' : undefined;
+      void activateWorkbenchWithTicket(data.launchTicket, false, initialView).catch((e) => {
         const msg = errMsg(e);
         if (msg.includes('UI_TICKET_INVALID')) {
           void silentReconnectLease();
@@ -3588,12 +6647,23 @@ export function PanelApp(
 
     // Direct WorkbenchPanelSnapshot injection for unit/integration tests
     if (data.scopeMode === 'workbench') {
-      applyWorkbenchSnapshot(data as unknown as WorkbenchPanelSnapshot, false);
+      const initialView = data.initialView === 'files' ? 'files' : undefined;
+      if (initialView === 'files') {
+        bootedAsFilesEntrypoint = true;
+      }
+      applyWorkbenchSnapshot(data as unknown as WorkbenchPanelSnapshot, Boolean(snapshot));
+      if (initialView === 'files') {
+        const targetWs = resolveActiveWorkspaceForDock();
+        if (targetWs && !isFallbackRootCwd(targetWs)) {
+          void openFilesForWorkspace(targetWs, { fullscreen: true });
+        }
+      }
     }
   };
 
   doc.addEventListener('visibilitychange', onVisibilityChange);
   if (typeof window !== 'undefined') {
+    window.addEventListener('beforeunload', onBeforeUnload);
     window.addEventListener('pagehide', destroy, { once: true });
   }
   connectedPromise = app

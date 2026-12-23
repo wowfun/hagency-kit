@@ -26,6 +26,7 @@ export interface SettingsSelectChoice {
 export interface SettingsModelChoice {
   readonly id: string;
   readonly label: string;
+  readonly group?: string;
   readonly description?: string;
   readonly efforts?: readonly SettingsSelectChoice[];
   readonly defaultEffort?: string;
@@ -548,6 +549,7 @@ export function mountSettingsDialog(
             ? scopeData.models.map((m) => ({
                 id: m.id,
                 name: m.label,
+                ...(m.group ? { group: m.group } : {}),
                 ...(m.description ? { description: m.description } : {}),
               }))
             : currentModel

@@ -11,6 +11,7 @@ export type MenuEntryDescriptor =
       readonly kind?: "action";
       readonly id: string;
       readonly label: string;
+      readonly shortcut?: string;
       readonly disabled?: boolean;
       readonly checked?: boolean;
     }
@@ -102,6 +103,23 @@ export function createMenu(options: CreateMenuOptions): MountedMenu {
       btn.append(labelSpan, createIcon({ doc, name: "check", size: 14 }));
       btn.setAttribute("role", "menuitemcheckbox");
       btn.setAttribute("aria-checked", String(item.checked));
+    } else if (item.shortcut) {
+      const labelSpan = doc.createElement("span");
+      labelSpan.className = "aui-menu__label";
+      labelSpan.textContent = item.label;
+      const shortcutSpan = doc.createElement("span");
+      shortcutSpan.className = "aui-menu__shortcut";
+      shortcutSpan.setAttribute("aria-hidden", "true");
+      shortcutSpan.textContent = item.shortcut;
+      btn.append(labelSpan, shortcutSpan);
+      btn.setAttribute("role", "menuitem");
+      const ariaShortcut = item.shortcut
+        .replace(/⌘/g, "Meta+")
+        .replace(/⌃/g, "Control+")
+        .replace(/⌥/g, "Alt+")
+        .replace(/⇧/g, "Shift+")
+        .replace(/\bCtrl\+/gi, "Control+");
+      btn.setAttribute("aria-keyshortcuts", ariaShortcut);
     } else {
       btn.textContent = item.label;
       btn.setAttribute("role", "menuitem");

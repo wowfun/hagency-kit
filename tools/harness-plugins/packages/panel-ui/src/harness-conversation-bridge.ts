@@ -17,6 +17,7 @@ import type {
   ContextSeedCommit,
   NativeSessionSummary,
   PermissionTier,
+  PinnedFileRecord,
   ReadTranscriptResult,
   RegisteredWorkspaceRecord,
   SessionRole,
@@ -30,13 +31,20 @@ import {
   errMsg,
   formatTierDescription,
   formatTierTitle,
+  makeCanonicalFileTabId,
   mapInteractionResolutionToWire,
 } from './panel-helpers.js';
+import {
+  computeDisambiguatedFileDescriptions,
+  type DisambiguatableFileEntry,
+} from './ui/file-tree-controller.js';
+import { classifyFileIcon } from './ui/icons.js';
 import type {
   SessionOrganizerData,
   SessionOrganizerFilterToggle,
   SessionOrganizerGroup,
   SessionOrganizerNativeRow,
+  SessionOrganizerPinnedFile,
   SessionOrganizerRow,
 } from './ui/session-organizer.js';
 import { distinguishingPathSuffixes } from './ui/workspace-picker.js';
@@ -195,6 +203,7 @@ export function buildChoiceConfigOptions(params: {
     const modelOpts = catalogModels.map((m) => ({
       id: m.id,
       name: m.label || m.id,
+      ...(m.group ? { group: m.group } : {}),
       ...(m.description ? { description: m.description } : {}),
     }));
     if (currentModel && !modelOpts.some((m) => m.id === currentModel)) {
@@ -291,6 +300,7 @@ function toHarnessTranscriptPage(page: ReadTranscriptResult): HarnessTranscriptP
         }
       : {}),
     cursor: page.cursor,
+    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
     ...(page.gapBeforeSeq !== undefined ? { gapBeforeSeq: page.gapBeforeSeq } : {}),
     events: page.events as unknown as HarnessTranscriptPage['events'],
     turns: page.turns as unknown as HarnessTranscriptPage['turns'],
@@ -1469,6 +1479,8 @@ export function createPanelConversationBridge(params: {
 export function buildWorkbenchOrganizerData(params: {
   readonly activeSessionId?: string;
   readonly activeGroupKey?: string;
+  readonly activeFilesGroupKey?: string | null;
+  readonly activeFileTabKey?: string | null;
   readonly activeTitle?: string;
   readonly activeBadges?: readonly string[];
   readonly filterKey?: string;
@@ -1478,6 +1490,13 @@ export function buildWorkbenchOrganizerData(params: {
   readonly allowOpenInSplit: boolean;
   readonly workspaces: readonly RegisteredWorkspaceRecord[];
   readonly workspaceGroups: readonly WorkbenchWorkspaceGroup[];
+  readonly pinnedSessions: readonly SessionSummary[];
+  readonly pinnedFiles: readonly PinnedFileRecord[];
+  readonly openFiles?: readonly {
+    readonly workspaceCwd: string;
+    readonly relativePath: string;
+    readonly name: string;
+  }[];
   readonly archivedSessions: readonly SessionSummary[];
   readonly nativeSessions: readonly NativeSessionSummary[];
   readonly nativeScopeHint?: string;
@@ -1496,8 +1515,16 @@ export function buildWorkbenchOrganizerData(params: {
     }
   }
 
+  const allLabelPaths = new Set<string>(allGroupPaths);
+  for (const pf of params.pinnedFiles) {
+    allLabelPaths.add(pf.workspaceCwd);
+  }
+  for (const ofile of params.openFiles ?? []) {
+    allLabelPaths.add(ofile.workspaceCwd);
+  }
+
   const distinguished = distinguishingPathSuffixes(
-    Array.from(allGroupPaths, (path) => ({ id: path, path })),
+    Array.from(allLabelPaths, (path) => ({ id: path, path })),
   );
   const distinguishedByPath = new Map(distinguished.map((d) => [d.path, d]));
 
@@ -1520,7 +1547,7 @@ export function buildWorkbenchOrganizerData(params: {
       groupKey: s.cwd,
       title,
       subtitle: subtitleParts.join(' · '),
-      ...(s.role === 'subagent' ? { badges: ['Subagent'] } : {}),
+      ...(s.role === 'subagent' ? { badges: ['Subagent'], icon: 'agent' as const } : {}),
       canOpenInSplit: params.allowOpenInSplit,
       phase: mapSessionStateToPhase(s.state, s.pendingRequestCount),
       pendingInteractionCount: s.pendingRequestCount,
@@ -1598,9 +1625,63 @@ export function buildWorkbenchOrganizerData(params: {
     params.activeAgentId,
   );
 
+  const pinnedRows: SessionOrganizerRow[] = params.pinnedSessions
+    .filter((s) => Boolean(s.pinned) && !s.archived)
+    .map(mapSummaryToRow);
+
+  const disambiguationPool: DisambiguatableFileEntry[] = [];
+  const seenPoolIds = new Set<string>();
+  const pinnedBase = params.pinnedFiles.map((pf) => {
+    const id = makeCanonicalFileTabId(pf.workspaceCwd, pf.relativePath);
+    const dist = distinguishedByPath.get(pf.workspaceCwd);
+    const workspaceLabel = dist?.distinguishingSuffix || dist?.name || pf.workspaceCwd;
+    if (!seenPoolIds.has(id)) {
+      seenPoolIds.add(id);
+      disambiguationPool.push({
+        id,
+        workspaceCwd: pf.workspaceCwd,
+        relativePath: pf.relativePath,
+        name: pf.name,
+        workspaceLabel,
+      });
+    }
+    return { pf, id, workspaceLabel };
+  });
+  for (const ofile of params.openFiles ?? []) {
+    const id = makeCanonicalFileTabId(ofile.workspaceCwd, ofile.relativePath);
+    if (seenPoolIds.has(id)) continue;
+    seenPoolIds.add(id);
+    const dist = distinguishedByPath.get(ofile.workspaceCwd);
+    const workspaceLabel = dist?.distinguishingSuffix || dist?.name || ofile.workspaceCwd;
+    disambiguationPool.push({
+      id,
+      workspaceCwd: ofile.workspaceCwd,
+      relativePath: ofile.relativePath,
+      name: ofile.name,
+      workspaceLabel,
+    });
+  }
+  const pinnedDescById = computeDisambiguatedFileDescriptions(disambiguationPool);
+
+  const pinnedFiles: SessionOrganizerPinnedFile[] = pinnedBase.map(
+    ({ pf, id, workspaceLabel }) => ({
+      id,
+      workspaceCwd: pf.workspaceCwd,
+      relativePath: pf.relativePath,
+      name: pf.name,
+      workspaceLabel,
+      description: pinnedDescById.get(id) ?? '',
+      icon: classifyFileIcon(pf.name),
+      active: Boolean(params.activeFileTabKey && params.activeFileTabKey === id),
+    }),
+  );
+
   return {
     activeId: params.activeSessionId ?? null,
     ...(params.activeGroupKey ? { activeGroupKey: params.activeGroupKey } : {}),
+    ...(params.activeFilesGroupKey !== undefined
+      ? { activeFilesGroupKey: params.activeFilesGroupKey }
+      : {}),
     ...(params.activeTitle ? { activeTitle: params.activeTitle } : {}),
     ...(params.activeBadges && params.activeBadges.length > 0
       ? { activeBadges: params.activeBadges }
@@ -1611,6 +1692,8 @@ export function buildWorkbenchOrganizerData(params: {
     hideTrigger: Boolean(params.hideTrigger),
     rows: flatRows,
     groups,
+    pinnedRows,
+    pinnedFiles,
     ...(params.filterToggle ? { filterToggle: params.filterToggle } : {}),
     nativeRows,
     ...(params.nativeScopeHint ? { nativeScopeHint: params.nativeScopeHint } : {}),

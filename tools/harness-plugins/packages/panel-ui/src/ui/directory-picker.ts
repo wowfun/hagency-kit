@@ -289,12 +289,15 @@ export function mountDirectoryPicker(
       upBtn.className = "aui-menu__item aui-directory-picker__entry";
       upBtn.setAttribute("role", "option");
       upBtn.setAttribute("aria-selected", "false");
+      const upLabel = labels?.parentFolder ?? "Parent folder";
       upBtn.dataset["dirPath"] = listing.parentPath;
       upBtn.dataset["isParent"] = "true";
+      upBtn.setAttribute("aria-label", upLabel);
+      upBtn.title = listing.parentPath;
       const upIcon = createIcon({ doc, name: "folder", size: 14 });
       const upName = doc.createElement("span");
       upName.className = "aui-picker-name";
-      upName.textContent = `.. (${labels?.parentFolder ?? "Parent folder"})`;
+      upName.textContent = "..";
       upBtn.append(upIcon, upName);
       upBtn.addEventListener("click", () => {
         void loadPath(listing!.parentPath);

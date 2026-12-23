@@ -3,18 +3,76 @@ import {
   getOwnerDocument,
   getOwnerWindow,
   isComposingKeyEvent,
+  reconcileChildren,
   type Destroyable,
 } from "@pretty-aui/core/dom";
 import type { SessionPhase } from "@pretty-aui/session/store";
 import { copyTextWithFallback } from "./button.js";
-import { mountDialog } from "./dialog.js";
-import { createIcon, setButtonIcon, type IconName } from "./icons.js";
+import {
+  createConfirmDialog,
+  mountDialog,
+  type MountedConfirmDialog,
+} from "./dialog.js";
+import {
+  classifyFileIcon,
+  createIcon,
+  setButtonIcon,
+  type IconName,
+} from "./icons.js";
 import {
   createMenu,
   type MenuEntryDescriptor,
   type MountedMenu,
 } from "./menu.js";
 import { createStateDot, type MountedStateDot } from "./state-dot.js";
+
+type OpenMenuTarget =
+  | { readonly kind: "view-options" }
+  | { readonly kind: "group"; readonly key: string }
+  | { readonly kind: "pinned-session"; readonly id: string }
+  | { readonly kind: "pinned-file"; readonly id: string }
+  | { readonly kind: "row"; readonly id: string };
+
+function openMenuTargetsEqual(
+  a: OpenMenuTarget | null,
+  b: OpenMenuTarget | null,
+): boolean {
+  if (!a || !b || a.kind !== b.kind) return false;
+  if (a.kind === "view-options") return true;
+  if (a.kind === "group" && b.kind === "group") return a.key === b.key;
+  if (a.kind !== "group" && b.kind !== "group" && b.kind !== "view-options") {
+    return a.id === b.id;
+  }
+  return false;
+}
+
+function serializeOpenMenuTarget(target: OpenMenuTarget | null): string | null {
+  if (!target) return null;
+  switch (target.kind) {
+    case "view-options":
+      return "view-options";
+    case "group":
+      return `group:${target.key}`;
+    case "pinned-session":
+      return `pinned-session:${target.id}`;
+    case "pinned-file":
+      return `pinned-file:${target.id}`;
+    case "row":
+      return target.id;
+  }
+}
+
+function matchesSearchTerms(
+  fields: readonly (string | undefined)[],
+  terms: readonly string[],
+): boolean {
+  if (terms.length === 0) return true;
+  const haystack = fields
+    .map((f) => f ?? "")
+    .join(" ")
+    .toLowerCase();
+  return terms.every((t) => haystack.includes(t));
+}
 
 export interface SessionOrganizerRow {
   readonly id: string;
@@ -23,6 +81,7 @@ export interface SessionOrganizerRow {
   readonly subtitle?: string;
   readonly groupKey?: string;
   readonly badges?: readonly string[];
+  readonly icon?: IconName;
   readonly canOpenInSplit?: boolean;
   readonly phase?: SessionPhase;
   readonly pendingInteractionCount?: number;
@@ -35,6 +94,17 @@ export interface SessionOrganizerRow {
   readonly renamable?: boolean;
   readonly pinnable?: boolean;
   readonly archivable?: boolean;
+}
+
+export interface SessionOrganizerPinnedFile {
+  readonly id: string;
+  readonly workspaceCwd: string;
+  readonly relativePath: string;
+  readonly name: string;
+  readonly workspaceLabel?: string;
+  readonly description?: string;
+  readonly icon?: IconName;
+  readonly active?: boolean;
 }
 
 export interface SessionOrganizerGroup {
@@ -69,13 +139,17 @@ export interface SessionOrganizerNativeRow {
 export interface SessionOrganizerData {
   readonly activeId?: string | null;
   readonly activeGroupKey?: string | null;
+  readonly activeFilesGroupKey?: string | null;
   readonly activeTitle?: string;
   readonly activeBadges?: readonly string[];
   readonly filterKey?: string;
+  /** Makes the active header identity read-only (e.g. for drafts or subagents) without disabling row or pinned actions. */
   readonly readOnly?: boolean;
   readonly hideTrigger?: boolean;
   readonly rows: readonly SessionOrganizerRow[];
   readonly groups?: readonly SessionOrganizerGroup[];
+  readonly pinnedRows?: readonly SessionOrganizerRow[];
+  readonly pinnedFiles?: readonly SessionOrganizerPinnedFile[];
   readonly searchQuery?: string;
   readonly filterToggle?: SessionOrganizerFilterToggle;
   readonly hasMore?: boolean;
@@ -118,11 +192,17 @@ export interface SessionOrganizerLabels {
   readonly emptyImport?: string;
   readonly includeDeletedNative?: string;
   readonly searchPlaceholder?: string;
+  readonly pinnedHeading?: string;
   readonly workspacesHeading?: string;
   readonly searchToggle?: string;
   readonly clearSearch?: string;
   readonly viewOptions?: string;
   readonly addWorkspace?: string;
+  readonly openGroupFiles?: (label: string) => string;
+  readonly unpinFile?: string;
+  readonly revealPinnedFile?: string;
+  readonly copyFilePath?: string;
+  readonly copiedFilePath?: string;
   readonly newInGroup?: (label: string) => string;
   readonly hideGroup?: string;
   readonly groupActionsAria?: (label: string) => string;
@@ -188,6 +268,16 @@ export interface MountSessionOrganizerOptions {
   ) => void | Promise<void>;
   readonly onAddWorkspace?: (
     trigger: HTMLButtonElement,
+  ) => void | Promise<void>;
+  readonly onOpenGroupFiles?: (groupKey: string) => void | Promise<void>;
+  readonly onSelectPinnedFile?: (
+    file: SessionOrganizerPinnedFile,
+  ) => void | Promise<void>;
+  readonly onUnpinFile?: (
+    file: SessionOrganizerPinnedFile,
+  ) => void | Promise<void>;
+  readonly onRevealPinnedFile?: (
+    file: SessionOrganizerPinnedFile,
   ) => void | Promise<void>;
   readonly onNewInGroup?: (groupKey: string) => void | Promise<void>;
   readonly onHideGroup?: (groupKey: string) => void | Promise<void>;
@@ -323,9 +413,14 @@ export function mountSessionOrganizer(
   let showArchived = false;
   let searchDraft = data.searchQuery ?? "";
   let activeRenameRowId: string | null = null;
+  let activeRenameSource: "row" | "pinned" | null = null;
   let renameDraftText = "";
+  const clearActiveRename = () => {
+    activeRenameRowId = null;
+    activeRenameSource = null;
+  };
   let inlineIdentityEditing = false;
-  let openMenuRowId: string | null = null;
+  let openMenuTarget: OpenMenuTarget | null = null;
   let openMenuSurface: "dialog" | "tree" | null = null;
   let openMenuStructuralSig: string | null = null;
   let activeMenu: MountedMenu | null = null;
@@ -346,18 +441,8 @@ export function mountSessionOrganizer(
   let bannerError: string | null = null;
   let ageTimer: ReturnType<typeof setInterval> | null = null;
   let openGeneration = 0;
-  let confirmDialogEl: HTMLDialogElement | null = null;
-  let confirmDialogBehavior: ReturnType<typeof mountDialog> | null = null;
-  let confirmMessageEl: HTMLParagraphElement | null = null;
+  let confirmDialog: MountedConfirmDialog | null = null;
   let pendingConfirmSurface: "dialog" | "tree" | null = null;
-  let pendingConfirmResolve: ((confirmed: boolean) => void) | null = null;
-
-  const settlePendingConfirm = (confirmed: boolean) => {
-    const resolve = pendingConfirmResolve;
-    pendingConfirmResolve = null;
-    pendingConfirmSurface = null;
-    resolve?.(confirmed);
-  };
 
   const hasTreeSurface = Boolean(options.treeHost || options.layout === "tree");
 
@@ -420,7 +505,7 @@ export function mountSessionOrganizer(
     labels?.archivedToggle ?? "Archived",
     () => {
       showArchived = !showArchived;
-      activeRenameRowId = null;
+      clearActiveRename();
       closeRowMenu();
       if (options.onToggleShowArchived) {
         void Promise.resolve(options.onToggleShowArchived(showArchived)).catch(
@@ -536,8 +621,42 @@ export function mountSessionOrganizer(
     return { detailsEl, listEl, deletedCheckbox };
   };
 
+  const dialogWorkspacesBar = createElement(
+    doc,
+    "div",
+    "aui-organizer__dialog-workspaces",
+  );
+  dialogWorkspacesBar.hidden = true;
+
+  const dialogPinnedSection = createElement(
+    doc,
+    "section",
+    "aui-organizer__dialog-pinned",
+  );
+  dialogPinnedSection.hidden = true;
+  const dialogPinnedHeading = createElement(
+    doc,
+    "div",
+    "aui-organizer__section-heading",
+    labels?.pinnedHeading ?? "Pinned",
+  );
+  const dialogPinnedList = createElement(
+    doc,
+    "div",
+    "aui-organizer__pinned-list",
+  );
+  dialogPinnedList.setAttribute("role", "list");
+  dialogPinnedSection.append(dialogPinnedHeading, dialogPinnedList);
+
   const dialogImport = buildImportDisclosure();
-  body.append(errorBanner, rowsHost, loadMoreBtn, dialogImport.detailsEl);
+  body.append(
+    errorBanner,
+    dialogWorkspacesBar,
+    dialogPinnedSection,
+    rowsHost,
+    loadMoreBtn,
+    dialogImport.detailsEl,
+  );
   dialog.append(header, body);
   const hostRoot = options.dialogHost ?? doc.body;
   const liveStatusEl = createElement(doc, "span", "aui-sr-only");
@@ -547,6 +666,9 @@ export function mountSessionOrganizer(
 
   // Optional persistent left-rail workspace-grouped tree surface (`layout: "tree"` / `treeHost`)
   let treeRoot: HTMLElement | null = null;
+  let treeScrollEl: HTMLElement | null = null;
+  let treePinnedSection: HTMLElement | null = null;
+  let treePinnedList: HTMLElement | null = null;
   let treeHeader: HTMLElement | null = null;
   let treeHeadingEl: HTMLElement | null = null;
   let treeHeaderActions: HTMLElement | null = null;
@@ -618,7 +740,11 @@ export function mountSessionOrganizer(
     treeViewOptionsBtn = createGhostButton(
       labels?.viewOptions ?? "View options",
       () => {
-        if (activeMenu?.behavior.isOpen && openMenuRowId === "view-options") {
+        const viewTarget: OpenMenuTarget = { kind: "view-options" };
+        if (
+          activeMenu?.behavior.isOpen &&
+          openMenuTargetsEqual(openMenuTarget, viewTarget)
+        ) {
           activeMenu.behavior.close("trigger-toggle");
           closeRowMenu();
           return;
@@ -640,14 +766,14 @@ export function mountSessionOrganizer(
           label: labels?.archivedToggle ?? "Archived",
           checked: showArchived,
         });
-        openMenuRowId = "view-options";
+        openMenuTarget = viewTarget;
         activeMenu = createMenu({
           trigger: treeViewOptionsBtn!,
           items: viewItems,
           align: "end",
           onOpenChange(isOpen) {
-            if (!isOpen && openMenuRowId === "view-options") {
-              openMenuRowId = null;
+            if (!isOpen && openMenuTargetsEqual(openMenuTarget, viewTarget)) {
+              openMenuTarget = null;
               if (deferredRenderOnMenuClose) {
                 deferredRenderOnMenuClose = false;
                 renderActiveSurfaces();
@@ -662,7 +788,7 @@ export function mountSessionOrganizer(
                 options.onToggleFilter(!data.filterToggle.active);
               } else if (actionId === "archived") {
                 showArchived = !showArchived;
-                activeRenameRowId = null;
+                clearActiveRename();
                 closeRowMenu();
                 if (options.onToggleShowArchived) {
                   void Promise.resolve(
@@ -771,25 +897,53 @@ export function mountSessionOrganizer(
     treeErrorBanner.setAttribute("role", "alert");
     treeErrorBanner.hidden = true;
 
+    treeScrollEl = createElement(doc, "div", "aui-organizer-tree__scroll");
+    treePinnedSection = createElement(
+      doc,
+      "section",
+      "aui-organizer-tree__pinned",
+    );
+    treePinnedSection.hidden = true;
+    const treePinnedHeader = createElement(
+      doc,
+      "div",
+      "aui-organizer-tree__section-header",
+    );
+    const treePinnedHeading = createElement(
+      doc,
+      "span",
+      "aui-organizer-tree__pinned-heading",
+      labels?.pinnedHeading ?? "Pinned",
+    );
+    treePinnedHeader.appendChild(treePinnedHeading);
+    treePinnedList = createElement(
+      doc,
+      "div",
+      "aui-organizer-tree__pinned-list",
+    );
+    treePinnedList.setAttribute("role", "list");
+    treePinnedSection.append(treePinnedHeader, treePinnedList);
+
     treeGroupsHost = createElement(doc, "div", "aui-organizer-tree__groups");
     treeGroupsHost.setAttribute("role", "list");
 
     treeImport = buildImportDisclosure();
-    treeRoot.append(
+    treeScrollEl.append(
+      treePinnedSection,
       treeHeader,
-      treeErrorBanner,
       treeGroupsHost,
       treeImport.detailsEl,
     );
+    treeRoot.append(treeErrorBanner, treeScrollEl);
     if (options.treeHost) {
       options.treeHost.appendChild(treeRoot);
     }
 
-    bag.listen(treeGroupsHost, "keydown", (event: KeyboardEvent) => {
+    bag.listen(treeScrollEl, "keydown", (event: KeyboardEvent) => {
       if (isComposingKeyEvent(event)) return;
       const winTarget = event.target as HTMLElement | null;
       if (winTarget?.tagName === "INPUT") return;
-      if (!treeGroupsHost) return;
+      if (!treeScrollEl || !treeGroupsHost) return;
 
       if (event.key === "Escape" && activeMenu?.behavior.isOpen) {
         event.preventDefault();
@@ -800,8 +954,8 @@ export function mountSessionOrganizer(
       }
 
       const navStops = Array.from(
-        treeGroupsHost.querySelectorAll<HTMLButtonElement>(
-          ".aui-organizer__group-toggle, .aui-organizer__row-select, .aui-organizer-tree__more",
+        treeScrollEl.querySelectorAll<HTMLButtonElement>(
+          ".aui-organizer__pinned-select, .aui-organizer__group-toggle, .aui-organizer__row-select, .aui-organizer-tree__more",
         ),
       ).filter((el) => !el.disabled && !el.closest("[hidden]"));
       if (navStops.length === 0) return;
@@ -856,7 +1010,7 @@ export function mountSessionOrganizer(
     deferredRenderOnMenuClose = false;
     const menu = activeMenu;
     activeMenu = null;
-    openMenuRowId = null;
+    openMenuTarget = null;
     openMenuSurface = null;
     openMenuStructuralSig = null;
     menu?.destroy();
@@ -926,7 +1080,7 @@ export function mountSessionOrganizer(
           syncIdentity();
         }
         showArchived = false;
-        activeRenameRowId = null;
+        clearActiveRename();
         setBannerError(null);
         renderDialogRows();
         if (ageTimer === null) {
@@ -942,7 +1096,7 @@ export function mountSessionOrganizer(
         }
       } else {
         if (!treeRoot) clearAgeTimer();
-        activeRenameRowId = null;
+        clearActiveRename();
         loadingMore = false;
         if (activeImportSurface === "dialog") {
           importOpSeq += 1;
@@ -951,11 +1105,9 @@ export function mountSessionOrganizer(
           activeImportSurface = null;
         }
         closeRowMenu();
-        if (
-          pendingConfirmSurface === "dialog" &&
-          confirmDialogBehavior?.isOpen
-        ) {
-          confirmDialogBehavior.close("programmatic");
+        if (pendingConfirmSurface === "dialog") {
+          confirmDialog?.close("programmatic");
+          pendingConfirmSurface = null;
         }
         if (treeRoot) renderTreeRows();
       }
@@ -969,86 +1121,36 @@ export function mountSessionOrganizer(
     surface: "dialog" | "tree",
   ): Promise<boolean> => {
     if (bag.isDestroyed) return Promise.resolve(false);
-    if (pendingConfirmResolve) {
-      settlePendingConfirm(false);
-    }
-    if (!confirmDialogEl || !confirmDialogBehavior || !confirmMessageEl) {
-      confirmDialogEl = createElement(doc, "dialog", "aui-organizer-confirm");
-      confirmDialogEl.setAttribute("closedby", "any");
-      const confirmHeader = createElement(doc, "header", "aui-dialog__header");
-      const confirmHeading = createElement(
+    if (!confirmDialog) {
+      confirmDialog = createConfirmDialog({
         doc,
-        "h2",
-        "aui-dialog__title",
-        labels?.deleteSession ?? "Delete session",
-      );
-      confirmHeader.appendChild(confirmHeading);
-
-      const confirmBody = createElement(
-        doc,
-        "div",
-        "aui-dialog__body aui-organizer__confirm-body",
-      );
-      confirmMessageEl = createElement(doc, "p", "aui-organizer__confirm-text");
-      const confirmActions = createElement(
-        doc,
-        "div",
-        "aui-organizer__confirm-actions",
-      );
-      const confirmCancelBtn = createElement(
-        doc,
-        "button",
-        "aui-btn",
-        labels?.cancel ?? "Cancel",
-      );
-      confirmCancelBtn.type = "button";
-      confirmCancelBtn.autofocus = true;
-      confirmCancelBtn.dataset["confirmAction"] = "cancel";
-
-      const confirmDeleteBtn = createElement(
-        doc,
-        "button",
-        "aui-btn aui-btn--danger",
-        labels?.confirmDeleteAction ?? "Delete",
-      );
-      confirmDeleteBtn.type = "button";
-      confirmDeleteBtn.dataset["confirmAction"] = "delete";
-      bag.listen(confirmDeleteBtn, "click", () => {
-        const resolve = pendingConfirmResolve;
-        pendingConfirmResolve = null;
-        pendingConfirmSurface = null;
-        confirmDialogBehavior?.close("selection");
-        resolve?.(true);
+        host: options.dialogHost ?? doc.body,
+        title: labels?.deleteSession ?? "Delete session",
+        dialogClassName: "aui-organizer-confirm",
+        textClassName: "aui-organizer__confirm-text",
+        cancelValue: "cancel",
+        actions: [
+          {
+            id: "cancel",
+            label: labels?.cancel ?? "Cancel",
+            isCancel: true,
+          },
+          {
+            id: "delete",
+            label: labels?.confirmDeleteAction ?? "Delete",
+            tone: "danger",
+          },
+        ],
       });
-
-      confirmActions.append(confirmCancelBtn, confirmDeleteBtn);
-      confirmBody.append(confirmMessageEl, confirmActions);
-      confirmDialogEl.append(confirmHeader, confirmBody);
-      (options.dialogHost ?? doc.body).appendChild(confirmDialogEl);
-
-      confirmDialogBehavior = mountDialog(confirmDialogEl, {
-        contentHost: confirmBody,
-        closeButtons: [confirmCancelBtn],
-        closeOnBackdrop: true,
-        closeOnEscape: true,
-        initialFocus: confirmCancelBtn,
-        onOpenChange(isOpen) {
-          if (!isOpen) {
-            settlePendingConfirm(false);
-          }
-        },
-      });
-      bag.add(confirmDialogBehavior);
-    } else if (confirmDialogBehavior.isOpen) {
-      confirmDialogBehavior.close("programmatic");
+      bag.add(confirmDialog);
     }
-
-    confirmMessageEl.textContent = promptMessage;
-    return new Promise<boolean>((resolve) => {
-      pendingConfirmSurface = surface;
-      pendingConfirmResolve = resolve;
-      confirmDialogBehavior!.open(opener);
-    });
+    pendingConfirmSurface = surface;
+    return confirmDialog
+      .prompt({ message: promptMessage, opener })
+      .then((choice) => {
+        if (pendingConfirmSurface === surface) pendingConfirmSurface = null;
+        return choice === "delete";
+      });
   };
 
   bag.listen(dialog, "keydown", (event: KeyboardEvent) => {
@@ -1070,9 +1172,16 @@ export function mountSessionOrganizer(
       event.preventDefault();
       event.stopPropagation();
       const restoredId = activeRenameRowId;
-      activeRenameRowId = null;
+      const restoredSource = activeRenameSource;
+      clearActiveRename();
       renderDialogRows();
-      focusRowControl(restoredId, rowsHost, archivedToggle);
+      if (restoredSource === "pinned") {
+        dialogPinnedSessionCache
+          .get(restoredId)
+          ?.selectBtn.focus({ preventScroll: true });
+      } else {
+        focusRowControl(restoredId, rowsHost, archivedToggle);
+      }
       return;
     }
     event.preventDefault();
@@ -1118,6 +1227,12 @@ export function mountSessionOrganizer(
   const collectAllKnownRows = (): SessionOrganizerRow[] => {
     const seen = new Set<string>();
     const out: SessionOrganizerRow[] = [];
+    for (const row of data.pinnedRows ?? []) {
+      if (!seen.has(row.id)) {
+        seen.add(row.id);
+        out.push(row);
+      }
+    }
     for (const row of data.rows) {
       if (!seen.has(row.id)) {
         seen.add(row.id);
@@ -1270,6 +1385,10 @@ export function mountSessionOrganizer(
       if (!host) continue;
       const found = findSessionRowElement(host, rowId);
       if (found) targets.push(found);
+    }
+    for (const cache of [treePinnedSessionCache, dialogPinnedSessionCache]) {
+      const hit = cache.get(rowId)?.rowEl;
+      if (hit) targets.push(hit);
     }
     for (const rowEl of targets) {
       rowEl.inert = isPending;
@@ -1470,7 +1589,7 @@ export function mountSessionOrganizer(
         state.emptyEl.textContent = emptyText;
       }
       desiredChildren.push(state.emptyEl);
-      reconcileDomChildren(targetListEl, desiredChildren);
+      reconcileChildren(targetListEl, desiredChildren);
       return;
     }
 
@@ -1660,7 +1779,7 @@ export function mountSessionOrganizer(
       desiredChildren.push(state.moreBtn);
     }
 
-    reconcileDomChildren(targetListEl, desiredChildren);
+    reconcileChildren(targetListEl, desiredChildren);
 
     if (focusedNativeKey && keepKeys.has(focusedNativeKey)) {
       const targetRow = state.rowMap.get(focusedNativeKey);
@@ -1692,8 +1811,12 @@ export function mountSessionOrganizer(
   interface PreservedSurfaceFocus {
     readonly rowId?: string;
     readonly rowAction?: string;
+    readonly pinnedSessionId?: string;
+    readonly pinnedFileId?: string;
+    readonly pinnedAction?: string;
+    readonly dialogWsGroupKey?: string;
     readonly groupKey?: string;
-    readonly groupControl?: "toggle" | "new" | "more" | "show-more";
+    readonly groupControl?: "toggle" | "files" | "new" | "more" | "show-more";
   }
 
   const captureFocusedSurfaceControl = (
@@ -1703,6 +1826,28 @@ export function mountSessionOrganizer(
     const active = doc.activeElement;
     if (!(active instanceof HTMLElement) || !hostEl.contains(active)) {
       return null;
+    }
+    const dialogWsChip = active.closest<HTMLElement>(
+      ".aui-organizer__dialog-ws-btn[data-group-key]",
+    );
+    if (dialogWsChip?.dataset["groupKey"]) {
+      return { dialogWsGroupKey: dialogWsChip.dataset["groupKey"] };
+    }
+    const pinnedSessionEl = active.closest<HTMLElement>(
+      "[data-pinned-session-id]",
+    );
+    if (pinnedSessionEl?.dataset["pinnedSessionId"]) {
+      return {
+        pinnedSessionId: pinnedSessionEl.dataset["pinnedSessionId"],
+        pinnedAction: active.dataset["pinnedAction"] ?? "select",
+      };
+    }
+    const pinnedFileEl = active.closest<HTMLElement>("[data-pinned-file-id]");
+    if (pinnedFileEl?.dataset["pinnedFileId"]) {
+      return {
+        pinnedFileId: pinnedFileEl.dataset["pinnedFileId"],
+        pinnedAction: active.dataset["pinnedAction"] ?? "select",
+      };
     }
     const rowEl = active.closest<HTMLElement>("[data-session-id]");
     if (rowEl?.dataset["sessionId"]) {
@@ -1718,11 +1863,13 @@ export function mountSessionOrganizer(
       const groupKey = groupEl.dataset["groupKey"];
       const groupControl = active.classList.contains("aui-organizer-tree__more")
         ? "show-more"
-        : active.dataset["groupAction"] === "new"
-          ? "new"
-          : active.dataset["groupAction"] === "more"
-            ? "more"
-            : "toggle";
+        : active.dataset["groupAction"] === "files"
+          ? "files"
+          : active.dataset["groupAction"] === "new"
+            ? "new"
+            : active.dataset["groupAction"] === "more"
+              ? "more"
+              : "toggle";
       return { groupKey, groupControl };
     }
     return null;
@@ -1733,6 +1880,47 @@ export function mountSessionOrganizer(
     preserved: PreservedSurfaceFocus | null,
   ) => {
     if (!preserved || activeRenameRowId !== null) return;
+    if (preserved.dialogWsGroupKey) {
+      const chipBtn = dialogWsChipCache.get(preserved.dialogWsGroupKey)?.btn;
+      if (
+        chipBtn &&
+        hostEl.contains(chipBtn) &&
+        doc.activeElement !== chipBtn
+      ) {
+        chipBtn.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (preserved.pinnedSessionId) {
+      const cache =
+        hostEl === body ? dialogPinnedSessionCache : treePinnedSessionCache;
+      const rowEl = cache.get(preserved.pinnedSessionId)?.rowEl;
+      if (!rowEl || !hostEl.contains(rowEl)) return;
+      const target =
+        (preserved.pinnedAction && preserved.pinnedAction !== "select"
+          ? rowEl.querySelector<HTMLElement>(
+              `[data-pinned-action="${preserved.pinnedAction}"]`,
+            )
+          : null) ??
+        rowEl.querySelector<HTMLElement>(".aui-organizer__pinned-select");
+      target?.focus({ preventScroll: true });
+      return;
+    }
+    if (preserved.pinnedFileId) {
+      const cache =
+        hostEl === body ? dialogPinnedFileCache : treePinnedFileCache;
+      const rowEl = cache.get(preserved.pinnedFileId)?.rowEl;
+      if (!rowEl || !hostEl.contains(rowEl)) return;
+      const target =
+        (preserved.pinnedAction && preserved.pinnedAction !== "select"
+          ? rowEl.querySelector<HTMLElement>(
+              `[data-pinned-action="${preserved.pinnedAction}"]`,
+            )
+          : null) ??
+        rowEl.querySelector<HTMLElement>(".aui-organizer__pinned-select");
+      target?.focus({ preventScroll: true });
+      return;
+    }
     if (preserved.rowId) {
       const rowEl = lookupSessionRowElement(hostEl, preserved.rowId);
       if (!rowEl) return;
@@ -1751,24 +1939,41 @@ export function mountSessionOrganizer(
       const groupEl = toggle?.closest<HTMLElement>(".aui-organizer__group");
       if (!groupEl) return;
       const target =
-        preserved.groupControl === "new"
-          ? groupEl.querySelector<HTMLElement>('[data-group-action="new"]')
-          : preserved.groupControl === "more"
-            ? groupEl.querySelector<HTMLElement>('[data-group-action="more"]')
-            : preserved.groupControl === "show-more"
-              ? (groupEl.querySelector<HTMLElement>(
-                  ".aui-organizer-tree__more",
-                ) ?? toggle)
-              : toggle;
+        preserved.groupControl === "files"
+          ? groupEl.querySelector<HTMLElement>('[data-group-action="files"]')
+          : preserved.groupControl === "new"
+            ? groupEl.querySelector<HTMLElement>('[data-group-action="new"]')
+            : preserved.groupControl === "more"
+              ? groupEl.querySelector<HTMLElement>('[data-group-action="more"]')
+              : preserved.groupControl === "show-more"
+                ? (groupEl.querySelector<HTMLElement>(
+                    ".aui-organizer-tree__more",
+                  ) ?? toggle)
+                : toggle;
       target?.focus({ preventScroll: true });
     }
+  };
+
+  const lookupRenameRowElement = (
+    hostEl: HTMLElement,
+    rowId: string,
+  ): HTMLElement | undefined => {
+    if (activeRenameSource === "pinned") {
+      for (const candidate of hostEl.querySelectorAll<HTMLElement>(
+        "[data-pinned-session-id]",
+      )) {
+        if (candidate.dataset["pinnedSessionId"] === rowId) return candidate;
+      }
+      return undefined;
+    }
+    return lookupSessionRowElement(hostEl, rowId);
   };
 
   const captureRenameSelection = (
     hostEl: HTMLElement,
   ): PreservedRenameSelection | null => {
     if (activeRenameRowId === null) return null;
-    const rowEl = lookupSessionRowElement(hostEl, activeRenameRowId);
+    const rowEl = lookupRenameRowElement(hostEl, activeRenameRowId);
     const activeInput = rowEl?.querySelector<HTMLInputElement>("form input");
     if (!activeInput) return null;
     renameDraftText = activeInput.value;
@@ -1784,7 +1989,7 @@ export function mountSessionOrganizer(
     preservedRenameSelection: PreservedRenameSelection | null,
   ) => {
     if (activeRenameRowId === null) return;
-    const rowEl = lookupSessionRowElement(hostEl, activeRenameRowId);
+    const rowEl = lookupRenameRowElement(hostEl, activeRenameRowId);
     const input = rowEl?.querySelector<HTMLInputElement>("form input");
     if (!input) return;
     if (preservedRenameSelection) {
@@ -1820,6 +2025,31 @@ export function mountSessionOrganizer(
     label: string;
   }
 
+  interface CachedPinnedSessionDom {
+    readonly rowEl: HTMLElement;
+    readonly iconSlot: HTMLSpanElement;
+    readonly selectBtn: HTMLButtonElement;
+    readonly titleSpan: HTMLSpanElement;
+    readonly dot: MountedStateDot;
+    readonly moreBtn: HTMLButtonElement | null;
+    iconName: IconName;
+    structuralSig: string;
+    row: SessionOrganizerRow;
+    label: string;
+  }
+
+  interface CachedPinnedFileDom {
+    readonly rowEl: HTMLElement;
+    readonly iconSlot: HTMLSpanElement;
+    readonly selectBtn: HTMLButtonElement;
+    readonly titleSpan: HTMLSpanElement;
+    readonly suffixSpan: HTMLSpanElement;
+    readonly suffixBdi: HTMLElement;
+    readonly moreBtn: HTMLButtonElement | null;
+    iconName: IconName;
+    file: SessionOrganizerPinnedFile;
+  }
+
   interface CachedTreeGroupDom {
     readonly groupSection: HTMLElement;
     readonly groupHeader: HTMLElement;
@@ -1829,6 +2059,7 @@ export function mountSessionOrganizer(
     readonly folderClosedSvg: SVGSVGElement;
     readonly nameSpan: HTMLSpanElement;
     readonly collapsedPendingDot: MountedStateDot;
+    readonly filesBtn: HTMLButtonElement | null;
     readonly groupRowsEl: HTMLDivElement;
     readonly emptyEl: HTMLParagraphElement;
     showMoreBtn: HTMLButtonElement | null;
@@ -1837,8 +2068,19 @@ export function mountSessionOrganizer(
     group: SessionOrganizerGroup;
   }
 
+  interface CachedDialogWsChip {
+    readonly btn: HTMLButtonElement;
+    readonly textSpan: HTMLSpanElement;
+    groupKey: string;
+  }
+
   const treeRowCache = new Map<string, CachedRowDom>();
   const dialogRowCache = new Map<string, CachedRowDom>();
+  const treePinnedSessionCache = new Map<string, CachedPinnedSessionDom>();
+  const dialogPinnedSessionCache = new Map<string, CachedPinnedSessionDom>();
+  const treePinnedFileCache = new Map<string, CachedPinnedFileDom>();
+  const dialogPinnedFileCache = new Map<string, CachedPinnedFileDom>();
+  const dialogWsChipCache = new Map<string, CachedDialogWsChip>();
   const treeGroupCache = new Map<string, CachedTreeGroupDom>();
   let treeEmptyEl: HTMLParagraphElement | null = null;
   let dialogEmptyEl: HTMLParagraphElement | null = null;
@@ -1862,22 +2104,6 @@ export function mountSessionOrganizer(
     return findGroupToggleElement(hostEl, groupKey);
   };
 
-  const reconcileDomChildren = (
-    parent: HTMLElement,
-    children: readonly HTMLElement[],
-  ): void => {
-    for (let index = 0; index < children.length; index += 1) {
-      const child = children[index]!;
-      const current = parent.children.item(index);
-      if (child !== current) {
-        parent.insertBefore(child, current);
-      }
-    }
-    while (parent.children.length > children.length) {
-      parent.lastElementChild?.remove();
-    }
-  };
-
   const pruneCacheMap = <
     V extends {
       readonly rowEl?: HTMLElement;
@@ -1894,6 +2120,98 @@ export function mountSessionOrganizer(
         cache.delete(k);
       }
     }
+  };
+
+  const attachRowMenuTrigger = (params: {
+    readonly rowEl: HTMLElement;
+    readonly selectBtn: HTMLButtonElement;
+    readonly controls: HTMLElement;
+    readonly surface: "dialog" | "tree";
+    readonly menuTarget: OpenMenuTarget;
+    readonly actionAttr: "rowAction" | "pinnedAction";
+    readonly label: string;
+    readonly menuEntries: readonly MenuEntryDescriptor[];
+    readonly menuActions: ReadonlyMap<string, () => void>;
+    readonly getStructuralSig: () => string;
+  }): HTMLButtonElement | null => {
+    if (params.menuEntries.length === 0) return null;
+    const moreLabel = labels?.rowActionsAria
+      ? labels.rowActionsAria(params.label)
+      : `Actions for ${params.label}`;
+    const btn = createGhostButton(moreLabel, openMenu, "more");
+    btn.dataset[params.actionAttr] = "more";
+    btn.setAttribute("aria-haspopup", "menu");
+    function openMenu() {
+      if (
+        activeMenu?.behavior.isOpen &&
+        openMenuTargetsEqual(openMenuTarget, params.menuTarget)
+      ) {
+        return;
+      }
+      closeRowMenu();
+      openMenuTarget = params.menuTarget;
+      openMenuSurface = params.surface;
+      openMenuStructuralSig = params.getStructuralSig();
+      activeMenu = createMenu({
+        trigger: btn,
+        items: params.menuEntries,
+        onOpenChange(isOpen) {
+          if (
+            !isOpen &&
+            openMenuTargetsEqual(openMenuTarget, params.menuTarget)
+          ) {
+            openMenuTarget = null;
+            openMenuSurface = null;
+            openMenuStructuralSig = null;
+            if (deferredRenderOnMenuClose) {
+              deferredRenderOnMenuClose = false;
+              renderActiveSurfaces();
+            }
+          }
+        },
+        onAction(actionId) {
+          queueMicrotask(() => {
+            params.menuActions.get(actionId)?.();
+          });
+        },
+      });
+      activeMenu.behavior.open();
+    }
+    params.controls.appendChild(btn);
+    params.rowEl.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      openMenu();
+    });
+    let holdTimer: ReturnType<typeof setTimeout> | undefined;
+    params.selectBtn.addEventListener("pointerdown", (event: PointerEvent) => {
+      clearTimeout(holdTimer);
+      if (event.pointerType !== "touch" || !event.isPrimary) return;
+      const { clientX, clientY } = event;
+      holdTimer = setTimeout(() => {
+        const surfaceActive =
+          params.surface === "dialog" ? dialogBehavior.isOpen : true;
+        if (
+          surfaceActive &&
+          params.selectBtn.isConnected &&
+          !params.rowEl.inert
+        ) {
+          openMenu();
+        }
+      }, 500);
+      params.selectBtn.onpointermove = (move: PointerEvent) => {
+        if (Math.hypot(move.clientX - clientX, move.clientY - clientY) > 8) {
+          clearTimeout(holdTimer);
+        }
+      };
+    });
+    const clearHold = () => {
+      clearTimeout(holdTimer);
+      params.selectBtn.onpointermove = null;
+    };
+    params.selectBtn.addEventListener("pointerup", clearHold);
+    params.selectBtn.addEventListener("pointercancel", clearHold);
+    params.selectBtn.addEventListener("lostpointercapture", clearHold);
+    return btn;
   };
 
   const syncCachedRow = (
@@ -2027,20 +2345,239 @@ export function mountSessionOrganizer(
     }
   };
 
+  interface SessionRowCapabilities {
+    readonly allowSplitOpen: boolean;
+    readonly allowCopyId: boolean;
+    readonly canPinRow: boolean;
+    readonly canArchiveRow: boolean;
+    readonly canRenameRow: boolean;
+    readonly canCloseRow: boolean;
+    readonly canDeleteRow: boolean;
+  }
+
+  const resolveSessionRowCapabilities = (
+    row: SessionOrganizerRow,
+    variant: "row" | "pinned",
+  ): SessionRowCapabilities => ({
+    allowSplitOpen:
+      Boolean(options.onOpenInSplit) && row.canOpenInSplit !== false,
+    allowCopyId: options.copySessionId !== false,
+    canPinRow:
+      !showArchived && Boolean(options.onTogglePin) && row.pinnable !== false,
+    canArchiveRow: Boolean(options.onToggleArchive) && row.archivable !== false,
+    canRenameRow: Boolean(options.onRename) && row.renamable !== false,
+    canCloseRow:
+      variant === "row" && Boolean(options.onClose) && Boolean(row.closable),
+    canDeleteRow: Boolean(options.onDelete) && row.deletable !== false,
+  });
+
   const computeRowStructuralSig = (
     row: SessionOrganizerRow,
     surface: "dialog" | "tree",
   ): string => {
-    const allowSplitOpen =
-      Boolean(options.onOpenInSplit) && row.canOpenInSplit !== false;
-    const allowCopyId = options.copySessionId !== false;
-    const canPinRow = row.pinnable !== false;
-    const canArchiveRow = row.archivable !== false;
-    const canDeleteRow = row.deletable !== false;
-    const canRenameRow = row.renamable !== false;
-    const canCloseRow = Boolean(row.closable);
-    return `${showArchived}|${allowSplitOpen}|${allowCopyId}|${Boolean(row.pinned)}|${canCloseRow}|${canDeleteRow}|${canRenameRow}|${canPinRow}|${canArchiveRow}|${Boolean(row.subtitle && surface === "dialog")}`;
+    const caps = resolveSessionRowCapabilities(row, "row");
+    return `${showArchived}|${caps.allowSplitOpen}|${caps.allowCopyId}|${Boolean(row.pinned)}|${caps.canCloseRow}|${caps.canDeleteRow}|${caps.canRenameRow}|${caps.canPinRow}|${caps.canArchiveRow}|${Boolean(row.subtitle && surface === "dialog")}`;
   };
+
+  const computePinnedSessionStructuralSig = (
+    row: SessionOrganizerRow,
+  ): string => {
+    const caps = resolveSessionRowCapabilities(row, "pinned");
+    return `${caps.canPinRow}|${caps.allowSplitOpen}|${caps.allowCopyId}|${caps.canRenameRow}|${caps.canArchiveRow}|${caps.canDeleteRow}`;
+  };
+
+  const buildSessionRowActions = (params: {
+    readonly id: string;
+    readonly row: SessionOrganizerRow;
+    readonly variant: "row" | "pinned";
+    readonly surface: "dialog" | "tree";
+    readonly getStateRef: () => {
+      readonly row: SessionOrganizerRow;
+      readonly label: string;
+      readonly moreBtn: HTMLButtonElement | null;
+      readonly selectBtn: HTMLButtonElement;
+    };
+    readonly resolveLiveOpener: () => HTMLElement;
+  }): {
+    readonly menuEntries: MenuEntryDescriptor[];
+    readonly menuActions: Map<string, () => void>;
+    readonly caps: SessionRowCapabilities;
+    readonly pinLabel: string;
+    readonly archiveLabel: string;
+    readonly doPin: () => void;
+  } => {
+    const { id, row, variant, surface, getStateRef, resolveLiveOpener } =
+      params;
+    const caps = resolveSessionRowCapabilities(row, variant);
+    const menuActions = new Map<string, () => void>();
+    const menuEntries: MenuEntryDescriptor[] = [];
+
+    if (caps.allowSplitOpen) {
+      const splitLabel = labels?.openInSplit ?? "Open in Extra Side Chat";
+      menuEntries.push({ id: "open-split", label: splitLabel });
+      menuActions.set("open-split", () =>
+        runRowMutation(id, () => options.onOpenInSplit!(id), {
+          closeOnSuccess: surface === "dialog",
+          surface,
+        }),
+      );
+    }
+
+    if (caps.allowCopyId) {
+      const copyIdLabel = labels?.copySessionId ?? "Copy session ID";
+      const copiedLabel = labels?.copiedSessionId ?? "Session ID copied.";
+      menuEntries.push({ id: "copy-id", label: copyIdLabel });
+      menuActions.set("copy-id", () => {
+        const ref = getStateRef();
+        const targetId = ref.row.copyId?.trim() || id;
+        void copyTextWithFallback(targetId, doc).then((copied) => {
+          if (bag.isDestroyed) return;
+          if (copied) {
+            liveStatusEl.textContent = "";
+            queueMicrotask(() => {
+              if (!bag.isDestroyed) liveStatusEl.textContent = copiedLabel;
+            });
+            const triggerBtn = getStateRef().moreBtn;
+            if (triggerBtn) {
+              const prevAria =
+                triggerBtn.getAttribute("aria-label") ?? "More actions";
+              setButtonIcon(triggerBtn, "check", copiedLabel);
+              triggerBtn.dataset["copied"] = "true";
+              setTimeout(() => {
+                if (!bag.isDestroyed && triggerBtn.isConnected) {
+                  delete triggerBtn.dataset["copied"];
+                  setButtonIcon(triggerBtn, "more", prevAria);
+                  triggerBtn.title = prevAria;
+                }
+              }, 1400);
+            }
+          }
+          void options.onCopySessionId?.(id, targetId, copied);
+        });
+      });
+    }
+
+    const pinLabel =
+      variant === "pinned" || row.pinned
+        ? (labels?.unpinSession ?? "Unpin session")
+        : (labels?.pinSession ?? "Pin session");
+    const archiveLabel =
+      variant === "row" && showArchived
+        ? (labels?.restoreSession ?? "Restore session")
+        : (labels?.archiveSession ?? "Archive session");
+
+    const doPin = () =>
+      runRowMutation(
+        id,
+        () =>
+          options.onTogglePin!(
+            id,
+            variant === "pinned" ? false : !Boolean(getStateRef().row.pinned),
+          ),
+        { focusAfter: variant === "row", surface },
+      );
+
+    if (caps.canPinRow) {
+      menuEntries.push({
+        id: variant === "pinned" ? "unpin" : "pin",
+        label: pinLabel,
+      });
+      menuActions.set(variant === "pinned" ? "unpin" : "pin", doPin);
+    }
+
+    if (caps.canArchiveRow) {
+      const nextArchived = variant === "pinned" ? true : !showArchived;
+      const doArchive = () =>
+        runRowMutation(id, () => options.onToggleArchive!(id, nextArchived), {
+          focusAfter: variant === "row",
+          surface,
+        });
+      menuEntries.push({ id: "archive", label: archiveLabel });
+      menuActions.set("archive", doArchive);
+    }
+
+    if (caps.canRenameRow) {
+      const doRename = () => {
+        activeRenameRowId = id;
+        activeRenameSource = variant;
+        renameDraftText = getStateRef().row.title?.trim() ?? "";
+        if (surface === "dialog") renderDialogRows();
+        else renderTreeRows();
+      };
+      menuEntries.push({
+        id: "rename",
+        label: labels?.renameSession ?? "Rename session",
+      });
+      menuActions.set("rename", doRename);
+    }
+
+    if (caps.canCloseRow) {
+      const doClose = () =>
+        runRowMutation(id, () => options.onClose!(id), {
+          focusAfter: true,
+          surface,
+        });
+      menuEntries.push({
+        id: "close",
+        label: labels?.closeSession ?? "Close active driver",
+      });
+      menuActions.set("close", doClose);
+    }
+
+    if (caps.canDeleteRow) {
+      const doDelete = () => {
+        const curLabel = getStateRef().label;
+        const capturedShowArchived = showArchived;
+        const capturedFilterKey = lastFilterKey;
+        const capturedGeneration = surface === "dialog" ? openGeneration : null;
+        const confirmPromise = options.confirmDelete
+          ? options.confirmDelete(id, curLabel)
+          : promptBuiltInDeleteConfirm(
+              labels?.confirmDelete
+                ? labels.confirmDelete(curLabel)
+                : `Delete "${curLabel}"?`,
+              resolveLiveOpener(),
+              surface,
+            );
+        void Promise.resolve(confirmPromise).then((confirmed) => {
+          if (!confirmed || bag.isDestroyed) return;
+          if (
+            !options.onDelete ||
+            showArchived !== capturedShowArchived ||
+            lastFilterKey !== capturedFilterKey ||
+            (capturedGeneration !== null &&
+              (!dialogBehavior.isOpen || openGeneration !== capturedGeneration))
+          ) {
+            return;
+          }
+          const currentRow = collectAllKnownRows().find((r) => r.id === id);
+          if (
+            !currentRow ||
+            Boolean(currentRow.archived) !== capturedShowArchived ||
+            currentRow.deletable === false
+          ) {
+            return;
+          }
+          const liveLabel =
+            currentRow.title?.trim() ||
+            (labels?.untitledSession ?? "Untitled session");
+          runRowMutation(id, () => options.onDelete!(id, liveLabel), {
+            focusAfter: variant === "row",
+            surface,
+          });
+        });
+      };
+      menuEntries.push({
+        id: "delete",
+        label: labels?.deleteSession ?? "Delete session",
+      });
+      menuActions.set("delete", doDelete);
+    }
+
+    return { menuEntries, menuActions, caps, pinLabel, archiveLabel, doPin };
+  };
+
+  let renderedRenameFormThisPass = false;
 
   const buildOrUpdateRowElement = (
     row: SessionOrganizerRow,
@@ -2054,7 +2591,12 @@ export function mountSessionOrganizer(
     const surfaceFallback =
       surface === "dialog" ? archivedToggle : getTreeFallbackControl();
 
-    if (activeRenameRowId === id && options.onRename) {
+    if (
+      activeRenameRowId === id &&
+      activeRenameSource !== "pinned" &&
+      options.onRename
+    ) {
+      renderedRenameFormThisPass = true;
       cache.delete(id);
       const rowEl = createElement(doc, "div", "aui-organizer__row");
       rowEl.dataset["sessionId"] = id;
@@ -2063,7 +2605,7 @@ export function mountSessionOrganizer(
         rowEl.setAttribute("aria-current", "true");
       }
       const cancelRowRename = () => {
-        activeRenameRowId = null;
+        clearActiveRename();
         if (surface === "dialog") renderDialogRows();
         else renderTreeRows();
         focusRowControl(id, surfaceContainer, surfaceFallback);
@@ -2071,7 +2613,7 @@ export function mountSessionOrganizer(
       const form = buildInlineEditForm(
         renameDraftText,
         (nextTitle) => {
-          activeRenameRowId = null;
+          clearActiveRename();
           runRowMutation(id, () => options.onRename!(id, nextTitle), {
             focusAfter: true,
             surface,
@@ -2083,11 +2625,6 @@ export function mountSessionOrganizer(
       return rowEl;
     }
 
-    const allowSplitOpen =
-      Boolean(options.onOpenInSplit) && row.canOpenInSplit !== false;
-    const allowCopyId = options.copySessionId !== false;
-    const canPinRow = row.pinnable !== false;
-    const canArchiveRow = row.archivable !== false;
     const structuralSig = computeRowStructuralSig(row, surface);
     const existing = cache.get(id);
     if (existing && existing.structuralSig === structuralSig) {
@@ -2103,8 +2640,14 @@ export function mountSessionOrganizer(
     const dot = createStateDot({ doc, state: "idle" });
     leading.appendChild(dot.element);
 
+    const rowMenuTarget: OpenMenuTarget = { kind: "row", id };
     const selectBtn = createGhostButton(label, () => {
-      if (activeMenu?.behavior.isOpen && openMenuRowId === id) return;
+      if (
+        activeMenu?.behavior.isOpen &&
+        openMenuTargetsEqual(openMenuTarget, rowMenuTarget)
+      ) {
+        return;
+      }
       runRowMutation(id, () => options.onSelect(id), {
         closeOnSuccess: surface === "dialog",
         surface,
@@ -2128,238 +2671,41 @@ export function mountSessionOrganizer(
 
     const detailsEl = createElement(doc, "span", "aui-organizer__meta");
     const controls = createElement(doc, "span", "aui-organizer__actions");
-    const menuActions = new Map<string, () => void>();
-    const menuEntries: MenuEntryDescriptor[] = [];
 
     let cachedEntry!: CachedRowDom;
 
-    if (allowSplitOpen) {
-      const splitLabel = labels?.openInSplit ?? "Open in Extra Side Chat";
-      const doOpenSplit = () =>
-        runRowMutation(id, () => options.onOpenInSplit!(id), { surface });
-      menuEntries.push({ id: "open-split", label: splitLabel });
-      menuActions.set("open-split", doOpenSplit);
-      if (surface === "tree") {
-        const splitBtn = createGhostButton(
-          splitLabel,
-          doOpenSplit,
-          "panel-right",
-        );
-        splitBtn.classList.add("aui-organizer__quick");
-        controls.appendChild(splitBtn);
-      }
-    }
+    const { menuEntries, menuActions, caps, pinLabel, archiveLabel } =
+      buildSessionRowActions({
+        id,
+        row,
+        variant: "row",
+        surface,
+        getStateRef: () => cachedEntry,
+        resolveLiveOpener: () => {
+          const liveRow = lookupSessionRowElement(surfaceContainer, id);
+          return (
+            liveRow?.querySelector<HTMLElement>('[data-row-action="more"]') ??
+            liveRow?.querySelector<HTMLElement>(".aui-organizer__row-select") ??
+            (surfaceFallback?.isConnected ? surfaceFallback : identityHost)
+          );
+        },
+      });
 
-    if (allowCopyId) {
-      const copyIdLabel = labels?.copySessionId ?? "Copy session ID";
-      const copiedLabel = labels?.copiedSessionId ?? "Session ID copied.";
-      menuEntries.push({ id: "copy-id", label: copyIdLabel });
-      menuActions.set("copy-id", () => {
-        const targetId = cachedEntry.row.copyId?.trim() || id;
-        void copyTextWithFallback(targetId, doc).then((copied) => {
-          if (bag.isDestroyed) return;
-          if (copied) {
-            liveStatusEl.textContent = "";
-            queueMicrotask(() => {
-              if (!bag.isDestroyed) liveStatusEl.textContent = copiedLabel;
-            });
-            const triggerBtn = cachedEntry.moreBtn;
-            if (triggerBtn) {
-              const prevAria =
-                triggerBtn.getAttribute("aria-label") ?? "More actions";
-              setButtonIcon(triggerBtn, "check", copiedLabel);
-              triggerBtn.dataset["copied"] = "true";
-              setTimeout(() => {
-                if (!bag.isDestroyed && triggerBtn.isConnected) {
-                  delete triggerBtn.dataset["copied"];
-                  setButtonIcon(triggerBtn, "more", prevAria);
-                  triggerBtn.title = prevAria;
-                }
-              }, 1400);
-            }
-          }
-          void options.onCopySessionId?.(id, targetId, copied);
-        });
-      });
-    }
-
-    const pinLabel = row.pinned
-      ? (labels?.unpinSession ?? "Unpin session")
-      : (labels?.pinSession ?? "Pin session");
-    const archiveLabel = showArchived
-      ? (labels?.restoreSession ?? "Restore session")
-      : (labels?.archiveSession ?? "Archive session");
-
-    if (!showArchived && options.onTogglePin && canPinRow) {
-      const doPin = () =>
-        runRowMutation(
-          id,
-          () => options.onTogglePin!(id, !Boolean(cachedEntry.row.pinned)),
-          { focusAfter: true, surface },
-        );
-      menuEntries.push({ id: "pin", label: pinLabel });
-      menuActions.set("pin", doPin);
-    }
-    if (options.onToggleArchive && canArchiveRow) {
-      const doArchive = () =>
-        runRowMutation(id, () => options.onToggleArchive!(id, !showArchived), {
-          focusAfter: true,
-          surface,
-        });
-      menuEntries.push({ id: "archive", label: archiveLabel });
-      menuActions.set("archive", doArchive);
-    }
-    if (options.onRename && row.renamable !== false) {
-      const doRename = () => {
-        activeRenameRowId = id;
-        renameDraftText = cachedEntry.row.title?.trim() ?? "";
-        if (surface === "dialog") renderDialogRows();
-        else renderTreeRows();
-      };
-      menuEntries.push({
-        id: "rename",
-        label: labels?.renameSession ?? "Rename session",
-      });
-      menuActions.set("rename", doRename);
-    }
-    if (options.onClose && row.closable) {
-      const doClose = () =>
-        runRowMutation(id, () => options.onClose!(id), {
-          focusAfter: true,
-          surface,
-        });
-      menuEntries.push({
-        id: "close",
-        label: labels?.closeSession ?? "Close active driver",
-      });
-      menuActions.set("close", doClose);
-    }
-    if (options.onDelete && row.deletable !== false) {
-      const confirmRowDeletion = (): boolean | Promise<boolean> => {
-        const curLabel = cachedEntry.label;
-        if (options.confirmDelete) {
-          return options.confirmDelete(id, curLabel);
-        }
-        const promptMessage = labels?.confirmDelete
-          ? labels.confirmDelete(curLabel)
-          : `Delete "${curLabel}"?`;
-        const liveRow = lookupSessionRowElement(surfaceContainer, id);
-        const opener =
-          liveRow?.querySelector<HTMLElement>('[data-row-action="more"]') ??
-          liveRow?.querySelector<HTMLElement>(".aui-organizer__row-select") ??
-          (surfaceFallback?.isConnected ? surfaceFallback : identityHost);
-        return promptBuiltInDeleteConfirm(promptMessage, opener, surface);
-      };
-      const doDelete = () => {
-        const capturedShowArchived = showArchived;
-        const capturedFilterKey = lastFilterKey;
-        const capturedGeneration = surface === "dialog" ? openGeneration : null;
-        void Promise.resolve(confirmRowDeletion()).then((confirmed) => {
-          if (!confirmed || bag.isDestroyed) return;
-          if (
-            !options.onDelete ||
-            showArchived !== capturedShowArchived ||
-            lastFilterKey !== capturedFilterKey ||
-            (capturedGeneration !== null &&
-              (!dialogBehavior.isOpen || openGeneration !== capturedGeneration))
-          ) {
-            return;
-          }
-          const currentRow = collectAllKnownRows().find((r) => r.id === id);
-          if (
-            !currentRow ||
-            Boolean(currentRow.archived) !== capturedShowArchived ||
-            currentRow.deletable === false
-          ) {
-            return;
-          }
-          const liveLabel =
-            currentRow.title?.trim() ||
-            (labels?.untitledSession ?? "Untitled session");
-          runRowMutation(id, () => options.onDelete!(id, liveLabel), {
-            focusAfter: true,
-            surface,
-          });
-        });
-      };
-      menuEntries.push({
-        id: "delete",
-        label: labels?.deleteSession ?? "Delete session",
-      });
-      menuActions.set("delete", doDelete);
-    }
-
-    let moreBtn: HTMLButtonElement | null = null;
-    if (menuEntries.length > 0) {
-      const moreLabel = labels?.rowActionsAria
-        ? labels.rowActionsAria(label)
-        : `Actions for ${label}`;
-      const btn = createGhostButton(moreLabel, openMenu, "more");
-      moreBtn = btn;
-      btn.dataset["rowAction"] = "more";
-      btn.setAttribute("aria-haspopup", "menu");
-      function openMenu() {
-        if (activeMenu?.behavior.isOpen && openMenuRowId === id) return;
-        closeRowMenu();
-        openMenuRowId = id;
-        openMenuSurface = surface;
-        openMenuStructuralSig = cachedEntry.structuralSig;
-        activeMenu = createMenu({
-          trigger: btn,
-          items: menuEntries,
-          onOpenChange(isOpen) {
-            if (!isOpen && openMenuRowId === id) {
-              openMenuRowId = null;
-              openMenuSurface = null;
-              openMenuStructuralSig = null;
-              if (deferredRenderOnMenuClose) {
-                deferredRenderOnMenuClose = false;
-                renderActiveSurfaces();
-              }
-            }
-          },
-          onAction(actionId) {
-            queueMicrotask(() => {
-              menuActions.get(actionId)?.();
-            });
-          },
-        });
-        activeMenu.behavior.open();
-      }
-      controls.appendChild(btn);
-      rowEl.addEventListener("contextmenu", (event) => {
-        event.preventDefault();
-        openMenu();
-      });
-      let holdTimer: ReturnType<typeof setTimeout> | undefined;
-      selectBtn.addEventListener("pointerdown", (event: PointerEvent) => {
-        clearTimeout(holdTimer);
-        if (event.pointerType !== "touch" || !event.isPrimary) return;
-        const { clientX, clientY } = event;
-        holdTimer = setTimeout(() => {
-          const surfaceActive =
-            surface === "dialog" ? dialogBehavior.isOpen : true;
-          if (surfaceActive && selectBtn.isConnected && !rowEl.inert) {
-            openMenu();
-          }
-        }, 500);
-        selectBtn.onpointermove = (move: PointerEvent) => {
-          if (Math.hypot(move.clientX - clientX, move.clientY - clientY) > 8) {
-            clearTimeout(holdTimer);
-          }
-        };
-      });
-      const clearHold = () => {
-        clearTimeout(holdTimer);
-        selectBtn.onpointermove = null;
-      };
-      selectBtn.addEventListener("pointerup", clearHold);
-      selectBtn.addEventListener("pointercancel", clearHold);
-      selectBtn.addEventListener("lostpointercapture", clearHold);
-    }
+    const moreBtn = attachRowMenuTrigger({
+      rowEl,
+      selectBtn,
+      controls,
+      surface,
+      menuTarget: rowMenuTarget,
+      actionAttr: "rowAction",
+      label,
+      menuEntries,
+      menuActions,
+      getStructuralSig: () => cachedEntry.structuralSig,
+    });
 
     if (surface === "dialog") {
-      if (options.onToggleArchive && canArchiveRow) {
+      if (caps.canArchiveRow) {
         const archiveBtn = createGhostButton(
           archiveLabel,
           () => menuActions.get("archive")?.(),
@@ -2369,7 +2715,7 @@ export function mountSessionOrganizer(
         archiveBtn.dataset["rowAction"] = "archive";
         controls.appendChild(archiveBtn);
       }
-      if (!showArchived && options.onTogglePin && canPinRow) {
+      if (caps.canPinRow) {
         const pinBtn = createGhostButton(
           pinLabel,
           () => menuActions.get("pin")?.(),
@@ -2401,35 +2747,768 @@ export function mountSessionOrganizer(
     return rowEl;
   };
 
+  const resolvePinnedSessions = (
+    terms: readonly string[],
+  ): SessionOrganizerRow[] => {
+    if (showArchived) return [];
+    const source =
+      data.pinnedRows !== undefined
+        ? data.pinnedRows.filter((r) => !r.archived)
+        : collectAllKnownRows().filter((r) => Boolean(r.pinned) && !r.archived);
+    const seen = new Set<string>();
+    const out: SessionOrganizerRow[] = [];
+    for (const row of source) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      if (
+        !matchesSearchTerms(
+          [row.id, row.copyId, row.title, row.subtitle],
+          terms,
+        )
+      ) {
+        continue;
+      }
+      out.push(row);
+    }
+    return out.sort(
+      (a, b) =>
+        (b.updatedAt ?? -Number.MAX_VALUE) - (a.updatedAt ?? -Number.MAX_VALUE),
+    );
+  };
+
+  const resolvePinnedFiles = (
+    terms: readonly string[],
+  ): SessionOrganizerPinnedFile[] => {
+    if (showArchived) return [];
+    const files = data.pinnedFiles ?? [];
+    if (terms.length === 0) return files.slice();
+    return files.filter((file) =>
+      matchesSearchTerms(
+        [file.name, file.relativePath, file.workspaceLabel, file.workspaceCwd],
+        terms,
+      ),
+    );
+  };
+
+  const syncCachedPinnedSession = (
+    cached: CachedPinnedSessionDom,
+    row: SessionOrganizerRow,
+    activeId: string | null,
+  ): void => {
+    const id = row.id;
+    const label =
+      row.title?.trim() || (labels?.untitledSession ?? "Untitled session");
+    cached.row = row;
+    cached.label = label;
+    const { rowEl, iconSlot, selectBtn, titleSpan, dot, moreBtn } = cached;
+
+    if (id === activeId || row.active) {
+      rowEl.setAttribute("aria-current", "true");
+    } else {
+      rowEl.removeAttribute("aria-current");
+    }
+    const isRowPending = pendingRowIds.has(id);
+    rowEl.inert = isRowPending;
+    if (isRowPending) rowEl.setAttribute("aria-busy", "true");
+    else rowEl.removeAttribute("aria-busy");
+
+    const nextIcon: IconName = row.icon ?? "chat";
+    if (cached.iconName !== nextIcon) {
+      cached.iconName = nextIcon;
+      iconSlot.replaceChildren(createIcon({ doc, name: nextIcon, size: 15 }));
+    }
+
+    const nextSelectTitle = row.subtitle ? `${label} · ${row.subtitle}` : label;
+    if (selectBtn.title !== nextSelectTitle) selectBtn.title = nextSelectTitle;
+    if (titleSpan.textContent !== label) titleSpan.textContent = label;
+
+    const pendingCount = row.pendingInteractionCount ?? 0;
+    const effectivePhase = pendingCount > 0 ? "requires_action" : row.phase;
+    const showStatusDot =
+      !showArchived &&
+      effectivePhase !== undefined &&
+      effectivePhase !== "idle" &&
+      effectivePhase !== "closed";
+    dot.update(effectivePhase ?? "idle");
+    dot.element.hidden = !showStatusDot;
+    if (showStatusDot && effectivePhase) {
+      const phaseDesc =
+        effectivePhase === "requires_action"
+          ? (labels?.awaitingUser ?? "Awaiting user")
+          : (labels?.phaseLabel?.(effectivePhase) ?? effectivePhase);
+      dot.element.removeAttribute("aria-hidden");
+      dot.element.setAttribute("role", "img");
+      dot.element.setAttribute("aria-label", phaseDesc);
+      dot.element.title = phaseDesc;
+    } else {
+      dot.element.removeAttribute("role");
+      dot.element.removeAttribute("aria-label");
+      dot.element.removeAttribute("title");
+      dot.element.setAttribute("aria-hidden", "true");
+    }
+
+    if (moreBtn) {
+      const moreLabel = labels?.rowActionsAria
+        ? labels.rowActionsAria(label)
+        : `Actions for ${label}`;
+      if (moreBtn.getAttribute("aria-label") !== moreLabel) {
+        moreBtn.setAttribute("aria-label", moreLabel);
+        moreBtn.title = moreLabel;
+      }
+    }
+  };
+
+  const buildOrUpdatePinnedSessionRow = (
+    row: SessionOrganizerRow,
+    activeId: string | null,
+    surface: "dialog" | "tree",
+  ): HTMLElement => {
+    const id = row.id;
+    const cache =
+      surface === "dialog" ? dialogPinnedSessionCache : treePinnedSessionCache;
+    const surfaceFallback =
+      surface === "dialog" ? archivedToggle : getTreeFallbackControl();
+
+    if (
+      activeRenameRowId === id &&
+      activeRenameSource === "pinned" &&
+      options.onRename
+    ) {
+      renderedRenameFormThisPass = true;
+      cache.delete(id);
+      const rowEl = createElement(
+        doc,
+        "div",
+        "aui-organizer__row aui-organizer__pinned-row",
+      );
+      rowEl.setAttribute("role", "listitem");
+      rowEl.dataset["pinnedKind"] = "session";
+      rowEl.dataset["pinnedSessionId"] = id;
+      if (id === activeId || row.active) {
+        rowEl.setAttribute("aria-current", "true");
+      }
+      const cancelPinnedRename = () => {
+        clearActiveRename();
+        if (surface === "dialog") renderDialogRows();
+        else renderTreeRows();
+        const rebuilt = cache.get(id);
+        if (rebuilt?.selectBtn.isConnected) {
+          rebuilt.selectBtn.focus({ preventScroll: true });
+        } else if (surfaceFallback?.isConnected) {
+          surfaceFallback.focus({ preventScroll: true });
+        }
+      };
+      const form = buildInlineEditForm(
+        renameDraftText,
+        (nextTitle) => {
+          clearActiveRename();
+          runRowMutation(id, () => options.onRename!(id, nextTitle), {
+            focusAfter: false,
+            surface,
+          });
+        },
+        cancelPinnedRename,
+      );
+      rowEl.appendChild(form);
+      return rowEl;
+    }
+
+    const structuralSig = computePinnedSessionStructuralSig(row);
+    const existing = cache.get(id);
+    if (existing && existing.structuralSig === structuralSig) {
+      syncCachedPinnedSession(existing, row, activeId);
+      return existing.rowEl;
+    }
+
+    const label =
+      row.title?.trim() || (labels?.untitledSession ?? "Untitled session");
+    const rowEl = createElement(
+      doc,
+      "div",
+      "aui-organizer__row aui-organizer__pinned-row",
+    );
+    rowEl.setAttribute("role", "listitem");
+    rowEl.dataset["pinnedKind"] = "session";
+    rowEl.dataset["pinnedSessionId"] = id;
+
+    const iconName: IconName = row.icon ?? "chat";
+    const iconSlot = createElement(
+      doc,
+      "span",
+      "aui-organizer__status aui-organizer__pinned-icon",
+    );
+    iconSlot.appendChild(createIcon({ doc, name: iconName, size: 15 }));
+
+    const menuTarget: OpenMenuTarget = { kind: "pinned-session", id };
+    const selectBtn = createGhostButton(label, () => {
+      if (
+        activeMenu?.behavior.isOpen &&
+        openMenuTargetsEqual(openMenuTarget, menuTarget)
+      ) {
+        return;
+      }
+      runRowMutation(id, () => options.onSelect(id), {
+        closeOnSuccess: surface === "dialog",
+        surface,
+      });
+    });
+    selectBtn.classList.add(
+      "aui-organizer__row-select",
+      "aui-organizer__pinned-select",
+    );
+    const clip = createElement(doc, "span", "aui-organizer__title-clip");
+    const titleSpan = createElement(doc, "span", undefined, label);
+    clip.appendChild(titleSpan);
+    selectBtn.replaceChildren(clip);
+
+    const detailsEl = createElement(doc, "span", "aui-organizer__meta");
+    const dot = createStateDot({ doc, state: "idle" });
+    dot.element.hidden = true;
+    detailsEl.appendChild(dot.element);
+
+    const controls = createElement(doc, "span", "aui-organizer__actions");
+    let cachedEntry!: CachedPinnedSessionDom;
+
+    const { menuEntries, menuActions, caps, pinLabel, doPin } =
+      buildSessionRowActions({
+        id,
+        row,
+        variant: "pinned",
+        surface,
+        getStateRef: () => cachedEntry,
+        resolveLiveOpener: () => {
+          const live = cache.get(id);
+          return (
+            (live?.moreBtn?.isConnected ? live.moreBtn : null) ??
+            (live?.selectBtn.isConnected ? live.selectBtn : null) ??
+            (surfaceFallback?.isConnected ? surfaceFallback : identityHost)
+          );
+        },
+      });
+
+    if (caps.canPinRow) {
+      const unpinBtn = createGhostButton(pinLabel, doPin, "pin-filled");
+      unpinBtn.dataset["pinnedAction"] = "unpin";
+      unpinBtn.classList.add("aui-organizer__unpin");
+      controls.appendChild(unpinBtn);
+    }
+
+    const moreBtn = attachRowMenuTrigger({
+      rowEl,
+      selectBtn,
+      controls,
+      surface,
+      menuTarget,
+      actionAttr: "pinnedAction",
+      label,
+      menuEntries,
+      menuActions,
+      getStructuralSig: () => cachedEntry.structuralSig,
+    });
+
+    rowEl.append(iconSlot, selectBtn, detailsEl, controls);
+    cachedEntry = {
+      rowEl,
+      iconSlot,
+      selectBtn,
+      titleSpan,
+      dot,
+      moreBtn,
+      iconName,
+      structuralSig,
+      row,
+      label,
+    };
+    cache.set(id, cachedEntry);
+    syncCachedPinnedSession(cachedEntry, row, activeId);
+    return rowEl;
+  };
+
+  const syncCachedPinnedFile = (
+    cached: CachedPinnedFileDom,
+    file: SessionOrganizerPinnedFile,
+    suffixText: string,
+  ): void => {
+    cached.file = file;
+    const {
+      rowEl,
+      iconSlot,
+      selectBtn,
+      titleSpan,
+      suffixSpan,
+      suffixBdi,
+      moreBtn,
+    } = cached;
+
+    if (file.active) {
+      rowEl.setAttribute("aria-current", "true");
+    } else {
+      rowEl.removeAttribute("aria-current");
+    }
+
+    const nextIcon: IconName = file.icon ?? classifyFileIcon(file.name);
+    if (cached.iconName !== nextIcon) {
+      cached.iconName = nextIcon;
+      iconSlot.replaceChildren(createIcon({ doc, name: nextIcon, size: 15 }));
+    }
+
+    if (titleSpan.textContent !== file.name) {
+      titleSpan.textContent = file.name;
+    }
+    if (suffixBdi.textContent !== suffixText) {
+      suffixBdi.textContent = suffixText;
+    }
+    suffixSpan.hidden = !suffixText;
+
+    const fullTitle = file.workspaceLabel
+      ? `${file.workspaceLabel} · ${file.relativePath}`
+      : file.relativePath;
+    if (selectBtn.title !== fullTitle) {
+      selectBtn.title = fullTitle;
+    }
+    if (moreBtn) {
+      const moreLabel = labels?.rowActionsAria
+        ? labels.rowActionsAria(file.name)
+        : `Actions for ${file.name}`;
+      if (moreBtn.getAttribute("aria-label") !== moreLabel) {
+        moreBtn.setAttribute("aria-label", moreLabel);
+        moreBtn.title = moreLabel;
+      }
+    }
+  };
+
+  const buildOrUpdatePinnedFileRow = (
+    file: SessionOrganizerPinnedFile,
+    suffixText: string,
+    surface: "dialog" | "tree",
+  ): HTMLElement => {
+    const id = file.id;
+    const cache =
+      surface === "dialog" ? dialogPinnedFileCache : treePinnedFileCache;
+    const existing = cache.get(id);
+    if (existing) {
+      syncCachedPinnedFile(existing, file, suffixText);
+      return existing.rowEl;
+    }
+
+    const rowEl = createElement(
+      doc,
+      "div",
+      "aui-organizer__row aui-organizer__pinned-row",
+    );
+    rowEl.setAttribute("role", "listitem");
+    rowEl.dataset["pinnedKind"] = "file";
+    rowEl.dataset["pinnedFileId"] = id;
+
+    const iconName: IconName = file.icon ?? classifyFileIcon(file.name);
+    const iconSlot = createElement(
+      doc,
+      "span",
+      "aui-organizer__status aui-organizer__pinned-icon",
+    );
+    iconSlot.appendChild(createIcon({ doc, name: iconName, size: 15 }));
+
+    const fileMenuTarget: OpenMenuTarget = { kind: "pinned-file", id };
+    let cachedEntry!: CachedPinnedFileDom;
+
+    const selectBtn = createGhostButton(file.name, () => {
+      if (
+        activeMenu?.behavior.isOpen &&
+        openMenuTargetsEqual(openMenuTarget, fileMenuTarget)
+      ) {
+        return;
+      }
+      if (!options.onSelectPinnedFile) return;
+      const ticket = openGeneration;
+      void Promise.resolve(options.onSelectPinnedFile(cachedEntry.file))
+        .then(() => {
+          if (
+            surface === "dialog" &&
+            ticket === openGeneration &&
+            dialogBehavior.isOpen
+          ) {
+            dialogBehavior.close("selection");
+          }
+        })
+        .catch((err: unknown) => {
+          if (!bag.isDestroyed) reportActionError(err);
+        });
+    });
+    selectBtn.classList.add(
+      "aui-organizer__row-select",
+      "aui-organizer__pinned-select",
+    );
+    const nameRow = createElement(
+      doc,
+      "span",
+      "aui-organizer__pinned-name-row",
+    );
+    const titleSpan = createElement(
+      doc,
+      "span",
+      "aui-organizer__pinned-name",
+      file.name,
+    );
+    const suffixSpan = createElement(
+      doc,
+      "span",
+      "aui-organizer__pinned-suffix",
+    );
+    const suffixBdi = doc.createElement("bdi");
+    suffixSpan.appendChild(suffixBdi);
+    suffixSpan.hidden = true;
+    nameRow.append(titleSpan, suffixSpan);
+    selectBtn.replaceChildren(nameRow);
+
+    const controls = createElement(doc, "span", "aui-organizer__actions");
+    const menuActions = new Map<string, () => void>();
+    const menuEntries: MenuEntryDescriptor[] = [];
+
+    const canUnpin = Boolean(options.onUnpinFile);
+    const doUnpinFile = () => {
+      if (!options.onUnpinFile) return;
+      void Promise.resolve(options.onUnpinFile(cachedEntry.file)).catch(
+        (err: unknown) => {
+          if (!bag.isDestroyed) reportActionError(err);
+        },
+      );
+    };
+
+    if (canUnpin) {
+      const unpinLabel = labels?.unpinFile ?? "Unpin file";
+      const unpinBtn = createGhostButton(unpinLabel, doUnpinFile, "pin-filled");
+      unpinBtn.dataset["pinnedAction"] = "unpin";
+      unpinBtn.classList.add("aui-organizer__unpin");
+      controls.appendChild(unpinBtn);
+    }
+
+    if (options.onRevealPinnedFile) {
+      menuEntries.push({
+        id: "reveal",
+        label: labels?.revealPinnedFile ?? "Reveal in Files",
+      });
+      menuActions.set("reveal", () => {
+        const ticket = openGeneration;
+        void Promise.resolve(options.onRevealPinnedFile!(cachedEntry.file))
+          .then(() => {
+            if (
+              surface === "dialog" &&
+              ticket === openGeneration &&
+              dialogBehavior.isOpen
+            ) {
+              dialogBehavior.close("selection");
+            }
+          })
+          .catch((err: unknown) => {
+            if (!bag.isDestroyed) reportActionError(err);
+          });
+      });
+    }
+
+    menuEntries.push({
+      id: "copy-path",
+      label: labels?.copyFilePath ?? "Copy path",
+    });
+    menuActions.set("copy-path", () => {
+      const copiedLabel = labels?.copiedFilePath ?? "Path copied.";
+      void copyTextWithFallback(cachedEntry.file.relativePath, doc).then(
+        (copied) => {
+          if (bag.isDestroyed || !copied) return;
+          liveStatusEl.textContent = "";
+          queueMicrotask(() => {
+            if (!bag.isDestroyed) liveStatusEl.textContent = copiedLabel;
+          });
+        },
+      );
+    });
+
+    if (canUnpin) {
+      menuEntries.push({
+        id: "unpin",
+        label: labels?.unpinFile ?? "Unpin file",
+      });
+      menuActions.set("unpin", doUnpinFile);
+    }
+
+    const moreBtn = attachRowMenuTrigger({
+      rowEl,
+      selectBtn,
+      controls,
+      surface,
+      menuTarget: fileMenuTarget,
+      actionAttr: "pinnedAction",
+      label: file.name,
+      menuEntries,
+      menuActions,
+      getStructuralSig: () => "",
+    });
+
+    rowEl.append(iconSlot, selectBtn, controls);
+    cachedEntry = {
+      rowEl,
+      iconSlot,
+      selectBtn,
+      titleSpan,
+      suffixSpan,
+      suffixBdi,
+      moreBtn,
+      iconName,
+      file,
+    };
+    cache.set(id, cachedEntry);
+    syncCachedPinnedFile(cachedEntry, file, suffixText);
+    return rowEl;
+  };
+
+  const computePinnedFileSuffixes = (
+    files: readonly SessionOrganizerPinnedFile[],
+  ): Map<string, string> => {
+    const suffixes = new Map<string, string>();
+    const byName = new Map<
+      string,
+      Array<{
+        readonly file: SessionOrganizerPinnedFile;
+        readonly wsKey: string;
+        readonly normRel: string;
+      }>
+    >();
+    for (const file of files) {
+      const k = file.name.trim().toLowerCase();
+      if (!k) continue;
+      const cleanWs = file.workspaceCwd
+        .trim()
+        .replace(/\\/g, "/")
+        .replace(/\/+$/, "");
+      const wsKey = /^[a-zA-Z]:/.test(cleanWs)
+        ? cleanWs.toLowerCase()
+        : cleanWs || (file.workspaceLabel?.trim().toLowerCase() ?? "");
+      const normRel = file.relativePath
+        .trim()
+        .replace(/\\/g, "/")
+        .replace(/^(?:\.\/)+/, "")
+        .replace(/^\/+|\/+$/g, "");
+      const entry = { file, wsKey, normRel };
+      const bucket = byName.get(k);
+      if (bucket) bucket.push(entry);
+      else byName.set(k, [entry]);
+    }
+    for (const group of byName.values()) {
+      const distinctKeys = new Set<string>();
+      const distinctWorkspaces = new Set<string>();
+      for (const entry of group) {
+        distinctKeys.add(`${entry.wsKey}\0${entry.normRel}`);
+        distinctWorkspaces.add(entry.wsKey);
+      }
+      if (distinctKeys.size <= 1) continue;
+      const multipleWorkspaces = distinctWorkspaces.size > 1;
+      for (const { file, normRel } of group) {
+        const wl = file.workspaceLabel?.trim() ?? "";
+        const slash = normRel.lastIndexOf("/");
+        const parentDir = slash > 0 ? normRel.slice(0, slash) : "";
+        if (multipleWorkspaces) {
+          if (parentDir && wl) {
+            suffixes.set(file.id, `${wl}/${parentDir}`);
+          } else if (parentDir) {
+            suffixes.set(file.id, parentDir);
+          } else if (wl) {
+            suffixes.set(file.id, wl);
+          }
+        } else if (parentDir) {
+          suffixes.set(file.id, parentDir);
+        } else if (wl) {
+          suffixes.set(file.id, wl);
+        } else {
+          suffixes.set(file.id, ".");
+        }
+      }
+    }
+    return suffixes;
+  };
+
+  const renderPinnedSection = (
+    sectionEl: HTMLElement,
+    listEl: HTMLElement,
+    activeId: string | null,
+    terms: readonly string[],
+    surface: "dialog" | "tree",
+  ): ReadonlySet<string> => {
+    const pinnedSessions = resolvePinnedSessions(terms);
+    const pinnedFiles = resolvePinnedFiles(terms);
+    const sessionCache =
+      surface === "dialog" ? dialogPinnedSessionCache : treePinnedSessionCache;
+    const fileCache =
+      surface === "dialog" ? dialogPinnedFileCache : treePinnedFileCache;
+
+    const keepSessionIds = new Set<string>();
+    if (pinnedSessions.length === 0 && pinnedFiles.length === 0) {
+      sectionEl.hidden = true;
+      pruneCacheMap(sessionCache, keepSessionIds);
+      pruneCacheMap(fileCache, new Set());
+      reconcileChildren(listEl, []);
+      return keepSessionIds;
+    }
+
+    sectionEl.hidden = false;
+    const needsFallbackSuffixes = pinnedFiles.some(
+      (f) => f.description === undefined,
+    );
+    const suffixById = needsFallbackSuffixes
+      ? computePinnedFileSuffixes(pinnedFiles)
+      : null;
+
+    const keepFileIds = new Set<string>();
+    const nextItems: HTMLElement[] = [];
+
+    for (const row of pinnedSessions) {
+      keepSessionIds.add(row.id);
+      nextItems.push(buildOrUpdatePinnedSessionRow(row, activeId, surface));
+    }
+    for (const file of pinnedFiles) {
+      keepFileIds.add(file.id);
+      const suffixText =
+        file.description !== undefined
+          ? file.description
+          : (suffixById?.get(file.id) ?? "");
+      nextItems.push(buildOrUpdatePinnedFileRow(file, suffixText, surface));
+    }
+
+    pruneCacheMap(sessionCache, keepSessionIds);
+    pruneCacheMap(fileCache, keepFileIds);
+    reconcileChildren(listEl, nextItems);
+    return keepSessionIds;
+  };
+
+  const renderDialogWorkspacesBar = () => {
+    const groups = resolveTreeGroups();
+    if (!options.onOpenGroupFiles || showArchived || groups.length === 0) {
+      dialogWorkspacesBar.hidden = true;
+      for (const cached of dialogWsChipCache.values()) {
+        cached.btn.remove();
+      }
+      dialogWsChipCache.clear();
+      reconcileChildren(dialogWorkspacesBar, []);
+      return;
+    }
+    dialogWorkspacesBar.hidden = false;
+    const keepKeys = new Set<string>();
+    const chips: HTMLElement[] = [];
+    for (const group of groups) {
+      keepKeys.add(group.key);
+      const displayName = group.distinguishingSuffix ?? group.label;
+      let cached = dialogWsChipCache.get(group.key);
+      if (!cached) {
+        const chip = createElement(
+          doc,
+          "button",
+          "aui-btn aui-btn--ghost aui-organizer__dialog-ws-btn",
+        );
+        chip.type = "button";
+        chip.dataset["groupAction"] = "files";
+        chip.dataset["groupKey"] = group.key;
+        const icon = createIcon({ doc, name: "files", size: 14 });
+        const textSpan = createElement(doc, "span", undefined, displayName);
+        chip.append(icon, textSpan);
+        const targetKey = group.key;
+        chip.addEventListener("click", () => {
+          const ticket = openGeneration;
+          void Promise.resolve(options.onOpenGroupFiles!(targetKey))
+            .then(() => {
+              if (ticket === openGeneration && dialogBehavior.isOpen) {
+                dialogBehavior.close("selection");
+              }
+            })
+            .catch((err: unknown) => {
+              if (!bag.isDestroyed) reportActionError(err);
+            });
+        });
+        cached = { btn: chip, textSpan, groupKey: group.key };
+        dialogWsChipCache.set(group.key, cached);
+      }
+      const isFilesActive = data.activeFilesGroupKey === group.key;
+      cached.btn.setAttribute("aria-pressed", String(isFilesActive));
+      const filesLabel = labels?.openGroupFiles
+        ? labels.openGroupFiles(displayName)
+        : `Files in ${displayName}`;
+      if (cached.btn.getAttribute("aria-label") !== filesLabel) {
+        cached.btn.setAttribute("aria-label", filesLabel);
+      }
+      const nextTitle = group.fullPath
+        ? `${filesLabel} (${group.fullPath})`
+        : filesLabel;
+      if (cached.btn.title !== nextTitle) {
+        cached.btn.title = nextTitle;
+      }
+      if (cached.textSpan.textContent !== displayName) {
+        cached.textSpan.textContent = displayName;
+      }
+      chips.push(cached.btn);
+    }
+    for (const [key, cached] of dialogWsChipCache) {
+      if (!keepKeys.has(key)) {
+        cached.btn.remove();
+        dialogWsChipCache.delete(key);
+      }
+    }
+    reconcileChildren(dialogWorkspacesBar, chips);
+  };
+
   const renderDialogRows = () => {
     syncFooterControls();
     populateNativeList(dialogImport.listEl, true);
     closeRowMenu();
 
-    const preservedRename = captureRenameSelection(rowsHost);
-    const preservedFocus = captureFocusedSurfaceControl(rowsHost);
+    const preservedRename = captureRenameSelection(body);
+    const preservedFocus = captureFocusedSurfaceControl(body);
     const activeId = data.activeId ?? resolveActiveRow()?.id ?? null;
+    const query = searchDraft.trim().toLowerCase();
+    const terms = query ? query.split(/\s+/).filter(Boolean) : [];
+
+    renderedRenameFormThisPass = false;
+    renderDialogWorkspacesBar();
+    const shownPinnedSessionIds = renderPinnedSection(
+      dialogPinnedSection,
+      dialogPinnedList,
+      activeId,
+      terms,
+      "dialog",
+    );
+
     const filtered = sortSessionRows(
-      collectAllKnownRows().filter((r) => Boolean(r.archived) === showArchived),
+      collectAllKnownRows().filter((r) => {
+        if (Boolean(r.archived) !== showArchived) return false;
+        if (
+          !showArchived &&
+          shownPinnedSessionIds.has(r.id) &&
+          !(r.id === activeRenameRowId && activeRenameSource !== "pinned")
+        ) {
+          return false;
+        }
+        return matchesSearchTerms([r.id, r.copyId, r.title, r.subtitle], terms);
+      }),
     );
 
     if (filtered.length === 0) {
-      activeRenameRowId = null;
+      if (!renderedRenameFormThisPass) clearActiveRename();
       pruneCacheMap(dialogRowCache, new Set());
-      dialogEmptyEl ??= createElement(doc, "p", "aui-organizer__empty");
-      dialogEmptyEl.textContent = showArchived
-        ? (labels?.emptyArchived ?? "No archived sessions")
-        : (labels?.emptyActive ?? "No sessions yet");
-      reconcileDomChildren(rowsHost, [dialogEmptyEl]);
+      if (!showArchived && !dialogPinnedSection.hidden) {
+        rowsHost.hidden = true;
+        reconcileChildren(rowsHost, []);
+      } else {
+        rowsHost.hidden = false;
+        dialogEmptyEl ??= createElement(doc, "p", "aui-organizer__empty");
+        dialogEmptyEl.textContent = showArchived
+          ? (labels?.emptyArchived ?? "No archived sessions")
+          : terms.length > 0
+            ? (labels?.emptySearch ?? "No matching sessions")
+            : (labels?.emptyActive ?? "No sessions yet");
+        reconcileChildren(rowsHost, [dialogEmptyEl]);
+      }
+      restoreRenameInputFocus(body, preservedRename);
+      restoreFocusedSurfaceControl(body, preservedFocus);
       return;
     }
 
-    if (
-      activeRenameRowId !== null &&
-      !filtered.some((r) => r.id === activeRenameRowId)
-    ) {
-      activeRenameRowId = null;
-    }
+    rowsHost.hidden = false;
 
     const keepRowIds = new Set<string>();
     const nextRows: HTMLElement[] = [];
@@ -2437,10 +3516,13 @@ export function mountSessionOrganizer(
       keepRowIds.add(row.id);
       nextRows.push(buildOrUpdateRowElement(row, activeId, "dialog"));
     }
+    if (!renderedRenameFormThisPass && activeRenameRowId !== null) {
+      clearActiveRename();
+    }
     pruneCacheMap(dialogRowCache, keepRowIds);
-    reconcileDomChildren(rowsHost, nextRows);
-    restoreRenameInputFocus(rowsHost, preservedRename);
-    restoreFocusedSurfaceControl(rowsHost, preservedFocus);
+    reconcileChildren(rowsHost, nextRows);
+    restoreRenameInputFocus(body, preservedRename);
+    restoreFocusedSurfaceControl(body, preservedFocus);
   };
 
   const resolveTreeGroups = (): readonly SessionOrganizerGroup[] => {
@@ -2471,18 +3553,31 @@ export function mountSessionOrganizer(
       closeRowMenu();
     }
 
+    const renameHost = treeScrollEl ?? treeGroupsHost;
     const preservedRename = !dialogBehavior.isOpen
-      ? captureRenameSelection(treeGroupsHost)
+      ? captureRenameSelection(renameHost)
       : null;
-    const preservedFocus = !dialogBehavior.isOpen
-      ? captureFocusedSurfaceControl(treeGroupsHost)
-      : null;
+    const preservedFocus =
+      !dialogBehavior.isOpen && treeScrollEl
+        ? captureFocusedSurfaceControl(treeScrollEl)
+        : null;
 
     const activeId = data.activeId ?? resolveActiveRow()?.id ?? null;
     const activeGroupKey = data.activeGroupKey ?? null;
     const query = searchDraft.trim().toLowerCase();
     const terms = query ? query.split(/\s+/).filter(Boolean) : [];
     const groups = resolveTreeGroups();
+
+    renderedRenameFormThisPass = false;
+    if (treePinnedSection && treePinnedList) {
+      renderPinnedSection(
+        treePinnedSection,
+        treePinnedList,
+        activeId,
+        terms,
+        "tree",
+      );
+    }
 
     const keepGroupKeys = new Set<string>();
     const keepRowIds = new Set<string>();
@@ -2492,19 +3587,18 @@ export function mountSessionOrganizer(
       const matchingRows = sortSessionRows(
         group.rows.filter((row) => {
           if (Boolean(row.archived) !== showArchived) return false;
-          if (terms.length === 0) return true;
-          const haystack = [
-            row.id,
-            row.copyId ?? "",
-            row.title ?? "",
-            row.subtitle ?? "",
-            group.label,
-            group.distinguishingSuffix ?? "",
-            group.fullPath ?? "",
-          ]
-            .join(" ")
-            .toLowerCase();
-          return terms.every((t) => haystack.includes(t));
+          return matchesSearchTerms(
+            [
+              row.id,
+              row.copyId,
+              row.title,
+              row.subtitle,
+              group.label,
+              group.distinguishingSuffix,
+              group.fullPath,
+            ],
+            terms,
+          );
         }),
       );
 
@@ -2523,7 +3617,7 @@ export function mountSessionOrganizer(
         (activeGroupKey !== null && group.key === activeGroupKey) ||
         (activeId !== null &&
           group.rows.some((r) => r.id === activeId || Boolean(r.active)));
-      const actionsSig = `${Boolean(options.onNewInGroup && group.canCreateSession !== false)}|${Boolean(options.onHideGroup && group.canHideGroup !== false)}`;
+      const actionsSig = `${Boolean(options.onOpenGroupFiles)}|${Boolean(options.onNewInGroup && group.canCreateSession !== false)}|${Boolean(options.onHideGroup && group.canHideGroup !== false)}`;
 
       let gDom = treeGroupCache.get(group.key);
       if (!gDom || gDom.actionsSig !== actionsSig) {
@@ -2602,6 +3696,26 @@ export function mountSessionOrganizer(
           "span",
           "aui-organizer__group-actions",
         );
+        let filesBtn: HTMLButtonElement | null = null;
+        if (options.onOpenGroupFiles) {
+          const filesLabel = labels?.openGroupFiles
+            ? labels.openGroupFiles(displayGroupName)
+            : `Files in ${displayGroupName}`;
+          filesBtn = createGhostButton(
+            filesLabel,
+            () => {
+              void Promise.resolve(options.onOpenGroupFiles!(groupKey)).catch(
+                (err: unknown) => {
+                  if (!bag.isDestroyed) reportActionError(err);
+                },
+              );
+            },
+            "files",
+          );
+          filesBtn.classList.add("aui-organizer__group-files");
+          filesBtn.dataset["groupAction"] = "files";
+          filesBtn.dataset["groupKey"] = groupKey;
+        }
         let createdGroupDom!: CachedTreeGroupDom;
         if (options.onNewInGroup && group.canCreateSession !== false) {
           const newLabel = labels?.newInGroup
@@ -2622,17 +3736,24 @@ export function mountSessionOrganizer(
           groupActions.appendChild(newBtn);
         }
         if (options.onHideGroup && group.canHideGroup !== false) {
-          const menuId = `group:${groupKey}`;
+          const groupMenuTarget: OpenMenuTarget = {
+            kind: "group",
+            key: groupKey,
+          };
           const groupMoreLabel = labels?.groupActionsAria
             ? labels.groupActionsAria(displayGroupName)
             : `Workspace actions for ${displayGroupName}`;
           const groupMoreBtn = createGhostButton(
             groupMoreLabel,
             () => {
-              if (activeMenu?.behavior.isOpen && openMenuRowId === menuId)
+              if (
+                activeMenu?.behavior.isOpen &&
+                openMenuTargetsEqual(openMenuTarget, groupMenuTarget)
+              ) {
                 return;
+              }
               closeRowMenu();
-              openMenuRowId = menuId;
+              openMenuTarget = groupMenuTarget;
               activeMenu = createMenu({
                 trigger: groupMoreBtn,
                 items: [
@@ -2642,8 +3763,11 @@ export function mountSessionOrganizer(
                   },
                 ],
                 onOpenChange(isOpen) {
-                  if (!isOpen && openMenuRowId === menuId) {
-                    openMenuRowId = null;
+                  if (
+                    !isOpen &&
+                    openMenuTargetsEqual(openMenuTarget, groupMenuTarget)
+                  ) {
+                    openMenuTarget = null;
                     if (deferredRenderOnMenuClose) {
                       deferredRenderOnMenuClose = false;
                       renderActiveSurfaces();
@@ -2671,7 +3795,11 @@ export function mountSessionOrganizer(
           groupActions.appendChild(groupMoreBtn);
         }
 
-        groupHeader.append(groupToggle, groupActions);
+        if (filesBtn) {
+          groupHeader.append(groupToggle, filesBtn, groupActions);
+        } else {
+          groupHeader.append(groupToggle, groupActions);
+        }
         const groupRowsEl = createElement(
           doc,
           "div",
@@ -2694,6 +3822,7 @@ export function mountSessionOrganizer(
           folderClosedSvg,
           nameSpan,
           collapsedPendingDot,
+          filesBtn,
           groupRowsEl,
           emptyEl,
           showMoreBtn: null,
@@ -2708,6 +3837,17 @@ export function mountSessionOrganizer(
       gDom.group = group;
       gDom.displayGroupName = displayGroupName;
       gDom.groupToggle.setAttribute("aria-expanded", String(!isCollapsed));
+      if (gDom.filesBtn) {
+        const filesActive = data.activeFilesGroupKey === group.key;
+        gDom.filesBtn.setAttribute("aria-pressed", String(filesActive));
+        const filesLabel = labels?.openGroupFiles
+          ? labels.openGroupFiles(displayGroupName)
+          : `Files in ${displayGroupName}`;
+        if (gDom.filesBtn.getAttribute("aria-label") !== filesLabel) {
+          gDom.filesBtn.setAttribute("aria-label", filesLabel);
+          gDom.filesBtn.title = filesLabel;
+        }
+      }
       const nextGroupTitle = group.fullPath ?? group.label;
       if (gDom.groupToggle.title !== nextGroupTitle) {
         gDom.groupToggle.title = nextGroupTitle;
@@ -2819,10 +3959,14 @@ export function mountSessionOrganizer(
           rowChildren.push(gDom.showMoreBtn);
         }
 
-        reconcileDomChildren(gDom.groupRowsEl, rowChildren);
+        reconcileChildren(gDom.groupRowsEl, rowChildren);
       }
 
       nextGroupSections.push(gDom.groupSection);
+    }
+
+    if (!renderedRenameFormThisPass && activeRenameRowId !== null) {
+      clearActiveRename();
     }
 
     pruneCacheMap(treeRowCache, keepRowIds);
@@ -2836,14 +3980,16 @@ export function mountSessionOrganizer(
           : showArchived
             ? (labels?.emptyArchived ?? "No archived sessions")
             : (labels?.emptyActive ?? "No sessions yet");
-      reconcileDomChildren(treeGroupsHost, [treeEmptyEl]);
+      reconcileChildren(treeGroupsHost, [treeEmptyEl]);
     } else {
-      reconcileDomChildren(treeGroupsHost, nextGroupSections);
+      reconcileChildren(treeGroupsHost, nextGroupSections);
     }
 
     if (!dialogBehavior.isOpen) {
-      restoreRenameInputFocus(treeGroupsHost, preservedRename);
-      restoreFocusedSurfaceControl(treeGroupsHost, preservedFocus);
+      restoreRenameInputFocus(renameHost, preservedRename);
+      if (treeScrollEl) {
+        restoreFocusedSurfaceControl(treeScrollEl, preservedFocus);
+      }
     }
   };
 
@@ -2895,13 +4041,14 @@ export function mountSessionOrganizer(
       data = nextData;
       if (
         nextData.searchQuery !== undefined &&
-        treeSearchInput &&
-        doc.activeElement !== treeSearchInput
+        (!treeSearchInput || doc.activeElement !== treeSearchInput)
       ) {
         searchDraft = nextData.searchQuery;
-        treeSearchInput.value = searchDraft;
-        if (searchDraft.trim() && !treeSearchExpanded) {
-          setTreeSearchExpanded(true);
+        if (treeSearchInput) {
+          treeSearchInput.value = searchDraft;
+          if (searchDraft.trim() && !treeSearchExpanded) {
+            setTreeSearchExpanded(true);
+          }
         }
       }
       if (nextData.readOnly !== undefined) readOnly = nextData.readOnly;
@@ -2911,32 +4058,54 @@ export function mountSessionOrganizer(
       }
       syncIdentity();
 
-      const allRowsNow = collectAllKnownRows();
-      const openMenuTargetRow =
-        openMenuRowId !== null &&
-        openMenuRowId !== "view-options" &&
-        !openMenuRowId.startsWith("group:")
-          ? allRowsNow.find((row) => row.id === openMenuRowId)
-          : undefined;
-      const menuStillValid =
-        activeMenu?.behavior.isOpen === true &&
-        openMenuRowId !== null &&
-        !filterChanged &&
-        (openMenuRowId === "view-options" ||
-          (openMenuRowId.startsWith("group:")
-            ? (data.groups ?? []).some(
-                (g) =>
-                  `group:${g.key}` === openMenuRowId &&
-                  g.canHideGroup !== false,
-              )
-            : openMenuTargetRow !== undefined &&
-              Boolean(openMenuTargetRow.archived) === showArchived &&
-              computeRowStructuralSig(
-                openMenuTargetRow,
-                openMenuSurface ?? "dialog",
-              ) === openMenuStructuralSig));
+      const isOpenMenuStillValid = (): boolean => {
+        const menuTarget = openMenuTarget;
+        if (
+          activeMenu?.behavior.isOpen !== true ||
+          menuTarget === null ||
+          filterChanged
+        ) {
+          return false;
+        }
+        switch (menuTarget.kind) {
+          case "view-options":
+            return true;
+          case "group":
+            return (data.groups ?? []).some(
+              (g) => g.key === menuTarget.key && g.canHideGroup !== false,
+            );
+          case "pinned-session": {
+            const target = resolvePinnedSessions([]).find(
+              (row) => row.id === menuTarget.id,
+            );
+            return (
+              target !== undefined &&
+              !showArchived &&
+              computePinnedSessionStructuralSig(target) ===
+                openMenuStructuralSig
+            );
+          }
+          case "pinned-file": {
+            const target = (data.pinnedFiles ?? []).find(
+              (file) => file.id === menuTarget.id,
+            );
+            return target !== undefined && !showArchived;
+          }
+          case "row": {
+            const target = collectAllKnownRows().find(
+              (row) => row.id === menuTarget.id,
+            );
+            return (
+              target !== undefined &&
+              Boolean(target.archived) === showArchived &&
+              computeRowStructuralSig(target, openMenuSurface ?? "dialog") ===
+                openMenuStructuralSig
+            );
+          }
+        }
+      };
 
-      if (menuStillValid && (dialogBehavior.isOpen || treeRoot)) {
+      if (isOpenMenuStillValid() && (dialogBehavior.isOpen || treeRoot)) {
         deferredRenderOnMenuClose = true;
         syncFooterControls();
         return;
@@ -2956,7 +4125,9 @@ export function mountSessionOrganizer(
         showArchived,
         activeRenameRowId,
         inlineIdentityEditing,
-        openMenuRowId: activeMenu?.behavior.isOpen ? openMenuRowId : null,
+        openMenuRowId: activeMenu?.behavior.isOpen
+          ? serializeOpenMenuTarget(openMenuTarget)
+          : null,
         pendingRowIds: new Set(pendingRowIds),
         loadingMore,
         importingNativeKey,
@@ -2971,15 +4142,20 @@ export function mountSessionOrganizer(
       activeImportSurface = null;
       loadMoreNativeOpSeq += 1;
       activeLoadMoreNativeOpId = 0;
-      settlePendingConfirm(false);
+      pendingConfirmSurface = null;
+      confirmDialog?.close("programmatic");
       closeRowMenu();
       bag.destroy();
-      confirmDialogEl?.remove();
       dialog.remove();
       liveStatusEl.remove();
       treeRoot?.remove();
       treeRowCache.clear();
       dialogRowCache.clear();
+      treePinnedSessionCache.clear();
+      dialogPinnedSessionCache.clear();
+      treePinnedFileCache.clear();
+      dialogPinnedFileCache.clear();
+      dialogWsChipCache.clear();
       treeGroupCache.clear();
       identityHost.replaceChildren();
     },

@@ -24,11 +24,16 @@ export interface WorkbenchShellLabels {
   readonly resizeCompanion?: string;
 }
 
+export type WorkbenchCompanionMode =
+  "closed" | "split" | "fullscreen" | "takeover";
+
 export interface WorkbenchLayoutSnapshot {
   readonly widthPx: number;
   readonly isNarrow: boolean;
   readonly sidebarOpen: boolean;
   readonly companionOpen: boolean;
+  readonly companionMode: WorkbenchCompanionMode;
+  readonly companionFullscreen: boolean;
   readonly desiredCompanionOpen: boolean;
   readonly sidebarWidthPx: number;
   readonly companionWidthPx: number;
@@ -63,7 +68,9 @@ export interface MountedWorkbenchShell extends Destroyable {
   toggleSidebar(): boolean;
   setCompanionOpen(open: boolean): void;
   toggleCompanion(): boolean;
-  measureLayout(overrideWidthPx?: number): WorkbenchLayoutSnapshot;
+  setCompanionFullscreen(fullscreen: boolean): void;
+  toggleCompanionFullscreen(): boolean;
+  measureLayout(overrideWidthPx?: number | null): WorkbenchLayoutSnapshot;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -154,6 +161,8 @@ export function mountWorkbenchShell(
       ? options.initialSidebarOpen
       : null;
   let desiredCompanionOpen = Boolean(options.initialCompanionOpen);
+  let desiredCompanionFullscreen = false;
+  let narrowCompanionTakeover = false;
   let companionRatio = clamp(
     options.initialCompanionRatio ?? WORKBENCH_COMPANION_DEFAULT_RATIO,
     0.2,
@@ -181,8 +190,12 @@ export function mountWorkbenchShell(
     return 1280;
   };
 
-  const applyLayout = (overrideWidthPx?: number): WorkbenchLayoutSnapshot => {
-    if (overrideWidthPx !== undefined) {
+  const applyLayout = (
+    overrideWidthPx?: number | null,
+  ): WorkbenchLayoutSnapshot => {
+    if (overrideWidthPx === null) {
+      explicitWidthOverride = undefined;
+    } else if (overrideWidthPx !== undefined) {
       explicitWidthOverride = overrideWidthPx;
     }
     const widthPx = readCurrentWidth();
@@ -190,10 +203,13 @@ export function mountWorkbenchShell(
 
     let effectiveSidebarOpen = false;
     let effectiveCompanionOpen = false;
+    let companionMode: WorkbenchCompanionMode = "closed";
+    let effectivePrimaryHidden = false;
     let appliedSidebarPx = sidebarWidthPx;
     let appliedCompanionPx = WORKBENCH_COMPANION_MIN_PX;
 
     if (!isNarrow) {
+      narrowCompanionTakeover = false;
       const autoSidebar = widthPx >= WORKBENCH_SIDEBAR_AUTOCOLLAPSE_PX;
       effectiveSidebarOpen =
         userSidebarOverride !== null ? userSidebarOverride : autoSidebar;
@@ -218,30 +234,44 @@ export function mountWorkbenchShell(
       const minDualStagePx =
         WORKBENCH_PRIMARY_MIN_PX + WORKBENCH_COMPANION_MIN_PX;
       if (desiredCompanionOpen) {
-        if (
-          effectiveSidebarOpen &&
-          widthPx - appliedSidebarPx < minDualStagePx &&
-          widthPx >= minDualStagePx
-        ) {
-          // Give room to the requested companion split on medium viewports (e.g. 768..963px)
+        if (desiredCompanionFullscreen) {
           effectiveSidebarOpen = false;
-        }
-        const stageWidth = effectiveSidebarOpen
-          ? widthPx - appliedSidebarPx
-          : widthPx;
-        if (stageWidth >= minDualStagePx) {
+          effectivePrimaryHidden = true;
           effectiveCompanionOpen = true;
-          const maxCompanionPx = Math.max(
-            WORKBENCH_COMPANION_MIN_PX,
-            stageWidth - WORKBENCH_PRIMARY_MIN_PX,
-          );
-          appliedCompanionPx = clamp(
-            Math.round(stageWidth * companionRatio),
-            WORKBENCH_COMPANION_MIN_PX,
-            maxCompanionPx,
-          );
+          companionMode = "fullscreen";
+          appliedCompanionPx = widthPx;
+        } else {
+          if (
+            effectiveSidebarOpen &&
+            widthPx - appliedSidebarPx < minDualStagePx &&
+            widthPx >= minDualStagePx
+          ) {
+            // Give room to the requested companion split on medium viewports (e.g. 768..963px)
+            effectiveSidebarOpen = false;
+          }
+          const stageWidth = effectiveSidebarOpen
+            ? widthPx - appliedSidebarPx
+            : widthPx;
+          if (stageWidth >= minDualStagePx) {
+            effectiveCompanionOpen = true;
+            companionMode = "split";
+            const maxCompanionPx = Math.max(
+              WORKBENCH_COMPANION_MIN_PX,
+              stageWidth - WORKBENCH_PRIMARY_MIN_PX,
+            );
+            appliedCompanionPx = clamp(
+              Math.round(stageWidth * companionRatio),
+              WORKBENCH_COMPANION_MIN_PX,
+              maxCompanionPx,
+            );
+          }
         }
       }
+    } else if (narrowCompanionTakeover && desiredCompanionOpen) {
+      effectiveCompanionOpen = true;
+      companionMode = "takeover";
+      effectivePrimaryHidden = true;
+      appliedCompanionPx = widthPx;
     }
 
     const nextLayoutMode = isNarrow ? "narrow" : "wide";
@@ -256,6 +286,9 @@ export function mountWorkbenchShell(
     if (root.dataset["companionOpen"] !== nextCompanionAttr) {
       root.dataset["companionOpen"] = nextCompanionAttr;
     }
+    if (root.dataset["companionMode"] !== companionMode) {
+      root.dataset["companionMode"] = companionMode;
+    }
     if (!lastSnapshot || lastSnapshot.sidebarWidthPx !== appliedSidebarPx) {
       root.style.setProperty(
         "--aui-workbench-sidebar-width",
@@ -269,6 +302,36 @@ export function mountWorkbenchShell(
       );
     }
 
+    const focusFirstVisibleIn = (host: HTMLElement): boolean => {
+      if (host.hidden) return false;
+      const candidates = host.querySelectorAll<HTMLElement>(
+        'button:not([disabled]):not([hidden]), a[href]:not([hidden]), input:not([disabled]):not([hidden]), textarea:not([disabled]):not([hidden]), select:not([disabled]):not([hidden]), [tabindex]:not([tabindex="-1"]):not([hidden])',
+      );
+      for (const el of candidates) {
+        if (el.closest("[hidden]") !== null) continue;
+        el.focus({ preventScroll: true });
+        return true;
+      }
+      return false;
+    };
+
+    const activeEl = doc.activeElement;
+    const focusWasInSidebar =
+      !sidebarEl.hidden &&
+      !effectiveSidebarOpen &&
+      activeEl !== null &&
+      sidebarEl.contains(activeEl);
+    const focusWasInPrimary =
+      !primaryHost.hidden &&
+      effectivePrimaryHidden &&
+      activeEl !== null &&
+      primaryHost.contains(activeEl);
+    const focusWasInCompanion =
+      !companionHost.hidden &&
+      !effectiveCompanionOpen &&
+      activeEl !== null &&
+      companionHost.contains(activeEl);
+
     // Park hidden columns via `hidden` without unmounting or detaching slot children.
     if (sidebarEl.hidden !== !effectiveSidebarOpen) {
       sidebarEl.hidden = !effectiveSidebarOpen;
@@ -276,11 +339,22 @@ export function mountWorkbenchShell(
     if (sidebarResizer.hidden !== !effectiveSidebarOpen) {
       sidebarResizer.hidden = !effectiveSidebarOpen;
     }
-    if (companionResizer.hidden !== !effectiveCompanionOpen) {
-      companionResizer.hidden = !effectiveCompanionOpen;
+    if (primaryHost.hidden !== effectivePrimaryHidden) {
+      primaryHost.hidden = effectivePrimaryHidden;
+    }
+    if (companionResizer.hidden !== (companionMode !== "split")) {
+      companionResizer.hidden = companionMode !== "split";
     }
     if (companionHost.hidden !== !effectiveCompanionOpen) {
       companionHost.hidden = !effectiveCompanionOpen;
+    }
+
+    if (focusWasInPrimary) {
+      focusFirstVisibleIn(companionHost);
+    } else if (focusWasInCompanion) {
+      focusFirstVisibleIn(primaryHost) || focusFirstVisibleIn(sidebarEl);
+    } else if (focusWasInSidebar) {
+      focusFirstVisibleIn(primaryHost) || focusFirstVisibleIn(companionHost);
     }
 
     const setAttrIfChanged = (el: HTMLElement, attr: string, val: string) => {
@@ -332,6 +406,8 @@ export function mountWorkbenchShell(
       isNarrow,
       sidebarOpen: effectiveSidebarOpen,
       companionOpen: effectiveCompanionOpen,
+      companionMode,
+      companionFullscreen: companionMode === "fullscreen",
       desiredCompanionOpen,
       sidebarWidthPx: appliedSidebarPx,
       companionWidthPx: appliedCompanionPx,
@@ -343,6 +419,7 @@ export function mountWorkbenchShell(
       lastSnapshot.isNarrow !== snapshot.isNarrow ||
       lastSnapshot.sidebarOpen !== snapshot.sidebarOpen ||
       lastSnapshot.companionOpen !== snapshot.companionOpen ||
+      lastSnapshot.companionMode !== snapshot.companionMode ||
       lastSnapshot.sidebarWidthPx !== snapshot.sidebarWidthPx ||
       lastSnapshot.companionWidthPx !== snapshot.companionWidthPx;
     lastSnapshot = snapshot;
@@ -569,6 +646,11 @@ export function mountWorkbenchShell(
 
   applyLayout();
 
+  const syncNarrowTakeover = (open: boolean) => {
+    const curNarrow = readCurrentWidth() < WORKBENCH_NARROW_BREAKPOINT_PX;
+    narrowCompanionTakeover = open && curNarrow;
+  };
+
   return {
     root,
     sidebarEl,
@@ -594,11 +676,39 @@ export function mountWorkbenchShell(
     },
     setCompanionOpen(open: boolean) {
       desiredCompanionOpen = open;
+      if (!open) {
+        desiredCompanionFullscreen = false;
+      }
+      syncNarrowTakeover(open);
       applyLayout();
     },
     toggleCompanion() {
-      desiredCompanionOpen = !desiredCompanionOpen;
+      const curOpen = (lastSnapshot ?? applyLayout()).companionOpen;
+      desiredCompanionOpen = !curOpen;
+      if (!desiredCompanionOpen) {
+        desiredCompanionFullscreen = false;
+      }
+      syncNarrowTakeover(desiredCompanionOpen);
       return applyLayout().companionOpen;
+    },
+    setCompanionFullscreen(fullscreen: boolean) {
+      desiredCompanionFullscreen = fullscreen;
+      if (fullscreen) {
+        desiredCompanionOpen = true;
+        syncNarrowTakeover(true);
+      }
+      applyLayout();
+    },
+    toggleCompanionFullscreen() {
+      if (readCurrentWidth() < WORKBENCH_NARROW_BREAKPOINT_PX) {
+        return false;
+      }
+      const next = !desiredCompanionFullscreen;
+      desiredCompanionFullscreen = next;
+      if (next) {
+        desiredCompanionOpen = true;
+      }
+      return applyLayout().companionFullscreen;
     },
     measureLayout(overrideWidthPx?: number) {
       return applyLayout(overrideWidthPx);

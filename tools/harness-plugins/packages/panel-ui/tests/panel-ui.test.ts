@@ -29,8 +29,12 @@ import {
 import { PanelApp } from '../src/panel-entry.js';
 import {
   claimAndSendWakeNotice,
+  classifyFileReadMode,
   computeNextPollDelayMs,
   deriveCardVisualState,
+  makeCanonicalFileTabId,
+  parseWorkspaceFileError,
+  resolveMarkdownWorkspaceLink,
 } from '../src/panel-helpers.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -150,6 +154,8 @@ function makeWorkbenchSnapshot(
         sessions: [],
       },
     ],
+    pinnedSessions: [],
+    pinnedFiles: [],
     archivedSessionCount: 0,
     agents: [
       { id: 'codex', driver: 'codex', label: 'Codex', available: true, runtime: 'native' },
@@ -623,12 +629,29 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
         message: 'Draft across workspaces',
       });
 
-      // 4. Click top-right Extra Side Chat split toggle -> opens right companion split with Left chat context pill!
+      // 4. Click top-right icon-only right-panel toggle -> opens dedicated Start navigation page (NOT auto-opening Side Chat + Files), then clicking Side Chat replaces Start with Side Chat + Left chat context pill!
       const splitBtn = container.querySelector<HTMLButtonElement>(
         'button[data-action="toggle-companion-split"]',
       )!;
+      expect(splitBtn.textContent?.trim()).toBe('');
       splitBtn.click();
       await vi.waitFor(() => {
+        expect(container.querySelector('[role="tab"][data-value="guide"]')).not.toBeNull();
+        expect(container.querySelector('[role="tab"][data-value="side-chat"]')).toBeNull();
+        expect(container.querySelector('[role="tab"][data-value="files"]')).toBeNull();
+        expect(
+          container.querySelector('.aui-dock-guide__entry[data-guide-entry="side-chat"]'),
+        ).not.toBeNull();
+        expect(
+          container.querySelector('.aui-dock-guide__entry[data-guide-entry="files"]'),
+        ).not.toBeNull();
+      });
+      container
+        .querySelector<HTMLButtonElement>('.aui-dock-guide__entry[data-guide-entry="side-chat"]')!
+        .click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('[role="tab"][data-value="guide"]')).toBeNull();
+        expect(container.querySelector('[role="tab"][data-value="side-chat"]')).not.toBeNull();
         const compPill = container.querySelector(
           '.panel-companion-pane .seeded-context-pill',
         );
@@ -1598,6 +1621,7 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
     let resolveSlowStalePoll!: (res: { structuredContent: Record<string, unknown> }) => void;
     let pollIdx = 0;
     const interruptCalls: Array<Record<string, unknown>> = [];
+    const slashCalls: Array<Record<string, unknown> | undefined> = [];
 
     vi.mocked(app.activateView).mockResolvedValue({
       structuredContent: {
@@ -1687,10 +1711,11 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
 
     vi.mocked(app.callActionTool).mockImplementation(async (name, args) => {
       if (name === 'app_list_slash_items') {
+        slashCalls.push(args);
         return {
           structuredContent: {
             commands: [{ name: 'compact', description: 'Compact native context' }],
-            skills: [{ name: 'tdd', description: 'Test-driven workflow', source: 'workspace' }],
+            skills: [{ name: 'tdd', description: 'Test-driven workflow', scope: 'workspace' }],
             truncated: false,
           },
         };
@@ -1761,20 +1786,48 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
       await new Promise((r) => setTimeout(r, 30));
       expect(container.textContent).toContain('Execute deploy.sh');
 
-      // Test `/` slash popup: shows `/new`, `/interrupt`, `/compact`, and `$tdd`, and Enter on `/interrupt` passes `expectedTurnId`!
+      // Test `/` slash popup: prefetched + cached on client so typing `/`, `$td`, `/inter` renders synchronously with 0 redundant RPCs!
       const textarea = container.querySelector<HTMLTextAreaElement>(
         '.panel-primary-pane textarea.aui-composer__textarea',
       )!;
       textarea.focus();
-      textarea.value = '/inter';
-      textarea.setSelectionRange(6, 6);
+      textarea.value = '/';
+      textarea.setSelectionRange(1, 1);
       textarea.dispatchEvent(new Event('input'));
 
       await vi.waitFor(() => {
         const popup = container.querySelector('.panel-primary-pane .aui-composer__popup');
         expect(popup?.hasAttribute('hidden')).toBe(false);
-        expect(popup?.textContent).toContain('/interrupt');
+        expect(popup?.textContent).toContain('/tdd');
+        expect(popup?.textContent).toContain('/compact');
       });
+      const sessionSlashCallsBeforeTyping = slashCalls.filter(
+        (c) => c?.sessionId === runningSummary.sessionId,
+      );
+      expect(sessionSlashCallsBeforeTyping.length).toBe(1);
+      expect(sessionSlashCallsBeforeTyping[0]?.agentId).toBe('codex');
+
+      // Test `$` skill trigger popup: synchronous cache hit (no extra RPC), shows `$tdd` and omits actions/commands (`/new`, `/compact`)
+      textarea.value = '$td';
+      textarea.setSelectionRange(3, 3);
+      textarea.dispatchEvent(new Event('input'));
+      {
+        const popup = container.querySelector('.panel-primary-pane .aui-composer__popup');
+        expect(popup?.hasAttribute('hidden')).toBe(false);
+        expect(popup?.textContent).toContain('$tdd');
+        expect(popup?.textContent).not.toContain('/new');
+        expect(popup?.textContent).not.toContain('/compact');
+      }
+
+      textarea.value = '/inter';
+      textarea.setSelectionRange(6, 6);
+      textarea.dispatchEvent(new Event('input'));
+      {
+        const popup = container.querySelector('.panel-primary-pane .aui-composer__popup');
+        expect(popup?.hasAttribute('hidden')).toBe(false);
+        expect(popup?.textContent).toContain('/interrupt');
+      }
+      expect(slashCalls.filter((c) => c?.sessionId === runningSummary.sessionId)).toHaveLength(1);
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
       await vi.waitFor(() => {
         expect(interruptCalls).toHaveLength(1);
@@ -1999,6 +2052,8 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
               daemonInstanceId: 'daemon-new-2',
               stateRevision: 3,
               workspaceGroups: [],
+              pinnedSessions: [],
+              pinnedFiles: [],
               archivedSessions: [
                 makeSummary({
                   sessionId: '88888888-8888-4888-8888-888888888888',
@@ -2028,6 +2083,8 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
                   ],
                 },
               ],
+              pinnedSessions: [],
+              pinnedFiles: [],
             },
           };
         }
@@ -2036,6 +2093,8 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
             daemonInstanceId: 'daemon-new-2',
             stateRevision: 4,
             workspaceGroups: initialSnap.workspaceGroups,
+            pinnedSessions: [],
+            pinnedFiles: [],
           },
         };
       }
@@ -2186,6 +2245,8 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
               ],
             },
           ],
+          pinnedSessions: [],
+          pinnedFiles: [],
         },
       });
       await new Promise((r) => setTimeout(r, 30));
@@ -2580,6 +2641,2861 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
           'anthropic/claude-sonnet-4.5',
         ]);
       });
+
+      // Provider names appear only as group headings; model labels omit the provider prefix across trigger & options
+      expect(modelTrigger.querySelector('span')?.textContent).toBe('Muse Ember 1.1 Free');
+      expect(modelTrigger.textContent).not.toContain('OpenCode API');
+      const providerHeadings = Array.from(
+        container.querySelectorAll<HTMLElement>(
+          '.panel-primary-pane .aui-composer__model-fields .aui-picker-choices [role="group"] > .aui-picker-provider',
+        ),
+      ).map((el) => el.textContent);
+      expect(providerHeadings).toEqual(['OpenCode API', 'OpenAI', 'Anthropic']);
+      const optionLabels = Array.from(
+        container.querySelectorAll<HTMLElement>(
+          '.panel-primary-pane .aui-composer__model-fields [role="option"] .aui-picker-name',
+        ),
+      ).map((el) => el.textContent);
+      expect(optionLabels).toEqual(['Muse Ember 1.1 Free', 'GPT-5.4', 'Claude Sonnet 4.5']);
+    } finally {
+      panel.destroy();
+    }
+  });
+
+  it('resolves relative, file://, #L<n>, :line, and #heading Markdown links and classifies raster images vs SVG text safely', () => {
+    const auth = ['/workspace/app', '/workspace/app/nested', 'C:\\Work\\Proj'];
+
+    expect(
+      resolveMarkdownWorkspaceLink({
+        rawUri: './utils.ts#L10-L20',
+        baseWorkspaceCwd: '/workspace/app',
+        baseRelativeFilePath: 'src/index.ts',
+        authorizedWorkspaces: auth,
+      }),
+    ).toEqual({
+      kind: 'file',
+      workspaceCwd: '/workspace/app',
+      relativePath: 'src/utils.ts',
+      line: 10,
+    });
+
+    expect(
+      resolveMarkdownWorkspaceLink({
+        rawUri: '../README.md#install',
+        baseWorkspaceCwd: '/workspace/app',
+        baseRelativeFilePath: 'docs/guide.md',
+        authorizedWorkspaces: auth,
+      }),
+    ).toEqual({
+      kind: 'file',
+      workspaceCwd: '/workspace/app',
+      relativePath: 'README.md',
+      heading: 'install',
+    });
+
+    expect(
+      resolveMarkdownWorkspaceLink({
+        rawUri: 'file:///workspace/app/nested/pkg.json:42:3',
+        authorizedWorkspaces: auth,
+      }),
+    ).toEqual({
+      kind: 'file',
+      workspaceCwd: '/workspace/app/nested',
+      relativePath: 'pkg.json',
+      line: 42,
+    });
+
+    expect(
+      resolveMarkdownWorkspaceLink({
+        rawUri: 'file:///etc/passwd',
+        authorizedWorkspaces: auth,
+      }),
+    ).toBeNull();
+
+    expect(
+      resolveMarkdownWorkspaceLink({
+        rawUri: '../../outside.txt',
+        baseWorkspaceCwd: '/workspace/app',
+        baseRelativeFilePath: 'src/index.ts',
+        authorizedWorkspaces: auth,
+      }),
+    ).toBeNull();
+
+    expect(
+      resolveMarkdownWorkspaceLink({
+        rawUri: '#overview',
+        baseWorkspaceCwd: '/workspace/app',
+        baseRelativeFilePath: 'README.md',
+        authorizedWorkspaces: auth,
+      }),
+    ).toEqual({ kind: 'heading', slug: 'overview' });
+
+    expect(makeCanonicalFileTabId('C:\\Work\\Proj\\', 'src\\app.ts')).toBe(
+      makeCanonicalFileTabId('c:/work/proj', './src/app.ts'),
+    );
+
+    expect(classifyFileReadMode('assets/logo.png')).toEqual({
+      readMode: 'bytes',
+      viewerKindHint: 'image',
+    });
+    expect(classifyFileReadMode('assets/icon.svg')).toEqual({
+      readMode: 'text',
+      viewerKindHint: 'text',
+    });
+    expect(classifyFileReadMode('README.md')).toEqual({
+      readMode: 'text',
+      viewerKindHint: 'markdown',
+    });
+  });
+
+  it('wires CompanionDock, Pinned sessions+files, reusable Files tab, deduplicated FileViewer tabs, IS_DIRECTORY handoff, inline FileNavigator, parked Side Chat drafts, and LRU dehydration', async () => {
+    const app = createMockApp();
+    const container = makeHost();
+    const pinnedSess = makeSummary({
+      sessionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      title: 'Pinned Architecture Chat',
+      pinned: true,
+    });
+    let currentPinnedFiles = [
+      {
+        workspaceCwd: '/workspace/app',
+        relativePath: 'README.md',
+        name: 'README.md',
+        pinnedAt: 3000,
+      },
+    ];
+    const wbSnap = makeWorkbenchSnapshot({
+      workspaceGroups: [
+        {
+          cwd: '/workspace/app',
+          sessionCount: 1,
+          runningCount: 0,
+          pendingActionCount: 0,
+          sessions: [pinnedSess],
+        },
+        {
+          cwd: '/workspace/docs',
+          sessionCount: 0,
+          runningCount: 0,
+          pendingActionCount: 0,
+          sessions: [],
+        },
+      ],
+      pinnedSessions: [pinnedSess],
+      pinnedFiles: currentPinnedFiles,
+    });
+
+    const readCounts = new Map<string, number>();
+    const filesMap: Record<string, string> = {
+      '/workspace/app::README.md':
+        '# Guide\n\nSee [Index](src/index.ts#L2) or [Source Folder](src).\n',
+      '/workspace/app::src/index.ts': 'const a = 1;\nconst b = 2;\nexport { a, b };\n',
+      '/workspace/docs::intro.md': '# Docs Intro\n\nHello docs.\n',
+    };
+    for (let i = 1; i <= 7; i += 1) {
+      filesMap[`/workspace/app::f${i}.txt`] = `File ${i} content\n`;
+    }
+
+    vi.mocked(app.activateView).mockResolvedValue({
+      structuredContent: {
+        viewClass: 'workbench',
+        leaseScope: 'workbench',
+        entrypoint: 'global',
+        snapshot: wbSnap,
+      } as unknown as Record<string, unknown>,
+    });
+
+    vi.mocked(app.callActionTool).mockImplementation(async (name, args) => {
+      if (name === 'app_list_workspace_directory') {
+        const cwd = String(args?.cwd ?? '');
+        const rel = String(args?.relativePath ?? '');
+        if (cwd === '/workspace/app' && rel === '') {
+          return {
+            structuredContent: {
+              workspaceCwd: cwd,
+              relativePath: '',
+              absolutePath: cwd,
+              truncated: false,
+              entries: [
+                { name: '.local', relativePath: '.local', kind: 'directory', hidden: true },
+                { name: 'src', relativePath: 'src', kind: 'directory', hidden: false },
+                { name: 'README.md', relativePath: 'README.md', kind: 'file', hidden: false },
+                ...Array.from({ length: 7 }, (_, idx) => ({
+                  name: `f${idx + 1}.txt`,
+                  relativePath: `f${idx + 1}.txt`,
+                  kind: 'file',
+                  hidden: false,
+                })),
+              ],
+            },
+          };
+        }
+        if (cwd === '/workspace/app' && rel === 'src') {
+          return {
+            structuredContent: {
+              workspaceCwd: cwd,
+              relativePath: 'src',
+              absolutePath: `${cwd}/src`,
+              truncated: false,
+              entries: [
+                {
+                  name: 'index.ts',
+                  relativePath: 'src/index.ts',
+                  kind: 'file',
+                  hidden: false,
+                },
+              ],
+            },
+          };
+        }
+        if (cwd === '/workspace/docs' && rel === '') {
+          return {
+            structuredContent: {
+              workspaceCwd: cwd,
+              relativePath: '',
+              absolutePath: cwd,
+              truncated: false,
+              entries: [
+                { name: 'intro.md', relativePath: 'intro.md', kind: 'file', hidden: false },
+              ],
+            },
+          };
+        }
+        return {
+          structuredContent: {
+            workspaceCwd: cwd,
+            relativePath: rel,
+            absolutePath: `${cwd}/${rel}`,
+            truncated: false,
+            entries: [],
+          },
+        };
+      }
+      if (name === 'app_read_workspace_file') {
+        const cwd = String(args?.cwd ?? '');
+        const rel = String(args?.relativePath ?? '');
+        if (cwd === '/workspace/app' && rel === 'src') {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'IS_DIRECTORY: Target is a directory.' }],
+            structuredContent: { errorCode: 'IS_DIRECTORY' },
+          };
+        }
+        const key = `${cwd}::${rel}`;
+        readCounts.set(key, (readCounts.get(key) ?? 0) + 1);
+        const content = filesMap[key];
+        if (content === undefined) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'NOT_FOUND: File not found.' }],
+            structuredContent: { errorCode: 'NOT_FOUND' },
+          };
+        }
+        const bytes = new TextEncoder().encode(content).byteLength;
+        return {
+          structuredContent: {
+            workspaceCwd: cwd,
+            relativePath: rel,
+            mode: 'text',
+            content,
+            mimeType: rel.endsWith('.md') ? 'text/markdown' : 'text/plain',
+            size: bytes,
+            mtimeMs: 1000,
+            version: `v1:${bytes}`,
+            offset: 0,
+            nextOffset: bytes,
+            eof: true,
+            contentSha256: `sha:${rel}`,
+            editable: true,
+          },
+        };
+      }
+      if (name === 'app_update_pinned_file') {
+        const cwd = String(args?.workspaceCwd ?? '');
+        const rel = String(args?.relativePath ?? '');
+        const pinned = Boolean(args?.pinned);
+        if (pinned) {
+          if (!currentPinnedFiles.some((f) => f.workspaceCwd === cwd && f.relativePath === rel)) {
+            currentPinnedFiles = [
+              {
+                workspaceCwd: cwd,
+                relativePath: rel,
+                name: rel.split('/').at(-1) || rel,
+                pinnedAt: Date.now(),
+              },
+              ...currentPinnedFiles,
+            ];
+          }
+        } else {
+          currentPinnedFiles = currentPinnedFiles.filter(
+            (f) => !(f.workspaceCwd === cwd && f.relativePath === rel),
+          );
+        }
+        return {
+          structuredContent: {
+            stateRevision: 2,
+            pinnedFiles: currentPinnedFiles,
+          },
+        };
+      }
+      return { structuredContent: {} };
+    });
+
+    const panel = PanelApp(container, app);
+    try {
+      app.ontoolresult?.({
+        content: [],
+        structuredContent: { mode: 'boot', protocolVersion: 2, launchTicket: 'lt_slice3' },
+      });
+
+      // 1. Pinned section sits above Workspaces and shows BOTH pinned session (dual display) and pinned file
+      await vi.waitFor(() => {
+        const pinnedSection = container.querySelector('.aui-organizer-tree__pinned');
+        expect(pinnedSection).not.toBeNull();
+        expect(pinnedSection?.textContent).toContain('Pinned Architecture Chat');
+        expect(pinnedSection?.textContent).toContain('README.md');
+      });
+      // Dual display: pinned session also stays inside its workspace group
+      expect(
+        container.querySelectorAll('.aui-organizer-tree .aui-organizer__row-select').length,
+      ).toBeGreaterThanOrEqual(2);
+
+      // 2. Workspace rows have NO [Files] button; clicking top-right icon button opens dedicated Start guide -> picking Files replaces Start with Files tab!
+      expect(container.querySelectorAll('button[data-group-action="files"]').length).toBe(0);
+      const splitBtn = container.querySelector<HTMLButtonElement>(
+        'button[data-action="toggle-companion-split"]',
+      )!;
+      splitBtn.click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('[role="tab"][data-value="guide"]')).not.toBeNull();
+        expect(container.querySelector('[role="tab"][data-value="files"]')).toBeNull();
+        expect(container.querySelector('[role="tab"][data-value="side-chat"]')).toBeNull();
+      });
+      container
+        .querySelector<HTMLButtonElement>('.aui-dock-guide__entry[data-guide-entry="files"]')!
+        .click();
+
+      const appReadmeTabId = makeCanonicalFileTabId('/workspace/app', 'README.md');
+      await vi.waitFor(() => {
+        expect(container.querySelector('[role="tab"][data-value="guide"]')).toBeNull();
+        // /workspace/app has pinned README.md -> opens pinned file tab + right-side inline file tree!
+        expect(
+          container.querySelector(`[role="tab"][data-value="${appReadmeTabId}"][aria-selected="true"]`),
+        ).not.toBeNull();
+        expect(container.querySelector('.aui-file-nav--inline .aui-file-tree__row[data-path="README.md"]')).not.toBeNull();
+        // Hidden / gitignored dot directories are visible by default
+        expect(container.querySelector('.aui-file-nav--inline .aui-file-tree__row[data-path=".local"]')).not.toBeNull();
+      });
+
+      // Right-dock fullscreen toggle expands companion to fullscreen and restores split cleanly
+      const fsBtn = container.querySelector<HTMLButtonElement>(
+        'button[data-action="toggle-companion-fullscreen"]',
+      )!;
+      expect(fsBtn).not.toBeNull();
+      expect(fsBtn.hidden).toBe(false);
+      fsBtn.click();
+      expect(
+        container.querySelector<HTMLElement>('.aui-workbench')?.dataset.companionMode,
+      ).toBe('fullscreen');
+      expect(fsBtn.getAttribute('aria-pressed')).toBe('true');
+      fsBtn.click();
+      expect(
+        container.querySelector<HTMLElement>('.aui-workbench')?.dataset.companionMode,
+      ).toBe('split');
+      expect(fsBtn.getAttribute('aria-pressed')).toBe('false');
+
+      // Close pinned README.md tab before switching so /workspace/docs starts with an isolated closed dock
+      container
+        .querySelector<HTMLButtonElement>(`.aui-dock__chip[data-tab-id="${appReadmeTabId}"] .aui-dock__tab-close`)!
+        .click();
+
+      // Switch primary workspace to /workspace/docs (zero pinned files!) -> fresh workspace draft starts with an isolated closed right dock;
+      // opening its right panel via header toggle -> Start -> Files opens the standalone Files tree tab for /workspace/docs (intro.md)!
+      container
+        .querySelector<HTMLButtonElement>(
+          '.aui-organizer__group[data-group-key="/workspace/docs"] button[data-group-action="new"]',
+        )!
+        .click();
+      expect(
+        container.querySelector<HTMLElement>('.aui-workbench')?.dataset.companionOpen,
+      ).toBe('false');
+      splitBtn.click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('[role="tab"][data-value="guide"]')).not.toBeNull();
+      });
+      container
+        .querySelector<HTMLButtonElement>('.aui-dock-guide__entry[data-guide-entry="files"]')!
+        .click();
+      await vi.waitFor(() => {
+        expect(container.querySelectorAll('[role="tab"][data-value="files"]').length).toBe(1);
+        expect(container.querySelector('.aui-file-tree__row[data-path="intro.md"]')).not.toBeNull();
+      });
+
+      // 3. Click pinned README.md -> opens FileViewer tab in Edit mode by default; clicking again deduplicates
+      const pinnedFileBtn = container.querySelector<HTMLButtonElement>(
+        '.aui-organizer-tree__pinned .aui-organizer__pinned-row[data-pinned-kind="file"] .aui-organizer__pinned-select',
+      )!;
+      pinnedFileBtn.click();
+      await vi.waitFor(() => {
+        const editor = container.querySelector<HTMLTextAreaElement>(
+          '.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor',
+        );
+        expect(editor).not.toBeNull();
+        expect(editor?.value).toContain('# Guide');
+      });
+      const tabCountAfterFirstOpen = container.querySelectorAll('.aui-dock [role="tab"]').length;
+      pinnedFileBtn.click();
+      expect(container.querySelectorAll('.aui-dock [role="tab"]').length).toBe(
+        tabCountAfterFirstOpen,
+      );
+
+      // Switch README.md to Preview mode via single icon-swapping mode toggle button to test Markdown links
+      const readmeModeBtn = container.querySelector<HTMLButtonElement>(
+        '.aui-dock__panel:not([hidden]) .aui-file-viewer button[data-viewer-action="toggle-mode"]',
+      )!;
+      expect(readmeModeBtn.dataset.icon).toBe('preview');
+      expect(container.querySelector('.aui-dock__panel:not([hidden]) button[data-viewer-action="save"]')).toBeNull();
+      expect(container.querySelector('.aui-dock__panel:not([hidden]) button[data-viewer-action="pin"]')).toBeNull();
+      readmeModeBtn.click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('.aui-file-viewer .aui-md')).not.toBeNull();
+        expect(readmeModeBtn.dataset.icon).toBe('file-code');
+      });
+
+      // 4. Click Markdown link [Index](src/index.ts#L2) -> opens src/index.ts in Edit mode with line 2 selected!
+      const mdLinks = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('.aui-file-viewer .aui-md__file-link'),
+      );
+      const indexLink = mdLinks.find((b) => b.textContent === 'Index')!;
+      indexLink.click();
+      await vi.waitFor(() => {
+        const editor = container.querySelector<HTMLTextAreaElement>(
+          '.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor',
+        );
+        expect(editor).not.toBeNull();
+        expect(editor?.value.slice(editor.selectionStart, editor.selectionEnd)).toBe(
+          'const b = 2;',
+        );
+      });
+
+      // 5. Toggle inline FileNavigator inside active FileViewer -> mounts single navigator, then closes cleanly
+      const navBtn = container.querySelector<HTMLButtonElement>(
+        '.aui-dock__panel:not([hidden]) button[data-files-navigator-toggle="true"]',
+      )!;
+      navBtn.click();
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector('.aui-dock__panel:not([hidden]) .aui-file-nav'),
+        ).not.toBeNull();
+      });
+      navBtn.click();
+      expect(
+        container.querySelector('.aui-dock__panel:not([hidden]) .aui-file-nav'),
+      ).toBeNull();
+
+      // 6. Pin src/index.ts from tab right-click context menu -> updates Pinned section AND tab right-side pin icon
+      const indexTabId = makeCanonicalFileTabId('/workspace/app', 'src/index.ts');
+      const indexChip = container.querySelector<HTMLElement>(
+        `.aui-dock__chip[data-tab-id="${indexTabId}"]`,
+      )!;
+      expect(indexChip.dataset.pinned).toBe('false');
+      indexChip.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      const pinMenuItem = await vi.waitFor(() => {
+        const item = document.body.querySelector<HTMLButtonElement>(
+          '.aui-menu [data-menu-id="toggle-pin"]',
+        );
+        expect(item?.textContent).toBe('Pin');
+        return item!;
+      });
+      pinMenuItem.click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('.aui-organizer-tree__pinned')?.textContent).toContain(
+          'index.ts',
+        );
+        expect(indexChip.dataset.pinned).toBe('true');
+        expect(indexChip.querySelector<HTMLElement>('.aui-dock__tab-pin')?.hidden).toBe(false);
+      });
+
+      // 7. Click Markdown directory link [Source Folder](src) in README.md -> IS_DIRECTORY handoff opens Files tab!
+      const readmeTab = container.querySelector<HTMLButtonElement>(
+        `.aui-dock [role="tab"][data-value="${makeCanonicalFileTabId('/workspace/app', 'README.md')}"]`,
+      )!;
+      readmeTab.click();
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector('.aui-dock__panel:not([hidden]) .aui-md__file-link'),
+        ).not.toBeNull();
+      });
+      const dirLink = Array.from(
+        container.querySelectorAll<HTMLButtonElement>(
+          '.aui-dock__panel:not([hidden]) .aui-md__file-link',
+        ),
+      ).find((b) => b.textContent === 'Source Folder')!;
+      dirLink.click();
+      await vi.waitFor(() => {
+        const filesTab = container.querySelector<HTMLButtonElement>(
+          '.aui-dock [role="tab"][data-value="files"]',
+        );
+        expect(filesTab?.getAttribute('aria-selected')).toBe('true');
+        expect(
+          container.querySelector('.aui-file-tree__row[data-path="src/index.ts"]'),
+        ).not.toBeNull();
+      });
+
+      // 8. Side Chat tab opened from dock '+' Start guide parks draft when closed and restores when re-opened!
+      const addTabBtn = container.querySelector<HTMLButtonElement>(
+        'button[data-action="add-companion-tab"]',
+      )!;
+      addTabBtn.click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('[role="tab"][data-value="guide"]')).not.toBeNull();
+        expect(addTabBtn.hidden).toBe(true);
+      });
+      container
+        .querySelector<HTMLButtonElement>('.aui-dock-guide__entry[data-guide-entry="side-chat"]')!
+        .click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('[role="tab"][data-value="side-chat"]')).not.toBeNull();
+        expect(addTabBtn.hidden).toBe(false);
+      });
+      const compTextarea = container.querySelector<HTMLTextAreaElement>(
+        '.panel-companion-pane textarea.aui-composer__textarea',
+      )!;
+      compTextarea.value = 'Parked side chat draft survives tab close';
+      compTextarea.dispatchEvent(new Event('input'));
+
+      const sideChatCloseBtn = container.querySelector<HTMLButtonElement>(
+        '.aui-dock__chip[data-tab-id="side-chat"] .aui-dock__tab-close',
+      )!;
+      sideChatCloseBtn.click();
+      expect(container.querySelector('[role="tab"][data-value="side-chat"]')).toBeNull();
+
+      addTabBtn.click();
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector('.aui-dock-guide__entry[data-guide-entry="side-chat"]'),
+        ).not.toBeNull();
+      });
+      container
+        .querySelector<HTMLButtonElement>('.aui-dock-guide__entry[data-guide-entry="side-chat"]')!
+        .click();
+      await vi.waitFor(() => {
+        const restored = container.querySelector<HTMLTextAreaElement>(
+          '.panel-companion-pane textarea.aui-composer__textarea',
+        );
+        expect(restored?.value).toBe('Parked side chat draft survives tab close');
+      });
+
+      // 9. LRU dehydration (N = 6): open f1..f7 in default Edit mode -> oldest clean tab (README.md) dehydrates and rehydrates on click!
+      const filesTabBtn = container.querySelector<HTMLButtonElement>(
+        '.aui-dock [role="tab"][data-value="files"]',
+      )!;
+      for (let i = 1; i <= 7; i += 1) {
+        filesTabBtn.click();
+        const row = await vi.waitFor(() => {
+          const elRow = container.querySelector<HTMLButtonElement>(
+            `.aui-file-tree__item[data-path="f${i}.txt"]`,
+          );
+          expect(elRow).not.toBeNull();
+          return elRow!;
+        });
+        row.click();
+        await vi.waitFor(() => {
+          expect(
+            container.querySelector<HTMLTextAreaElement>(
+              '.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor',
+            )?.value,
+          ).toContain(`File ${i} content`);
+        });
+      }
+      const readsBeforeRehydrate = readCounts.get('/workspace/app::README.md') ?? 0;
+      readmeTab.click();
+      await vi.waitFor(() => {
+        expect(readCounts.get('/workspace/app::README.md')).toBe(readsBeforeRehydrate + 1);
+      });
+
+      // 10. Closing all tabs collapses the right dock
+      while (container.querySelectorAll('.aui-dock__tab-close').length > 0) {
+        container.querySelector<HTMLButtonElement>('.aui-dock__tab-close')!.click();
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      expect(
+        container.querySelector<HTMLElement>('.aui-workbench')?.dataset.companionOpen,
+      ).toBe('false');
+    } finally {
+      panel.destroy();
+    }
+  });
+
+  it('supports plain-text editing: loadFullForEdit on paged files, CRLF+BOM round-trip, dirty dock indicator, conflict overwrite, and <dialog> dirty-close confirmation', async () => {
+    const app = createMockApp();
+    const container = makeHost();
+    const wbSnap = makeWorkbenchSnapshot({
+      pinnedFiles: [
+        {
+          workspaceCwd: '/workspace/app',
+          relativePath: 'big.txt',
+          name: 'big.txt',
+          pinnedAt: 1000,
+        },
+      ],
+    });
+
+    const fullContent = `\uFEFFline1\r\n${'A'.repeat(150_000)}\r\nline3\r\n`;
+    const fullBytes = new TextEncoder().encode(fullContent).byteLength;
+    const savedCalls: Array<Record<string, unknown>> = [];
+    let simulateConflict = false;
+    let currentDiskContent = fullContent;
+    let currentSha = 'sha-initial-full';
+
+    vi.mocked(app.activateView).mockResolvedValue({
+      structuredContent: {
+        viewClass: 'workbench',
+        leaseScope: 'workbench',
+        entrypoint: 'global',
+        snapshot: wbSnap,
+      } as unknown as Record<string, unknown>,
+    });
+
+    vi.mocked(app.callActionTool).mockImplementation(async (name, args) => {
+      if (name === 'app_read_workspace_file') {
+        const maxBytes = Number(args?.maxBytes ?? 131_072);
+        const offset = Number(args?.offset ?? 0);
+        const isFull = offset === 0 && maxBytes >= fullBytes;
+        const slice = isFull ? currentDiskContent : currentDiskContent.slice(0, 1024);
+        const sliceBytes = new TextEncoder().encode(slice).byteLength;
+        return {
+          structuredContent: {
+            workspaceCwd: '/workspace/app',
+            relativePath: 'big.txt',
+            mode: 'text',
+            content: slice,
+            mimeType: 'text/plain',
+            size: fullBytes,
+            mtimeMs: 2000,
+            version: `2000:${fullBytes}`,
+            offset,
+            nextOffset: offset + sliceBytes,
+            eof: isFull,
+            ...(isFull ? { contentSha256: currentSha } : {}),
+            editable: true,
+          },
+        };
+      }
+      if (name === 'app_write_workspace_file') {
+        savedCalls.push({ ...(args ?? {}) });
+        if (simulateConflict && !args?.force) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'CONFLICT_FILE_MODIFIED: Changed externally.' }],
+            structuredContent: {
+              errorCode: 'CONFLICT_FILE_MODIFIED',
+              details: { currentSha256: 'sha-external' },
+            },
+          };
+        }
+        currentDiskContent = String(args?.content ?? '');
+        currentSha = `sha-saved-${savedCalls.length}`;
+        const savedSize = new TextEncoder().encode(currentDiskContent).byteLength;
+        return {
+          structuredContent: {
+            workspaceCwd: '/workspace/app',
+            relativePath: 'big.txt',
+            size: savedSize,
+            mtimeMs: 3000 + savedCalls.length,
+            version: `${3000 + savedCalls.length}:${savedSize}`,
+            contentSha256: currentSha,
+          },
+        };
+      }
+      return { structuredContent: {} };
+    });
+
+    const panel = PanelApp(container, app);
+    try {
+      app.ontoolresult?.({
+        content: [],
+        structuredContent: { mode: 'boot', protocolVersion: 2, launchTicket: 'lt_slice4' },
+      });
+
+      // Open pinned >128 KiB paged file -> default Edit mode automatically invokes loadFullForEdit (1 MiB) and loads complete text without BOM
+      const pinBtn = await vi.waitFor(() => {
+        const b = container.querySelector<HTMLButtonElement>(
+          '.aui-organizer-tree__pinned .aui-organizer__pinned-row[data-pinned-kind="file"] .aui-organizer__pinned-select',
+        );
+        expect(b).not.toBeNull();
+        return b!;
+      });
+      pinBtn.click();
+
+      const editor = await vi.waitFor(() => {
+        const ta = container.querySelector<HTMLTextAreaElement>('textarea.aui-file-viewer__editor');
+        expect(ta).not.toBeNull();
+        expect(ta?.value.endsWith('line3\n')).toBe(true);
+        expect(ta?.value.startsWith('\uFEFF')).toBe(false);
+        return ta!;
+      });
+
+      // Edit text -> dirty indicator dot appears on dock tab right side; editor has focus ring suppressed
+      expect(editor.dataset.auiFocusSuppress).toBe('true');
+      editor.value = 'edited-line1\nline2\n';
+      editor.dispatchEvent(new Event('input'));
+      const tabId = makeCanonicalFileTabId('/workspace/app', 'big.txt');
+      const bigChip = container.querySelector<HTMLElement>(
+        `.aui-dock__chip[data-tab-id="${tabId}"]`,
+      )!;
+      expect(bigChip.dataset.dirty).toBe('true');
+      expect(bigChip.querySelector<HTMLElement>('.aui-dock__tab-dirty')?.hidden).toBe(false);
+      expect(bigChip.dataset.pinned).toBe('true');
+      expect(bigChip.querySelector<HTMLElement>('.aui-dock__tab-pin')?.hidden).toBe(false);
+
+      // Save via tab right-click context menu -> sends CRLF + BOM preserved payload with expectedSha256!
+      bigChip.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      const saveMenuBtn = await vi.waitFor(() => {
+        const item = document.body.querySelector<HTMLButtonElement>(
+          '.aui-menu [data-menu-id="save"]',
+        );
+        expect(item).not.toBeNull();
+        expect(item?.disabled).toBe(false);
+        return item!;
+      });
+      saveMenuBtn.click();
+      await vi.waitFor(() => {
+        expect(savedCalls).toHaveLength(1);
+      });
+      expect(savedCalls[0]).toMatchObject({
+        cwd: '/workspace/app',
+        relativePath: 'big.txt',
+        content: '\uFEFFedited-line1\r\nline2\r\n',
+        expectedSha256: 'sha-initial-full',
+      });
+      await vi.waitFor(() => {
+        expect(bigChip.dataset.dirty).toBe('false');
+        expect(bigChip.querySelector<HTMLElement>('.aui-dock__tab-dirty')?.hidden).toBe(true);
+      });
+
+      // Simulate external conflict -> Save from tab context menu triggers conflict banner, Overwrite anyway passes force: true
+      simulateConflict = true;
+      editor.value = 'conflicting-edit\n';
+      editor.dispatchEvent(new Event('input'));
+      bigChip.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      const saveConflictBtn = await vi.waitFor(() => {
+        const item = document.body.querySelector<HTMLButtonElement>(
+          '.aui-menu [data-menu-id="save"]',
+        );
+        expect(item).not.toBeNull();
+        return item!;
+      });
+      saveConflictBtn.click();
+
+      const overwriteBtn = await vi.waitFor(() => {
+        const b = container.querySelector<HTMLButtonElement>(
+          '.aui-file-viewer__conflict:not([hidden]) button[data-conflict-action="overwrite"]',
+        );
+        expect(b).not.toBeNull();
+        return b!;
+      });
+      overwriteBtn.click();
+      await vi.waitFor(() => {
+        expect(savedCalls).toHaveLength(3);
+      });
+      expect(savedCalls[2]?.force).toBe(true);
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector<HTMLElement>(`.aui-dock__chip[data-tab-id="${tabId}"]`)
+            ?.dataset.dirty,
+        ).toBe('false');
+      });
+
+      // Dirty close opens modal <dialog>: Cancel keeps tab open, Discard closes tab & dock!
+      editor.value = 'unsaved-final-edit\n';
+      editor.dispatchEvent(new Event('input'));
+      const closeBtn = container.querySelector<HTMLButtonElement>(
+        `.aui-dock__chip[data-tab-id="${tabId}"] .aui-dock__tab-close`,
+      )!;
+      closeBtn.click();
+
+      const cancelDlgBtn = await vi.waitFor(() => {
+        const b = document.body.querySelector<HTMLButtonElement>(
+          'dialog.aui-dialog[open] button[data-confirm-action="cancel"]',
+        );
+        expect(b).not.toBeNull();
+        return b!;
+      });
+      cancelDlgBtn.click();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(container.querySelector(`.aui-dock__chip[data-tab-id="${tabId}"]`)).not.toBeNull();
+
+      closeBtn.click();
+      const discardDlgBtn = await vi.waitFor(() => {
+        const b = document.body.querySelector<HTMLButtonElement>(
+          'dialog.aui-dialog[open] button[data-confirm-action="discard"]',
+        );
+        expect(b).not.toBeNull();
+        return b!;
+      });
+      discardDlgBtn.click();
+      await vi.waitFor(() => {
+        expect(container.querySelector(`.aui-dock__chip[data-tab-id="${tabId}"]`)).toBeNull();
+        expect(
+          container.querySelector<HTMLElement>('.aui-workbench')?.dataset.companionOpen,
+        ).toBe('false');
+      });
+    } finally {
+      panel.destroy();
+    }
+  });
+
+  it('parseWorkspaceFileError strips host Error in <toolName>: prefix before error code', () => {
+    expect(
+      parseWorkspaceFileError({
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: 'Error in app_write_workspace_file: CONFLICT_FILE_MODIFIED: File changed externally.',
+          },
+        ],
+      }),
+    ).toEqual({
+      code: 'CONFLICT_FILE_MODIFIED',
+      message: 'File changed externally.',
+    });
+
+    expect(
+      parseWorkspaceFileError({
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: 'Error in app_update_pinned_file: PIN_LIMIT_REACHED: Maximum 128 pinned files reached.',
+          },
+        ],
+        structuredContent: {
+          errorCode: 'PIN_LIMIT_REACHED',
+        },
+      }),
+    ).toEqual({
+      code: 'PIN_LIMIT_REACHED',
+      message: 'Maximum 128 pinned files reached.',
+    });
+  });
+
+  it('shows running, requires_action, and unread attention status on the Side Chat dock tab while another dock tab is active', async () => {
+    const app = createMockApp();
+    const container = makeHost();
+    const primarySess = makeSummary({
+      sessionId: '11111111-1111-4111-8111-111111111111',
+      title: 'Primary session',
+      state: 'idle',
+    });
+    const sideSessRunning = makeSummary({
+      sessionId: '22222222-2222-4222-8222-222222222222',
+      title: 'Side chat running',
+      state: 'running',
+    });
+    const wbSnap = makeWorkbenchSnapshot({
+      entrypoint: 'global',
+      focusedSessionId: primarySess.sessionId,
+      workspaceGroups: [
+        {
+          cwd: '/workspace/app',
+          sessionCount: 2,
+          runningCount: 1,
+          pendingActionCount: 0,
+          sessions: [primarySess, sideSessRunning],
+        },
+      ],
+      pinnedFiles: [
+        {
+          workspaceCwd: '/workspace/app',
+          relativePath: 'README.md',
+          name: 'README.md',
+          pinnedAt: 1000,
+        },
+      ],
+    });
+
+    vi.mocked(app.activateView).mockResolvedValue({
+      structuredContent: {
+        viewClass: 'workbench',
+        leaseScope: 'workbench',
+        entrypoint: 'global',
+        snapshot: wbSnap,
+      } as unknown as Record<string, unknown>,
+    });
+
+    vi.mocked(app.callActionTool).mockImplementation(async (name, args) => {
+      if (name === 'app_read_transcript') {
+        const target =
+          args?.sessionId === sideSessRunning.sessionId ? sideSessRunning : primarySess;
+        return {
+          structuredContent: {
+            session: target,
+            events: [],
+            latestSeq: 2,
+            hasMore: false,
+            pendingRequests: [],
+          },
+        };
+      }
+      if (name === 'app_send_session_message') {
+        return {
+          structuredContent: {
+            session: sideSessRunning,
+            turnId: 'turn-side-1',
+          },
+        };
+      }
+      if (name === 'app_read_workspace_file') {
+        return {
+          structuredContent: {
+            workspaceCwd: '/workspace/app',
+            relativePath: 'README.md',
+            mode: 'text',
+            content: '# Hello\n',
+            mimeType: 'text/markdown',
+            size: 8,
+            mtimeMs: 1000,
+            version: '1000:8',
+            offset: 0,
+            nextOffset: 8,
+            eof: true,
+            contentSha256: 'sha-readme',
+            editable: true,
+          },
+        };
+      }
+      return { structuredContent: {} };
+    });
+
+    const panel = PanelApp(container, app);
+    try {
+      app.ontoolresult?.({
+        content: [],
+        structuredContent: { mode: 'boot', protocolVersion: 2, launchTicket: 'lt_side_status' },
+      });
+
+      // Open right-panel Start guide -> pick Side Chat -> send a prompt so it tracks sideSessRunning
+      const openSideBtn = await vi.waitFor(() => {
+        const b = container.querySelector<HTMLButtonElement>(
+          'button[data-action="toggle-companion-split"]',
+        );
+        expect(b).not.toBeNull();
+        return b!;
+      });
+      openSideBtn.click();
+
+      const sideGuideBtn = await vi.waitFor(() => {
+        const b = container.querySelector<HTMLButtonElement>(
+          '.aui-dock-guide__entry[data-guide-entry="side-chat"]',
+        );
+        expect(b).not.toBeNull();
+        return b!;
+      });
+      sideGuideBtn.click();
+
+      const sideComposer = await vi.waitFor(() => {
+        const ta = container.querySelector<HTMLTextAreaElement>(
+          '.panel-companion-pane textarea.aui-composer__textarea',
+        );
+        expect(ta).not.toBeNull();
+        return ta!;
+      });
+      sideComposer.value = 'Check tests';
+      sideComposer.dispatchEvent(new Event('input'));
+      container
+        .querySelector<HTMLButtonElement>(
+          '.panel-companion-pane button[data-action="send"], .panel-companion-pane button.aui-composer__send, .panel-companion-pane button[type="submit"]',
+        )!
+        .click();
+
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector<HTMLElement>('.aui-dock__chip[data-tab-id="side-chat"]')?.dataset
+            .status,
+        ).toBe('running');
+      });
+
+      // Open pinned README.md tab so Side Chat moves to the background
+      container
+        .querySelector<HTMLButtonElement>(
+          '.aui-organizer-tree__pinned .aui-organizer__pinned-row[data-pinned-kind="file"] .aui-organizer__pinned-select',
+        )!
+        .click();
+
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector<HTMLElement>(
+            '.aui-dock__chip[data-tab-id="side-chat"] .aui-dock__tab',
+          )?.getAttribute('aria-selected'),
+        ).toBe('false');
+      });
+
+      // Side Chat transitions to requires_action -> tab status updates to requires_action
+      app.ontoolresult?.({
+        content: [],
+        structuredContent: makeWorkbenchSnapshot({
+          entrypoint: 'global',
+          stateRevision: 2,
+          workspaceGroups: [
+            {
+              cwd: '/workspace/app',
+              sessionCount: 2,
+              runningCount: 0,
+              pendingActionCount: 1,
+              sessions: [
+                primarySess,
+                makeSummary({
+                  ...sideSessRunning,
+                  state: 'requires_action',
+                  pendingRequestCount: 1,
+                }),
+              ],
+            },
+          ],
+          pinnedFiles: wbSnap.pinnedFiles,
+        }) as unknown as Record<string, unknown>,
+      });
+
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector<HTMLElement>('.aui-dock__chip[data-tab-id="side-chat"]')?.dataset
+            .status,
+        ).toBe('requires_action');
+      });
+
+      // Side Chat finishes -> while still in background, tab shows unread attention!
+      app.ontoolresult?.({
+        content: [],
+        structuredContent: makeWorkbenchSnapshot({
+          entrypoint: 'global',
+          stateRevision: 3,
+          workspaceGroups: [
+            {
+              cwd: '/workspace/app',
+              sessionCount: 2,
+              runningCount: 0,
+              pendingActionCount: 0,
+              sessions: [
+                primarySess,
+                makeSummary({
+                  ...sideSessRunning,
+                  state: 'idle',
+                  pendingRequestCount: 0,
+                }),
+              ],
+            },
+          ],
+          pinnedFiles: wbSnap.pinnedFiles,
+        }) as unknown as Record<string, unknown>,
+      });
+
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector<HTMLElement>('.aui-dock__chip[data-tab-id="side-chat"]')?.dataset
+            .status,
+        ).toBe('attention');
+      });
+
+      // Clicking back to Side Chat clears unread attention -> idle
+      container
+        .querySelector<HTMLButtonElement>(
+          '.aui-dock__chip[data-tab-id="side-chat"] .aui-dock__tab',
+        )!
+        .click();
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector<HTMLElement>('.aui-dock__chip[data-tab-id="side-chat"]')?.dataset
+            .status,
+        ).toBe('idle');
+      });
+    } finally {
+      panel.destroy();
+    }
+  });
+
+  it('isolates right-dock state per session and workspace while preserving opened pinned files across sessions and migrating draft docks on send', async () => {
+    const app = createMockApp();
+    const container = makeHost();
+    const sessionA1 = makeSummary({
+      sessionId: '11111111-1111-4111-8111-111111111111',
+      cwd: '/workspace/app',
+      title: 'App Session One',
+    });
+    const sessionA2 = makeSummary({
+      sessionId: '22222222-2222-4222-8222-222222222222',
+      cwd: '/workspace/app',
+      title: 'App Session Two',
+    });
+    const sessionB = makeSummary({
+      sessionId: '33333333-3333-4333-8333-333333333333',
+      cwd: '/workspace/docs',
+      title: 'Docs Session',
+    });
+    const createdSession = makeSummary({
+      sessionId: '44444444-4444-4444-8444-444444444444',
+      cwd: '/workspace/docs',
+      title: 'Created Docs Session',
+    });
+
+    let currentPinnedFiles = [
+      {
+        workspaceCwd: '/workspace/app',
+        relativePath: 'README.md',
+        name: 'README.md',
+        pinnedAt: 3000,
+      },
+    ];
+    let stateRevision = 1;
+
+    const wbSnap = makeWorkbenchSnapshot({
+      entrypoint: 'global',
+      defaultWorkspaceCwd: '/workspace/app',
+      workspaces: [
+        { path: '/workspace/app', hidden: false, addedAt: 1000, updatedAt: 1000 },
+        { path: '/workspace/docs', hidden: false, addedAt: 1000, updatedAt: 1000 },
+      ],
+      workspaceGroups: [
+        {
+          cwd: '/workspace/app',
+          sessionCount: 2,
+          runningCount: 0,
+          pendingActionCount: 0,
+          sessions: [sessionA1, sessionA2],
+        },
+        {
+          cwd: '/workspace/docs',
+          sessionCount: 1,
+          runningCount: 0,
+          pendingActionCount: 0,
+          sessions: [sessionB],
+        },
+      ],
+      pinnedFiles: currentPinnedFiles,
+    });
+
+    const filesMap: Record<string, string> = {
+      '/workspace/app::README.md': '# App Readme\n\nPinned guide.\n',
+      '/workspace/app::src/index.ts': 'export const appA = 1;\n',
+      '/workspace/docs::intro.md': '# Docs Intro\n\nDocs body.\n',
+    };
+
+    const sessionsById = new Map<string, SessionSummary>([
+      [sessionA1.sessionId, sessionA1],
+      [sessionA2.sessionId, sessionA2],
+      [sessionB.sessionId, sessionB],
+    ]);
+
+    vi.mocked(app.activateView).mockResolvedValue({
+      structuredContent: {
+        viewClass: 'workbench',
+        leaseScope: 'workbench',
+        entrypoint: 'global',
+        snapshot: wbSnap,
+      } as unknown as Record<string, unknown>,
+    });
+
+    vi.mocked(app.callActionTool).mockImplementation(async (name, args) => {
+      if (name === 'app_read_transcript') {
+        const sid = String(args?.sessionId ?? '');
+        const summary = sessionsById.get(sid) ?? sessionA1;
+        return {
+          structuredContent: {
+            status: 'live',
+            epochId: 'ep-iso',
+            stateRevision,
+            session: summary,
+            cursor: 1,
+            baseline: { epochId: 'ep-iso', scopeKey: 'recent:50', turnsRevision: 1 },
+            events: [],
+            pendingRequests: [],
+            turns: [],
+          },
+        };
+      }
+      if (name === 'app_list_workspace_directory') {
+        const cwd = String(args?.cwd ?? '');
+        const rel = String(args?.relativePath ?? '');
+        if (cwd === '/workspace/app' && rel === '') {
+          return {
+            structuredContent: {
+              workspaceCwd: cwd,
+              relativePath: '',
+              absolutePath: cwd,
+              truncated: false,
+              entries: [
+                { name: 'src', relativePath: 'src', kind: 'directory', hidden: false },
+                { name: 'README.md', relativePath: 'README.md', kind: 'file', hidden: false },
+              ],
+            },
+          };
+        }
+        if (cwd === '/workspace/app' && rel === 'src') {
+          return {
+            structuredContent: {
+              workspaceCwd: cwd,
+              relativePath: 'src',
+              absolutePath: `${cwd}/src`,
+              truncated: false,
+              entries: [
+                { name: 'index.ts', relativePath: 'src/index.ts', kind: 'file', hidden: false },
+              ],
+            },
+          };
+        }
+        if (cwd === '/workspace/docs' && rel === '') {
+          return {
+            structuredContent: {
+              workspaceCwd: cwd,
+              relativePath: '',
+              absolutePath: cwd,
+              truncated: false,
+              entries: [
+                { name: 'intro.md', relativePath: 'intro.md', kind: 'file', hidden: false },
+              ],
+            },
+          };
+        }
+        return {
+          structuredContent: {
+            workspaceCwd: cwd,
+            relativePath: rel,
+            absolutePath: `${cwd}/${rel}`,
+            truncated: false,
+            entries: [],
+          },
+        };
+      }
+      if (name === 'app_read_workspace_file') {
+        const cwd = String(args?.cwd ?? '');
+        const rel = String(args?.relativePath ?? '');
+        const content = filesMap[`${cwd}::${rel}`];
+        if (content === undefined) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'NOT_FOUND: Missing file.' }],
+            structuredContent: { errorCode: 'NOT_FOUND' },
+          };
+        }
+        const bytes = new TextEncoder().encode(content).byteLength;
+        return {
+          structuredContent: {
+            workspaceCwd: cwd,
+            relativePath: rel,
+            mode: 'text',
+            content,
+            mimeType: rel.endsWith('.md') ? 'text/markdown' : 'text/plain',
+            size: bytes,
+            mtimeMs: 1000,
+            version: `v1:${bytes}`,
+            offset: 0,
+            nextOffset: bytes,
+            eof: true,
+            contentSha256: `sha:${rel}`,
+            editable: true,
+          },
+        };
+      }
+      if (name === 'app_update_pinned_file') {
+        const cwd = String(args?.workspaceCwd ?? '');
+        const rel = String(args?.relativePath ?? '');
+        const pinned = Boolean(args?.pinned);
+        stateRevision += 1;
+        if (pinned) {
+          if (!currentPinnedFiles.some((f) => f.workspaceCwd === cwd && f.relativePath === rel)) {
+            currentPinnedFiles = [
+              {
+                workspaceCwd: cwd,
+                relativePath: rel,
+                name: rel.split('/').at(-1) || rel,
+                pinnedAt: Date.now(),
+              },
+              ...currentPinnedFiles,
+            ];
+          }
+        } else {
+          currentPinnedFiles = currentPinnedFiles.filter(
+            (f) => !(f.workspaceCwd === cwd && f.relativePath === rel),
+          );
+        }
+        return {
+          structuredContent: {
+            stateRevision,
+            pinnedFiles: currentPinnedFiles,
+          },
+        };
+      }
+      if (name === 'app_send_session_message') {
+        stateRevision += 1;
+        sessionsById.set(createdSession.sessionId, createdSession);
+        return {
+          structuredContent: {
+            status: 'settled',
+            turnId: 'turn-created-1',
+            session: createdSession,
+          },
+        };
+      }
+      return { structuredContent: {} };
+    });
+
+    const panel = PanelApp(container, app);
+    try {
+      app.ontoolresult?.({
+        content: [],
+        structuredContent: { mode: 'boot', protocolVersion: 2, launchTicket: 'lt_iso' },
+      });
+
+      const selectSession = async (sessionId: string) => {
+        const row = await vi.waitFor(() => {
+          const btn = container.querySelector<HTMLButtonElement>(
+            `.aui-organizer-tree .aui-organizer__row[data-session-id="${sessionId}"] .aui-organizer__row-select`,
+          );
+          expect(btn).not.toBeNull();
+          return btn!;
+        });
+        row.click();
+      };
+
+      const workbenchEl = () => container.querySelector<HTMLElement>('.aui-workbench')!;
+      const splitBtn = () =>
+        container.querySelector<HTMLButtonElement>('button[data-action="toggle-companion-split"]')!;
+      const readmeTabId = makeCanonicalFileTabId('/workspace/app', 'README.md');
+      const indexTabId = makeCanonicalFileTabId('/workspace/app', 'src/index.ts');
+
+      // 1. Open Session A1 (/workspace/app): Start -> Files opens pinned README.md + inline file tree;
+      // open non-pinned src/index.ts (with dirty edit!), close pinned README.md so step 2 tests pure non-pinned isolation, open Side Chat (with draft!), and fullscreen
+      await selectSession(sessionA1.sessionId);
+      expect(workbenchEl().dataset.companionOpen).toBe('false');
+
+      splitBtn().click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('.aui-dock-guide__entry[data-guide-entry="files"]')).not.toBeNull();
+      });
+      container
+        .querySelector<HTMLButtonElement>('.aui-dock-guide__entry[data-guide-entry="files"]')!
+        .click();
+      await vi.waitFor(() => {
+        expect(container.querySelector(`[role="tab"][data-value="${readmeTabId}"][aria-selected="true"]`)).not.toBeNull();
+        expect(container.querySelector('.aui-file-tree__item[data-path="src"]')).not.toBeNull();
+      });
+      container.querySelector<HTMLButtonElement>('.aui-file-tree__item[data-path="src"]')!.click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('.aui-file-tree__item[data-path="src/index.ts"]')).not.toBeNull();
+      });
+      container
+        .querySelector<HTMLButtonElement>('.aui-file-tree__item[data-path="src/index.ts"]')!
+        .click();
+      // Close pinned README.md before switching to Session B (step 5 re-opens pinned README.md to verify cross-session pin persistence)
+      container
+        .querySelector<HTMLButtonElement>(`.aui-dock__chip[data-tab-id="${readmeTabId}"] .aui-dock__tab-close`)!
+        .click();
+      const editorA = await vi.waitFor(() => {
+        const ta = container.querySelector<HTMLTextAreaElement>(
+          '.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor',
+        );
+        expect(ta?.value).toContain('export const appA = 1;');
+        return ta!;
+      });
+      editorA.value = 'export const dirtyInA1 = true;\n';
+      editorA.dispatchEvent(new Event('input'));
+      expect(
+        container.querySelector<HTMLElement>(`.aui-dock__chip[data-tab-id="${indexTabId}"]`)?.dataset
+          .dirty,
+      ).toBe('true');
+
+      // Open Side Chat in Session A1 and write a session-local draft
+      container.querySelector<HTMLButtonElement>('button[data-action="add-companion-tab"]')!.click();
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector('.aui-dock-guide__entry[data-guide-entry="side-chat"]'),
+        ).not.toBeNull();
+      });
+      container
+        .querySelector<HTMLButtonElement>('.aui-dock-guide__entry[data-guide-entry="side-chat"]')!
+        .click();
+      const compTextareaA1 = await vi.waitFor(() => {
+        const ta = container.querySelector<HTMLTextAreaElement>(
+          '.panel-companion-pane textarea.aui-composer__textarea',
+        );
+        expect(ta).not.toBeNull();
+        return ta!;
+      });
+      compTextareaA1.value = 'Side chat draft for A1';
+      compTextareaA1.dispatchEvent(new Event('input'));
+
+      // Enter fullscreen in Session A1
+      container
+        .querySelector<HTMLButtonElement>('button[data-action="toggle-companion-fullscreen"]')!
+        .click();
+      expect(workbenchEl().dataset.companionMode).toBe('fullscreen');
+
+      // 2. Switch to Session B (/workspace/docs, fresh) -> dock closes and resets fullscreen; opening it shows /workspace/docs and an EMPTY Side Chat!
+      await selectSession(sessionB.sessionId);
+      expect(workbenchEl().dataset.companionOpen).toBe('false');
+      expect(workbenchEl().dataset.companionMode).toBe('closed');
+      expect(container.querySelectorAll('.aui-dock [role="tab"]').length).toBe(0);
+
+      splitBtn().click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('.aui-dock-guide__entry[data-guide-entry="files"]')).not.toBeNull();
+      });
+      container
+        .querySelector<HTMLButtonElement>('.aui-dock-guide__entry[data-guide-entry="files"]')!
+        .click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('.aui-file-tree__row[data-path="intro.md"]')).not.toBeNull();
+      });
+
+      container.querySelector<HTMLButtonElement>('button[data-action="add-companion-tab"]')!.click();
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector('.aui-dock-guide__entry[data-guide-entry="side-chat"]'),
+        ).not.toBeNull();
+      });
+      container
+        .querySelector<HTMLButtonElement>('.aui-dock-guide__entry[data-guide-entry="side-chat"]')!
+        .click();
+      const compTextareaB = await vi.waitFor(() => {
+        const ta = container.querySelector<HTMLTextAreaElement>(
+          '.panel-companion-pane textarea.aui-composer__textarea',
+        );
+        expect(ta).not.toBeNull();
+        return ta!;
+      });
+      expect(compTextareaB.value).toBe('');
+      compTextareaB.value = 'Side chat draft for B';
+      compTextareaB.dispatchEvent(new Event('input'));
+
+      // 3. Switch to Session A2 (SAME /workspace/app workspace as A1!) -> isolated fresh closed dock!
+      await selectSession(sessionA2.sessionId);
+      expect(workbenchEl().dataset.companionOpen).toBe('false');
+      expect(container.querySelectorAll('.aui-dock [role="tab"]').length).toBe(0);
+
+      // 4. Switch back to Session A1 -> restores fullscreen, Files (/workspace/app), dirty src/index.ts, and Side Chat draft!
+      await selectSession(sessionA1.sessionId);
+      expect(workbenchEl().dataset.companionOpen).toBe('true');
+      expect(workbenchEl().dataset.companionMode).toBe('fullscreen');
+      expect(container.querySelector(`[role="tab"][data-value="${indexTabId}"]`)).not.toBeNull();
+      expect(
+        container.querySelector<HTMLElement>(`.aui-dock__chip[data-tab-id="${indexTabId}"]`)?.dataset
+          .dirty,
+      ).toBe('true');
+      expect(
+        container.querySelector<HTMLTextAreaElement>(
+          '.panel-companion-pane textarea.aui-composer__textarea',
+        )?.value,
+      ).toBe('Side chat draft for A1');
+      container.querySelector<HTMLButtonElement>(`[role="tab"][data-value="${indexTabId}"]`)!.click();
+      expect(
+        container.querySelector<HTMLTextAreaElement>(
+          '.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor',
+        )?.value,
+      ).toBe('export const dirtyInA1 = true;\n');
+
+      // Exit fullscreen in A1 so we can see sidebar Pinned section
+      container
+        .querySelector<HTMLButtonElement>('button[data-action="toggle-companion-fullscreen"]')!
+        .click();
+      expect(workbenchEl().dataset.companionMode).toBe('split');
+
+      // 5. Open pinned README.md in A1 and edit it -> switching to Session B AND fresh Session A2 preserves README.md open with its live edit!
+      container
+        .querySelector<HTMLButtonElement>(
+          '.aui-organizer-tree__pinned .aui-organizer__pinned-row[data-pinned-kind="file"] .aui-organizer__pinned-select',
+        )!
+        .click();
+      const readmeEditor = await vi.waitFor(() => {
+        const ta = container.querySelector<HTMLTextAreaElement>(
+          '.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor',
+        );
+        expect(ta?.value).toContain('# App Readme');
+        return ta!;
+      });
+      readmeEditor.value = '# Pinned cross-session edit\n';
+      readmeEditor.dispatchEvent(new Event('input'));
+
+      // Session B: keeps B's Files + B's Side Chat + carried pinned README.md, NEVER A1's non-pinned src/index.ts!
+      await selectSession(sessionB.sessionId);
+      expect(workbenchEl().dataset.companionOpen).toBe('true');
+      expect(container.querySelector(`[role="tab"][data-value="${readmeTabId}"]`)).not.toBeNull();
+      expect(container.querySelector(`[role="tab"][data-value="${indexTabId}"]`)).toBeNull();
+      expect(container.querySelector('[role="tab"][data-value="files"]')).not.toBeNull();
+      expect(container.querySelector('[role="tab"][data-value="side-chat"]')).not.toBeNull();
+      expect(
+        container.querySelector<HTMLTextAreaElement>(
+          '.panel-companion-pane textarea.aui-composer__textarea',
+        )?.value,
+      ).toBe('Side chat draft for B');
+      container.querySelector<HTMLButtonElement>(`[role="tab"][data-value="${readmeTabId}"]`)!.click();
+      expect(
+        container.querySelector<HTMLTextAreaElement>(
+          '.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor',
+        )?.value,
+      ).toBe('# Pinned cross-session edit\n');
+
+      // Session A2 (fresh unvisited): stays open showing ONLY carried pinned README.md!
+      await selectSession(sessionA2.sessionId);
+      expect(workbenchEl().dataset.companionOpen).toBe('true');
+      expect(
+        Array.from(container.querySelectorAll<HTMLElement>('.aui-dock [role="tab"]')).map(
+          (t) => t.dataset.value,
+        ),
+      ).toEqual([readmeTabId]);
+      expect(
+        container.querySelector<HTMLTextAreaElement>(
+          '.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor',
+        )?.value,
+      ).toBe('# Pinned cross-session edit\n');
+
+      // Explicitly closing dock in Session A2 is remembered when revisiting A2 later
+      container
+        .querySelector<HTMLButtonElement>('button[data-action="close-companion-split"]')!
+        .click();
+      expect(workbenchEl().dataset.companionOpen).toBe('false');
+      await selectSession(sessionA1.sessionId);
+      expect(workbenchEl().dataset.companionOpen).toBe('true');
+      await selectSession(sessionA2.sessionId);
+      expect(workbenchEl().dataset.companionOpen).toBe('false');
+
+      // 6. Unpinning README.md via tab right-click context menu in Session A1 keeps it open in A1 but stops cross-session carryover to Session B
+      await selectSession(sessionA1.sessionId);
+      const readmeChipA1 = container.querySelector<HTMLElement>(
+        `.aui-dock__chip[data-tab-id="${readmeTabId}"]`,
+      )!;
+      expect(readmeChipA1.dataset.pinned).toBe('true');
+      readmeChipA1.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      const unpinItem = await vi.waitFor(() => {
+        const item = document.body.querySelector<HTMLButtonElement>(
+          '.aui-menu [data-menu-id="toggle-pin"]',
+        );
+        expect(item?.textContent).toBe('Unpin');
+        return item!;
+      });
+      unpinItem.click();
+      await vi.waitFor(() => {
+        expect(container.querySelector<HTMLElement>('.aui-organizer-tree__pinned')?.hidden).toBe(
+          true,
+        );
+        expect(readmeChipA1.dataset.pinned).toBe('false');
+      });
+      // Still open in A1
+      expect(container.querySelector(`[role="tab"][data-value="${readmeTabId}"]`)).not.toBeNull();
+      // No longer carried over into Session B!
+      await selectSession(sessionB.sessionId);
+      expect(container.querySelector(`[role="tab"][data-value="${readmeTabId}"]`)).toBeNull();
+
+      // 7. Re-pinning README.md via tab right-click menu in A1 resumes carryover; closing it in Session B closes it globally across sessions!
+      await selectSession(sessionA1.sessionId);
+      const readmeChipAgain = container.querySelector<HTMLElement>(
+        `.aui-dock__chip[data-tab-id="${readmeTabId}"]`,
+      )!;
+      readmeChipAgain.dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true }),
+      );
+      const repinItem = await vi.waitFor(() => {
+        const item = document.body.querySelector<HTMLButtonElement>(
+          '.aui-menu [data-menu-id="toggle-pin"]',
+        );
+        expect(item?.textContent).toBe('Pin');
+        return item!;
+      });
+      repinItem.click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('.aui-organizer-tree__pinned')?.textContent).toContain(
+          'README.md',
+        );
+        expect(readmeChipAgain.dataset.pinned).toBe('true');
+      });
+      await selectSession(sessionB.sessionId);
+      expect(container.querySelector(`[role="tab"][data-value="${readmeTabId}"]`)).not.toBeNull();
+      container
+        .querySelector<HTMLButtonElement>(
+          `.aui-dock__chip[data-tab-id="${readmeTabId}"] .aui-dock__tab-close`,
+        )!
+        .click();
+      const discardBtn = await vi.waitFor(() => {
+        const b = document.body.querySelector<HTMLButtonElement>(
+          'dialog.aui-dialog[open] button[data-confirm-action="discard"]',
+        );
+        expect(b).not.toBeNull();
+        return b!;
+      });
+      discardBtn.click();
+      await vi.waitFor(() => {
+        expect(container.querySelector(`[role="tab"][data-value="${readmeTabId}"]`)).toBeNull();
+      });
+      await selectSession(sessionA1.sessionId);
+      expect(container.querySelector(`[role="tab"][data-value="${readmeTabId}"]`)).toBeNull();
+
+      // 8. Primary draft -> materialization migrates the draft's right dock cleanly to the newly created session!
+      container
+        .querySelector<HTMLButtonElement>(
+          '.aui-organizer__group[data-group-key="/workspace/docs"] button[data-group-action="new"]',
+        )!
+        .click();
+      expect(workbenchEl().dataset.companionOpen).toBe('false');
+      splitBtn().click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('.aui-dock-guide__entry[data-guide-entry="files"]')).not.toBeNull();
+      });
+      container
+        .querySelector<HTMLButtonElement>('.aui-dock-guide__entry[data-guide-entry="files"]')!
+        .click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('.aui-file-tree__row[data-path="intro.md"]')).not.toBeNull();
+      });
+
+      const primaryTa = container.querySelector<HTMLTextAreaElement>(
+        '.panel-primary-pane textarea.aui-composer__textarea',
+      )!;
+      primaryTa.value = 'Create docs session';
+      primaryTa.dispatchEvent(new Event('input'));
+      container
+        .querySelector<HTMLButtonElement>(
+          '.panel-primary-pane button[data-action="send"], .panel-primary-pane button.aui-composer__send, .panel-primary-pane button[type="submit"]',
+        )!
+        .click();
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector(
+            `.aui-organizer__row[data-session-id="${createdSession.sessionId}"]`,
+          ),
+        ).not.toBeNull();
+      });
+      // Right dock stayed open with Files migrated to the new session!
+      expect(workbenchEl().dataset.companionOpen).toBe('true');
+      expect(container.querySelector('[role="tab"][data-value="files"]')).not.toBeNull();
+      // Round-trip away and back to createdSession preserves its migrated dock
+      await selectSession(sessionA2.sessionId);
+      expect(workbenchEl().dataset.companionOpen).toBe('false');
+      await selectSession(createdSession.sessionId);
+      expect(workbenchEl().dataset.companionOpen).toBe('true');
+      expect(container.querySelector('[role="tab"][data-value="files"]')).not.toBeNull();
+    } finally {
+      panel.destroy();
+    }
+  });
+
+  it('supports VS Code file-tree context menus, inline create/rename, drag-and-drop move, reveal in file manager, and consistent file/Files tab context menus', async () => {
+    const app = createMockApp();
+    const container = makeHost();
+    Object.defineProperty(container, 'clientWidth', { value: 1280, configurable: true });
+
+    const wsCwd = '/workspace/app';
+    const sessionA = makeSummary({
+      sessionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      cwd: wsCwd,
+      title: 'Tree Ops Session',
+    });
+
+    const filesMap = new Map<string, string>([
+      ['README.md', '# App Readme\n'],
+      ['docs/README.md', '# Docs Readme\n'],
+      ['src/index.ts', 'export const x = 1;\n'],
+    ]);
+    const dirsSet = new Set<string>(['', 'src', 'docs']);
+    let pinnedFiles: Array<{
+      workspaceCwd: string;
+      relativePath: string;
+      name: string;
+      pinnedAt: number;
+    }> = [
+      { workspaceCwd: wsCwd, relativePath: 'README.md', name: 'README.md', pinnedAt: 1000 },
+    ];
+    let stateRev = 10;
+    const revealedCalls: Array<{ cwd: string; relativePath?: string }> = [];
+
+    const listDirEntries = (rel: string) => {
+      const prefix = rel ? `${rel}/` : '';
+      const entries: Array<{
+        name: string;
+        relativePath: string;
+        kind: 'directory' | 'file';
+        hidden: boolean;
+      }> = [];
+      const seen = new Set<string>();
+      for (const d of dirsSet) {
+        if (!d || d === rel) continue;
+        if (prefix ? d.startsWith(prefix) : true) {
+          const rest = prefix ? d.slice(prefix.length) : d;
+          if (!rest.includes('/') && !seen.has(`d:${rest}`)) {
+            seen.add(`d:${rest}`);
+            entries.push({
+              name: rest,
+              relativePath: d,
+              kind: 'directory',
+              hidden: rest.startsWith('.'),
+            });
+          }
+        }
+      }
+      for (const f of filesMap.keys()) {
+        if (prefix ? f.startsWith(prefix) : true) {
+          const rest = prefix ? f.slice(prefix.length) : f;
+          if (!rest.includes('/') && !seen.has(`f:${rest}`)) {
+            seen.add(`f:${rest}`);
+            entries.push({
+              name: rest,
+              relativePath: f,
+              kind: 'file',
+              hidden: rest.startsWith('.'),
+            });
+          }
+        }
+      }
+      return entries.sort((a, b) =>
+        a.kind !== b.kind ? (a.kind === 'directory' ? -1 : 1) : a.name.localeCompare(b.name),
+      );
+    };
+
+    const initialSnap = makeWorkbenchSnapshot({
+      defaultWorkspaceCwd: wsCwd,
+      workspaces: [{ path: wsCwd, hidden: false, addedAt: 1, lastUsedAt: 1 }],
+      workspaceGroups: [
+        {
+          cwd: wsCwd,
+          sessionCount: 1,
+          runningCount: 0,
+          pendingActionCount: 0,
+          sessions: [sessionA],
+        },
+      ],
+      pinnedFiles,
+      stateRevision: stateRev,
+    });
+
+    vi.mocked(app.activateView).mockResolvedValueOnce({
+      structuredContent: {
+        leaseToken: 'ls_tree_ops_1',
+        leaseScope: 'workbench',
+        snapshot: initialSnap,
+      },
+    });
+
+    vi.mocked(app.callActionTool).mockImplementation(async (name, args = {}) => {
+      if (name === 'app_list_workspace_directory') {
+        const rel = typeof args.relativePath === 'string' ? args.relativePath : '';
+        return {
+          structuredContent: {
+            workspaceCwd: wsCwd,
+            relativePath: rel,
+            absolutePath: rel ? `${wsCwd}/${rel}` : wsCwd,
+            entries: listDirEntries(rel),
+            truncated: false,
+          },
+        };
+      }
+      if (name === 'app_read_workspace_file') {
+        const rel = String(args.relativePath ?? '');
+        const content = filesMap.get(rel);
+        if (content === undefined) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `NOT_FOUND: ${rel}` }],
+            structuredContent: { errorCode: 'NOT_FOUND' },
+          };
+        }
+        return {
+          structuredContent: {
+            workspaceCwd: wsCwd,
+            relativePath: rel,
+            mode: 'text',
+            content,
+            mimeType: rel.endsWith('.md') ? 'text/markdown' : 'text/typescript',
+            size: content.length,
+            mtimeMs: 1000,
+            version: `1000:${content.length}`,
+            offset: 0,
+            nextOffset: content.length,
+            eof: true,
+            contentSha256: `sha:${rel}`,
+            editable: true,
+          },
+        };
+      }
+      if (name === 'app_create_workspace_file') {
+        const rel = String(args.relativePath ?? '');
+        filesMap.set(rel, '');
+        return {
+          structuredContent: {
+            workspaceCwd: wsCwd,
+            relativePath: rel,
+            kind: 'file',
+            name: rel.split('/').at(-1) ?? rel,
+          },
+        };
+      }
+      if (name === 'app_create_workspace_directory') {
+        const rel = String(args.relativePath ?? '');
+        dirsSet.add(rel);
+        return {
+          structuredContent: {
+            workspaceCwd: wsCwd,
+            relativePath: rel,
+            kind: 'directory',
+            name: rel.split('/').at(-1) ?? rel,
+          },
+        };
+      }
+      if (name === 'app_rename_workspace_entry') {
+        const oldRel = String(args.oldRelativePath ?? '');
+        const newRel = String(args.newRelativePath ?? '');
+        const isDir = dirsSet.has(oldRel);
+        if (isDir) {
+          dirsSet.delete(oldRel);
+          dirsSet.add(newRel);
+          for (const [k, v] of Array.from(filesMap.entries())) {
+            if (k.startsWith(`${oldRel}/`)) {
+              filesMap.delete(k);
+              filesMap.set(`${newRel}${k.slice(oldRel.length)}`, v);
+            }
+          }
+        } else {
+          const content = filesMap.get(oldRel) ?? '';
+          filesMap.delete(oldRel);
+          filesMap.set(newRel, content);
+        }
+        let pinsChanged = false;
+        pinnedFiles = pinnedFiles.map((pf) => {
+          if (pf.relativePath === oldRel) {
+            pinsChanged = true;
+            return { ...pf, relativePath: newRel, name: newRel.split('/').at(-1) ?? newRel };
+          }
+          if (isDir && pf.relativePath.startsWith(`${oldRel}/`)) {
+            pinsChanged = true;
+            const next = `${newRel}${pf.relativePath.slice(oldRel.length)}`;
+            return { ...pf, relativePath: next, name: next.split('/').at(-1) ?? next };
+          }
+          return pf;
+        });
+        if (pinsChanged) stateRev += 1;
+        return {
+          structuredContent: {
+            workspaceCwd: wsCwd,
+            oldRelativePath: oldRel,
+            newRelativePath: newRel,
+            kind: isDir ? 'directory' : 'file',
+            name: newRel.split('/').at(-1) ?? newRel,
+            ...(pinsChanged ? { pinnedFiles, stateRevision: stateRev } : {}),
+          },
+        };
+      }
+      if (name === 'app_reveal_in_file_manager') {
+        revealedCalls.push({
+          cwd: String(args.cwd ?? ''),
+          ...(typeof args.relativePath === 'string' ? { relativePath: args.relativePath } : {}),
+        });
+        return {
+          structuredContent: {
+            workspaceCwd: wsCwd,
+            relativePath: typeof args.relativePath === 'string' ? args.relativePath : '',
+            revealedPath: args.relativePath ? `${wsCwd}/${args.relativePath}` : wsCwd,
+          },
+        };
+      }
+      if (name === 'app_update_pinned_file') {
+        const rel = String(args.relativePath ?? '');
+        const cwd = String(args.workspaceCwd ?? wsCwd);
+        if (args.pinned) {
+          if (!pinnedFiles.some((pf) => pf.workspaceCwd === cwd && pf.relativePath === rel)) {
+            pinnedFiles = [
+              {
+                workspaceCwd: cwd,
+                relativePath: rel,
+                name: rel.split('/').at(-1) ?? rel,
+                pinnedAt: Date.now(),
+              },
+              ...pinnedFiles,
+            ];
+          }
+        } else {
+          pinnedFiles = pinnedFiles.filter(
+            (pf) => !(pf.workspaceCwd === cwd && pf.relativePath === rel),
+          );
+        }
+        stateRev += 1;
+        return {
+          structuredContent: {
+            pinned: Boolean(args.pinned),
+            pinnedFiles,
+            stateRevision: stateRev,
+          },
+        };
+      }
+      if (name === 'app_read_transcript') {
+        return {
+          structuredContent: {
+            status: 'live',
+            session: sessionA,
+            turns: [],
+            events: [],
+            cursor: 0,
+            hasMoreTurns: false,
+            pendingRequests: [],
+          },
+        };
+      }
+      return { structuredContent: {} };
+    });
+
+    const panel = PanelApp(container, app);
+    try {
+      app.ontoolresult?.({
+        content: [],
+        structuredContent: { mode: 'boot', protocolVersion: 2, launchTicket: 'lt_tree_ops_1' },
+      });
+
+      await vi.waitFor(() => {
+        expect(container.querySelector('.aui-workbench')).not.toBeNull();
+      });
+
+      // Verify Settings icon appears to the left of the right-panel toggle button in primary header actions
+      const headerActions = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('.panel-primary-pane .panel-header-actions > button'),
+      ).map((b) => b.dataset.action);
+      expect(headerActions.indexOf('open-preferences')).toBeGreaterThan(-1);
+      expect(headerActions.indexOf('toggle-companion-split')).toBeGreaterThan(
+        headerActions.indexOf('open-preferences'),
+      );
+
+      // Open right dock -> Files
+      container
+        .querySelector<HTMLButtonElement>('button[data-action="toggle-companion-split"]')!
+        .click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('.aui-dock-guide__entry[data-guide-entry="files"]')).not.toBeNull();
+      });
+      container
+        .querySelector<HTMLButtonElement>('.aui-dock-guide__entry[data-guide-entry="files"]')!
+        .click();
+      await vi.waitFor(() => {
+        expect(container.querySelector('.aui-file-tree__row[data-path="README.md"]')).not.toBeNull();
+      });
+
+      // 1. Open pinned README.md and edit it (dirty buffer)
+      container
+        .querySelector<HTMLButtonElement>('.aui-file-tree__item[data-path="README.md"]')!
+        .click();
+      const editor = await vi.waitFor(() => {
+        const ta = container.querySelector<HTMLTextAreaElement>(
+          '.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor',
+        );
+        expect(ta?.value).toBe('# App Readme\n');
+        return ta!;
+      });
+      editor.value = '# Dirty edit preserved across move & rename\n';
+      editor.dispatchEvent(new Event('input'));
+
+      // 2. Verify file tab title right-click menu matches file node options (+ Save, Pin/Unpin, Reveal in Files, Close)
+      const readmeTabId = makeCanonicalFileTabId(wsCwd, 'README.md');
+      const readmeChip = container.querySelector<HTMLElement>(
+        `.aui-dock__chip[data-tab-id="${readmeTabId}"]`,
+      )!;
+      readmeChip.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      const tabMenuIds = Array.from(
+        document.body.querySelectorAll<HTMLElement>('.aui-menu:not([hidden]) [data-menu-id]'),
+      ).map((el) => el.dataset.menuId);
+      expect(tabMenuIds).toEqual([
+        'save',
+        'toggle-pin',
+        'new-file',
+        'new-folder',
+        'reveal-in-file-manager',
+        'reveal-in-files',
+        'copy-absolute-path',
+        'copy-relative-path',
+        'rename',
+        'close',
+        'close-others',
+        'close-right',
+      ]);
+
+      // Click Reveal in File Explorer from tab context menu
+      document.body
+        .querySelector<HTMLButtonElement>('.aui-menu:not([hidden]) [data-menu-id="reveal-in-file-manager"]')!
+        .click();
+      await vi.waitFor(() => {
+        expect(revealedCalls).toEqual([{ cwd: wsCwd, relativePath: 'README.md' }]);
+      });
+
+      // Click Rename from file tab title context menu -> opens inline navigator & renames README.md -> GUIDE.md while preserving dirty buffer + pin!
+      readmeChip.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      document.body
+        .querySelector<HTMLButtonElement>('.aui-menu:not([hidden]) [data-menu-id="rename"]')!
+        .click();
+      const renameInput = await vi.waitFor(() => {
+        const inp = container.querySelector<HTMLInputElement>(
+          'input[data-tree-edit-input="rename"]',
+        );
+        expect(inp?.value).toBe('README.md');
+        return inp!;
+      });
+      renameInput.value = 'GUIDE.md';
+      renameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+
+      const guideTabId = makeCanonicalFileTabId(wsCwd, 'GUIDE.md');
+      await vi.waitFor(() => {
+        expect(container.querySelector(`[role="tab"][data-value="${guideTabId}"]`)).not.toBeNull();
+        expect(container.querySelector(`[role="tab"][data-value="${readmeTabId}"]`)).toBeNull();
+        expect(container.querySelector('.aui-organizer-tree__pinned')?.textContent).toContain(
+          'GUIDE.md',
+        );
+      });
+      expect(
+        container.querySelector<HTMLTextAreaElement>(
+          '.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor',
+        )?.value,
+      ).toBe('# Dirty edit preserved across move & rename\n');
+
+      // 3. Open standalone Files tab via GUIDE.md tab context menu ("Reveal in Files"), verify Files tab title context menu, create a new file inside `src`, and drag-drop GUIDE.md into `docs`!
+      const guideChip = container.querySelector<HTMLElement>(
+        `.aui-dock__chip[data-tab-id="${guideTabId}"]`,
+      )!;
+      guideChip.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      document.body
+        .querySelector<HTMLButtonElement>('.aui-menu:not([hidden]) [data-menu-id="reveal-in-files"]')!
+        .click();
+      const filesTab = await vi.waitFor(() => {
+        const tab = container.querySelector<HTMLButtonElement>('[role="tab"][data-value="files"]');
+        expect(tab).not.toBeNull();
+        return tab!;
+      });
+      filesTab.click();
+      filesTab.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      const filesTabMenuIds = Array.from(
+        document.body.querySelectorAll<HTMLElement>('.aui-menu:not([hidden]) [data-menu-id]'),
+      ).map((el) => el.dataset.menuId);
+      expect(filesTabMenuIds).toEqual([
+        'new-file',
+        'new-folder',
+        'reveal-in-file-manager',
+        'copy-absolute-path',
+        'close',
+        'close-others',
+        'close-right',
+      ]);
+      // Dismiss menu via Escape
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+
+      // Drag GUIDE.md onto `docs` directory in Files tree -> moves to docs/GUIDE.md, remaps open dirty tab + pinned item!
+      const makeDragEvent = (type: string) => {
+        const ev = new Event(type, { bubbles: true, cancelable: true }) as DragEvent;
+        Object.defineProperty(ev, 'dataTransfer', {
+          value: { effectAllowed: '', dropEffect: '', setData: vi.fn() },
+        });
+        return ev;
+      };
+      const guideRow = await vi.waitFor(() => {
+        const r = container.querySelector<HTMLElement>(
+          '.aui-files-page .aui-file-tree__row[data-path="GUIDE.md"]',
+        );
+        expect(r).not.toBeNull();
+        return r!;
+      });
+      const docsRow = container.querySelector<HTMLElement>(
+        '.aui-files-page .aui-file-tree__row[data-path="docs"]',
+      )!;
+      guideRow.dispatchEvent(makeDragEvent('dragstart'));
+      docsRow.dispatchEvent(makeDragEvent('dragover'));
+      docsRow.dispatchEvent(makeDragEvent('drop'));
+
+      const movedTabId = makeCanonicalFileTabId(wsCwd, 'docs/GUIDE.md');
+      await vi.waitFor(() => {
+        expect(container.querySelector(`[role="tab"][data-value="${movedTabId}"]`)).not.toBeNull();
+        expect(container.querySelector(`[role="tab"][data-value="${guideTabId}"]`)).toBeNull();
+        expect(
+          container.querySelector('.aui-files-page .aui-file-tree__row[data-path="docs/GUIDE.md"]'),
+        ).not.toBeNull();
+      });
+
+      // Right-click `src` directory -> New File -> creates `src/utils.ts` and opens it in a tab
+      const srcRow = container.querySelector<HTMLElement>(
+        '.aui-files-page .aui-file-tree__row[data-path="src"]',
+      )!;
+      srcRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      document.body
+        .querySelector<HTMLButtonElement>('.aui-menu:not([hidden]) [data-menu-id="new-file"]')!
+        .click();
+      const createInput = await vi.waitFor(() => {
+        const inp = container.querySelector<HTMLInputElement>(
+          'input[data-tree-edit-input="create-file"]',
+        );
+        expect(inp).not.toBeNull();
+        return inp!;
+      });
+      createInput.value = 'utils.ts';
+      createInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      const utilsTabId = makeCanonicalFileTabId(wsCwd, 'src/utils.ts');
+      await vi.waitFor(() => {
+        expect(container.querySelector(`[role="tab"][data-value="${utilsTabId}"]`)).not.toBeNull();
+      });
+
+      // 4. Duplicate filename disambiguation (VS Code style): open docs/README.md + create root README.md -> both tabs AND pinned sidebar show distinguishing paths, and closing one clears them!
+      filesMap.set('README.md', '# Root Readme\n');
+      filesTab.click();
+      // Open docs/README.md (docs is already expanded from drag-drop above)
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector('.aui-files-page .aui-file-tree__item[data-path="docs/README.md"]'),
+        ).not.toBeNull();
+      });
+      container
+        .querySelector<HTMLButtonElement>(
+          '.aui-files-page .aui-file-tree__item[data-path="docs/README.md"]',
+        )!
+        .click();
+      const docsReadmeTabId = makeCanonicalFileTabId(wsCwd, 'docs/README.md');
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector(`.aui-dock__chip[data-tab-id="${docsReadmeTabId}"]`),
+        ).not.toBeNull();
+      });
+      // Only 1 README.md open -> no description suffix yet
+      expect(
+        container.querySelector<HTMLElement>(
+          `.aui-dock__chip[data-tab-id="${docsReadmeTabId}"] .aui-dock__tab-desc`,
+        )?.hidden,
+      ).toBe(true);
+
+      // Pin docs/README.md (only 1 pinned README.md), then also open root README.md -> BOTH tabs AND pinned docs/README.md show path suffixes!
+      const docsChip = container.querySelector<HTMLElement>(
+        `.aui-dock__chip[data-tab-id="${docsReadmeTabId}"]`,
+      )!;
+      docsChip.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      document.body
+        .querySelector<HTMLButtonElement>('.aui-menu:not([hidden]) [data-menu-id="toggle-pin"]')!
+        .click();
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector(
+            `.aui-organizer-tree__pinned [data-pinned-file-id="${docsReadmeTabId}"]`,
+          ),
+        ).not.toBeNull();
+      });
+      // Only 1 README.md exists so Pinned row has no suffix yet
+      expect(
+        container.querySelector<HTMLElement>(
+          `.aui-organizer-tree__pinned [data-pinned-file-id="${docsReadmeTabId}"] .aui-organizer__pinned-suffix`,
+        )?.hidden,
+      ).toBe(true);
+
+      filesTab.click();
+      // Reload files root so root README.md appears, then open it
+      container
+        .querySelector<HTMLButtonElement>('.aui-files-page button[data-files-action="reload"]')!
+        .click();
+      const rootReadmeItem = await vi.waitFor(() => {
+        const btn = container.querySelector<HTMLButtonElement>(
+          '.aui-files-page .aui-file-tree__item[data-path="README.md"]',
+        );
+        expect(btn).not.toBeNull();
+        return btn!;
+      });
+      rootReadmeItem.click();
+      const rootReadmeTabId = makeCanonicalFileTabId(wsCwd, 'README.md');
+      await vi.waitFor(() => {
+        const rootDesc = container.querySelector<HTMLElement>(
+          `.aui-dock__chip[data-tab-id="${rootReadmeTabId}"] .aui-dock__tab-desc`,
+        );
+        const docsDesc = container.querySelector<HTMLElement>(
+          `.aui-dock__chip[data-tab-id="${docsReadmeTabId}"] .aui-dock__tab-desc`,
+        );
+        const pinnedDocsSuffix = container.querySelector<HTMLElement>(
+          `.aui-organizer-tree__pinned [data-pinned-file-id="${docsReadmeTabId}"] .aui-organizer__pinned-suffix`,
+        );
+        expect(rootDesc?.hidden).toBe(false);
+        expect(rootDesc?.textContent).toBe('app');
+        expect(docsDesc?.hidden).toBe(false);
+        expect(docsDesc?.textContent).toBe('docs');
+        expect(pinnedDocsSuffix?.hidden).toBe(false);
+        expect(pinnedDocsSuffix?.textContent).toBe('docs');
+      });
+
+      // Closing root README.md clears the duplicate-filename suffix on BOTH the remaining tab AND the Pinned row!
+      container
+        .querySelector<HTMLButtonElement>(
+          `.aui-dock__chip[data-tab-id="${rootReadmeTabId}"] .aui-dock__tab-close`,
+        )!
+        .click();
+      await vi.waitFor(() => {
+        const docsDesc = container.querySelector<HTMLElement>(
+          `.aui-dock__chip[data-tab-id="${docsReadmeTabId}"] .aui-dock__tab-desc`,
+        );
+        const pinnedDocsSuffix = container.querySelector<HTMLElement>(
+          `.aui-organizer-tree__pinned [data-pinned-file-id="${docsReadmeTabId}"] .aui-organizer__pinned-suffix`,
+        );
+        expect(docsDesc?.hidden).toBe(true);
+        expect(docsDesc?.textContent).toBe('');
+        expect(pinnedDocsSuffix?.hidden).toBe(true);
+        expect(pinnedDocsSuffix?.textContent).toBe('');
+      });
+    } finally {
+      panel.destroy();
+    }
+  });
+
+  it('supports platform-aware Delete in file tree (WSL/Linux permanent confirm dialog vs Windows Recycle Bin + Shift permanent delete), Files navigation pinned-tab opening + inline tree, Extra Files entrypoint boot, and aux_pane workspace auto-alignment', async () => {
+    const wsHagency = '/workspace/hagency-kit';
+    const wsPsy = '/workspace/psycheval';
+
+    // --- Part A: WSL/Linux permanent delete + Windows Recycle Bin + Shift live toggle ---
+    const runDeleteScenario = async (supportsRecycleBin: boolean) => {
+      const app = createMockApp();
+      const container = makeHost();
+      Object.defineProperty(container, 'clientWidth', { value: 1280, configurable: true });
+      const deletedCalls: Array<Record<string, unknown>> = [];
+      let files = new Set(['README.md', 'docs/spec.md']);
+      let pinned = [
+        {
+          workspaceCwd: wsHagency,
+          relativePath: 'README.md',
+          name: 'README.md',
+          pinnedAt: 1000,
+        },
+      ];
+      let rev = 10;
+
+      vi.mocked(app.callActionTool).mockImplementation(async (name, args = {}) => {
+        if (name === 'app_list_workspace_directory') {
+          const rel = String(args.relativePath ?? '');
+          if (rel === '') {
+            return {
+              structuredContent: {
+                workspaceCwd: wsHagency,
+                relativePath: '',
+                truncated: false,
+                entries: [
+                  ...(Array.from(files).some((p) => p.startsWith('docs/'))
+                    ? [{ name: 'docs', relativePath: 'docs', kind: 'directory', hidden: false }]
+                    : []),
+                  ...(files.has('README.md')
+                    ? [{ name: 'README.md', relativePath: 'README.md', kind: 'file', hidden: false }]
+                    : []),
+                ],
+              },
+            };
+          }
+          return {
+            structuredContent: {
+              workspaceCwd: wsHagency,
+              relativePath: rel,
+              truncated: false,
+              entries: files.has('docs/spec.md')
+                ? [{ name: 'spec.md', relativePath: 'docs/spec.md', kind: 'file', hidden: false }]
+                : [],
+            },
+          };
+        }
+        if (name === 'app_read_workspace_file') {
+          return {
+            structuredContent: {
+              workspaceCwd: wsHagency,
+              relativePath: String(args.relativePath),
+              mode: 'text',
+              content: '# Hello\n',
+              size: 8,
+              mtimeMs: 1000,
+              version: '1000:8',
+              offset: 0,
+              nextOffset: 8,
+              eof: true,
+              contentSha256: 'sha1',
+              editable: true,
+            },
+          };
+        }
+        if (name === 'app_delete_workspace_entry') {
+          deletedCalls.push({ ...args });
+          const rel = String(args.relativePath);
+          const isDir = rel === 'docs';
+          for (const f of Array.from(files)) {
+            if (f === rel || (isDir && f.startsWith(`${rel}/`))) {
+              files.delete(f);
+            }
+          }
+          pinned = pinned.filter(
+            (p) => !(p.relativePath === rel || (isDir && p.relativePath.startsWith(`${rel}/`))),
+          );
+          rev += 1;
+          return {
+            structuredContent: {
+              workspaceCwd: wsHagency,
+              relativePath: rel,
+              kind: isDir ? 'directory' : 'file',
+              permanent: Boolean(args.permanent),
+              pinnedFiles: [...pinned],
+              stateRevision: rev,
+            },
+          };
+        }
+        return { structuredContent: {} };
+      });
+
+      const snap = makeWorkbenchSnapshot({
+        entrypoint: 'global',
+        defaultWorkspaceCwd: wsHagency,
+        supportsRecycleBin,
+        workspaces: [{ path: wsHagency, hidden: false, addedAt: 1, updatedAt: 1 }],
+        workspaceGroups: [
+          { cwd: wsHagency, sessionCount: 0, runningCount: 0, pendingActionCount: 0, sessions: [] },
+        ],
+        pinnedFiles: [...pinned],
+      });
+
+      const panel = PanelApp(container, app);
+      try {
+        app.ontoolresult?.({
+          content: [],
+          structuredContent: snap as unknown as Record<string, unknown>,
+        });
+        await vi.waitFor(() => {
+          expect(container.querySelector('button[data-action="toggle-companion-split"]')).not.toBeNull();
+        });
+
+        // Open right-panel navigation -> click Files -> because README.md is pinned in wsHagency,
+        // it opens README.md tab + shows the right-side inline file tree!
+        container.querySelector<HTMLButtonElement>('button[data-action="toggle-companion-split"]')!.click();
+        await vi.waitFor(() => {
+          expect(container.querySelector('[data-guide-entry="files"]')).not.toBeNull();
+        });
+        container.querySelector<HTMLButtonElement>('[data-guide-entry="files"]')!.click();
+
+        const readmeTabId = makeCanonicalFileTabId(wsHagency, 'README.md');
+        await vi.waitFor(() => {
+          expect(container.querySelector(`[role="tab"][data-value="${readmeTabId}"][aria-selected="true"]`)).not.toBeNull();
+          expect(container.querySelector('.aui-file-nav--inline .aui-file-tree__row[data-path="README.md"]')).not.toBeNull();
+        });
+
+        const readmeRow = container.querySelector<HTMLElement>(
+          '.aui-file-nav--inline .aui-file-tree__row[data-path="README.md"]',
+        )!;
+        readmeRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+        const deleteMenuItem = document.body.querySelector<HTMLButtonElement>(
+          '.aui-menu:not([hidden]) [data-menu-id="delete"]',
+        )!;
+
+        if (!supportsRecycleBin) {
+          // WSL/Linux: always Delete Permanently + <dialog> secondary confirmation
+          expect(deleteMenuItem.textContent?.trim()).toBe('Delete Permanently');
+          deleteMenuItem.click();
+          const confirmDlg = await vi.waitFor(() => {
+            const dlg = document.body.querySelector<HTMLDialogElement>('dialog.aui-file-tree__confirm-dialog[open]');
+            expect(dlg).not.toBeNull();
+            return dlg!;
+          });
+          // Cancel aborts deletion
+          confirmDlg.querySelector<HTMLButtonElement>('[data-confirm-action="cancel"]')!.click();
+          expect(deletedCalls).toHaveLength(0);
+
+          // Confirm executes permanent delete, closes open README.md tab, and removes pin
+          readmeRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+          document.body
+            .querySelector<HTMLButtonElement>('.aui-menu:not([hidden]) [data-menu-id="delete"]')!
+            .click();
+          const confirmDlg2 = await vi.waitFor(() => {
+            const dlg = document.body.querySelector<HTMLDialogElement>('dialog.aui-file-tree__confirm-dialog[open]');
+            expect(dlg).not.toBeNull();
+            return dlg!;
+          });
+          confirmDlg2.querySelector<HTMLButtonElement>('[data-confirm-action="delete"]')!.click();
+          await vi.waitFor(() => {
+            expect(deletedCalls).toEqual([
+              { cwd: wsHagency, relativePath: 'README.md', permanent: true },
+            ]);
+            expect(container.querySelector(`[role="tab"][data-value="${readmeTabId}"]`)).toBeNull();
+          });
+        } else {
+          // Windows: default Delete -> Recycle Bin (permanent: false, no confirm dialog), Shift -> Delete Permanently + <dialog>!
+          expect(deleteMenuItem.textContent?.trim()).toBe('Delete');
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', shiftKey: true }));
+          expect(deleteMenuItem.textContent?.trim()).toBe('Delete Permanently');
+          window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Shift', shiftKey: false }));
+          expect(deleteMenuItem.textContent?.trim()).toBe('Delete');
+          deleteMenuItem.click();
+          await vi.waitFor(() => {
+            expect(deletedCalls).toEqual([
+              { cwd: wsHagency, relativePath: 'README.md', permanent: false },
+            ]);
+          });
+          expect(document.body.querySelector('dialog.aui-file-tree__confirm-dialog[open]')).toBeNull();
+
+          // Re-open Files tree for docs folder and Shift+right-click -> Delete Permanently with confirmation dialog!
+          container.querySelector<HTMLButtonElement>('button[data-action="toggle-companion-split"]')!.click();
+          await vi.waitFor(() => {
+            expect(container.querySelector('[data-guide-entry="files"]')).not.toBeNull();
+          });
+          container.querySelector<HTMLButtonElement>('[data-guide-entry="files"]')!.click();
+          const docsRow = await vi.waitFor(() => {
+            const row = container.querySelector<HTMLElement>(
+              '.aui-files-page .aui-file-tree__row[data-path="docs"]',
+            );
+            expect(row).not.toBeNull();
+            return row!;
+          });
+          docsRow.dispatchEvent(
+            new MouseEvent('contextmenu', { bubbles: true, cancelable: true, shiftKey: true }),
+          );
+          const permItem = document.body.querySelector<HTMLButtonElement>(
+            '.aui-menu:not([hidden]) [data-menu-id="delete"]',
+          )!;
+          expect(permItem.textContent?.trim()).toBe('Delete Permanently');
+          permItem.click();
+          const confirmDlg = await vi.waitFor(() => {
+            const dlg = document.body.querySelector<HTMLDialogElement>('dialog.aui-file-tree__confirm-dialog[open]');
+            expect(dlg).not.toBeNull();
+            return dlg!;
+          });
+          confirmDlg.querySelector<HTMLButtonElement>('[data-confirm-action="delete"]')!.click();
+          await vi.waitFor(() => {
+            expect(deletedCalls).toEqual([
+              { cwd: wsHagency, relativePath: 'README.md', permanent: false },
+              { cwd: wsHagency, relativePath: 'docs', permanent: true },
+            ]);
+          });
+        }
+      } finally {
+        panel.destroy();
+      }
+    };
+
+    await runDeleteScenario(false);
+    await runDeleteScenario(true);
+
+    // --- Part B: Extra Files entrypoint boot (`initialView: 'files'`) with multiple workspace pinned files + aux_pane hostContext/query auto-alignment ---
+    const appB = createMockApp();
+    appB.getHostContext = () =>
+      ({
+        'antigravity.google/cwd': wsPsy,
+      }) as never;
+    const containerB = makeHost();
+    Object.defineProperty(containerB, 'clientWidth', { value: 1280, configurable: true });
+    vi.mocked(appB.callActionTool).mockImplementation(async (name, args = {}) => {
+      if (name === 'app_list_workspace_directory') {
+        return {
+          structuredContent: {
+            workspaceCwd: String(args.cwd),
+            relativePath: '',
+            truncated: false,
+            entries: [
+              { name: 'first.md', relativePath: 'first.md', kind: 'file', hidden: false },
+              { name: 'second.md', relativePath: 'second.md', kind: 'file', hidden: false },
+            ],
+          },
+        };
+      }
+      if (name === 'app_read_workspace_file') {
+        return {
+          structuredContent: {
+            workspaceCwd: String(args.cwd),
+            relativePath: String(args.relativePath),
+            mode: 'text',
+            content: `# ${String(args.relativePath)}\n`,
+            size: 16,
+            mtimeMs: 1000,
+            version: '1000:16',
+            offset: 0,
+            nextOffset: 16,
+            eof: true,
+            contentSha256: 'sha-x',
+            editable: true,
+          },
+        };
+      }
+      if (name === 'app_query_workbench_sessions') {
+        return {
+          structuredContent: {
+            stateRevision: 20,
+            conversationWorkspaceCwd: wsHagency,
+            workspaceGroups: [
+              { cwd: wsHagency, sessionCount: 0, runningCount: 0, pendingActionCount: 0, sessions: [] },
+              { cwd: wsPsy, sessionCount: 0, runningCount: 0, pendingActionCount: 0, sessions: [] },
+            ],
+            pinnedSessions: [],
+            pinnedFiles: [],
+          },
+        };
+      }
+      return { structuredContent: {} };
+    });
+
+    const snapB = makeWorkbenchSnapshot({
+      entrypoint: 'aux_pane',
+      // Simulate server falling back to wsHagency when conversationWorkspaceCwd wasn't known yet; hostContext aligns to wsPsy!
+      defaultWorkspaceCwd: wsHagency,
+      workspaces: [
+        { path: wsHagency, hidden: false, addedAt: 1, updatedAt: 2 },
+        { path: wsPsy, hidden: false, addedAt: 1, updatedAt: 1 },
+      ],
+      workspaceGroups: [
+        { cwd: wsHagency, sessionCount: 0, runningCount: 0, pendingActionCount: 0, sessions: [] },
+        { cwd: wsPsy, sessionCount: 0, runningCount: 0, pendingActionCount: 0, sessions: [] },
+      ],
+      pinnedFiles: [
+        { workspaceCwd: wsPsy, relativePath: 'first.md', name: 'first.md', pinnedAt: 2000 },
+        { workspaceCwd: wsPsy, relativePath: 'second.md', name: 'second.md', pinnedAt: 1000 },
+        { workspaceCwd: wsHagency, relativePath: 'other.md', name: 'other.md', pinnedAt: 3000 },
+      ],
+    });
+
+    const panelB = PanelApp(containerB, appB);
+    try {
+      appB.ontoolresult?.({
+        content: [],
+        structuredContent: {
+          ...(snapB as unknown as Record<string, unknown>),
+          initialView: 'files',
+        },
+      });
+      const firstTabId = makeCanonicalFileTabId(wsPsy, 'first.md');
+      const secondTabId = makeCanonicalFileTabId(wsPsy, 'second.md');
+      const otherTabId = makeCanonicalFileTabId(wsHagency, 'other.md');
+
+      await vi.waitFor(() => {
+        // Aligned to wsPsy (via hostContext), opened ONLY wsPsy's pinned tabs in fullscreen, activated FIRST tab, and opened right-side inline file tree!
+        expect(containerB.querySelector('.aui-workbench')?.getAttribute('data-companion-mode')).toBe('fullscreen');
+        expect(containerB.querySelector(`[role="tab"][data-value="${firstTabId}"][aria-selected="true"]`)).not.toBeNull();
+        expect(containerB.querySelector(`[role="tab"][data-value="${secondTabId}"][aria-selected="false"]`)).not.toBeNull();
+        expect(containerB.querySelector(`[role="tab"][data-value="${otherTabId}"]`)).toBeNull();
+        expect(containerB.querySelector('.aui-file-nav--inline')).not.toBeNull();
+        expect(
+          containerB.querySelector<HTMLButtonElement>('button[data-action="close-companion-split"]')?.hidden,
+        ).toBe(true);
+        expect(
+          containerB.querySelector<HTMLButtonElement>('button[data-action="toggle-companion-fullscreen"]')?.hidden,
+        ).toBe(true);
+      });
+
+      // Shrinking the Extra Files aux_pane width below 768px MUST stay in narrow takeover (NEVER fall back to Extra Side Chat!)
+      const origWinWidth = window.innerWidth;
+      try {
+        Object.defineProperty(window, 'innerWidth', { value: 440, configurable: true });
+        window.dispatchEvent(new Event('resize'));
+        await vi.waitFor(() => {
+          const wb = containerB.querySelector<HTMLElement>('.aui-workbench')!;
+          expect(wb.dataset.layoutMode).toBe('narrow');
+          expect(wb.dataset.companionOpen).toBe('true');
+          expect(wb.dataset.companionMode).toBe('takeover');
+          expect(wb.querySelector<HTMLElement>('.aui-workbench__primary')?.hidden).toBe(true);
+        });
+        // Widening back above 768px restores fullscreen Extra Files cleanly
+        Object.defineProperty(window, 'innerWidth', { value: 1000, configurable: true });
+        window.dispatchEvent(new Event('resize'));
+        await vi.waitFor(() => {
+          const wb = containerB.querySelector<HTMLElement>('.aui-workbench')!;
+          expect(wb.dataset.layoutMode).toBe('wide');
+          expect(wb.dataset.companionOpen).toBe('true');
+          expect(wb.dataset.companionMode).toBe('fullscreen');
+        });
+      } finally {
+        Object.defineProperty(window, 'innerWidth', { value: origWinWidth, configurable: true });
+      }
+
+      // Live hostContext switch to wsHagency (which has no pinned files after query / or has other.md) auto-aligns!
+      appB.onhostcontextchanged?.({ 'antigravity.google/cwd': wsHagency } as never);
+      await vi.waitFor(() => {
+        expect(containerB.querySelector(`[role="tab"][data-value="${otherTabId}"][aria-selected="true"]`)).not.toBeNull();
+      });
+    } finally {
+      panelB.destroy();
+    }
+  });
+
+  it('wires file viewer selection context menu (Copy Path & Add Selection to Chat) in Edit and Preview modes', async () => {
+    const writtenClipboard: string[] = [];
+    const origClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: vi.fn(async (text: string) => {
+          writtenClipboard.push(text);
+        }),
+      },
+    });
+
+    const ws = '/workspace/app';
+    const app = createMockApp();
+    const container = makeHost();
+    Object.defineProperty(container, 'clientWidth', { value: 1280, configurable: true });
+    vi.mocked(app.callActionTool).mockImplementation(async (name, args = {}) => {
+      if (name === 'app_list_workspace_directory') {
+        return {
+          structuredContent: {
+            workspaceCwd: String(args.cwd),
+            relativePath: '',
+            truncated: false,
+            entries: [{ name: 'README.md', relativePath: 'README.md', kind: 'file', hidden: false }],
+          },
+        };
+      }
+      if (name === 'app_read_workspace_file') {
+        return {
+          structuredContent: {
+            workspaceCwd: String(args.cwd),
+            relativePath: String(args.relativePath),
+            mode: 'text',
+            content: '# Heading\n\nImportant paragraph text.\n',
+            size: 38,
+            mtimeMs: 1000,
+            version: '1000:38',
+            offset: 0,
+            nextOffset: 38,
+            eof: true,
+            contentSha256: 'sha-readme',
+            editable: true,
+          },
+        };
+      }
+      return { structuredContent: {} };
+    });
+
+    const snap = makeWorkbenchSnapshot({
+      entrypoint: 'global',
+      defaultWorkspaceCwd: ws,
+      workspaces: [{ path: ws, hidden: false, addedAt: 1, updatedAt: 1 }],
+      workspaceGroups: [{ cwd: ws, sessionCount: 0, runningCount: 0, pendingActionCount: 0, sessions: [] }],
+      pinnedFiles: [{ workspaceCwd: ws, relativePath: 'README.md', name: 'README.md', pinnedAt: 1000 }],
+    });
+
+    const panel = PanelApp(container, app);
+    try {
+      app.ontoolresult?.({
+        content: [],
+        structuredContent: snap as unknown as Record<string, unknown>,
+      });
+
+      // Open pinned README.md from sidebar
+      const pinnedRow = await vi.waitFor(() => {
+        const el = container.querySelector<HTMLButtonElement>(
+          '.aui-organizer-tree__pinned .aui-organizer__pinned-row[data-pinned-kind="file"] .aui-organizer__pinned-select',
+        );
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      pinnedRow.click();
+
+      const editor = await vi.waitFor(() => {
+        const ta = container.querySelector<HTMLTextAreaElement>('.aui-file-viewer__editor');
+        expect(ta).not.toBeNull();
+        return ta!;
+      });
+
+      // Select line 3 in Edit mode -> right-click -> Add Selection to Chat populates primary composer
+      const start = editor.value.indexOf('Important');
+      const end = start + 'Important paragraph text.'.length;
+      editor.setSelectionRange(start, end);
+      editor.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      const quoteBtn = document.body.querySelector<HTMLButtonElement>(
+        '.aui-menu[data-file-viewer-context-menu="edit"] [data-menu-id="quote-to-chat"]',
+      )!;
+      expect(quoteBtn).not.toBeNull();
+      quoteBtn.click();
+
+      const primaryComposer = container.querySelector<HTMLTextAreaElement>(
+        '.panel-primary-pane textarea.aui-composer__textarea',
+      )!;
+      expect(primaryComposer.value).toContain('`README.md:3`');
+      expect(primaryComposer.value).toContain('Important paragraph text.');
+
+      // Switch to Markdown Preview via context menu -> right-click -> Copy Path copies full workspace path
+      editor.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      document.body
+        .querySelector<HTMLButtonElement>(
+          '.aui-menu[data-file-viewer-context-menu="edit"] [data-menu-id="toggle-mode"]',
+        )!
+        .click();
+      const previewPara = await vi.waitFor(() => {
+        const p = container.querySelector<HTMLElement>('.aui-file-viewer__markdown-body p');
+        expect(p).not.toBeNull();
+        return p!;
+      });
+      const range = document.createRange();
+      range.selectNodeContents(previewPara);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      previewPara.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      document.body
+        .querySelector<HTMLButtonElement>(
+          '.aui-menu[data-file-viewer-context-menu="view"] [data-menu-id="copy-absolute-path"]',
+        )!
+        .click();
+      await Promise.resolve();
+      expect(writtenClipboard.at(-1)).toBe('/workspace/app/README.md');
+    } finally {
+      panel.destroy();
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: origClipboard,
+      });
+    }
+  });
+
+  it('lazy-loads non-active pinned tabs (#22), prompts before deleting dirty open files (UI High #3), and surfaces delete errors without announcing false success (#28)', async () => {
+    const ws = '/workspace/lazy-delete';
+    const app = createMockApp();
+    const container = makeHost();
+    Object.defineProperty(container, 'clientWidth', { value: 1280, configurable: true });
+    const readPaths: string[] = [];
+    const deleteCalls: Array<Record<string, unknown>> = [];
+    let failDelete = false;
+
+    vi.mocked(app.callActionTool).mockImplementation(async (name, args = {}) => {
+      if (name === 'app_list_workspace_directory') {
+        return {
+          structuredContent: {
+            workspaceCwd: String(args.cwd),
+            relativePath: '',
+            truncated: false,
+            entries: [
+              { name: 'first.md', relativePath: 'first.md', kind: 'file', hidden: false },
+              { name: 'second.md', relativePath: 'second.md', kind: 'file', hidden: false },
+            ],
+          },
+        };
+      }
+      if (name === 'app_read_workspace_file') {
+        const rel = String(args.relativePath);
+        readPaths.push(rel);
+        return {
+          structuredContent: {
+            workspaceCwd: String(args.cwd),
+            relativePath: rel,
+            mode: 'text',
+            content: `# ${rel}\n`,
+            size: 16,
+            mtimeMs: 1000,
+            version: '1000:16',
+            offset: 0,
+            nextOffset: 16,
+            eof: true,
+            contentSha256: `sha-${rel}`,
+            editable: true,
+          },
+        };
+      }
+      if (name === 'app_delete_workspace_entry') {
+        deleteCalls.push({ ...args });
+        if (failDelete) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'Permission denied deleting file' }],
+          };
+        }
+        return {
+          structuredContent: {
+            workspaceCwd: ws,
+            relativePath: String(args.relativePath),
+            kind: 'file',
+            permanent: true,
+            pinnedFiles: [],
+            stateRevision: 20,
+          },
+        };
+      }
+      return { structuredContent: {} };
+    });
+
+    const snap = makeWorkbenchSnapshot({
+      entrypoint: 'aux_pane',
+      defaultWorkspaceCwd: ws,
+      conversationWorkspaceCwd: ws,
+      supportsRecycleBin: false,
+      workspaces: [{ path: ws, hidden: false, addedAt: 1, updatedAt: 1 }],
+      workspaceGroups: [{ cwd: ws, sessionCount: 0, runningCount: 0, pendingActionCount: 0, sessions: [] }],
+      pinnedFiles: [
+        { workspaceCwd: ws, relativePath: 'first.md', name: 'first.md', pinnedAt: 2000 },
+        { workspaceCwd: ws, relativePath: 'second.md', name: 'second.md', pinnedAt: 1000 },
+      ],
+    });
+
+    const panel = PanelApp(container, app);
+    try {
+      app.ontoolresult?.({
+        content: [],
+        structuredContent: {
+          ...(snap as unknown as Record<string, unknown>),
+          initialView: 'files',
+        },
+      });
+
+      const firstTabId = makeCanonicalFileTabId(ws, 'first.md');
+      const secondTabId = makeCanonicalFileTabId(ws, 'second.md');
+
+      // #22: Both pinned tabs mount, but ONLY active `first.md` is eagerly read!
+      const editor = await vi.waitFor(() => {
+        expect(container.querySelector(`[role="tab"][data-value="${firstTabId}"][aria-selected="true"]`)).not.toBeNull();
+        expect(container.querySelector(`[role="tab"][data-value="${secondTabId}"][aria-selected="false"]`)).not.toBeNull();
+        const ta = container.querySelector<HTMLTextAreaElement>('.aui-file-viewer__editor');
+        expect(ta).not.toBeNull();
+        return ta!;
+      });
+      expect(readPaths).toEqual(['first.md']);
+
+      // Make `first.md` dirty, then try to delete it from the inline file tree
+      editor.value = '# first.md\nunsaved edit\n';
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+
+      const firstRow = await vi.waitFor(() => {
+        const row = container.querySelector<HTMLElement>(
+          '.aui-file-nav--inline .aui-file-tree__row[data-path="first.md"]',
+        );
+        expect(row).not.toBeNull();
+        return row!;
+      });
+      firstRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      document.body
+        .querySelector<HTMLButtonElement>('.aui-menu:not([hidden]) [data-menu-id="delete"]')!
+        .click();
+
+      // Confirm permanent delete -> triggers unsaved-changes confirmation dialog on dirty `first.md`!
+      const permDlg = await vi.waitFor(() => {
+        const dlg = document.body.querySelector<HTMLDialogElement>('dialog.aui-file-tree__confirm-dialog[open]');
+        expect(dlg).not.toBeNull();
+        return dlg!;
+      });
+      permDlg.querySelector<HTMLButtonElement>('[data-confirm-action="delete"]')!.click();
+
+      const dirtyDlg = await vi.waitFor(() => {
+        const dlg = document.body.querySelector<HTMLDialogElement>('dialog.aui-file-viewer__confirm-dialog[open]');
+        expect(dlg).not.toBeNull();
+        return dlg!;
+      });
+      // Cancelling unsaved-changes dialog MUST abort deletion without calling backend!
+      dirtyDlg.querySelector<HTMLButtonElement>('[data-confirm-action="cancel"]')!.click();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(deleteCalls).toHaveLength(0);
+
+      // Clicking `second.md` triggers lazy read on demand!
+      container.querySelector<HTMLButtonElement>(`[role="tab"][data-value="${secondTabId}"]`)!.click();
+      await vi.waitFor(() => {
+        expect(readPaths).toEqual(['first.md', 'second.md']);
+      });
+
+      // #28: Failed backend delete shows error and NEVER announces "Deleted"
+      failDelete = true;
+      const secondRow = container.querySelector<HTMLElement>(
+        '.aui-file-nav--inline .aui-file-tree__row[data-path="second.md"]',
+      )!;
+      secondRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      document.body
+        .querySelector<HTMLButtonElement>('.aui-menu:not([hidden]) [data-menu-id="delete"]')!
+        .click();
+      const permDlg2 = await vi.waitFor(() => {
+        const dlg = document.body.querySelector<HTMLDialogElement>('dialog.aui-file-tree__confirm-dialog[open]');
+        expect(dlg).not.toBeNull();
+        return dlg!;
+      });
+      permDlg2.querySelector<HTMLButtonElement>('[data-confirm-action="delete"]')!.click();
+
+      await vi.waitFor(() => {
+        expect(deleteCalls).toHaveLength(1);
+        const errEl = container.querySelector<HTMLElement>('.aui-file-nav--inline .aui-file-tree__error');
+        expect(errEl?.textContent).toContain('Permission denied deleting file');
+      });
+      const liveEl = container.querySelector<HTMLElement>('.aui-file-nav--inline .aui-file-tree__sr-live');
+      expect(liveEl?.textContent ?? '').not.toContain('Deleted');
     } finally {
       panel.destroy();
     }

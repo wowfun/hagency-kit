@@ -385,6 +385,8 @@ function buildSampleWorkbenchFixture({ entrypoint = 'global', approval = false }
         sessions: [],
       },
     ],
+    pinnedSessions: [],
+    pinnedFiles: [],
     archivedSessionCount: 0,
     agents: [
       { id: 'dsh', driver: 'acp', label: 'DeepSeek Harness', available: true, runtime: 'linux' },
@@ -530,6 +532,8 @@ function buildSampleWorkbenchFixture({ entrypoint = 'global', approval = false }
           return {
             stateRevision: 2,
             workspaceGroups: snapshot.workspaceGroups,
+            pinnedSessions: snapshot.pinnedSessions,
+            pinnedFiles: snapshot.pinnedFiles,
           };
         }
         return {
@@ -543,6 +547,8 @@ function buildSampleWorkbenchFixture({ entrypoint = 'global', approval = false }
             },
             snapshot.workspaceGroups[2],
           ],
+          pinnedSessions: snapshot.pinnedSessions,
+          pinnedFiles: snapshot.pinnedFiles,
         };
       }
       if (name === 'app_preview_context_seed') {
@@ -844,6 +850,7 @@ test('Wide 3-column Extra Harness workbench (1280x800 -> 900x800 -> 440x640 -> 1
         ) <= 2,
       wsLeftOfAgent: wsBtn.getBoundingClientRect().right <= agentBtn.getBoundingClientRect().left + 2,
       splitVisible: !splitBtn.hidden,
+      splitTextEmpty: (splitBtn.textContent ?? '').trim() === '',
       prefsHiddenWhenSidebarOpen: prefsBtn.hidden,
       attachHiddenOnGlobal: attachBtn.hidden,
       horizontalOverflow:
@@ -860,6 +867,7 @@ test('Wide 3-column Extra Harness workbench (1280x800 -> 900x800 -> 440x640 -> 1
   assert.equal(wideMetrics.rowAlignedWithGroupLabel, true);
   assert.equal(wideMetrics.wsLeftOfAgent, true);
   assert.equal(wideMetrics.splitVisible, true);
+  assert.equal(wideMetrics.splitTextEmpty, true, 'Right-panel toggle button must be icon-only (zero label text)');
   assert.equal(wideMetrics.prefsHiddenWhenSidebarOpen, true);
   assert.equal(wideMetrics.attachHiddenOnGlobal, true);
   assert.equal(wideMetrics.horizontalOverflow, 0);
@@ -873,8 +881,14 @@ test('Wide 3-column Extra Harness workbench (1280x800 -> 900x800 -> 440x640 -> 1
   await frame.locator('.aui-organizer-tree .aui-organizer__row-select').first().click();
   await frame.getByRole('button', { name: 'Allow once' }).waitFor();
 
-  // Click top-right Extra Side Chat split toggle -> opens right companion split with Left chat context · 3 messages pill!
+  // Click top-right icon-only right-panel toggle -> opens dedicated Start guide (NOT auto-opening Side Chat + Files), then picking Side Chat replaces Start with Side Chat + Left chat context · 3 messages pill!
   await frame.locator('button[data-action="toggle-companion-split"]').click();
+  await frame.locator('.aui-dock__tab[data-value="guide"][aria-selected="true"]').waitFor();
+  assert.equal(await frame.locator('.aui-dock__tab[data-value="side-chat"]').count(), 0);
+  assert.equal(await frame.locator('.aui-dock__tab[data-value="files"]').count(), 0);
+  await frame.locator('.aui-dock-guide__entry[data-guide-entry="side-chat"]').click();
+  await frame.locator('.aui-dock__tab[data-value="side-chat"][aria-selected="true"]').waitFor();
+  assert.equal(await frame.locator('.aui-dock__tab[data-value="guide"]').count(), 0);
   await frame.locator('.panel-companion-pane .seeded-context-pill').waitFor();
   const pillText = await frame.locator('.panel-companion-pane .seeded-context-pill').textContent();
   assert.ok(pillText.includes('Left chat context · 3 messages'), pillText);
@@ -2423,10 +2437,24 @@ test('DSH sidebar OngoingLoader & brand folder visuals (0 DOM replacements durin
   const popup = frame.locator('.panel-primary-pane .aui-composer__popup:not([hidden])');
   await popup.waitFor();
   const slashText = await popup.textContent();
-  assert.ok(slashText.includes('/new') && slashText.includes('/compact') && slashText.includes('/codebase-design'));
+  assert.ok(
+    slashText.includes('/new') &&
+      slashText.includes('/model') &&
+      slashText.includes('/plan') &&
+      slashText.includes('/compact') &&
+      slashText.includes('/codebase-design'),
+  );
   if (screenshotDir) {
     await page.screenshot({ path: join(screenshotDir, 'composer-slash-popup-dark.png') });
   }
+
+  // Verify `$` skill trigger shows `$codebase-design` without actions/commands!
+  await textarea.fill('$code');
+  await frame
+    .locator('.panel-primary-pane .aui-composer__popup-item', { hasText: '$codebase-design' })
+    .waitFor();
+  const dollarText = await popup.textContent();
+  assert.ok(dollarText.includes('$codebase-design') && !dollarText.includes('/new'));
 
   // Type `@` -> Tab drills into `@packages/` -> Enter selects `@packages/session/README.md `!
   await textarea.fill('@');
@@ -2531,11 +2559,30 @@ test('Auto-fetches model catalog on demand when opening an empty Model picker ("
   );
   await chatOption.waitFor({ timeout: 3000 });
   assert.equal(forceProbeCount, 1);
+  const headings = await frame
+    .locator(
+      '.panel-primary-pane .aui-composer__model-fields .aui-picker-choices [role="group"] > .aui-picker-provider',
+    )
+    .evaluateAll((els) => els.map((el) => el.textContent?.trim()));
+  const options = await frame
+    .locator(
+      '.panel-primary-pane .aui-composer__model-fields [role="option"] .aui-picker-name',
+    )
+    .evaluateAll((els) => els.map((el) => el.textContent?.trim()));
+  assert.deepEqual(headings, ['DeepSeek', 'OpenAI', 'Anthropic', 'Google']);
+  assert.deepEqual(options, [
+    'DeepSeek Reasoner',
+    'DeepSeek V4 Chat',
+    'GPT-5.4',
+    'Claude 4.5',
+    'Gemini 2.5 Pro',
+  ]);
 
   await chatOption.click();
   await frame
     .locator('.panel-primary-pane .aui-composer__model > button', { hasText: 'DeepSeek V4 Chat' })
     .waitFor();
+  assert.doesNotMatch((await modelTrigger.textContent()) ?? '', /DeepSeek\s*\//);
 
   const assertRightSideMenuCheckmark = async (optionSelector) => {
     const metrics = await frame.locator(optionSelector).evaluate((el) => {
@@ -2691,5 +2738,1081 @@ test('Auto-fetches model catalog on demand when opening an empty Model picker ("
     .locator('.panel-primary-pane .aui-composer__model > button', { hasText: 'DeepSeek V4 Chat' })
     .waitFor();
   harnessEnv.assertZeroTokenConsoleLeak();
+  env.assertZeroTokenConsoleLeak();
+});
+
+test('Right-dock CompanionDock (Side Chat + Files + per-file tabs), Pinned sessions & files, Markdown links & IS_DIRECTORY handoff, PNG Blob preview, plain-text Edit/Save/Conflict/<dialog> dirty-close, inline FileNavigator, narrow <768px takeover, and Pure-Black AA contrast', async (t) => {
+  const fixture = buildSampleWorkbenchFixture({ entrypoint: 'global' });
+  fixture.sessionA.pinned = true;
+  fixture.snapshot.pinnedSessions = [fixture.sessionA];
+  let pinnedFiles = [
+    {
+      workspaceCwd: '/mnt/d/Projects/alpha/client',
+      relativePath: 'README.md',
+      name: 'README.md',
+      pinnedAt: Date.now() - 1_000,
+    },
+    {
+      workspaceCwd: '/mnt/d/Projects/beta/client',
+      relativePath: 'README.md',
+      name: 'README.md',
+      pinnedAt: Date.now() - 2_000,
+    },
+  ];
+  fixture.snapshot.pinnedFiles = [...pinnedFiles];
+
+  const ONE_PX_PNG_BASE64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  const fileStore = new Map([
+    [
+      '/mnt/d/Projects/pretty-aui::README.md',
+      {
+        content: '# Pretty AUI\n\nInspect [App Source](src/app.ts#L2) or browse [Source Dir](src).\n\n## Details\n\nAll tokens are OKLCH.\n',
+        sha: 'sha-readme-1',
+      },
+    ],
+    [
+      '/mnt/d/Projects/pretty-aui::src/app.ts',
+      {
+        content: 'export const alpha = 1;\nexport const beta = 2;\nexport const gamma = 3;\n',
+        sha: 'sha-app-1',
+      },
+    ],
+    [
+      '/mnt/d/Projects/alpha/client::README.md',
+      { content: '# Alpha Client\n\nAlpha notes.\n', sha: 'sha-alpha-1' },
+    ],
+    [
+      '/mnt/d/Projects/beta/client::README.md',
+      { content: '# Beta Client\n\nBeta notes.\n', sha: 'sha-beta-1' },
+    ],
+  ]);
+
+  let simulateConflict = false;
+  const savedWrites = [];
+  const revealedItems = [];
+  const prettyDirs = new Set(['', 'src']);
+  const prettyExtraFiles = new Set(['logo.png', '.env']);
+
+  const listPrettyDir = (rel) => {
+    const prefix = rel ? `${rel}/` : '';
+    const entries = [];
+    const seen = new Set();
+    for (const d of prettyDirs) {
+      if (!d || d === rel) continue;
+      if (!prefix || d.startsWith(prefix)) {
+        const rest = prefix ? d.slice(prefix.length) : d;
+        if (!rest.includes('/') && !seen.has(`d:${rest}`)) {
+          seen.add(`d:${rest}`);
+          entries.push({
+            name: rest,
+            relativePath: d,
+            kind: 'directory',
+            hidden: rest.startsWith('.'),
+          });
+        }
+      }
+    }
+    const fileRels = new Set(prettyExtraFiles);
+    for (const key of fileStore.keys()) {
+      if (key.startsWith('/mnt/d/Projects/pretty-aui::')) {
+        fileRels.add(key.slice('/mnt/d/Projects/pretty-aui::'.length));
+      }
+    }
+    for (const f of fileRels) {
+      if (!prefix || f.startsWith(prefix)) {
+        const rest = prefix ? f.slice(prefix.length) : f;
+        if (!rest.includes('/') && !seen.has(`f:${rest}`)) {
+          seen.add(`f:${rest}`);
+          entries.push({
+            name: rest,
+            relativePath: f,
+            kind: 'file',
+            hidden: rest.startsWith('.'),
+          });
+        }
+      }
+    }
+    return entries.sort((a, b) =>
+      a.kind !== b.kind ? (a.kind === 'directory' ? -1 : 1) : a.name.localeCompare(b.name),
+    );
+  };
+
+  const env = await mountIframeApp(t, {
+    rawHtml: WORKBENCH_HTML,
+    bootNonce: 'bn_wb_files_1',
+    launchTicket: 'lt_wb_files_1',
+    expectedViewClass: 'workbench',
+    leaseScope: 'workbench',
+    entrypoint: 'global',
+    viewport: { width: 1280, height: 800 },
+    theme: 'dark',
+    hostStyleVars: {
+      '--color-background-primary': '#000000',
+      '--color-text-primary': '#f1f5f9',
+    },
+    initialResultPayload: { mode: 'boot', protocolVersion: 2, launchTicket: 'lt_wb_files_1' },
+    onToolCall: async (name, args) => {
+      if (name === 'app_list_workspace_directory') {
+        const cwd = args.cwd;
+        const rel = args.relativePath || '';
+        if (cwd === '/mnt/d/Projects/pretty-aui') {
+          return {
+            workspaceCwd: cwd,
+            relativePath: rel,
+            absolutePath: rel ? `${cwd}/${rel}` : cwd,
+            truncated: false,
+            entries: listPrettyDir(rel),
+          };
+        }
+        return {
+          workspaceCwd: cwd,
+          relativePath: rel,
+          absolutePath: rel ? `${cwd}/${rel}` : cwd,
+          truncated: false,
+          entries: [
+            { name: 'README.md', relativePath: 'README.md', kind: 'file', hidden: false },
+          ],
+        };
+      }
+      if (name === 'app_create_workspace_file') {
+        const rel = args.relativePath;
+        fileStore.set(`${args.cwd}::${rel}`, { content: args.content || '', sha: `sha-new-${rel}` });
+        return {
+          workspaceCwd: args.cwd,
+          relativePath: rel,
+          kind: 'file',
+          name: rel.split('/').at(-1) || rel,
+        };
+      }
+      if (name === 'app_create_workspace_directory') {
+        const rel = args.relativePath;
+        if (args.cwd === '/mnt/d/Projects/pretty-aui') prettyDirs.add(rel);
+        return {
+          workspaceCwd: args.cwd,
+          relativePath: rel,
+          kind: 'directory',
+          name: rel.split('/').at(-1) || rel,
+        };
+      }
+      if (name === 'app_rename_workspace_entry') {
+        const oldRel = args.oldRelativePath;
+        const newRel = args.newRelativePath;
+        const isDir = args.cwd === '/mnt/d/Projects/pretty-aui' && prettyDirs.has(oldRel);
+        if (isDir) {
+          prettyDirs.delete(oldRel);
+          prettyDirs.add(newRel);
+        } else {
+          const oldKey = `${args.cwd}::${oldRel}`;
+          const existing = fileStore.get(oldKey);
+          if (existing) {
+            fileStore.delete(oldKey);
+            fileStore.set(`${args.cwd}::${newRel}`, existing);
+          }
+        }
+        return {
+          workspaceCwd: args.cwd,
+          oldRelativePath: oldRel,
+          newRelativePath: newRel,
+          kind: isDir ? 'directory' : 'file',
+          name: newRel.split('/').at(-1) || newRel,
+        };
+      }
+      if (name === 'app_reveal_in_file_manager') {
+        revealedItems.push({ cwd: args.cwd, relativePath: args.relativePath || '' });
+        return {
+          workspaceCwd: args.cwd,
+          relativePath: args.relativePath || '',
+          revealedPath: args.relativePath ? `${args.cwd}/${args.relativePath}` : args.cwd,
+        };
+      }
+      if (name === 'app_delete_workspace_entry') {
+        const rel = args.relativePath;
+        const isDir = args.cwd === '/mnt/d/Projects/pretty-aui' && prettyDirs.has(rel);
+        if (isDir) {
+          prettyDirs.delete(rel);
+          for (const k of Array.from(fileStore.keys())) {
+            if (k.startsWith(`${args.cwd}::${rel}/`)) fileStore.delete(k);
+          }
+        } else {
+          fileStore.delete(`${args.cwd}::${rel}`);
+        }
+        pinnedFiles = pinnedFiles.filter(
+          (f) =>
+            !(
+              f.workspaceCwd === args.cwd &&
+              (f.relativePath === rel || (isDir && f.relativePath.startsWith(`${rel}/`)))
+            ),
+        );
+        fixture.snapshot.pinnedFiles = [...pinnedFiles];
+        fixture.snapshot.stateRevision += 1;
+        return {
+          workspaceCwd: args.cwd,
+          relativePath: rel,
+          kind: isDir ? 'directory' : 'file',
+          permanent: Boolean(args.permanent),
+          pinnedFiles: [...pinnedFiles],
+          stateRevision: fixture.snapshot.stateRevision,
+        };
+      }
+      if (name === 'app_search_workspace_files') {
+        const q = String(args.query || '').toLowerCase();
+        const all = [
+          { path: 'README.md', kind: 'file' },
+          { path: 'src/app.ts', kind: 'file' },
+          ...(args.includeHidden ? [{ path: '.env', kind: 'file' }] : []),
+          ...(!args.respectGitignore ? [{ path: 'ignored.log', kind: 'file' }] : []),
+        ];
+        return {
+          cwd: args.cwd,
+          items: all.filter((i) => i.path.toLowerCase().includes(q)),
+          truncated: false,
+          indexTruncated: false,
+        };
+      }
+      if (name === 'app_read_workspace_file') {
+        const cwd = args.cwd;
+        const rel = args.relativePath;
+        if (cwd === '/mnt/d/Projects/pretty-aui' && rel === 'src') {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'IS_DIRECTORY: Target is a directory.' }],
+            structuredContent: { errorCode: 'IS_DIRECTORY' },
+          };
+        }
+        if (cwd === '/mnt/d/Projects/pretty-aui' && rel === 'logo.png') {
+          return {
+            workspaceCwd: cwd,
+            relativePath: rel,
+            mode: 'bytes',
+            base64: ONE_PX_PNG_BASE64,
+            mimeType: 'image/png',
+            size: 68,
+            mtimeMs: 1000,
+            version: '1000:68',
+            offset: 0,
+            nextOffset: 68,
+            eof: true,
+            editable: false,
+          };
+        }
+        const entry = fileStore.get(`${cwd}::${rel}`);
+        if (!entry) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'NOT_FOUND: File not found.' }],
+            structuredContent: { errorCode: 'NOT_FOUND' },
+          };
+        }
+        const size = Buffer.byteLength(entry.content, 'utf8');
+        return {
+          workspaceCwd: cwd,
+          relativePath: rel,
+          mode: 'text',
+          content: entry.content,
+          mimeType: rel.endsWith('.md') ? 'text/markdown' : 'text/typescript',
+          size,
+          mtimeMs: 1000,
+          version: `1000:${size}`,
+          offset: 0,
+          nextOffset: size,
+          eof: true,
+          contentSha256: entry.sha,
+          editable: true,
+        };
+      }
+      if (name === 'app_write_workspace_file') {
+        savedWrites.push({ ...args });
+        if (simulateConflict && !args.force) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: 'CONFLICT_FILE_MODIFIED: File modified externally.' }],
+            structuredContent: {
+              errorCode: 'CONFLICT_FILE_MODIFIED',
+              details: { currentSha256: 'sha-ext' },
+            },
+          };
+        }
+        const key = `${args.cwd}::${args.relativePath}`;
+        const nextSha = `sha-saved-${savedWrites.length}`;
+        fileStore.set(key, { content: args.content, sha: nextSha });
+        const size = Buffer.byteLength(args.content, 'utf8');
+        return {
+          workspaceCwd: args.cwd,
+          relativePath: args.relativePath,
+          size,
+          mtimeMs: 2000 + savedWrites.length,
+          version: `${2000 + savedWrites.length}:${size}`,
+          contentSha256: nextSha,
+        };
+      }
+      if (name === 'app_update_pinned_file') {
+        const cwd = args.workspaceCwd;
+        const rel = args.relativePath;
+        if (args.pinned) {
+          if (!pinnedFiles.some((f) => f.workspaceCwd === cwd && f.relativePath === rel)) {
+            pinnedFiles = [
+              {
+                workspaceCwd: cwd,
+                relativePath: rel,
+                name: rel.split('/').at(-1) || rel,
+                pinnedAt: Date.now(),
+              },
+              ...pinnedFiles,
+            ];
+          }
+        } else {
+          pinnedFiles = pinnedFiles.filter(
+            (f) => !(f.workspaceCwd === cwd && f.relativePath === rel),
+          );
+        }
+        fixture.snapshot.pinnedFiles = [...pinnedFiles];
+        fixture.snapshot.stateRevision += 1;
+        return {
+          pinned: args.pinned,
+          pinnedFiles: [...pinnedFiles],
+          stateRevision: fixture.snapshot.stateRevision,
+        };
+      }
+      return fixture.handleCall(name, args);
+    },
+  });
+
+  const { page, frame } = env;
+  await frame.locator('.aui-workbench[data-layout-mode="wide"]').waitFor();
+
+  // 1. Pinned section renders ABOVE Workspaces with BOTH pinned session (dual display) & collision-suffixed pinned files!
+  const pinnedSection = frame.locator('.aui-organizer-tree__pinned');
+  await pinnedSection.waitFor();
+  const pinnedLayout = await frame.locator('.aui-organizer-tree').evaluate((tree) => {
+    const pinned = tree.querySelector('.aui-organizer-tree__pinned');
+    const wsHeading = tree.querySelector('.aui-organizer-tree__heading');
+    const pinnedSessions = pinned.querySelectorAll('[data-pinned-kind="session"]');
+    const pinnedFileEls = pinned.querySelectorAll('[data-pinned-kind="file"]');
+    const suffixes = [...pinnedFileEls]
+      .map((el) => el.querySelector('.aui-organizer__pinned-suffix')?.textContent?.trim())
+      .filter(Boolean);
+    return {
+      pinnedAboveWorkspaces:
+        pinned.getBoundingClientRect().bottom <= wsHeading.getBoundingClientRect().top + 4,
+      pinnedSessionCount: pinnedSessions.length,
+      pinnedFileCount: pinnedFileEls.length,
+      suffixes,
+      dualSessionCount: tree.querySelectorAll('.aui-organizer__row-select').length,
+    };
+  });
+  assert.equal(pinnedLayout.pinnedAboveWorkspaces, true);
+  assert.equal(pinnedLayout.pinnedSessionCount, 1);
+  assert.equal(pinnedLayout.pinnedFileCount, 2);
+  assert.deepEqual(pinnedLayout.suffixes, ['alpha/client', 'beta/client']);
+  assert.ok(pinnedLayout.dualSessionCount >= 3);
+
+  // 2. Verify NO workspace [Files] buttons exist beside workspace names; click top-right icon button -> opens dedicated Start guide -> pick Files!
+  assert.equal(
+    await frame.locator('button[data-group-action="files"]').count(),
+    0,
+    'Workspace rows must not render per-workspace Files icon buttons',
+  );
+  await frame.locator('button[data-action="toggle-companion-split"]').click();
+  await frame.locator('.aui-dock__tab[data-value="guide"][aria-selected="true"]').waitFor();
+  await frame.locator('.aui-dock-guide__entry[data-guide-entry="side-chat"]').waitFor();
+  await frame.locator('.aui-dock-guide__entry[data-guide-entry="files"]').click();
+  await frame.locator('.aui-dock__tab[data-value="files"][aria-selected="true"]').waitFor();
+  assert.equal(await frame.locator('.aui-dock__tab[data-value="guide"]').count(), 0);
+  await frame.locator('.aui-file-tree__item[data-path="README.md"]').waitFor();
+  await frame.locator('.aui-file-tree__item[data-path=".env"]').waitFor();
+
+  // Verify file-tree search includes gitignored files (respectGitignore: false) by default
+  await frame.locator('.aui-files-page button[data-files-action="toggle-search"]').click();
+  const filesSearchInput = frame.locator('.aui-files-page .aui-file-nav__search-input');
+  await filesSearchInput.fill('ignored');
+  await frame.locator('.aui-files-page .aui-file-tree__item[data-path="ignored.log"]').waitFor();
+  await filesSearchInput.fill('');
+  await frame.locator('.aui-files-page button[data-files-action="toggle-search"]').click();
+
+  // Verify desktop fullscreen button expands right dock to full width (hiding sidebar + primary) and restores split cleanly
+  const fsBtn = frame.locator('button[data-action="toggle-companion-fullscreen"]');
+  await fsBtn.waitFor();
+  await fsBtn.click();
+  await frame
+    .locator('.aui-workbench[data-layout-mode="wide"][data-companion-mode="fullscreen"]')
+    .waitFor();
+  const fsMetrics = await frame.locator('.aui-workbench').evaluate((wb) => ({
+    sidebarHidden: wb.querySelector('.aui-workbench__sidebar').hidden,
+    primaryHidden: wb.querySelector('.aui-workbench__primary').hidden,
+    dockWidth: Math.round(wb.querySelector('.aui-workbench__companion').getBoundingClientRect().width),
+    horizontalOverflow:
+      wb.ownerDocument.documentElement.scrollWidth - wb.ownerDocument.documentElement.clientWidth,
+  }));
+  assert.equal(fsMetrics.sidebarHidden, true);
+  assert.equal(fsMetrics.primaryHidden, true);
+  assert.ok(fsMetrics.dockWidth >= 1200, `Expected full-width dock in fullscreen, got ${fsMetrics.dockWidth}`);
+  assert.equal(fsMetrics.horizontalOverflow, 0);
+  await fsBtn.click();
+  await frame
+    .locator('.aui-workbench[data-layout-mode="wide"][data-companion-mode="split"][data-sidebar-open="true"]')
+    .waitFor();
+
+  // Verify Pure-Black (#000000) theme contrast >= 4.5:1 on active dock tab and file tree item, 0 native <select>, 0 horizontal overflow
+  const dockMetrics = await frame.locator('.aui-workbench').evaluate((wb) => {
+    const doc = wb.ownerDocument;
+    const dock = wb.querySelector('.aui-dock');
+    const activeTab = dock.querySelector('.aui-dock__tab[aria-selected="true"]');
+    const treeItem = dock.querySelector('.aui-file-tree__item[data-path="README.md"]');
+    const dockBg = getComputedStyle(dock).backgroundColor;
+    const tabColor = getComputedStyle(activeTab).color;
+    const itemColor = getComputedStyle(treeItem).color;
+    return {
+      nativeSelects: dock.querySelectorAll('select').length,
+      horizontalOverflow: doc.documentElement.scrollWidth - doc.documentElement.clientWidth,
+      dockBg,
+      tabColor,
+      itemColor,
+    };
+  });
+  assert.equal(dockMetrics.nativeSelects, 0);
+  assert.equal(dockMetrics.horizontalOverflow, 0);
+  assert.ok(
+    contrastRatio(parseRgb(dockMetrics.tabColor), parseRgb(dockMetrics.dockBg)) >= 4.5,
+    'Active dock tab must meet WCAG AA contrast >= 4.5:1 on Pure-Black theme',
+  );
+  assert.ok(
+    contrastRatio(parseRgb(dockMetrics.itemColor), parseRgb(dockMetrics.dockBg)) >= 4.5,
+    'FileTree row text must meet WCAG AA contrast >= 4.5:1 on Pure-Black theme',
+  );
+
+  // 3. Open README.md -> opens directly in Edit mode with ZERO focus border, NO Save/Pin header buttons, and single icon-swapping Preview <-> Edit toggle!
+  await frame.locator('.aui-file-tree__item[data-path="README.md"]').click();
+  const readmeEditor = frame.locator(
+    '.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor',
+  );
+  await readmeEditor.waitFor();
+  await readmeEditor.focus();
+  const editorFocusStyles = await readmeEditor.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return {
+      outlineStyle: cs.outlineStyle,
+      boxShadow: cs.boxShadow,
+      focusSuppress: el.dataset.auiFocusSuppress,
+    };
+  });
+  assert.equal(editorFocusStyles.outlineStyle, 'none', 'File editor must have zero focus outline');
+  assert.equal(editorFocusStyles.boxShadow, 'none', 'File editor must have zero focus box-shadow');
+  assert.equal(editorFocusStyles.focusSuppress, 'true');
+
+  assert.equal(
+    await frame
+      .locator('.aui-dock__panel:not([hidden]) button[data-viewer-action="save"]')
+      .count(),
+    0,
+    'Save button must live in tab context menu, not file viewer header',
+  );
+  assert.equal(
+    await frame
+      .locator('.aui-dock__panel:not([hidden]) button[data-viewer-action="pin"]')
+      .count(),
+    0,
+    'Pin button must live in tab context menu, not file viewer header',
+  );
+
+  const modeToggleBtn = frame.locator(
+    '.aui-dock__panel:not([hidden]) button[data-viewer-action="toggle-mode"]',
+  );
+  assert.equal(await modeToggleBtn.getAttribute('data-icon'), 'preview');
+  await modeToggleBtn.click();
+  await frame.locator('.aui-dock__panel:not([hidden]) .aui-file-viewer .aui-md').waitFor();
+  assert.equal(await modeToggleBtn.getAttribute('data-icon'), 'file-code');
+
+  await frame
+    .locator('.aui-dock__panel:not([hidden]) .aui-md__file-link', { hasText: 'App Source' })
+    .click();
+  const editor = frame.locator('.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor');
+  await editor.waitFor();
+
+  // 4. Open inline FileNavigator inside active FileViewer -> Escape closes & returns focus to toggle button
+  const navToggle = frame.locator(
+    '.aui-dock__panel:not([hidden]) button[data-files-navigator-toggle="true"]',
+  );
+  await navToggle.click();
+  await frame.locator('.aui-dock__panel:not([hidden]) .aui-file-nav').waitFor();
+  await frame.locator('.aui-dock__panel:not([hidden]) .aui-file-nav__search-input').focus();
+  await page.keyboard.press('Escape');
+  await frame.locator('.aui-dock__panel:not([hidden]) .aui-file-nav').waitFor({ state: 'hidden' });
+
+  // 5. Already in Edit mode -> type -> circular dirty dot on tab right -> Save & Pin/Unpin via tab right-click context menu -> conflict banner -> Overwrite anyway -> dirty <dialog> Cancel & Discard
+  await editor.fill('export const alpha = 100;\nexport const beta = 200;\n');
+  const activeChip = frame.locator('.aui-dock__chip[data-active="true"]');
+  await activeChip.locator('[role="img"].aui-dock__tab-dirty').waitFor();
+  // Move pointer away from tab chip so we verify resting VS Code dirty dot (dot visible, close hidden)
+  await page.mouse.move(10, 400);
+  await frame
+    .locator('.aui-dock__chip[data-active="true"]')
+    .evaluate(
+      (chip) =>
+        new Promise((resolve) => {
+          const check = () => {
+            const dot = chip.querySelector('.aui-dock__tab-dirty');
+            const close = chip.querySelector('.aui-dock__tab-close');
+            if (getComputedStyle(dot).opacity === '1' && getComputedStyle(close).opacity === '0') {
+              resolve(true);
+            } else {
+              requestAnimationFrame(check);
+            }
+          };
+          check();
+        }),
+    );
+  const dirtyTabStyles = await activeChip.evaluate((chip) => {
+    const dot = chip.querySelector('.aui-dock__tab-dirty');
+    const close = chip.querySelector('.aui-dock__tab-close');
+    return {
+      dirty: chip.dataset.dirty,
+      dotHidden: dot.hidden,
+      dotOpacity: getComputedStyle(dot).opacity,
+      closeOpacity: getComputedStyle(close).opacity,
+    };
+  });
+  assert.equal(dirtyTabStyles.dirty, 'true');
+  assert.equal(dirtyTabStyles.dotHidden, false);
+  assert.equal(dirtyTabStyles.dotOpacity, '1');
+  assert.equal(dirtyTabStyles.closeOpacity, '0');
+
+  // Right-click tab title -> Save via context menu clears dirty dot
+  await activeChip.click({ button: 'right' });
+  const ctxSaveBtn = frame.locator('.aui-menu [data-menu-id="save"]');
+  await ctxSaveBtn.waitFor();
+  await ctxSaveBtn.click();
+  await frame.locator('.aui-dock__chip[data-active="true"][data-dirty="false"]').waitFor();
+  assert.equal(savedWrites.length, 1);
+
+  // Verify left sidebar workspace session rows omit the inline quick split button while keeping open-split in '...' overflow menu
+  const sidebarQuickBtns = await frame
+    .locator('.aui-organizer__group-rows .aui-organizer__row .aui-organizer__quick')
+    .count();
+  assert.equal(sidebarQuickBtns, 0, 'Workspace session rows must not show inline quick split button');
+
+  // Verify VS Code-style line numbers in FileViewer Edit mode (including soft-wrap vertical alignment in real Chromium)
+  const wrappedProbeText = [
+    'const first = "short";',
+    `const wrapped = "${'long_segment_'.repeat(16)}";`,
+    'const third = "after wrap";',
+  ].join('\n');
+  await editor.fill(wrappedProbeText);
+  const editorGutterMetrics = await frame
+    .locator('.aui-dock__panel:not([hidden]) .aui-file-viewer__editor-wrap')
+    .evaluate((wrapEl) => {
+      const rows = Array.from(wrapEl.querySelectorAll('.aui-file-viewer__editor-row'));
+      const gutters = rows.map((r) => r.querySelector('.aui-file-viewer__gutter')?.textContent ?? '');
+      const rowHeights = rows.map((r) => r.getBoundingClientRect().height);
+      const activeLine = rows.find((r) => r.dataset.active === 'true')?.dataset.line ?? null;
+      const lines = wrapEl.querySelector('.aui-file-viewer__editor-lines');
+      const textarea = wrapEl.querySelector('textarea.aui-file-viewer__editor');
+      const linesRect = lines.getBoundingClientRect();
+      const textareaRect = textarea.getBoundingClientRect();
+      const firstRowTop = rows[0].getBoundingClientRect().top;
+      return {
+        wrapAttr: wrapEl.dataset.wrap,
+        gutters,
+        rowHeights,
+        activeLine,
+        linesTop: linesRect.top,
+        linesHeight: linesRect.height,
+        firstRowTop,
+        textareaTop: textareaRect.top,
+        textareaHeight: textareaRect.height,
+      };
+    });
+  assert.equal(editorGutterMetrics.wrapAttr, 'true');
+  assert.deepEqual(editorGutterMetrics.gutters, ['1', '2', '3']);
+  assert.equal(editorGutterMetrics.activeLine, '3');
+  assert.ok(
+    editorGutterMetrics.rowHeights[1] > editorGutterMetrics.rowHeights[0] * 1.4,
+    `Expected wrapped line 2 gutter row (${editorGutterMetrics.rowHeights[1]}px) to expand taller than single line 1 (${editorGutterMetrics.rowHeights[0]}px) with zero drift`,
+  );
+  assert.ok(
+    Math.abs(editorGutterMetrics.firstRowTop - editorGutterMetrics.textareaTop) <= 1,
+    `Expected line 1 gutter top (${editorGutterMetrics.firstRowTop}px) to align with textarea top (${editorGutterMetrics.textareaTop}px)`,
+  );
+  assert.ok(
+    Math.abs(editorGutterMetrics.linesHeight - editorGutterMetrics.textareaHeight) <= 1,
+    `Expected editor lines height (${editorGutterMetrics.linesHeight}px) to match textarea height (${editorGutterMetrics.textareaHeight}px)`,
+  );
+  // Save wrapped probe before continuing conflict/pin checks
+  await activeChip.click({ button: 'right' });
+  await frame.locator('.aui-menu [data-menu-id="save"]').click();
+  await frame.locator('.aui-dock__chip[data-active="true"][data-dirty="false"]').waitFor();
+  assert.equal(savedWrites.length, 2);
+
+  // VS Code-style selection context menu in BOTH Edit mode and View/Preview mode (cursor-anchored, Add Selection to Chat + mode switch)
+  await editor.evaluate((el) => {
+    const idx = el.value.indexOf('const wrapped');
+    el.focus();
+    el.setSelectionRange(idx, idx + 'const wrapped'.length);
+    const rect = el.getBoundingClientRect();
+    el.dispatchEvent(
+      new MouseEvent('contextmenu', {
+        bubbles: true,
+        cancelable: true,
+        clientX: Math.round(rect.left + 48),
+        clientY: Math.round(rect.top + 32),
+      }),
+    );
+  });
+  const editCtxMenu = frame.locator('.aui-menu[data-file-viewer-context-menu="edit"]:not([hidden])');
+  await editCtxMenu.waitFor();
+  const editCtxIds = await editCtxMenu
+    .locator('[data-menu-id]')
+    .evaluateAll((els) => els.map((el) => el.dataset.menuId));
+  assert.ok(editCtxIds.includes('cut') && editCtxIds.includes('copy') && editCtxIds.includes('paste'));
+  assert.ok(editCtxIds.includes('duplicate') && editCtxIds.includes('copy-reference') && editCtxIds.includes('quote-to-chat'));
+  await editCtxMenu.locator('[data-menu-id="quote-to-chat"]').click();
+  const primaryComposerVal = await frame
+    .locator('.panel-primary-pane textarea.aui-composer__textarea')
+    .inputValue();
+  assert.ok(primaryComposerVal.includes('`src/app.ts:2`'), `Expected line reference in composer, got: ${primaryComposerVal}`);
+  assert.ok(primaryComposerVal.includes('const wrapped'), `Expected quoted selection in composer, got: ${primaryComposerVal}`);
+  await frame.locator('.panel-primary-pane textarea.aui-composer__textarea').fill('');
+
+  // Switch to Source View via context menu -> select code line -> right-click -> verify View context menu & return to Edit mode
+  await editor.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    el.dispatchEvent(
+      new MouseEvent('contextmenu', {
+        bubbles: true,
+        cancelable: true,
+        clientX: Math.round(rect.left + 48),
+        clientY: Math.round(rect.top + 32),
+      }),
+    );
+  });
+  await frame
+    .locator('.aui-menu[data-file-viewer-context-menu="edit"]:not([hidden]) [data-menu-id="toggle-mode"]')
+    .click();
+  const sourceLine1 = frame.locator(
+    '.aui-dock__panel:not([hidden]) .aui-file-viewer__line[data-line="1"] .aui-file-viewer__code',
+  );
+  await sourceLine1.waitFor();
+  await sourceLine1.evaluate((el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    const rect = el.getBoundingClientRect();
+    el.dispatchEvent(
+      new MouseEvent('contextmenu', {
+        bubbles: true,
+        cancelable: true,
+        clientX: Math.round(rect.left + 24),
+        clientY: Math.round(rect.top + 10),
+      }),
+    );
+  });
+  const viewCtxMenu = frame.locator('.aui-menu[data-file-viewer-context-menu="view"]:not([hidden])');
+  await viewCtxMenu.waitFor();
+  const viewCopyDisabled = await viewCtxMenu.locator('[data-menu-id="copy"]').isDisabled();
+  assert.equal(viewCopyDisabled, false);
+  await viewCtxMenu.locator('[data-menu-id="toggle-mode"]').click();
+  await editor.waitFor();
+
+  // Right-click tab title -> Pin shows pin icon on right of file tab title (hiding close at rest), then Unpin clears it
+  await activeChip.click({ button: 'right' });
+  await frame.locator('.aui-menu [data-menu-id="toggle-pin"]', { hasText: 'Pin' }).click();
+  await frame.locator('.aui-dock__chip[data-active="true"][data-pinned="true"]').waitFor();
+  await page.mouse.move(10, 400);
+  await frame
+    .locator('.aui-dock__chip[data-active="true"]')
+    .evaluate(
+      (chip) =>
+        new Promise((resolve) => {
+          const check = () => {
+            const pin = chip.querySelector('.aui-dock__tab-pin');
+            const close = chip.querySelector('.aui-dock__tab-close');
+            if (getComputedStyle(pin).opacity === '1' && getComputedStyle(close).opacity === '0') {
+              resolve(true);
+            } else {
+              requestAnimationFrame(check);
+            }
+          };
+          check();
+        }),
+    );
+  const pinnedTabStyles = await activeChip.evaluate((chip) => {
+    const pin = chip.querySelector('.aui-dock__tab-pin');
+    const close = chip.querySelector('.aui-dock__tab-close');
+    return {
+      pinHidden: pin.hidden,
+      pinOpacity: getComputedStyle(pin).opacity,
+      closeOpacity: getComputedStyle(close).opacity,
+    };
+  });
+  assert.equal(pinnedTabStyles.pinHidden, false);
+  assert.equal(pinnedTabStyles.pinOpacity, '1');
+  assert.equal(pinnedTabStyles.closeOpacity, '0');
+
+  await activeChip.click({ button: 'right' });
+  await frame.locator('.aui-menu [data-menu-id="toggle-pin"]', { hasText: 'Unpin' }).click();
+  await frame.locator('.aui-dock__chip[data-active="true"][data-pinned="false"]').waitFor();
+
+  simulateConflict = true;
+  await editor.fill('export const conflict = true;\n');
+  await editor.press('ControlOrMeta+s');
+  const overwriteBtn = frame.locator(
+    '.aui-dock__panel:not([hidden]) .aui-file-viewer__conflict:not([hidden]) button[data-conflict-action="overwrite"]',
+  );
+  await overwriteBtn.waitFor();
+  await overwriteBtn.click();
+  await frame.locator('.aui-dock__chip[data-active="true"][data-dirty="false"]').waitFor();
+  assert.equal(savedWrites.length, 4);
+  assert.equal(savedWrites[3].force, true);
+
+  await editor.fill('unsaved edit before close');
+  await frame.locator('.aui-dock__chip[data-active="true"] .aui-dock__tab-close').click();
+  const confirmDlg = frame.locator('dialog.aui-dialog[open]');
+  await confirmDlg.waitFor();
+  await confirmDlg.locator('button[data-confirm-action="cancel"]').click();
+  await confirmDlg.waitFor({ state: 'hidden' });
+  await frame.locator('.aui-dock__chip[data-active="true"] .aui-dock__tab-close').click();
+  await confirmDlg.waitFor();
+  await confirmDlg.locator('button[data-confirm-action="discard"]').click();
+  await confirmDlg.waitFor({ state: 'hidden' });
+
+  // 6. Open PNG image from Files tab -> verifies safe Blob URL (never data: URI) & zoom controls
+  await frame.locator('.aui-dock__tab[data-value="files"]').click();
+  await frame.locator('.aui-file-tree__item[data-path="logo.png"]').click();
+  const imgSrc = await frame
+    .locator('.aui-dock__panel:not([hidden]) img.aui-file-viewer__img')
+    .getAttribute('src');
+  assert.ok(imgSrc && imgSrc.startsWith('blob:'), `Expected blob: URL for PNG preview, got ${imgSrc}`);
+
+  // 6a. VS Code file-tree context menu (directory -> New File), consistent tab title right-click menu (Reveal in File Explorer + Rename), and drag-and-drop move in real Chromium!
+  await frame.locator('.aui-dock__tab[data-value="files"]').click();
+  const srcDirRow = frame.locator('.aui-files-page .aui-file-tree__row[data-path="src"]');
+  await srcDirRow.click({ button: 'right' });
+  const dirMenuIds = await frame
+    .locator('.aui-menu:not([hidden]) [data-menu-id]')
+    .evaluateAll((els) => els.map((el) => el.dataset.menuId));
+  assert.deepEqual(dirMenuIds, [
+    'new-file',
+    'new-folder',
+    'reveal-in-file-manager',
+    'copy-absolute-path',
+    'copy-relative-path',
+    'rename',
+    'delete',
+  ]);
+  await frame.locator('.aui-menu:not([hidden]) [data-menu-id="new-file"]').click();
+  const newFileInput = frame.locator('input[data-tree-edit-input="create-file"]');
+  await newFileInput.waitFor();
+  await newFileInput.fill('notes.md');
+  await newFileInput.press('Enter');
+  const notesEditor = frame.locator(
+    '.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor',
+  );
+  await notesEditor.waitFor();
+  await notesEditor.fill('# Live notes before rename & drag\n');
+
+  // Right-click notes.md tab title -> verify consistent menu, trigger Reveal in File Explorer, then Rename via inline navigator!
+  const notesChip = frame.locator('.aui-dock__chip[data-active="true"]');
+  await notesChip.click({ button: 'right' });
+  const fileTabMenuIds = await frame
+    .locator('.aui-menu:not([hidden]) [data-menu-id]')
+    .evaluateAll((els) => els.map((el) => el.dataset.menuId));
+  assert.deepEqual(fileTabMenuIds, [
+    'save',
+    'toggle-pin',
+    'new-file',
+    'new-folder',
+    'reveal-in-file-manager',
+    'reveal-in-files',
+    'copy-absolute-path',
+    'copy-relative-path',
+    'rename',
+    'close',
+    'close-others',
+    'close-right',
+  ]);
+  await frame.locator('.aui-menu:not([hidden]) [data-menu-id="reveal-in-file-manager"]').click();
+  assert.deepEqual(revealedItems, [
+    { cwd: '/mnt/d/Projects/pretty-aui', relativePath: 'src/notes.md' },
+  ]);
+
+  await notesChip.click({ button: 'right' });
+  await frame.locator('.aui-menu:not([hidden]) [data-menu-id="rename"]').click();
+  const inlineRenameInput = frame.locator('input[data-tree-edit-input="rename"]');
+  await inlineRenameInput.waitFor();
+  await inlineRenameInput.fill('spec.md');
+  await inlineRenameInput.press('Enter');
+  await frame.locator('.aui-dock__chip[data-active="true"] .aui-dock__tab-label', {
+    hasText: 'spec.md',
+  }).waitFor();
+  assert.equal(await notesEditor.inputValue(), '# Live notes before rename & drag\n');
+
+  // Switch back to Files tab -> drag src/spec.md onto root canvas -> moves to spec.md and keeps tab + dirty content intact!
+  await frame.locator('.aui-dock__tab[data-value="files"]').click();
+  const specRow = frame.locator('.aui-files-page .aui-file-tree__row[data-path="src/spec.md"]');
+  await specRow.waitFor();
+  await frame.locator('.aui-files-page .aui-file-tree').evaluate((treeEl) => {
+    const srcEl = treeEl.querySelector('.aui-file-tree__row[data-path="src/spec.md"]');
+    const dt = new DataTransfer();
+    srcEl.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    treeEl.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    treeEl.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    srcEl.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  });
+  await frame.locator('.aui-files-page .aui-file-tree__row[data-path="spec.md"]').waitFor();
+  // Delete spec.md from Files tree -> Cancel keeps it, Confirm permanently deletes it and closes its open tab!
+  await frame.locator('.aui-files-page .aui-file-tree__row[data-path="spec.md"]').click({ button: 'right' });
+  const deleteMenuItem = frame.locator('.aui-menu:not([hidden]) [data-menu-id="delete"]');
+  await deleteMenuItem.waitFor();
+  assert.equal((await deleteMenuItem.textContent())?.trim(), 'Delete Permanently');
+  await deleteMenuItem.click();
+  const deleteConfirmDlg = frame.locator('dialog.aui-file-tree__confirm-dialog[open]');
+  await deleteConfirmDlg.waitFor();
+  await deleteConfirmDlg.locator('button[data-confirm-action="cancel"]').click();
+  await deleteConfirmDlg.waitFor({ state: 'hidden' });
+  await frame.locator('.aui-files-page .aui-file-tree__row[data-path="spec.md"]').waitFor();
+
+  await frame.locator('.aui-files-page .aui-file-tree__row[data-path="spec.md"]').click({ button: 'right' });
+  await frame.locator('.aui-menu:not([hidden]) [data-menu-id="delete"]').click();
+  await deleteConfirmDlg.waitFor();
+  await deleteConfirmDlg.locator('button[data-confirm-action="delete"]').click();
+  await deleteConfirmDlg.waitFor({ state: 'hidden' });
+  // Because spec.md has unsaved edits, deleting it prompts unsaved-changes confirmation first (UI High #3)!
+  const dirtyDeleteDlg = frame.locator('dialog.aui-file-viewer__confirm-dialog[open]');
+  await dirtyDeleteDlg.waitFor();
+  await dirtyDeleteDlg.locator('button[data-confirm-action="cancel"]').click();
+  await dirtyDeleteDlg.waitFor({ state: 'hidden' });
+  assert.equal(await frame.locator('.aui-dock__chip', { hasText: 'spec.md' }).count(), 1);
+
+  // Switch back to Files tab -> Delete Permanently -> confirm both permanent delete and discard unsaved edits!
+  await frame.locator('.aui-dock__tab[data-value="files"]').click();
+  await frame.locator('.aui-files-page .aui-file-tree__row[data-path="spec.md"]').click({ button: 'right' });
+  await frame.locator('.aui-menu:not([hidden]) [data-menu-id="delete"]').click();
+  await deleteConfirmDlg.waitFor();
+  await deleteConfirmDlg.locator('button[data-confirm-action="delete"]').click();
+  await deleteConfirmDlg.waitFor({ state: 'hidden' });
+  await dirtyDeleteDlg.waitFor();
+  await dirtyDeleteDlg.locator('button[data-confirm-action="discard"]').click();
+  await dirtyDeleteDlg.waitFor({ state: 'hidden' });
+  await frame.locator('.aui-files-page .aui-file-tree__row[data-path="spec.md"]').waitFor({ state: 'detached' });
+  assert.equal(await frame.locator('.aui-dock__chip', { hasText: 'spec.md' }).count(), 0);
+
+  await frame.locator('.aui-dock__tab', { hasText: 'logo.png' }).click();
+  await frame.locator('.aui-dock__panel:not([hidden]) img.aui-file-viewer__img').waitFor();
+
+  // 6b. Cross-session & cross-workspace right-dock isolation + pinned file cross-session persistence!
+  // Steps 2-6 ran in /mnt/d/Projects/pretty-aui's primary draft. Switching to sessionA (same workspace) OR subSession (other workspace) starts with an isolated closed right dock!
+  await frame
+    .locator(
+      `.aui-organizer-tree .aui-organizer__group[data-group-key="/mnt/d/Projects/pretty-aui"] .aui-organizer__row[data-session-id="${fixture.sessionA.sessionId}"] .aui-organizer__row-select`,
+    )
+    .click();
+  await frame.locator('.aui-workbench[data-companion-open="false"]').waitFor();
+  assert.equal(await frame.locator('.aui-dock__tab').count(), 0);
+
+  await frame
+    .locator(
+      `.aui-organizer-tree .aui-organizer__row[data-session-id="${fixture.subSession.sessionId}"] .aui-organizer__row-select`,
+    )
+    .click();
+  await frame.locator('.aui-workbench[data-companion-open="false"]').waitFor();
+  assert.equal(await frame.locator('.aui-dock__tab').count(), 0);
+
+  // Switch back to /mnt/d/Projects/pretty-aui's draft: restores its open dock & logo.png tab!
+  const prettyGroupHeader = frame.locator(
+    '.aui-organizer-tree .aui-organizer__group[data-group-key="/mnt/d/Projects/pretty-aui"] .aui-organizer__group-header',
+  );
+  await prettyGroupHeader.hover();
+  await prettyGroupHeader.locator('button[data-group-action="new"]').click();
+  await frame.locator('.aui-workbench[data-companion-open="true"]').waitFor();
+  await frame.locator('.aui-dock__panel:not([hidden]) img.aui-file-viewer__img').waitFor();
+
+  // Open pinned README.md (/mnt/d/Projects/alpha/client) from Pinned section and type an unsaved edit ->
+  // notice /mnt/d/Projects/pretty-aui's README.md is ALSO open in this draft, so BOTH README.md tabs display their distinguishing workspace paths (`pretty-aui` vs `alpha/client`)!
+  await frame
+    .locator(
+      '.aui-organizer-tree__pinned .aui-organizer__pinned-row[data-pinned-kind="file"] .aui-organizer__pinned-select',
+    )
+    .first()
+    .click();
+  const alphaPinnedEditor = frame.locator(
+    '.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor',
+  );
+  await alphaPinnedEditor.waitFor();
+  const duplicateTabDescs = await frame
+    .locator('.aui-dock__chip[data-has-description="true"] .aui-dock__tab-desc')
+    .evaluateAll((els) => els.map((el) => el.textContent?.trim()).sort());
+  assert.deepEqual(duplicateTabDescs, ['alpha/client', 'pretty-aui']);
+  await alphaPinnedEditor.fill('# Alpha Client\n\nPinned cross-session edit\n');
+  await frame.locator('.aui-dock__chip[data-active="true"][data-dirty="true"]').waitFor();
+
+  await frame
+    .locator(
+      `.aui-organizer-tree .aui-organizer__row[data-session-id="${fixture.subSession.sessionId}"] .aui-organizer__row-select`,
+    )
+    .click();
+  await frame.locator('.aui-workbench[data-companion-open="true"]').waitFor();
+  assert.equal(await frame.locator('.aui-dock__tab').count(), 1);
+  // In subSession only alpha/client's README.md is open -> duplicate path suffix automatically clears!
+  assert.equal(
+    await frame.locator('.aui-dock__chip[data-has-description="true"]').count(),
+    0,
+  );
+  assert.equal(
+    await frame
+      .locator('.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor')
+      .inputValue(),
+    '# Alpha Client\n\nPinned cross-session edit\n',
+  );
+
+  // Switching to sessionA also carries pinned README.md while keeping sessionA isolated from the draft's non-pinned tabs
+  await frame
+    .locator(
+      `.aui-organizer-tree .aui-organizer__group[data-group-key="/mnt/d/Projects/pretty-aui"] .aui-organizer__row[data-session-id="${fixture.sessionA.sessionId}"] .aui-organizer__row-select`,
+    )
+    .click();
+  await frame.locator('.aui-workbench[data-companion-open="true"]').waitFor();
+  assert.equal(await frame.locator('.aui-dock__tab').count(), 1);
+
+  // 7. Narrow <768px (440x640) Takeover: wide->narrow parks companion cleanly, then top-right icon button enters takeover, Back to conversation exits!
+  await page.setViewportSize({ width: 440, height: 640 });
+  await frame
+    .locator('.aui-workbench[data-layout-mode="narrow"][data-companion-mode="closed"]')
+    .waitFor();
+  await frame.locator('.panel-primary-pane button[data-action="toggle-companion-split"]').click();
+  await frame
+    .locator('.aui-workbench[data-layout-mode="narrow"][data-companion-mode="takeover"]')
+    .waitFor();
+  const backBtn = frame.locator('button[data-action="close-companion-split"]');
+  assert.equal(await backBtn.getAttribute('aria-label'), 'Back to conversation');
+  assert.equal(
+    await frame.locator('button[data-action="toggle-companion-fullscreen"]').isVisible(),
+    false,
+    'Fullscreen button must be hidden in narrow takeover mode (already full width)',
+  );
+  await backBtn.click();
+  await frame
+    .locator('.aui-workbench[data-layout-mode="narrow"][data-companion-mode="closed"]')
+    .waitFor();
+
+  env.assertZeroTokenConsoleLeak();
+});
+
+test('Extra Files entrypoint (initialView="files"): opens workspace pinned files + inline tree and stays on Files when resized from wide to narrow (<768px) and back', async (t) => {
+  const fixture = buildSampleWorkbenchFixture({ entrypoint: 'aux_pane', approval: false });
+  const ws = '/mnt/d/Projects/pretty-aui';
+  fixture.snapshot.defaultWorkspaceCwd = ws;
+  fixture.snapshot.conversationWorkspaceCwd = ws;
+  fixture.snapshot.pinnedFiles = [
+    { workspaceCwd: ws, relativePath: 'README.md', name: 'README.md', pinnedAt: 2000 },
+    { workspaceCwd: ws, relativePath: 'src/app.ts', name: 'app.ts', pinnedAt: 1000 },
+  ];
+
+  const env = await mountIframeApp(t, {
+    rawHtml: WORKBENCH_HTML,
+    bootNonce: 'bn_extra_files_1',
+    launchTicket: 'lt_extra_files_1',
+    expectedViewClass: 'workbench',
+    leaseScope: 'workbench',
+    entrypoint: 'aux_pane',
+    viewport: { width: 640, height: 760 },
+    theme: 'dark',
+    initialResultPayload: {
+      mode: 'boot',
+      protocolVersion: 2,
+      launchTicket: 'lt_extra_files_1',
+      initialView: 'files',
+    },
+    onToolCall: (name, args) => {
+      if (name === 'app_list_workspace_directory') {
+        return {
+          workspaceCwd: ws,
+          relativePath: args.relativePath || '',
+          truncated: false,
+          entries: [
+            { name: 'src', relativePath: 'src', kind: 'directory', hidden: false },
+            { name: 'README.md', relativePath: 'README.md', kind: 'file', hidden: false },
+          ],
+        };
+      }
+      if (name === 'app_read_workspace_file') {
+        return {
+          workspaceCwd: ws,
+          relativePath: args.relativePath,
+          mode: 'text',
+          content: `# ${args.relativePath}\n`,
+          size: 20,
+          mtimeMs: 1000,
+          version: '1000:20',
+          offset: 0,
+          nextOffset: 20,
+          eof: true,
+          contentSha256: 'sha-ef',
+          editable: true,
+        };
+      }
+      return fixture.handleCall(name, args);
+    },
+  });
+
+  const { page, frame } = env;
+  // At 640px (typical Antigravity aux_pane width < 768px): Extra Files opens in takeover with BOTH pinned README.md editor AND side-by-side right file tree (`data-mode="push"`), NOT obscured by fill!
+  await frame
+    .locator('.aui-workbench[data-layout-mode="narrow"][data-companion-mode="takeover"][data-companion-open="true"]')
+    .waitFor();
+  await frame.locator('.aui-dock__chip[data-active="true"] .aui-dock__tab-label', {
+    hasText: 'README.md',
+  }).waitFor();
+  assert.equal(await frame.locator('.aui-dock__chip').count(), 2);
+  await frame.locator('.aui-file-nav--inline[data-mode="push"]').waitFor();
+  await frame.locator('.aui-dock__panel:not([hidden]) textarea.aui-file-viewer__editor').waitFor();
+  const sideBySide = await frame.locator('.aui-dock__panel:not([hidden]) .aui-file-viewer__row').evaluate((row) => {
+    const body = row.querySelector('.aui-file-viewer__body');
+    const editor = row.querySelector('textarea.aui-file-viewer__editor');
+    const nav = row.querySelector('.aui-file-nav--inline');
+    const edRect = editor.getBoundingClientRect();
+    const navRect = nav.getBoundingClientRect();
+    return {
+      bodyInert: Boolean(body.inert),
+      navMode: nav.dataset.mode,
+      editorWidth: Math.round(edRect.width),
+      navWidth: Math.round(navRect.width),
+      sideBySide: edRect.right <= navRect.left + 2,
+    };
+  });
+  assert.equal(sideBySide.bodyInert, false);
+  assert.equal(sideBySide.navMode, 'push');
+  assert.ok(sideBySide.editorWidth >= 280, `Expected visible editor width >= 280px, got ${sideBySide.editorWidth}`);
+  assert.ok(sideBySide.navWidth >= 180, `Expected visible file tree width >= 180px, got ${sideBySide.navWidth}`);
+  assert.equal(sideBySide.sideBySide, true);
+
+  // Widen above 768px -> fullscreen Extra Files, then shrink back to 460px -> MUST stay in takeover (NEVER flip to Extra Side Chat!)
+  await page.setViewportSize({ width: 1000, height: 760 });
+  await frame
+    .locator('.aui-workbench[data-layout-mode="wide"][data-companion-mode="fullscreen"]')
+    .waitFor();
+
+  await page.setViewportSize({ width: 460, height: 760 });
+  await frame
+    .locator('.aui-workbench[data-layout-mode="narrow"][data-companion-mode="takeover"][data-companion-open="true"]')
+    .waitFor();
+  assert.equal(
+    await frame.locator('.aui-workbench__primary').isVisible(),
+    false,
+    'Primary chat pane must stay hidden when Extra Files is narrowed',
+  );
+  assert.equal(
+    await frame.locator('button[data-action="close-companion-split"]').isVisible(),
+    false,
+  );
+
+  // Widen back above 768px -> stays fullscreen Extra Files
+  await page.setViewportSize({ width: 1000, height: 760 });
+  await frame
+    .locator('.aui-workbench[data-layout-mode="wide"][data-companion-mode="fullscreen"]')
+    .waitFor();
+
   env.assertZeroTokenConsoleLeak();
 });

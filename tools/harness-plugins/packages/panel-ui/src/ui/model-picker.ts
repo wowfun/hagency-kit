@@ -66,6 +66,7 @@ function samePickerCatalog(
       if (
         lo[j]!.id !== ro[j]!.id ||
         lo[j]!.name !== ro[j]!.name ||
+        lo[j]!.group !== ro[j]!.group ||
         lo[j]!.description !== ro[j]!.description
       ) {
         return false;
@@ -175,6 +176,12 @@ export function mountModelPicker(
       const match = group.items.find((item) => item.id === field.value);
       if (match) return match.shortName;
     }
+    if (field.isModel && field.value) {
+      return (
+        groupSessionConfigModels([{ id: field.value, name: field.value }])
+          .groups[0]?.items[0]?.shortName ?? field.value
+      );
+    }
     return field.value;
   }
   function row(label: string, action: () => void) {
@@ -271,7 +278,13 @@ export function mountModelPicker(
       provider: group.provider,
       items: group.items.map((item) => ({
         item,
-        term: [group.provider, item.id, item.name, item.description]
+        term: [
+          group.provider,
+          item.id,
+          item.name,
+          item.shortName,
+          item.description,
+        ]
           .join(" ")
           .toLowerCase(),
       })),

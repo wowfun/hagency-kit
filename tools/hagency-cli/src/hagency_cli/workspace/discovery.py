@@ -113,7 +113,26 @@ def resolve_writable_node(
         directory = user_config_dir() if root is None else root / WORKSPACE_CONFIG_REL
     node = node_for_directory(directory)
     if profile_name is not None:
-        node = node.profile(profile_name)
+        explicit = root_value is not None or config_value is not None or global_scope
+        profile = node.profile(profile_name)
+        if not explicit and not profile.config_dir.is_dir():
+            # A node owns its mounts: edit their existing profile, not a new layer.
+            mounted = _expand((node,), cache(read_mounts), skip_missing=True)
+            existing = [
+                (n, candidate)
+                for n in mounted
+                if (candidate := n.profile(profile_name)).config_dir.is_dir()
+            ]
+            if len(existing) > 1:
+                choices = "\n".join(
+                    "  " + shlex.join(["-c", str(n.config_dir)]) for n, _ in existing
+                )
+                fail(
+                    f"profile {profile_name!r} exists in several included nodes; choose one:\n{choices}"
+                )
+            if existing:
+                profile = existing[0][1]
+        node = profile
         if not create_profile and not node.config_dir.is_dir():
             fail(f"unknown profile: {profile_name}")
     return node

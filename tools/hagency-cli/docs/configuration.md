@@ -57,9 +57,13 @@ are the supported top-level keys. Later layers override earlier ones:
 
 `--global`, `--root WORKSPACE` and `--config DIR` select mutually exclusive
 targets. Source and tool edits and new sources registered by `skill add` default
-to the nearest local workspace, otherwise the global node. Included nodes are
-never implicit write targets. `config include` and `exclude` default to global
-even inside a workspace. For `skill add -g`, new registrations go into the global node and skills install under `~/.agents/skills`. With `-P NAME`, source and tool edits can create the writable profile on first write; reads still require an existing profile.
+to the nearest local workspace, otherwise the global node. `config include` and `exclude` always default to global (`--global`)
+even inside a workspace, so the implicit included-node `-P` lookup below applies to source, skill, and tool edits rather than `config include`/`exclude`. For `skill add -g` (without `-P`), new registrations go into the global node and skills install under `~/.agents/skills`. With `-P NAME`, `skill add` reads the profile's declared skills without writing configuration, so `-g` selects only `~/.agents/skills` and may be combined with `-r` or `-c`.
+Included nodes are never implicit base-layer targets. With `-P NAME` and no explicit target:
+
+- the default node's `NAME` profile is edited if it exists;
+- otherwise the one existing `NAME` profile among the nodes the default node includes, directly or transitively, is edited. The global node is not included by a workspace unless it says so. Several candidates are an error that lists them for `-c`;
+- otherwise source, skill and tool edits create the profile in the default node. Reads still require an existing profile.
 See [config commands](workspace/config.md) for initialization and application.
 
 ```toml
@@ -127,4 +131,4 @@ Skill installation destinations (`skill add` and `config apply`) resolve from th
 | `--path, -p PATH` | `PATH` (exact container; each skill is linked directly inside `PATH`) |
 | `--global, -g` (`skill add` only) | `~/.agents/skills` |
 
-For `skill add`, `--path`, `--dir`, and `--global` are mutually exclusive. For `config apply`, `--global` selects the configuration independently of the destination.
+For `skill add`, `--path`, `--dir`, and `--global` are mutually exclusive (in `-P` profile mode, `--global` affects only the destination and may be combined with `--root` or `--config`). For `config apply`, `--global` selects the configuration independently of the destination.

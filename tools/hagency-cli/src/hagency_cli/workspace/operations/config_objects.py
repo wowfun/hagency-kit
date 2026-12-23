@@ -19,10 +19,15 @@ from hagency_cli.workspace.discovery import (
     resolve_config_stack,
     resolve_writable_node,
 )
-from hagency_cli.workspace.errors import WorkspaceError, fail
+from hagency_cli.workspace.errors import SkillReferenceError, WorkspaceError, fail
 from hagency_cli.workspace.operations.sources import check_source_references
 from hagency_cli.workspace.selection_edits import SelectionRules
-from hagency_cli.workspace.skills import skill_scans
+from hagency_cli.workspace.selections import require_string_list
+from hagency_cli.workspace.skills import (
+    fail_unknown_skill,
+    skill_name_selectors,
+    skill_scans,
+)
 from hagency_cli.workspace.source_inputs import (
     SkillInput,
     parse_github_skill_directory,
@@ -80,6 +85,35 @@ def _skill_references(objects, config, node, updated, *, remove, checkout_dir):
             sources[name] = selection.source
         references.append((f"{name}:{selection.directory.selector}", True))
     return references
+
+
+def _infer_skill_reference(value, sources, scans, selected, *, remove) -> str:
+    """Expand a bare skill name to the unique SOURCE:selector it denotes."""
+    candidates: dict[str, set[str]] = {}
+    for name, selector in skill_name_selectors(value, scans):
+        candidates.setdefault(name, set()).add(selector)
+    if remove:
+        # Stored selectors still identify skills whose checkout is missing or stale.
+        for name, entry in selected.items():
+            include = require_string_list(
+                entry.get("include", []), field="include", source_name=name
+            )
+            if stored := {s for s in include if s.rsplit("/", 1)[-1] == value}:
+                candidates.setdefault(name, set()).update(stored)
+        current = {}
+        for name, group in candidates.items():
+            rules = SelectionRules(name, scans.get(name))
+            if chosen := {s for s in group if rules.selects(selected.get(name), s)}:
+                current[name] = chosen
+        candidates = current or candidates
+    references = sorted(
+        f"{name}:{s}" for name, group in candidates.items() for s in group
+    )
+    if not references:
+        fail_unknown_skill(value, sources, scans)
+    if len(references) > 1:
+        raise SkillReferenceError(value, tuple(references))
+    return references[0]
 
 
 def edit_selections_or_remove_source(
@@ -153,9 +187,14 @@ def edit_selections_or_remove_source(
             ids |= selected.keys()
         rules = {}
         for reference, exact_url in references:
+            if reference and not any(c in reference for c in ":/\\"):
+                # Infer from the pre-batch state so batch order never matters.
+                reference = _infer_skill_reference(
+                    reference, sources, scans, config.data["skill"], remove=remove
+                )
             short, sep, selector = reference.partition(":")
             if not short or not sep or not selector:
-                fail(f"expected SOURCE:selector, got {reference!r}")
+                fail(f"expected SOURCE:selector or a skill name, got {reference!r}")
             name = resolve_source_id(short, ids)
             if name not in ids or (not remove and name not in sources):
                 fail(invalid.get(name, f"unknown source: {name}"))

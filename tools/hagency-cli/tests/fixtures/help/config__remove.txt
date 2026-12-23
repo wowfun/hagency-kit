@@ -1,7 +1,8 @@
 Usage: hgc config remove [OPTIONS] {objects}...
 
-  Deselect skills or remove a declaration without uninstalling its files.
-  Removing a profile deletes its directory in the selected node.
+  Deselect skills (SOURCE:selector or skill names) or remove a declaration
+  without uninstalling its files. Removing a profile deletes its directory in
+  the selected node.
 
 Arguments:
   objects...  Skill references, or one named configuration object  [required]

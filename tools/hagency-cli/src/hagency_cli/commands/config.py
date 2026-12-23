@@ -255,7 +255,7 @@ def config_add(
     ] = None,
 ) -> None:
     """Edit declarations in the nearest workspace (otherwise global), optionally in -P PROFILE.
-    Skill references (SOURCE:selector or GitHub skill directory URLs) form one atomic edit.
+    Skill references (SOURCE:selector, skill names or GitHub skill directory URLs) form one atomic edit.
     Quote 'SOURCE:*' to select an entire source."""
     _check_objects(ctx, objects, object_type)
     updates = {
@@ -337,8 +337,9 @@ def config_remove(
         ),
     ] = False,
 ) -> None:
-    """Deselect skills or remove a declaration without uninstalling its files.
-    Removing a profile deletes its directory in the selected node."""
+    """Deselect skills (SOURCE:selector or skill names) or remove a declaration
+    without uninstalling its files. Removing a profile deletes its directory in
+    the selected node."""
     _check_objects(ctx, objects, object_type)
     scope = _scope(root, config, global_scope)
     if object_type == "tool":

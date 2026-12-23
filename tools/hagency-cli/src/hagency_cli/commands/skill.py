@@ -32,6 +32,7 @@ from hagency_cli.workspace.catalog import discover_catalog
 from hagency_cli.workspace.context import effective_config
 from hagency_cli.workspace.operations.skills import add_skills
 from hagency_cli.workspace.skill_check import check_skills
+from hagency_cli.workspace.skills import LinkMode
 
 skill_app = make_app(
     help_text="Discover, install, and check skills from local and Git sources.",
@@ -161,17 +162,17 @@ def skill_list_command(
     skill_app,
     "add",
     aliases=("a", "install", "i"),
-    short_help="Install skills from a source or reference.",
+    short_help="Install skills from a source, reference, or profile.",
 )
 @command_errors
 def skill_add_cli(
     skill: Annotated[
-        str,
+        str | None,
         typer.Argument(
             help="Skill reference, source name, repository or GitHub skill directory URL, owner/repo, or local directory",
             autocompletion=complete_skill_add,
         ),
-    ],
+    ] = None,
     selectors: Annotated[
         list[str] | None,
         common_option(
@@ -213,13 +214,31 @@ def skill_add_cli(
             autocompletion=complete_directory,
         ),
     ] = None,
+    copy: Annotated[
+        bool,
+        typer.Option("--copy", "-cp", help="Copy skill directories instead of linking"),
+    ] = False,
+    link_mode: Annotated[
+        LinkMode | None,
+        typer.Option(
+            "--link-mode",
+            help="Install method (default: junction on Windows, symlink elsewhere)",
+        ),
+    ] = None,
     config: ConfigDir = None,
-    profile: ProfileOption = None,
+    profile: Annotated[
+        str | None,
+        common_option(
+            "--profile",
+            help="Install all skills declared by this profile",
+            autocompletion=complete_profile,
+        ),
+    ] = None,
     global_install: Annotated[
         bool,
         common_option(
             "--global",
-            help="Install under ~/.agents/skills and register new sources in global configuration",
+            help="Install under ~/.agents/skills (outside --profile/-P, also register new sources in global configuration)",
         ),
     ] = False,
     root: WorkspaceRootOption = None,
@@ -236,23 +255,47 @@ def skill_add_cli(
         common_option("--dry-run", help="Preview without writing"),
     ] = False,
 ) -> None:
-    """Install selected skills into ./.agents/skills by default. Choose at most
-    one of --path, --dir and --global. Existing links may be
-    retargeted. Independent directories are preserved.
+    """Install selected skills into ./.agents/skills by default. Specify either
+    a skill/source input or --profile/-P. Choose at most one of --path, --dir
+    and --global. Existing links may be retargeted. Independent directories are
+    preserved.
 
     For a source with multiple skills, select interactively or pass --skill
     or --all. A GitHub tree URL selects one exact skill directory and supplies
-    its ref. URL inputs can register sources and fetch missing checkouts. A dry
-    run previews without network access or writes.
+    its ref. URL inputs can register sources and fetch missing checkouts. With
+    --profile/-P, installs all skills declared by that profile from existing
+    checkouts without modifying configuration. A dry run previews without
+    network access or writes.
 
     \b
       hgc skill add hagency-kit:skills/analyze-diff
       hgc skill add owner/repo --skill nested/one -d ./project
+      hgc skill add -P dev -d ./project
     """
+    require_at_most_one({"--copy": copy, "--link-mode": link_mode})
     require_at_most_one({"--skill": selectors, "--all": all_skills})
     require_at_most_one(
         {"--path": skills_path, "--dir": skills_root, "--global": global_install}
     )
+    require_at_most_one({"--root": root, "--config": config})
+    if profile is None:
+        if skill is None:
+            raise typer.BadParameter("specify a skill input or --profile/-P")
+        require_at_most_one(
+            {"--root": root, "--config": config, "--global": global_install}
+        )
+    else:
+        if skill is not None:
+            raise typer.BadParameter("cannot combine a skill argument with --profile")
+        require_at_most_one(
+            {
+                "--profile": profile,
+                "--skill": selectors,
+                "--all": all_skills,
+                "--source-name": source_name,
+                "--ref": ref,
+            }
+        )
     from hagency_cli.commands.skill_ui import QuestionarySkillConflictUI
 
     add_skills(
@@ -266,6 +309,8 @@ def skill_add_cli(
         skills_path=skills_path,
         skills_root=skills_root,
         global_install=global_install,
+        copy=copy,
+        link_mode=link_mode,
         config_value=config,
         profile_name=profile,
         root_value=root,

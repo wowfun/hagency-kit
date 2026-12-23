@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PureWindowsPath
-from typing import Literal, Protocol
+from typing import Literal, Never, Protocol
 
 from hagency_cli.files.links import (
     create_windows_junction,
@@ -140,37 +140,56 @@ def resolve_skill_reference(
         return (value, None)
 
     scans = scans if scans is not None else skill_scans(sources)
-    matches = iter_skill_name_matches(value, scans)
+    matches = skill_name_selectors(value, scans)
     if not matches:
-        archived = [
-            f"{scan.source.name}:{source_relative_selector(scan.source, path)}"
-            for scan in scans.values()
-            for path in scan.archived
-            if path.name == value
-        ]
-        if archived:
-            fail(
-                f"unknown source or skill: {value}; deprecated skills require an exact path: {', '.join(archived)}"
-            )
-        unsynced = sorted(
-            source.name
-            for source in sources.values()
-            if source.remote is not None and not source.path.exists()
-        )
-        if unsynced:
-            raise SourceNotReadyError(
-                f"unknown source or skill: {value}; unsynced sources may contain it",
-                tuple(unsynced),
-            )
-        fail(f"unknown source or skill: {value}")
+        fail_unknown_skill(value, sources, scans, label="source or skill")
     if len(matches) > 1:
-        references = tuple(
-            f"{name}:{source_relative_selector(sources[name], path)}"
-            for name, path in matches
+        raise SkillReferenceError(
+            value, tuple(f"{name}:{selector}" for name, selector in matches)
         )
-        raise SkillReferenceError(value, references)
-    source_name, _path = matches[0]
+    source_name, _selector = matches[0]
     return (source_name, value)
+
+
+def skill_name_selectors(
+    skill_name: str, scans: dict[str, SkillScan]
+) -> list[tuple[str, str]]:
+    """Exact (source, selector) pairs of the active skills a bare name denotes."""
+    return [
+        (name, source_relative_selector(scans[name].source, path))
+        for name, path in iter_skill_name_matches(skill_name, scans)
+    ]
+
+
+def fail_unknown_skill(
+    value: str,
+    sources: dict[str, Source],
+    scans: dict[str, SkillScan],
+    *,
+    label: str = "skill",
+) -> Never:
+    """Explain why a bare skill name matched no active skill."""
+    archived = [
+        f"{scan.source.name}:{source_relative_selector(scan.source, path)}"
+        for scan in scans.values()
+        for path in scan.archived
+        if path.name == value
+    ]
+    if archived:
+        fail(
+            f"unknown {label}: {value}; deprecated skills require an exact path: {', '.join(archived)}"
+        )
+    unsynced = sorted(
+        source.name
+        for source in sources.values()
+        if source.remote is not None and not source.path.exists()
+    )
+    if unsynced:
+        raise SourceNotReadyError(
+            f"unknown {label}: {value}; unsynced sources may contain it",
+            tuple(unsynced),
+        )
+    fail(f"unknown {label}: {value}")
 
 
 def is_archived_path(path: Path) -> bool:
@@ -840,9 +859,12 @@ def resolve_skill_install_dir(
 def resolve_link_mode(copy: bool, link_mode: LinkMode | None) -> str:
     if copy and link_mode in {"symlink", "junction"}:
         fail(f"--copy cannot be combined with --link-mode {link_mode}")
-    if copy:
-        return "copy"
-    return link_mode or default_link_mode()
+    mode = "copy" if copy else (link_mode or default_link_mode())
+    if mode not in {"symlink", "copy", "junction"}:
+        fail(f"unsupported skill link mode: {mode}")
+    if mode == "junction" and not is_windows_platform():
+        fail("skill link mode junction is only supported on Windows")
+    return mode
 
 
 def skill_skip_roots(source_name: str, sources: dict) -> set[Path] | None:

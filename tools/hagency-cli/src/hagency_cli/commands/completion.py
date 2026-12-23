@@ -262,7 +262,15 @@ def complete_config_object(
                 for s in saved.get(name, {}).get(key, ())
                 if isinstance(s, str)
             )
-        for entry in _skill_candidates(sources, selected):
+        candidates = _skill_candidates(sources, selected)
+        if not colon:
+            counts = Counter(entry.name for entry in candidates)
+            values.extend(
+                (entry.name, f"skill from {entry.source_name}")
+                for entry in candidates
+                if counts[entry.name] == 1
+            )
+        for entry in candidates:
             values.append(
                 (
                     f"{prefix if colon else entry.source_name}:{entry.selector}",
@@ -344,6 +352,8 @@ def complete_profile(ctx: typer.Context, incomplete: str) -> list[tuple[str, str
 
 
 def complete_skill_add(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
+    if _context_value(ctx, "profile"):
+        return []
     if is_explicit_path(incomplete):
         return _complete_path(incomplete, directories_only=True, skills_only=True)
     return _reference_completion(ctx, incomplete)
@@ -394,6 +404,8 @@ def _complete_path(
 def complete_install_selector(
     ctx: typer.Context, incomplete: str
 ) -> list[tuple[str, str]]:
+    if _context_value(ctx, "profile"):
+        return []
     catalog = _quiet_catalog(ctx)
     reference = ctx.params.get("skill") or _raw_positional(ctx, "skill", "add")
     if catalog is None or not isinstance(reference, str):

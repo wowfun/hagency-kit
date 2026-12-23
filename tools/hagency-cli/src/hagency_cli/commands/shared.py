@@ -136,13 +136,12 @@ class _Command(TyperCommand):
     def invoke(self, ctx):
         from hagency_cli.workspace.discovery import ensure_global_config
 
-        if "global_scope" in ctx.params or "global_install" in ctx.params:
+        if "global_scope" in ctx.params:
             require_at_most_one(
                 {
                     "--root": ctx.params.get("root"),
                     "--config": ctx.params.get("config"),
-                    "--global": ctx.params.get("global_scope")
-                    or ctx.params.get("global_install"),
+                    "--global": ctx.params.get("global_scope"),
                 }
             )
         # Config init itself decides whether its target is the global node.

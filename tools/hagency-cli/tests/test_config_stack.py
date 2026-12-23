@@ -205,14 +205,14 @@ class ConfigStackTests(IsolatedConfig, unittest.TestCase):
         self.command("config", "init", "-r", str(ws))
         node = ws / WORKSPACE_CONFIG_REL
         write_toml(node / "config.toml", {"tool": {"inherited": {}}})
-        external = Path.cwd() / "external"
-        external.mkdir()
-        (external / "SKILL.md").write_bytes(b"demo")
+        demo = ws / "demo"
+        demo.mkdir()
+        (demo / "SKILL.md").write_bytes(b"demo")
         for name, cmd, section in (
             ("source", ["source", "add", "here", "--path", "."], "source"),
             ("tool", ["tool", "add", "foo"], "tool"),
             ("mask", ["tool", "rm", "inherited"], "tool"),
-            ("skill", ["skill", "add", str(external), "-d", str(ws)], "source"),
+            ("skill", ["config", "add", "kit:demo"], "skill"),
         ):
             args = [*cmd, "-P", name, "-r", str(ws)]
             self.command(*args, "-n")

@@ -8,5 +8,5 @@ Options:
 Commands:
   check               Check installed or profile skills for broken links and
                       staleness.
-  add, a, install, i  Install skills from a source or reference.
+  add, a, install, i  Install skills from a source, reference, or profile.
   list, ls            List local skill references.

@@ -18,13 +18,15 @@ from hagency_cli.workspace.errors import (
 from hagency_cli.workspace.events import Progress, emit_event
 from hagency_cli.workspace.git import git_process
 from hagency_cli.workspace.operations.sources import apply_source_registration
+from hagency_cli.workspace.selections import apply_skill_selections
 from hagency_cli.workspace.skills import (
+    LinkMode,
     SkillConflictUI,
     SkillLinkCandidate,
     SkillScan,
-    default_link_mode,
     install_skills,
     is_archived_location,
+    resolve_link_mode,
     resolve_link_name_conflicts,
     resolve_selector,
     resolve_skill_install_dir,
@@ -58,7 +60,7 @@ class SkillSelectionUI(SkillConflictUI, Protocol):
 
 @dataclass(frozen=True)
 class SkillAddReport:
-    source: Source
+    source: Source | None
     registered: bool
     selected: tuple[SkillLinkCandidate, ...]
     destination: Path
@@ -282,10 +284,12 @@ def _select_candidates(
 
 def add_skills(
     *,
-    skill: str,
+    skill: str | None = None,
     skills_path: str | None = None,
     skills_root: str | None = None,
     global_install: bool = False,
+    copy: bool = False,
+    link_mode: LinkMode | None = None,
     root_value: str | None = None,
     config_value: str | None = None,
     profile_name: str | None = None,
@@ -299,6 +303,47 @@ def add_skills(
     ui: SkillSelectionUI | None = None,
     progress: Progress | None = None,
 ) -> SkillAddReport:
+    mode = resolve_link_mode(copy, link_mode)
+    if profile_name is not None:
+        if skill is not None:
+            fail("cannot combine a skill argument with --profile")
+        if selectors or all_skills or source_name is not None or ref is not None:
+            fail(
+                "--profile cannot be combined with --skill, --all, --source-name, or --ref"
+            )
+        destination = resolve_skill_install_dir(
+            skills_path, skills_root, global_install, cwd
+        )
+        config = effective_config(
+            cwd,
+            root_value=root_value,
+            config_value=config_value,
+            profile_name=profile_name,
+            progress=progress,
+        )
+        invalid: dict[str, str] = {}
+        sources = config.sources(checkout_dir, invalid=invalid)
+        emit_event(progress, f"Skills destination: {destination}")
+        selected = apply_skill_selections(
+            config.data,
+            sources,
+            destination,
+            link_mode=mode,
+            profile_name=profile_name,
+            invalid_sources=invalid,
+            dry_run=dry_run,
+            conflict_ui=ui,
+            progress=progress,
+        )
+        return SkillAddReport(
+            None,
+            False,
+            selected,
+            destination,
+            dry_run,
+        )
+    if skill is None:
+        fail("specify a skill input or --profile/-P")
     if selectors and all_skills:
         fail("--skill and --all are mutually exclusive")
     if any(not selector for selector in selectors):
@@ -307,13 +352,12 @@ def add_skills(
         not ref or ref.startswith("-") or any(c.isspace() for c in ref)
     ):
         fail("--ref must be a nonempty Git branch or tag")
-    scope = dict(
+    node = resolve_writable_node(
+        cwd,
         root_value=root_value,
         config_value=config_value,
-        profile_name=profile_name,
         global_scope=global_install,
     )
-    node = resolve_writable_node(cwd, create_profile=True, **scope)
     root = node.anchor_root
     config_path = node.path
     documents = NodeDocuments()
@@ -322,8 +366,6 @@ def add_skills(
         cwd,
         root_value=root_value,
         config_value=config_value,
-        profile_name=profile_name,
-        writable_profile=node,
         progress=progress,
         read_layer=documents.data,
     )
@@ -432,7 +474,7 @@ def add_skills(
     install_skills(
         destination,
         selected,
-        link_mode=default_link_mode(),
+        link_mode=mode,
         dry_run=dry_run,
         progress=progress,
     )

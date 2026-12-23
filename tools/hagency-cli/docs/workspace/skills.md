@@ -41,15 +41,25 @@ hgc skill list --source owner/repo --profile dev
 
 ## Installing skills (`skill add` / `a` / `install` / `i`)
 
-Reads the effective configuration and installs into `./.agents/skills` unless overridden by [destination flags](../configuration.md#skill-installation-destinations) (`--dir/-d`, `--path/-p`, `--global`).
+Installs either a single skill/source input or all skills declared by `--profile, -P NAME` (specify exactly one of the two) into `./.agents/skills`, unless overridden by [destination flags](../configuration.md#skill-installation-destinations) (`--dir/-d`, `--path/-p`, `--global/-g`).
 
 ```sh
 hgc skill add hagency-kit:skills/analyze-diff
+hgc skill add hagency-kit:skills/analyze-diff --copy
 hgc skill add owner/repo --skill code-review --skill tools/testing -d ./project
 hgc skill add https://github.com/owner/repo.git --ref main --all
 hgc skill add https://github.com/cursor/plugins/tree/main/pstack/skills/reframe
 hgc skill add ./local-skills --all --dry-run
+hgc skill add -P dev -d ./project
+hgc skill add -P dev -g
 ```
+
+### Profile installation (`--profile` / `-P`)
+
+- Installs all effective `[skill.*]` selections declared by the named profile, using the same validation, conflict resolution, and link/copy modes as [`config apply`](config.md#materialization-and-tool-installation) (without installing tools).
+- Mutually exclusive with a positional skill argument and with `--skill`, `--all`, `--source-name`, and `--ref`.
+- Never writes configuration files or fetches remote repositories: unknown profiles fail, and every selected source checkout must already exist locally (run `hgc source sync -P NAME` first).
+- `--global, -g` sets only the installation destination to `~/.agents/skills` and can be combined with `--root` or `--config` (unlike `config apply -g`, which restricts configuration discovery to the global node).
 
 ### Accepted input forms and source reuse
 
@@ -85,5 +95,5 @@ When multiple selected skills share the same final skill name, all conflicts are
 
 ## Materialization modes
 
-- `skill add` creates symbolic links on Linux, macOS, and WSL, and directory junctions on native Windows (`config apply` additionally supports `--copy, -cp` and `--link-mode`; see [Configuration commands](config.md#materialization-and-tool-installation)).
-- Independent (non-link) directories at the destination are never overwritten. Existing links of the selected type may be retargeted, and unselected skills in the destination remain untouched. Installation has no tracking or pruning, is not transactional, and does not roll back earlier links if a later write fails.
+- `skill add` defaults to symbolic links on Linux, macOS, and WSL, and directory junctions on native Windows. Pass `--copy, -cp` or `--link-mode` (`symlink`, `junction`, `copy`) to override the method (`--copy` cannot be combined with `--link-mode`; see [Configuration commands](config.md#materialization-and-tool-installation)).
+- Independent (non-link) directories at the destination are never overwritten (and `--copy` refuses to overwrite any existing destination entry). Existing links of the selected type may be retargeted, and unselected skills in the destination remain untouched. Installation has no tracking or pruning, is not transactional, and does not roll back earlier entries if a later write fails.

@@ -2,12 +2,14 @@ name = "content"
 description = "Content creation profile."
 
 [skill."JimLiu/baoyu-skills"]
+exclude = ["skills/baoyu-wechat-summary", "skills/baoyu-compress-image", "skills/baoyu-danger-gemini-web", "skills/baoyu-danger-x-to-markdown", "skills/baoyu-markdown-to-html", "skills/baoyu-post-to-x", "skills/baoyu-post-to-wechat", "skills/baoyu-post-to-weibo", "skills/baoyu-translate", "skills/baoyu-url-to-markdown", "skills/baoyu-youtube-transcript", ".claude/skills/release-skills"]
 
 [skill."zarazhangrui/frontend-slides"]
 
 [skill."op7418/guizang-ppt-skill"]
 
 [skill."tt-a1i/archify"]
+exclude = ["archify-pr"]
 
 [skill."DreambigOu/ELI5"]
 include = ["eli5"]

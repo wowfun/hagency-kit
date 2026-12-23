@@ -765,3 +765,290 @@ class SkillAddTests(IsolatedConfig, unittest.TestCase):
         self.config.write_text("invalid = [")
         self.run_cli("skill", "add", "acme/repo", "-r", str(self.root), expected=1)
         self.assertFalse((self.root / "checkouts").exists())
+
+    def test_profile_installs_all_declared_skills_and_supports_global_with_root(self):
+        first = self.base / "first-source"
+        second = self.base / "second-source"
+        one = self.skill(first, "one")
+        self.skill(first, "ignored")
+        two = self.skill(second, "nested/two")
+        self.registry["source"]["first"] = {"path": str(first)}
+        self.registry["source"]["second"] = {"path": str(second)}
+        self.save()
+        profile_path = self.config.parent / "profiles/dev/config.toml"
+        write_toml(
+            profile_path,
+            {
+                "skill": {
+                    "first": {"include": ["one"]},
+                    "second": {"exclude": []},
+                }
+            },
+        )
+        before_config = self.config.read_bytes()
+        before_profile = profile_path.read_bytes()
+
+        preview = self.run_cli(
+            "skill",
+            "add",
+            "-P",
+            "dev",
+            "-r",
+            str(self.root),
+            "-d",
+            "planned",
+            "--dry-run",
+        )
+        self.assertIn("one", preview.stdout)
+        self.assertIn("two", preview.stdout)
+        self.assertFalse((self.cwd / "planned").exists())
+
+        self.run_cli("skill", "add", "-P", "dev", "-r", str(self.root))
+        default_dir = self.cwd / ".agents" / "skills"
+        self.assertEqual((default_dir / "one").resolve(), one.resolve())
+        self.assertEqual((default_dir / "two").resolve(), two.resolve())
+        self.assertFalse((default_dir / "ignored").exists())
+
+        home = self.base / "user-home"
+        with mock.patch.object(Path, "home", return_value=home):
+            self.run_cli("skill", "add", "-P", "dev", "-r", str(self.root), "-g")
+        global_dir = home / ".agents" / "skills"
+        self.assertEqual((global_dir / "one").resolve(), one.resolve())
+        self.assertEqual((global_dir / "two").resolve(), two.resolve())
+        self.assertEqual(self.config.read_bytes(), before_config)
+        self.assertEqual(profile_path.read_bytes(), before_profile)
+
+    def test_profile_unknown_and_missing_checkout_fail_without_writes(self):
+        self.registry["source"]["acme/missing"] = {
+            "remote": {"url": "https://example.invalid/acme/missing.git"}
+        }
+        self.save()
+        write_toml(
+            self.config.parent / "profiles/dev/config.toml",
+            {"skill": {"acme/missing": {}}},
+        )
+
+        unknown = self.run_cli(
+            "skill", "add", "-P", "missing-profile", "-r", str(self.root), expected=1
+        )
+        self.assertIn("unknown profile: missing-profile", unknown.stderr)
+        self.assertFalse((self.config.parent / "profiles/missing-profile").exists())
+
+        with mock.patch.object(
+            source_operations,
+            "sync_source",
+            side_effect=AssertionError("profile install must not fetch"),
+        ):
+            missing = self.run_cli(
+                "skill", "add", "-P", "dev", "-r", str(self.root), expected=1
+            )
+        self.assertIn("acme/missing", missing.stderr)
+        self.assertFalse((self.cwd / ".agents").exists())
+
+    def test_profile_and_skill_argument_validation_and_conflicts(self):
+        first = self.base / "first-source"
+        second = self.base / "second-source"
+        self.skill(first, "dup")
+        self.skill(second, "dup")
+        self.registry["source"]["first"] = {"path": str(first)}
+        self.registry["source"]["second"] = {"path": str(second)}
+        self.save()
+        write_toml(
+            self.config.parent / "profiles/dup/config.toml",
+            {"skill": {"first": {}, "second": {}}},
+        )
+
+        for args in (
+            ("skill", "add"),
+            ("skill", "add", "first:dup", "-P", "dup", "-r", str(self.root)),
+            ("skill", "add", "-P", "dup", "--skill", "dup", "-r", str(self.root)),
+            ("skill", "add", "-P", "dup", "--all", "-r", str(self.root)),
+            ("skill", "add", "-P", "dup", "--source-name", "first", "-r", str(self.root)),
+            ("skill", "add", "-P", "dup", "--ref", "main", "-r", str(self.root)),
+            ("skill", "add", "first:dup", "-r", str(self.root), "-g"),
+            ("skill", "add", "-P", "dup", "-r", str(self.root), "-c", str(self.root)),
+        ):
+            with self.subTest(args=args):
+                self.run_cli(*args, expected=2)
+
+        with self.assertRaisesRegex(WorkspaceError, "specify a skill input or --profile/-P"):
+            operations.add_skills(cwd=self.cwd, root_value=str(self.root))
+        with self.assertRaisesRegex(WorkspaceError, "cannot combine a skill argument with --profile"):
+            operations.add_skills(
+                skill="first:dup",
+                profile_name="dup",
+                cwd=self.cwd,
+                root_value=str(self.root),
+            )
+        with self.assertRaisesRegex(WorkspaceError, "--profile cannot be combined"):
+            operations.add_skills(
+                profile_name="dup",
+                all_skills=True,
+                cwd=self.cwd,
+                root_value=str(self.root),
+            )
+
+        conflict = self.run_cli(
+            "skill", "add", "-P", "dup", "-r", str(self.root), expected=1
+        )
+        self.assertIn("narrow the skill include selector", conflict.stderr)
+        self.assertNotIn("use an exact --skill selector", conflict.stderr)
+
+        report = operations.add_skills(
+            profile_name="dup",
+            cwd=self.cwd,
+            root_value=str(self.root),
+            ui=FakeSelectionUI(interactive=True, conflict=second / "dup"),
+        )
+        self.assertIsNone(report.source)
+        self.assertFalse(report.registered)
+        self.assertEqual(
+            (self.cwd / ".agents/skills/dup").resolve(), (second / "dup").resolve()
+        )
+
+    def test_copy_and_link_mode_work_for_skill_and_profile_modes(self):
+        from hagency_cli.workspace import skills as workspace_skills
+
+        source = self.base / "copy-source"
+        one = self.skill(source, "one", "copy-body")
+        self.registry["source"]["local"] = {"path": str(source)}
+        self.save()
+        write_toml(
+            self.config.parent / "profiles/dev/config.toml",
+            {"skill": {"local": {"include": ["one"]}}},
+        )
+
+        # Single-skill --copy / -cp
+        single_dest = self.cwd / "single-copy"
+        self.run_cli(
+            "skill",
+            "add",
+            "local:one",
+            "-r",
+            str(self.root),
+            "-p",
+            str(single_dest),
+            "-cp",
+        )
+        copied = single_dest / "one"
+        self.assertTrue(copied.is_dir())
+        self.assertFalse(copied.is_symlink())
+        self.assertEqual(
+            (copied / "SKILL.md").read_text(encoding="utf-8"),
+            (one / "SKILL.md").read_text(encoding="utf-8"),
+        )
+        overwrite = self.run_cli(
+            "skill",
+            "add",
+            "local:one",
+            "-r",
+            str(self.root),
+            "-p",
+            str(single_dest),
+            "--copy",
+            expected=1,
+        )
+        self.assertIn("refusing to overwrite existing skill destination", overwrite.stderr)
+
+        # Profile --copy
+        profile_dest = self.cwd / "profile-copy"
+        self.run_cli(
+            "skill",
+            "add",
+            "-P",
+            "dev",
+            "-r",
+            str(self.root),
+            "-p",
+            str(profile_dest),
+            "--copy",
+        )
+        profile_copied = profile_dest / "one"
+        self.assertTrue(profile_copied.is_dir())
+        self.assertFalse(profile_copied.is_symlink())
+
+        # Mutual exclusion between --copy/-cp and --link-mode
+        for mode in ("symlink", "junction", "copy"):
+            with self.subTest(mode=mode):
+                result = self.run_cli(
+                    "skill",
+                    "add",
+                    "local:one",
+                    "-r",
+                    str(self.root),
+                    "-cp",
+                    "--link-mode",
+                    mode,
+                    expected=2,
+                )
+                self.assertIn("--copy, --link-mode", result.stderr)
+
+        # Unsupported junction on non-Windows fails before registering or cloning
+        origin = self.origin(name="never-cloned")
+        with mock.patch.object(
+            workspace_skills, "is_windows_platform", return_value=False
+        ):
+            failed = self.run_cli(
+                "skill",
+                "add",
+                origin.as_uri(),
+                "-r",
+                str(self.root),
+                "--link-mode",
+                "junction",
+                expected=1,
+            )
+        self.assertIn("skill link mode junction is only supported on Windows", failed.stderr)
+        self.assertNotIn("acme/never-cloned", read_toml(self.config).get("source", {}))
+        self.assertFalse((self.root / "checkouts/acme/never-cloned").exists())
+
+        # Windows symlink error hints at junction and -cp
+        with (
+            mock.patch.object(
+                workspace_skills, "is_windows_platform", return_value=True
+            ),
+            mock.patch.object(
+                workspace_skills.os,
+                "symlink",
+                side_effect=OSError("permission denied"),
+            ),
+        ):
+            win_err = self.run_cli(
+                "skill",
+                "add",
+                "local:one",
+                "-r",
+                str(self.root),
+                "-d",
+                "win-target",
+                "--link-mode",
+                "symlink",
+                expected=1,
+            )
+        self.assertIn("--link-mode junction, or use -cp", win_err.stderr)
+
+    def test_completion_profile_flag_completes_profiles_and_suppresses_skill_args(self):
+        source = self.base / "local"
+        self.skill(source, "one")
+        self.registry["source"]["named"] = {"path": str(source)}
+        self.save()
+        write_toml(self.config.parent / "profiles/dev/config.toml", {"skill": {"named": {}}})
+        root_arg = shlex.quote(self.root.as_posix())
+
+        profiles = self.run_cli(
+            env={
+                "_HGC_COMPLETE": "complete_bash",
+                "COMP_WORDS": f"hgc skill add -r {root_arg} -P ",
+                "COMP_CWORD": "6",
+            }
+        )
+        self.assertIn("dev", profiles.stdout.splitlines())
+
+        suppressed = self.run_cli(
+            env={
+                "_HGC_COMPLETE": "complete_bash",
+                "COMP_WORDS": f"hgc skill add -r {root_arg} -P dev ",
+                "COMP_CWORD": "7",
+            }
+        )
+        self.assertEqual(suppressed.stdout.strip(), "")

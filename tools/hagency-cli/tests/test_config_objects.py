@@ -1,3 +1,5 @@
+import contextlib
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -122,6 +124,59 @@ class ConfigObjectTests(IsolatedConfig, unittest.TestCase):
         self.cli("config", "remove", "repo:archive/old")
         self.assertEqual(
             read_toml(self.config)["skill"]["owner/repo"], {"include": ["*"]}
+        )
+
+    def test_bare_skill_names_infer_their_source(self):
+        self.cli("c", "a", "-P", "dev", "one", "two", "three")
+        self.assertEqual(
+            read_toml(self.dev)["skill"],
+            {"owner/repo": {"include": ["one", "group/two", "group/three"]}},
+        )
+        self.cli("c", "rm", "-P", "dev", "two")
+        self.assertEqual(
+            read_toml(self.dev)["skill"]["owner/repo"]["include"],
+            ["one", "group/three"],
+        )
+        other = Path.cwd() / "other/one"
+        other.mkdir(parents=True)
+        (other / "SKILL.md").write_text("# test")
+        data = read_toml(self.config)
+        data["source"]["second/repo"] = {"path": "other"}
+        write_toml(self.config, data)
+        before = self.dev.read_bytes()
+        output = self.cli("c", "a", "-P", "dev", "one", code=1)
+        self.assertIn("owner/repo:one", output)
+        self.assertIn("second/repo:one", output)
+        self.assertEqual(self.dev.read_bytes(), before)
+        # Removal prefers the selected source and falls back to stored selectors.
+        self.cli("c", "rm", "-P", "dev", "one")
+        (self.source / "group/three/SKILL.md").unlink()
+        (self.source / "group/three").rmdir()
+        self.cli("c", "rm", "-P", "dev", "three")
+        self.assertNotIn("owner/repo", read_toml(self.dev).get("skill", {}))
+        self.assertIn("unknown skill: missing", self.cli("c", "rm", "missing", code=1))
+        for bad in ("owner/repo", "group/two", "./content", ""):
+            self.assertIn(
+                "expected SOURCE:selector or a skill name",
+                self.cli("c", "a", "-P", "dev", "two", bad, code=1),
+            )
+        # Presence of a source entry is not enough: it must still select the skill.
+        write_toml(
+            self.dev,
+            {
+                "skill": {
+                    "owner/repo": {"exclude": ["one"]},
+                    "second/repo": {"include": ["*"]},
+                }
+            },
+        )
+        self.cli("c", "rm", "-P", "dev", "one")
+        self.assertEqual(
+            read_toml(self.dev)["skill"],
+            {
+                "owner/repo": {"exclude": ["one"]},
+                "second/repo": {"include": ["*"], "exclude": ["one"]},
+            },
         )
 
     def test_atomic_validation_and_removal_after_upstream_deletion(self):
@@ -253,6 +308,32 @@ class ConfigObjectTests(IsolatedConfig, unittest.TestCase):
         self.cli("c", "rm", "-t", "profile", "dev", "--force", code=1)
         self.assertTrue((target / "config.toml").is_file())
 
+    def test_profile_edit_targets_existing_included_profile(self):
+        self.cli("c", "a", "-t", "profile", "dev")
+        self.cli("c", "include", str(Path.cwd()))
+        mount = Path.cwd() / "mount"
+        self.cli("c", "init", "-c", str(mount))
+        self.cli("c", "include", str(mount))
+        for node in (self.base, mount):
+            (node / "profiles/shared").mkdir(parents=True)
+        with tempfile.TemporaryDirectory() as outside, contextlib.chdir(outside):
+            self.assertIn(str(self.dev), self.cli("c", "a", "-P", "dev", "one"))
+            self.cli("c", "a", "-P", "fresh", "two")
+            self.cli("c", "a", "-g", "-P", "dev", "three")
+            output = self.cli("c", "a", "-P", "shared", "one", code=1)
+        self.assertIn(str(self.base), output)
+        self.assertIn(str(mount), output)
+        self.assertEqual(
+            read_toml(self.dev)["skill"], {"owner/repo": {"include": ["one"]}}
+        )
+        profiles = user_config_dir() / "profiles"
+        self.assertEqual(sorted(p.name for p in profiles.iterdir()), ["dev", "fresh"])
+        # The explicit global layer copies the inherited selection before changing it.
+        self.assertEqual(
+            read_toml(profiles / "dev/config.toml")["skill"],
+            {"owner/repo": {"include": ["one", "group/three"]}},
+        )
+
     def test_usage_and_mounts(self):
         for args in (
             ("a", "repo:one", "--url", "unused"),
@@ -311,3 +392,31 @@ class ConfigObjectTests(IsolatedConfig, unittest.TestCase):
             self.cli("c", "a", "-P", "dev", "repo:one")
         self.assertEqual(read_toml(self.config)["description"], "new description")
         self.assertEqual(read_toml(self.dev)["skill"]["owner/repo"]["include"], ["one"])
+
+    def test_bare_remove_unions_stored_selector_with_same_source_scan(self):
+        # P1-6: stored deleted `group/three` MUST still be removable even when an
+        # unselected `other/three` exists in the same source.
+        from hagency_cli.workspace.selection_edits import SelectionRules
+
+        write_toml(
+            self.dev,
+            {"skill": {"owner/repo": {"include": ["group/three"]}}},
+        )
+        (self.source / "group/three/SKILL.md").unlink()
+        (self.source / "group/three").rmdir()
+        other_three = self.source / "other/three"
+        other_three.mkdir(parents=True)
+        (other_three / "SKILL.md").write_text("# unselected sibling")
+
+        self.cli("c", "rm", "-P", "dev", "three")
+        self.assertNotIn("owner/repo", read_toml(self.dev).get("skill", {}))
+
+        # SelectionRules.selects respects enabled=False and scan=None wildcard defaults.
+        rules_no_scan = SelectionRules("owner/repo", None)
+        self.assertFalse(
+            rules_no_scan.selects({"enabled": False, "include": ["*"]}, "group/three")
+        )
+        self.assertTrue(rules_no_scan.selects({}, "group/three"))
+        self.assertFalse(
+            rules_no_scan.selects({"exclude": ["group/three"]}, "group/three")
+        )

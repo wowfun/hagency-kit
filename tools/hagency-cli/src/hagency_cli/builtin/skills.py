@@ -26,6 +26,11 @@ from hagency_cli.workspace.errors import (
 def _render_skill_conflict(error: Exception, ctx: ErrorRenderContext) -> str | None:
     if ctx.command_path[:1] != ("skill",):
         return None
+    if ctx.params.get("profile"):
+        return (
+            f"{error}; rerun in an interactive terminal to choose one or "
+            "narrow the skill include selector"
+        )
     return (
         f"{error}; rerun in an interactive terminal to choose one or "
         "use an exact --skill selector"
@@ -36,7 +41,10 @@ def _render_skill_symlink(error: Exception, _ctx: ErrorRenderContext) -> str | N
     typed = cast(SkillSymlinkError, error)
     if not typed.windows:
         return None
-    return f"{typed}; on Windows, rerun PowerShell or Git Bash as Administrator"
+    return (
+        f"{typed}; on Windows, rerun PowerShell or Git Bash as Administrator, "
+        "use --link-mode junction, or use -cp"
+    )
 
 
 def _render_skill_reference(error: Exception, ctx: ErrorRenderContext) -> str | None:

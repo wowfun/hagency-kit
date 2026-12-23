@@ -94,6 +94,23 @@ class SelectionRules:
             for b in self.paths(right)
         )
 
+    def selects(self, entry: dict | None, selector: str) -> bool:
+        """Whether *entry* currently selects the skill at an exact *selector*."""
+        if entry is None or entry.get("enabled") is False:
+            return False
+        include = require_string_list(
+            entry.get("include", []), field="include", source_name=self.name
+        )
+        exclude = require_string_list(
+            entry.get("exclude", []), field="exclude", source_name=self.name
+        )
+        included = (
+            any(self.covers(s, selector) for s in include)
+            if include
+            else (True if self.scan is None else self.covers("*", selector))
+        )
+        return included and not any(self.covers(s, selector) for s in exclude)
+
     def change(
         self,
         entry: dict | None,

@@ -771,6 +771,22 @@ class CapabilitySeamTests(IsolatedConfig, unittest.TestCase):
                 conflict, ErrorRenderContext(command_path=("skill", "add"))
             ),
         )
+        self.assertIn(
+            "narrow the skill include selector",
+            render_command_error(
+                conflict,
+                ErrorRenderContext(
+                    command_path=("skill", "add"), params={"profile": "dev"}
+                ),
+            ),
+        )
+        self.assertIn(
+            "--link-mode junction, or use -cp",
+            render_command_error(
+                SkillSymlinkError("denied", windows=True),
+                ErrorRenderContext(command_path=("skill", "add")),
+            ),
+        )
         for sub in ("list", "add", "update", "remove", "show", "apply"):
             self.assertIn(
                 "narrow the skill include selector",

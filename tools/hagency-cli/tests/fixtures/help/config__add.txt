@@ -1,8 +1,9 @@
 Usage: hgc config add [OPTIONS] {objects}...
 
   Edit declarations in the nearest workspace (otherwise global), optionally in
-  -P PROFILE. Skill references (SOURCE:selector or GitHub skill directory URLs)
-  form one atomic edit. Quote 'SOURCE:*' to select an entire source.
+  -P PROFILE. Skill references (SOURCE:selector, skill names or GitHub skill
+  directory URLs) form one atomic edit. Quote 'SOURCE:*' to select an entire
+  source.
 
 Arguments:
   objects...  Skill references, or one named configuration object  [required]

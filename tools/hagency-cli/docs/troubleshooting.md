@@ -12,7 +12,7 @@
 | Ambiguous skill or source reference | Qualify as `SOURCE:selector`, pass `--source-name`, or narrow `--skill` / profile `include` selectors. Non-TTY `skill add` on a multi-skill source requires `--skill` or `--all`. |
 | Skill destination differs from expectation | `--path` names the exact target container; `--dir` appends `.agents/skills`. Both resolve relative to the current working directory, not `--root`. |
 | Refused to overwrite existing skill path | Independent (non-link) directories are never overwritten. Choose a different `--dir`/`--path` or remove the directory manually. |
-| Windows symlink privilege error (`winerror 1314`) | Directory links default to junctions on Windows, but file links (`hgc ln -s`) or explicit `--link-mode symlink` require Windows Developer Mode or an elevated shell. For profiles, use default junction mode or `-cp`. |
+| Windows symlink privilege error (`winerror 1314`) | Directory links default to junctions on Windows, but file links (`hgc ln -s`) or explicit `--link-mode symlink` require Windows Developer Mode or an elevated shell. For skill installation, use default junction mode or `-cp`. |
 | `source sync` cannot fast-forward | Inspect local commits in the checkout. Pass `--reanchor` only when the checkout is clean, disposable, and local-only commits should be discarded. |
 | SFTP profile is ambiguous | Specify `--profile NAME`, `--profile CONFIG:PROFILE` for nested profiles, or `--profile CONFIG:` for a base config without its `defaultProfile`. Temporary `REMOTE` endpoints cannot be combined with `--profile`. |
 | SFTP sync misses an edit | Modification-time comparison uses whole seconds plus file size, so same-size edits within the same second are not detected (`--git-changed` filters candidate paths without forcing content hashing). |
@@ -28,7 +28,7 @@ These previews still perform [first-run global initialization](configuration.md#
 | Command family | `--dry-run` behavior |
 | --- | --- |
 | `config init/include/exclude`, `source add/remove`, `tool add/remove` | Validate inputs and print planned TOML or file actions without writing to disk. `source add --sync --dry-run` and `source sync --dry-run` perform no network fetches. |
-| `skill add`, `config apply` | Perform no target writes or network fetches; conflicts are listed without prompting. `skill add` can preview an unverified checkout; `config apply` requires every selected checkout to exist. With `--with-tools`, tool actions are previewed after skills. |
+| `skill add`, `config apply` | Perform no target writes or network fetches; conflicts are listed without prompting. `skill add` (with a skill or source input) can preview an unverified checkout; `skill add -P` and `config apply` require every selected checkout to exist. With `--with-tools`, tool actions are previewed after skills. |
 | `tool install/upgrade/uninstall` | Resolve target manager, installation root, and ownership, then print planned package-manager commands (or `--forget` receipt removal) without executing them. |
 | `file init` | Print the target `.vscode/sftp.json` path and template without creating files. |
 | `file push/pull/sync` | Require the `sftp` extra; connect to the remote server, scan both trees, and perform CRLF/byte comparisons on candidate overwrites without writing or deleting files (clean `--git-changed` uploads return before connecting). |

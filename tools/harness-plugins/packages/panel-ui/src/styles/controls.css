@@ -32,6 +32,16 @@
     padding: var(--aui-space-1);
   }
 
+  .aui-btn--quiet-icon {
+    min-inline-size: var(--aui-space-control-sm);
+    min-block-size: var(--aui-space-control-sm);
+    padding: 0;
+    border: 0;
+    border-radius: var(--aui-radius-sm);
+    background: transparent;
+    color: var(--aui-ink-tertiary);
+  }
+
   .aui-btn--pill {
     border-radius: var(--aui-radius-full);
   }
@@ -58,7 +68,8 @@
       background: var(--aui-interactive-hover);
     }
 
-    .aui-btn--ghost:hover:not(:disabled) {
+    .aui-btn--ghost:hover:not(:disabled),
+    .aui-btn--quiet-icon:hover:not(:disabled) {
       color: var(--aui-ink-primary);
     }
 

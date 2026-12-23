@@ -111,6 +111,16 @@
     overflow-wrap: anywhere;
   }
 
+  .aui-menu__shortcut {
+    flex: none;
+    margin-inline-start: auto;
+    padding-inline-start: var(--aui-space-4);
+    color: var(--aui-ink-tertiary);
+    font: var(--aui-font-ui-xs);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
   .aui-menu__item:is([aria-checked], [aria-selected]) {
     gap: var(--aui-space-1);
     padding-inline-end: var(--aui-space-1-5);

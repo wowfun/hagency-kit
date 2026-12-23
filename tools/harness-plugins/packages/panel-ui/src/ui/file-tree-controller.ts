@@ -1,0 +1,977 @@
+export type FileTreeEntryKind = "directory" | "file" | "other";
+
+export interface FileTreeEntry {
+  readonly name: string;
+  readonly relativePath: string;
+  readonly kind: FileTreeEntryKind;
+  readonly hidden?: boolean;
+}
+
+export interface FileTreeDirListing {
+  readonly workspaceCwd?: string;
+  readonly relativePath: string;
+  readonly entries: readonly FileTreeEntry[];
+  readonly truncated?: boolean;
+}
+
+export interface FileTreeSearchMatch {
+  readonly relativePath: string;
+  readonly name?: string;
+}
+
+export interface FileTreeSearchResult {
+  readonly matches: readonly FileTreeSearchMatch[];
+  readonly truncated?: boolean;
+  readonly indexTruncated?: boolean;
+}
+
+export interface FileExclusionRule {
+  readonly id: string;
+  readonly pattern: string;
+  readonly enabled: boolean;
+  readonly builtin?: boolean;
+}
+
+export interface WorkspaceSearchPreferences {
+  readonly showHidden: boolean;
+  readonly respectGitignore: boolean;
+  readonly rules: readonly FileExclusionRule[];
+}
+
+export interface FileTreeDirCacheState {
+  readonly status: "loading" | "ready" | "failed";
+  readonly entries: readonly FileTreeEntry[];
+  readonly truncated: boolean;
+  readonly error?: string;
+}
+
+export interface FileTreeNode {
+  readonly key: string;
+  readonly name: string;
+  readonly relativePath: string;
+  readonly kind: FileTreeEntryKind;
+  readonly hidden: boolean;
+  readonly depth: number;
+  readonly expanded?: boolean;
+  readonly loading?: boolean;
+  readonly error?: string;
+  readonly truncated?: boolean;
+  readonly isMatch?: boolean;
+  readonly matchRanges?: readonly (readonly [number, number])[];
+}
+
+export interface PathLabelParts {
+  readonly dirPrefix: string;
+  readonly fileName: string;
+  readonly fullPath: string;
+}
+
+export type ExclusionRuleValidationErrorCode =
+  "empty" | "too-long" | "wildcards" | "invalid-segment";
+
+export type ExclusionRuleValidationResult =
+  | { readonly ok: true; readonly normalized: string }
+  | {
+      readonly ok: false;
+      readonly code: ExclusionRuleValidationErrorCode;
+      readonly reason: string;
+    };
+
+export interface WorkspaceFileTreeState {
+  readonly workspaceCwd: string;
+  readonly workspaceLabel: string;
+  readonly expandedDirs: ReadonlySet<string>;
+  readonly dirCache: ReadonlyMap<string, FileTreeDirCacheState>;
+  readonly rootDirState: FileTreeDirCacheState | undefined;
+  readonly query: string;
+  readonly searchStatus: "idle" | "searching" | "ready" | "failed";
+  readonly searchError: string | null;
+  readonly searchMatches: readonly FileTreeSearchMatch[];
+  readonly searchTruncated: boolean;
+  readonly searchIndexTruncated: boolean;
+  readonly prefs: WorkspaceSearchPreferences;
+  readonly visibleNodes: readonly FileTreeNode[];
+}
+
+export interface WorkspaceFileTreeControllerOptions {
+  readonly workspaceCwd: string;
+  readonly workspaceLabel?: string;
+  readonly listDirectory: (relativePath: string) => Promise<FileTreeDirListing>;
+  readonly searchFiles: (
+    query: string,
+    prefs: WorkspaceSearchPreferences,
+    signal: AbortSignal,
+  ) => Promise<FileTreeSearchResult>;
+  readonly initialPrefs?: Partial<WorkspaceSearchPreferences>;
+  readonly onPrefsChange?: (prefs: WorkspaceSearchPreferences) => void;
+  readonly searchDebounceMs?: number;
+}
+
+export interface WorkspaceFileTreeController {
+  getState(): WorkspaceFileTreeState;
+  loadDirectory(
+    relativePath: string,
+    options?: { readonly force?: boolean },
+  ): Promise<void>;
+  toggleDirectory(relativePath: string): Promise<void>;
+  setDirectoryExpanded(relativePath: string, expanded: boolean): Promise<void>;
+  renameDirectoryPrefix(oldRelativePath: string, newRelativePath: string): void;
+  removeDirectoryPrefix(relativePath: string): void;
+  refreshAllExpanded(): Promise<void>;
+  revealPath(relativePath: string): Promise<void>;
+  setQuery(query: string): void;
+  retrySearch(): void;
+  updateSearchPrefs(
+    updater: (prev: WorkspaceSearchPreferences) => WorkspaceSearchPreferences,
+  ): void;
+  subscribe(listener: () => void): () => void;
+  destroy(): void;
+}
+
+export const DEFAULT_EXCLUDED_PATHS: readonly string[] = [
+  ".git",
+  ".hg",
+  ".next",
+  ".pnpm-store",
+  ".svn",
+  ".turbo",
+  ".yarn",
+  "build",
+  "coverage",
+  "dist",
+  "node_modules",
+  "target",
+  ".venv",
+  "__pycache__",
+  ".DS_Store",
+  "Thumbs.db",
+];
+
+const EXCLUSION_FORBIDDEN_RE = /[*?[\]{}!]/;
+const MAX_EXCLUSION_RULE_LENGTH = 256;
+const NATURAL_COLLATOR = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: "base",
+});
+
+export function createDefaultSearchPreferences(
+  overrides?: Partial<WorkspaceSearchPreferences>,
+): WorkspaceSearchPreferences {
+  const defaultRules: FileExclusionRule[] = DEFAULT_EXCLUDED_PATHS.map(
+    (pattern) => ({
+      id: `builtin:${pattern}`,
+      pattern,
+      enabled: true,
+      builtin: true,
+    }),
+  );
+  return {
+    showHidden: overrides?.showHidden ?? false,
+    respectGitignore: overrides?.respectGitignore ?? true,
+    rules: overrides?.rules ? overrides.rules.slice() : defaultRules,
+  };
+}
+
+export function validateExclusionRulePattern(
+  raw: string,
+): ExclusionRuleValidationResult {
+  const trimmed = raw.trim().replace(/\\/g, "/");
+  const stripped = trimmed.replace(/^(?:\.\/)+/, "").replace(/^\/+|\/+$/g, "");
+  if (!stripped) {
+    return {
+      ok: false,
+      code: "empty",
+      reason: "Enter a folder or file name to exclude.",
+    };
+  }
+  if (stripped.length > MAX_EXCLUSION_RULE_LENGTH) {
+    return {
+      ok: false,
+      code: "too-long",
+      reason: `Exclusion rule exceeds ${MAX_EXCLUSION_RULE_LENGTH} characters.`,
+    };
+  }
+  if (EXCLUSION_FORBIDDEN_RE.test(stripped)) {
+    return {
+      ok: false,
+      code: "wildcards",
+      reason: "Glob wildcards (* ? [ ] { } !) are not supported.",
+    };
+  }
+  const segments = stripped.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") {
+      return {
+        ok: false,
+        code: "invalid-segment",
+        reason: "Invalid path segment in exclusion rule.",
+      };
+    }
+  }
+  return { ok: true, normalized: stripped };
+}
+
+export function normalizeTreeRelativePath(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "")
+    .replace(/^\/+|\/+$/g, "");
+}
+
+export function joinWorkspaceAbsolutePath(
+  workspaceCwd: string,
+  relativePath: string,
+): string {
+  const cleanRel = normalizeTreeRelativePath(relativePath);
+  if (!cleanRel) return workspaceCwd;
+  const usesBackslash =
+    workspaceCwd.includes("\\") && !workspaceCwd.includes("/");
+  const sep = usesBackslash ? "\\" : "/";
+  const base = workspaceCwd.replace(/[\\/]+$/, "");
+  const joinedRel = usesBackslash ? cleanRel.replace(/\//g, "\\") : cleanRel;
+  return base ? `${base}${sep}${joinedRel}` : `${sep}${joinedRel}`;
+}
+
+export function getTreeParentRelativePath(relativePath: string): string {
+  const clean = normalizeTreeRelativePath(relativePath);
+  const slash = clean.lastIndexOf("/");
+  return slash < 0 ? "" : clean.slice(0, slash);
+}
+
+export type TreeMoveResolution =
+  | {
+      readonly valid: true;
+      readonly sourceRelativePath: string;
+      readonly sourceParent: string;
+      readonly targetDir: string;
+      readonly destinationRelativePath: string;
+    }
+  | { readonly valid: false };
+
+export function resolveTreeMoveTarget(
+  sourceRelativePath: string,
+  sourceKind: FileTreeEntryKind,
+  targetDirRelativePath: string,
+): TreeMoveResolution {
+  const src = normalizeTreeRelativePath(sourceRelativePath);
+  if (!src) return { valid: false };
+  const dstDir = normalizeTreeRelativePath(targetDirRelativePath);
+  const sourceParent = getTreeParentRelativePath(src);
+  const slash = src.lastIndexOf("/");
+  const baseName = slash < 0 ? src : src.slice(slash + 1);
+  if (!baseName) return { valid: false };
+  if (sourceParent === dstDir) return { valid: false };
+  if (
+    sourceKind === "directory" &&
+    (dstDir === src || dstDir.startsWith(`${src}/`))
+  ) {
+    return { valid: false };
+  }
+  const destinationRelativePath = dstDir ? `${dstDir}/${baseName}` : baseName;
+  return {
+    valid: true,
+    sourceRelativePath: src,
+    sourceParent,
+    targetDir: dstDir,
+    destinationRelativePath,
+  };
+}
+
+export function isValidTreeMoveTarget(
+  sourceRelativePath: string,
+  sourceKind: FileTreeEntryKind,
+  targetDirRelativePath: string,
+): boolean {
+  return resolveTreeMoveTarget(
+    sourceRelativePath,
+    sourceKind,
+    targetDirRelativePath,
+  ).valid;
+}
+
+export interface DisambiguatableFileEntry {
+  readonly id: string;
+  readonly workspaceCwd: string;
+  readonly relativePath: string;
+  readonly name: string;
+  readonly workspaceLabel?: string;
+}
+
+function normalizeDisambiguationWorkspaceKey(raw: string): string {
+  const clean = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  return /^[a-zA-Z]:/.test(clean) ? clean.toLowerCase() : clean;
+}
+
+/**
+ * VS Code-style duplicate-filename disambiguation for open tabs and pinned files.
+ * Returns a map from entry `id` to its distinguishing path suffix (only populated
+ * for entries whose filename collides with at least one other distinct file).
+ */
+export function computeDisambiguatedFileDescriptions(
+  files: readonly DisambiguatableFileEntry[],
+): Map<string, string> {
+  const descriptions = new Map<string, string>();
+  const byName = new Map<string, DisambiguatableFileEntry[]>();
+  for (const file of files) {
+    const key = file.name.trim().toLowerCase();
+    if (!key) continue;
+    const bucket = byName.get(key);
+    if (bucket) bucket.push(file);
+    else byName.set(key, [file]);
+  }
+
+  for (const group of byName.values()) {
+    const distinctKeys = new Set<string>();
+    const distinctWorkspaces = new Set<string>();
+    for (const f of group) {
+      const wsKey =
+        normalizeDisambiguationWorkspaceKey(f.workspaceCwd) ||
+        (f.workspaceLabel?.trim().toLowerCase() ?? "");
+      const relKey = normalizeTreeRelativePath(f.relativePath);
+      distinctKeys.add(`${wsKey}\0${relKey}`);
+      distinctWorkspaces.add(wsKey);
+    }
+    if (distinctKeys.size <= 1) continue;
+
+    const multipleWorkspaces = distinctWorkspaces.size > 1;
+    for (const f of group) {
+      const parentDir = getTreeParentRelativePath(f.relativePath);
+      const wl = f.workspaceLabel?.trim() ?? "";
+      if (multipleWorkspaces) {
+        if (parentDir && wl) {
+          descriptions.set(f.id, `${wl}/${parentDir}`);
+        } else if (parentDir) {
+          descriptions.set(f.id, parentDir);
+        } else if (wl) {
+          descriptions.set(f.id, wl);
+        }
+      } else if (parentDir) {
+        descriptions.set(f.id, parentDir);
+      } else if (wl) {
+        descriptions.set(f.id, wl);
+      } else {
+        descriptions.set(f.id, ".");
+      }
+    }
+  }
+
+  return descriptions;
+}
+
+export function formatPathLabelParts(path: string): PathLabelParts {
+  const normalized = path.replace(/\\/g, "/").replace(/\/+$/g, "");
+  if (!normalized) {
+    return { dirPrefix: "", fileName: path || "/", fullPath: path || "/" };
+  }
+  const slash = normalized.lastIndexOf("/");
+  if (slash < 0) {
+    return { dirPrefix: "", fileName: normalized, fullPath: normalized };
+  }
+  return {
+    dirPrefix: normalized.slice(0, slash + 1),
+    fileName: normalized.slice(slash + 1),
+    fullPath: normalized,
+  };
+}
+
+export function compareFileTreeEntries(
+  a: FileTreeEntry,
+  b: FileTreeEntry,
+): number {
+  const aDir = a.kind === "directory" ? 0 : 1;
+  const bDir = b.kind === "directory" ? 0 : 1;
+  if (aDir !== bDir) return aDir - bDir;
+  return NATURAL_COLLATOR.compare(a.name, b.name);
+}
+
+function findMatchRanges(
+  text: string,
+  terms: readonly string[],
+): readonly (readonly [number, number])[] {
+  if (!text || terms.length === 0) return [];
+  const lower = text.toLowerCase();
+  const spans: Array<[number, number]> = [];
+  for (const term of terms) {
+    if (!term) continue;
+    let idx = lower.indexOf(term);
+    while (idx !== -1) {
+      spans.push([idx, idx + term.length]);
+      idx = lower.indexOf(term, idx + term.length);
+    }
+  }
+  if (spans.length === 0) return [];
+  spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: Array<[number, number]> = [spans[0]!];
+  for (let i = 1; i < spans.length; i += 1) {
+    const prev = merged[merged.length - 1]!;
+    const cur = spans[i]!;
+    if (cur[0] <= prev[1]) {
+      prev[1] = Math.max(prev[1], cur[1]);
+    } else {
+      merged.push([cur[0], cur[1]]);
+    }
+  }
+  return merged;
+}
+
+interface SearchTreeBranch {
+  readonly name: string;
+  readonly relativePath: string;
+  readonly kind: FileTreeEntryKind;
+  readonly hidden: boolean;
+  readonly children: Map<string, SearchTreeBranch>;
+  isMatch: boolean;
+}
+
+export function buildSearchResultTree(
+  matches: readonly FileTreeSearchMatch[],
+  query: string,
+  collapsedSearchDirs?: ReadonlySet<string>,
+): readonly FileTreeNode[] {
+  const terms = query
+    .trim()
+    .toLowerCase()
+    .split(/[\s/\\]+/)
+    .filter(Boolean);
+  const rootChildren = new Map<string, SearchTreeBranch>();
+
+  for (const match of matches) {
+    const rel = normalizeTreeRelativePath(match.relativePath);
+    if (!rel) continue;
+    const segments = rel.split("/");
+    let map = rootChildren;
+    let prefix = "";
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i]!;
+      prefix = prefix ? `${prefix}/${seg}` : seg;
+      const isLeaf = i === segments.length - 1;
+      let node = map.get(seg);
+      if (!node) {
+        node = {
+          name: seg,
+          relativePath: prefix,
+          kind: isLeaf ? "file" : "directory",
+          hidden: seg.startsWith("."),
+          children: new Map(),
+          isMatch: isLeaf,
+        };
+        map.set(seg, node);
+      } else if (isLeaf) {
+        node.isMatch = true;
+      }
+      map = node.children;
+    }
+  }
+
+  const out: FileTreeNode[] = [];
+  const walk = (map: Map<string, SearchTreeBranch>, depth: number) => {
+    const sorted = Array.from(map.values()).sort((a, b) =>
+      compareFileTreeEntries(a, b),
+    );
+    for (const branch of sorted) {
+      const isDir = branch.kind === "directory";
+      const expanded = isDir
+        ? !(collapsedSearchDirs?.has(branch.relativePath) ?? false)
+        : false;
+      out.push({
+        key: `search:${branch.relativePath}`,
+        name: branch.name,
+        relativePath: branch.relativePath,
+        kind: branch.kind,
+        hidden: branch.hidden,
+        depth,
+        ...(isDir ? { expanded } : {}),
+        isMatch: branch.isMatch,
+        matchRanges: findMatchRanges(branch.name, terms),
+      });
+      if (isDir && expanded && branch.children.size > 0) {
+        walk(branch.children, depth + 1);
+      }
+    }
+  };
+
+  walk(rootChildren, 0);
+  return out;
+}
+
+export function createWorkspaceFileTreeController(
+  options: WorkspaceFileTreeControllerOptions,
+): WorkspaceFileTreeController {
+  const workspaceCwd = options.workspaceCwd;
+  const workspaceLabel =
+    options.workspaceLabel?.trim() ||
+    formatPathLabelParts(workspaceCwd).fileName;
+  const searchDebounceMs = Math.max(0, options.searchDebounceMs ?? 180);
+
+  const expandedDirs = new Set<string>();
+  const collapsedSearchDirs = new Set<string>();
+  const dirCache = new Map<string, FileTreeDirCacheState>();
+  const inFlightDirs = new Map<string, Promise<void>>();
+  const dirRequestGen = new Map<string, number>();
+  const listeners = new Set<() => void>();
+
+  let prefs: WorkspaceSearchPreferences = createDefaultSearchPreferences(
+    options.initialPrefs,
+  );
+  let query = "";
+  let searchStatus: "idle" | "searching" | "ready" | "failed" = "idle";
+  let searchError: string | null = null;
+  let searchMatches: readonly FileTreeSearchMatch[] = [];
+  let searchTruncated = false;
+  let searchIndexTruncated = false;
+  let searchAbort: AbortController | null = null;
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let searchSeq = 0;
+  let destroyed = false;
+
+  const computeBrowseNodes = (): FileTreeNode[] => {
+    const nodes: FileTreeNode[] = [];
+    const walkDir = (dirPath: string, depth: number) => {
+      const cached = dirCache.get(dirPath);
+      if (
+        !cached ||
+        (cached.status !== "ready" && cached.entries.length === 0)
+      ) {
+        return;
+      }
+      for (const entry of cached.entries) {
+        if (!prefs.showHidden && entry.hidden) continue;
+        const isDir = entry.kind === "directory";
+        const expanded = isDir ? expandedDirs.has(entry.relativePath) : false;
+        const childState = isDir ? dirCache.get(entry.relativePath) : undefined;
+        nodes.push({
+          key: `browse:${entry.relativePath}`,
+          name: entry.name,
+          relativePath: entry.relativePath,
+          kind: entry.kind,
+          hidden: Boolean(entry.hidden ?? entry.name.startsWith(".")),
+          depth,
+          ...(isDir
+            ? {
+                expanded,
+                loading: expanded && childState?.status === "loading",
+                ...(childState?.status === "failed" && childState.error
+                  ? { error: childState.error }
+                  : {}),
+                ...(childState?.truncated ? { truncated: true } : {}),
+              }
+            : {}),
+        });
+        if (isDir && expanded) {
+          walkDir(entry.relativePath, depth + 1);
+        }
+      }
+    };
+    walkDir("", 0);
+    return nodes;
+  };
+
+  let cachedState: WorkspaceFileTreeState | null = null;
+
+  const buildState = (): WorkspaceFileTreeState => {
+    const trimmed = query.trim();
+    const visibleNodes = trimmed
+      ? buildSearchResultTree(searchMatches, trimmed, collapsedSearchDirs)
+      : computeBrowseNodes();
+    return {
+      workspaceCwd,
+      workspaceLabel,
+      expandedDirs,
+      dirCache,
+      rootDirState: dirCache.get(""),
+      query,
+      searchStatus,
+      searchError,
+      searchMatches,
+      searchTruncated,
+      searchIndexTruncated,
+      prefs,
+      visibleNodes,
+    };
+  };
+
+  const notify = () => {
+    cachedState = null;
+    if (destroyed) return;
+    for (const fn of Array.from(listeners)) {
+      fn();
+    }
+  };
+
+  const loadDirectoryInternal = async (
+    rawRelPath: string,
+    loadOptions?: { readonly force?: boolean; readonly silent?: boolean },
+  ): Promise<void> => {
+    if (destroyed) return;
+    const relPath = normalizeTreeRelativePath(rawRelPath);
+    const existing = dirCache.get(relPath);
+    if (
+      !loadOptions?.force &&
+      existing &&
+      (existing.status === "ready" || existing.status === "loading")
+    ) {
+      const pending = inFlightDirs.get(relPath);
+      if (pending) await pending;
+      return;
+    }
+
+    const gen = (dirRequestGen.get(relPath) ?? 0) + 1;
+    dirRequestGen.set(relPath, gen);
+
+    const prevEntries = existing?.entries ?? [];
+    dirCache.set(relPath, {
+      status: "loading",
+      entries: prevEntries,
+      truncated: existing?.truncated ?? false,
+    });
+    if (!loadOptions?.silent) notify();
+
+    let task!: Promise<void>;
+    task = (async () => {
+      try {
+        const result = await options.listDirectory(relPath);
+        if (destroyed || dirRequestGen.get(relPath) !== gen) return;
+        const normalizedEntries: FileTreeEntry[] = result.entries
+          .map((entry) => ({
+            name: entry.name,
+            relativePath: normalizeTreeRelativePath(entry.relativePath),
+            kind: entry.kind,
+            hidden: entry.hidden ?? entry.name.startsWith("."),
+          }))
+          .sort(compareFileTreeEntries);
+        dirCache.set(relPath, {
+          status: "ready",
+          entries: normalizedEntries,
+          truncated: Boolean(result.truncated),
+        });
+      } catch (err) {
+        if (destroyed || dirRequestGen.get(relPath) !== gen) return;
+        const message =
+          err instanceof Error && err.message ? err.message : String(err);
+        dirCache.set(relPath, {
+          status: "failed",
+          entries: prevEntries,
+          truncated: false,
+          error: message,
+        });
+      } finally {
+        if (dirRequestGen.get(relPath) === gen) {
+          inFlightDirs.delete(relPath);
+          if (!loadOptions?.silent) {
+            notify();
+          }
+        }
+      }
+    })();
+
+    inFlightDirs.set(relPath, task);
+    await task;
+  };
+
+  const loadDirectory = (
+    rawRelPath: string,
+    loadOptions?: { readonly force?: boolean },
+  ): Promise<void> => loadDirectoryInternal(rawRelPath, loadOptions);
+
+  const setDirectoryExpanded = async (
+    rawRelPath: string,
+    expanded: boolean,
+  ): Promise<void> => {
+    if (destroyed) return;
+    const relPath = normalizeTreeRelativePath(rawRelPath);
+    if (!relPath) return;
+
+    if (query.trim().length > 0) {
+      if (expanded) collapsedSearchDirs.delete(relPath);
+      else collapsedSearchDirs.add(relPath);
+      notify();
+      return;
+    }
+
+    if (expanded) {
+      expandedDirs.add(relPath);
+      const cached = dirCache.get(relPath);
+      if (cached && cached.status === "ready") {
+        notify();
+        return;
+      }
+      await loadDirectoryInternal(relPath);
+    } else {
+      expandedDirs.delete(relPath);
+      notify();
+    }
+  };
+
+  const toggleDirectory = async (rawRelPath: string): Promise<void> => {
+    const relPath = normalizeTreeRelativePath(rawRelPath);
+    if (!relPath) return;
+    if (query.trim().length > 0) {
+      const isExpanded = !collapsedSearchDirs.has(relPath);
+      await setDirectoryExpanded(relPath, !isExpanded);
+      return;
+    }
+    const isExpanded = expandedDirs.has(relPath);
+    await setDirectoryExpanded(relPath, !isExpanded);
+  };
+
+  const renameDirectoryPrefix = (
+    rawOldPath: string,
+    rawNewPath: string,
+  ): void => {
+    if (destroyed) return;
+    const oldPath = normalizeTreeRelativePath(rawOldPath);
+    const newPath = normalizeTreeRelativePath(rawNewPath);
+    if (!oldPath || !newPath || oldPath === newPath) return;
+    const oldPrefix = `${oldPath}/`;
+
+    const nextExpanded = new Set<string>();
+    for (const dir of expandedDirs) {
+      if (dir === oldPath) {
+        nextExpanded.add(newPath);
+      } else if (dir.startsWith(oldPrefix)) {
+        nextExpanded.add(`${newPath}/${dir.slice(oldPrefix.length)}`);
+      } else {
+        nextExpanded.add(dir);
+      }
+    }
+    expandedDirs.clear();
+    for (const dir of nextExpanded) expandedDirs.add(dir);
+
+    for (const key of Array.from(dirCache.keys())) {
+      if (key === oldPath || key.startsWith(oldPrefix)) {
+        dirCache.delete(key);
+        dirRequestGen.set(key, (dirRequestGen.get(key) ?? 0) + 1);
+      }
+    }
+    for (const key of Array.from(inFlightDirs.keys())) {
+      if (key === oldPath || key.startsWith(oldPrefix)) {
+        dirRequestGen.set(key, (dirRequestGen.get(key) ?? 0) + 1);
+        inFlightDirs.delete(key);
+      }
+    }
+    notify();
+  };
+
+  const removeDirectoryPrefix = (rawRelPath: string): void => {
+    if (destroyed) return;
+    const targetPath = normalizeTreeRelativePath(rawRelPath);
+    if (!targetPath) return;
+    const targetPrefix = `${targetPath}/`;
+    let changed = false;
+    for (const dir of Array.from(expandedDirs)) {
+      if (dir === targetPath || dir.startsWith(targetPrefix)) {
+        expandedDirs.delete(dir);
+        changed = true;
+      }
+    }
+    for (const key of Array.from(dirCache.keys())) {
+      if (key === targetPath || key.startsWith(targetPrefix)) {
+        dirCache.delete(key);
+        dirRequestGen.set(key, (dirRequestGen.get(key) ?? 0) + 1);
+        changed = true;
+      }
+    }
+    for (const key of Array.from(inFlightDirs.keys())) {
+      if (key === targetPath || key.startsWith(targetPrefix)) {
+        dirRequestGen.set(key, (dirRequestGen.get(key) ?? 0) + 1);
+        inFlightDirs.delete(key);
+      }
+    }
+    if (changed) notify();
+  };
+
+  const refreshAllExpanded = async (): Promise<void> => {
+    if (destroyed) return;
+    const dirsToRefresh = ["", ...Array.from(expandedDirs)];
+    const MAX_CONCURRENCY = 6;
+    notify();
+    for (let i = 0; i < dirsToRefresh.length; i += MAX_CONCURRENCY) {
+      if (destroyed) return;
+      const batch = dirsToRefresh.slice(i, i + MAX_CONCURRENCY);
+      await Promise.all(
+        batch.map((dir) =>
+          loadDirectoryInternal(dir, { force: true, silent: true }),
+        ),
+      );
+    }
+    if (destroyed) return;
+    notify();
+    if (query.trim().length > 0) {
+      executeSearchNow();
+    }
+  };
+
+  const revealPath = async (rawRelPath: string): Promise<void> => {
+    if (destroyed) return;
+    const relPath = normalizeTreeRelativePath(rawRelPath);
+    if (query.trim().length > 0) {
+      clearSearchState();
+    }
+    if (!relPath) {
+      await loadDirectory("");
+      return;
+    }
+    const segments = relPath.split("/");
+    const dirsToLoad: string[] = [""];
+    let prefix = "";
+    // Expand every ancestor directory leading to the target in parallel with batched notifications.
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      prefix = prefix ? `${prefix}/${segments[i]!}` : segments[i]!;
+      expandedDirs.add(prefix);
+      dirsToLoad.push(prefix);
+    }
+    const pending = dirsToLoad.map((dir) =>
+      loadDirectoryInternal(dir, { silent: true }),
+    );
+    notify();
+    await Promise.all(pending);
+    if (destroyed) return;
+    // If target itself is already known to be a directory in its parent listing, expand it too.
+    const parentPath = segments.slice(0, -1).join("/");
+    const parentListing = dirCache.get(parentPath);
+    const targetEntry = parentListing?.entries.find(
+      (entry) => entry.relativePath === relPath,
+    );
+    if (targetEntry?.kind === "directory") {
+      expandedDirs.add(relPath);
+      await loadDirectoryInternal(relPath, { silent: true });
+      if (destroyed) return;
+    }
+    notify();
+  };
+
+  const clearSearchTimer = () => {
+    if (searchTimer !== null) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+  };
+
+  const clearSearchState = () => {
+    clearSearchTimer();
+    searchSeq += 1;
+    searchAbort?.abort();
+    searchAbort = null;
+    query = "";
+    searchStatus = "idle";
+    searchError = null;
+    searchMatches = [];
+    searchTruncated = false;
+    searchIndexTruncated = false;
+    collapsedSearchDirs.clear();
+    notify();
+  };
+
+  const executeSearchNow = () => {
+    clearSearchTimer();
+    const trimmed = query.trim();
+    if (!trimmed) {
+      clearSearchState();
+      return;
+    }
+    searchAbort?.abort();
+    const controller = new AbortController();
+    searchAbort = controller;
+    const seq = ++searchSeq;
+    searchStatus = "searching";
+    searchError = null;
+    collapsedSearchDirs.clear();
+    notify();
+
+    void options
+      .searchFiles(trimmed, prefs, controller.signal)
+      .then((result) => {
+        if (seq !== searchSeq) return;
+        searchMatches = result.matches;
+        searchTruncated = Boolean(result.truncated);
+        searchIndexTruncated = Boolean(result.indexTruncated);
+        searchStatus = "ready";
+        searchError = null;
+        notify();
+      })
+      .catch((err: unknown) => {
+        if (seq !== searchSeq) return;
+        searchStatus = "failed";
+        searchError =
+          err instanceof Error && err.message ? err.message : String(err);
+        notify();
+      });
+  };
+
+  const setQuery = (nextQuery: string) => {
+    if (destroyed) return;
+    query = nextQuery;
+    if (!nextQuery.trim()) {
+      clearSearchState();
+      return;
+    }
+    clearSearchTimer();
+    searchSeq += 1;
+    searchAbort?.abort();
+    searchAbort = null;
+    searchError = null;
+    if (searchDebounceMs === 0) {
+      executeSearchNow();
+    } else {
+      searchStatus = "searching";
+      searchMatches = [];
+      searchTruncated = false;
+      searchIndexTruncated = false;
+      notify();
+      searchTimer = setTimeout(() => {
+        searchTimer = null;
+        executeSearchNow();
+      }, searchDebounceMs);
+    }
+  };
+
+  const retrySearch = () => {
+    if (destroyed || !query.trim()) return;
+    executeSearchNow();
+  };
+
+  const updateSearchPrefs = (
+    updater: (prev: WorkspaceSearchPreferences) => WorkspaceSearchPreferences,
+  ) => {
+    if (destroyed) return;
+    const nextPrefs = updater(prefs);
+    prefs = nextPrefs;
+    options.onPrefsChange?.(nextPrefs);
+    notify();
+    if (query.trim().length > 0) {
+      executeSearchNow();
+    }
+  };
+
+  return {
+    getState() {
+      cachedState ??= buildState();
+      return cachedState;
+    },
+    loadDirectory,
+    toggleDirectory,
+    setDirectoryExpanded,
+    renameDirectoryPrefix,
+    removeDirectoryPrefix,
+    refreshAllExpanded,
+    revealPath,
+    setQuery,
+    retrySearch,
+    updateSearchPrefs,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    destroy() {
+      destroyed = true;
+      searchSeq += 1;
+      clearSearchTimer();
+      searchAbort?.abort();
+      searchAbort = null;
+      listeners.clear();
+    },
+  };
+}

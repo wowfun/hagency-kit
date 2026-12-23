@@ -13,6 +13,10 @@
     "session-card",
     "session-organizer",
     "workbench-shell",
+    "companion-dock",
+    "file-tree-controller",
+    "file-tree",
+    "file-viewer",
     "workspace-picker",
     "directory-picker",
     "settings-dialog"

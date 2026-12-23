@@ -217,8 +217,8 @@
     --aui-chart-system: light-dark(#7c3aed, #8b5cf6);
     --aui-chart-tools: light-dark(#d97706, #f59e0b);
     --aui-chart-messages: light-dark(#2563eb, #3b82f6);
-    --aui-graph-node: #e4e8e8;
-    --aui-graph-accent: #c4b5fd;
+    --aui-graph-node: light-dark(#475569, #e4e8e8);
+    --aui-graph-accent: light-dark(#7c3aed, #c4b5fd);
     --aui-graph-embed: light-dark(#0d9488, #2dd4bf);
     --aui-graph-edge: light-dark(#4755696b, #94a3b861);
     --aui-scrollbar-thumb: light-dark(#0f172a2e, #ffffff2e);

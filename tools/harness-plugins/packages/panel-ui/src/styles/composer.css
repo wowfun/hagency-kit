@@ -259,6 +259,9 @@
     padding-inline-start: var(--aui-space-3);
     color: var(--aui-ink-secondary);
   }
+  .aui-picker-back {
+    flex: none;
+  }
   .aui-picker-back,
   .aui-picker-choices .aui-menu__item {
     justify-content: flex-start;
@@ -277,14 +280,15 @@
     transform: rotate(180deg);
   }
   .aui-picker-search {
+    flex: none;
     border: 0;
     outline: 0;
     background: transparent;
     inline-size: 100%;
   }
   .aui-composer__model-fields .aui-menu__item:focus-visible {
-    outline: 2px solid var(--aui-focus-ring);
-    outline-offset: -2px;
+    outline: none;
+    background: var(--aui-interactive-hover);
   }
   @media (forced-colors: active) {
     .aui-composer__shell:focus-within {
@@ -304,6 +308,18 @@
   .aui-picker-choices {
     overflow-y: auto;
     min-block-size: 0;
+  }
+  .aui-picker-choices > [role="group"] + [role="group"] {
+    margin-block-start: var(--aui-space-1);
+  }
+  .aui-picker-choices > [role="group"] > .aui-picker-provider {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 1;
+    padding: var(--aui-space-1) var(--aui-space-2);
+    border-radius: var(--aui-radius-sm);
+    background: var(--aui-surface-menu);
+    font: var(--aui-font-ui-xxs);
   }
   .aui-composer__attachments {
     display: flex;

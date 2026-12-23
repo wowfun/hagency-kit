@@ -50,6 +50,31 @@
     flex: 1 1 auto;
   }
 
+  dialog.aui-dialog--confirm {
+    inline-size: min(400px, calc(100% - 32px));
+    max-inline-size: min(400px, calc(100% - 32px));
+  }
+
+  .aui-dialog__confirm-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--aui-space-4);
+  }
+
+  .aui-dialog__confirm-text {
+    margin: 0;
+    color: var(--aui-ink-secondary);
+    font: var(--aui-font-ui-sm);
+    overflow-wrap: anywhere;
+  }
+
+  .aui-dialog__confirm-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--aui-space-2);
+  }
+
   @media (forced-colors: active) {
     dialog.aui-dialog {
       border: 1px solid CanvasText;

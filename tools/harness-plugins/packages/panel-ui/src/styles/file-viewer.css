@@ -1,0 +1,424 @@
+@layer aui.tokens, aui.base, aui.components;
+
+@layer aui.components {
+  .aui-file-viewer {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    min-inline-size: 0;
+    min-block-size: 0;
+    inline-size: 100%;
+    block-size: 100%;
+    background: var(--aui-surface-base);
+    color: var(--aui-ink-primary);
+  }
+
+  .aui-file-viewer__header {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--aui-space-2);
+    block-size: 38px;
+    min-block-size: 38px;
+    padding-inline: var(--aui-space-2) var(--aui-space-1-5);
+    border-block-end: var(--aui-border-hairline) solid var(--aui-border-l2);
+  }
+
+  .aui-file-viewer__path-btn {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    justify-content: flex-start;
+    padding: var(--aui-space-0-5) var(--aui-space-1-5);
+    border: 0;
+    border-radius: var(--aui-radius-sm);
+    text-align: start;
+  }
+
+  .aui-file-viewer__path-label {
+    display: inline-flex;
+    align-items: baseline;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    overflow: hidden;
+    font: var(--aui-font-ui-sm);
+  }
+
+  .aui-file-viewer__path-dir {
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    direction: rtl;
+    text-align: left;
+    color: var(--aui-ink-tertiary);
+  }
+
+  .aui-file-viewer__path-name {
+    flex: none;
+    white-space: nowrap;
+    color: var(--aui-ink-primary);
+    font: var(--aui-font-ui-sm-medium);
+  }
+
+  .aui-file-viewer__toolbar {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--aui-space-1);
+  }
+
+  .aui-file-viewer__icon-btn.aui-btn--icon[aria-pressed="true"] {
+    background: var(--aui-interactive-selected);
+    color: var(--aui-accent-brand);
+  }
+
+  .aui-file-viewer__banners {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: var(--aui-space-1);
+    padding: var(--aui-space-1-5) var(--aui-space-3);
+    border-block-end: var(--aui-border-hairline) solid var(--aui-border-l2);
+  }
+
+  .aui-file-viewer__conflict {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--aui-space-2);
+  }
+
+  .aui-file-viewer__banner-text {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    font: var(--aui-font-ui-xs);
+  }
+
+  .aui-file-viewer__banner-actions {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--aui-space-1-5);
+  }
+
+  .aui-file-viewer__row {
+    position: relative;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .aui-file-viewer__body {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .aui-file-viewer__navigator-host {
+    flex: none;
+    display: flex;
+    min-block-size: 0;
+  }
+
+  .aui-file-viewer__context-anchor {
+    position: fixed;
+    inline-size: 0;
+    block-size: 0;
+    pointer-events: none;
+  }
+
+  .aui-file-viewer__state {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--aui-space-2);
+    padding: var(--aui-space-6);
+    text-align: center;
+    color: var(--aui-ink-tertiary);
+    font: var(--aui-font-ui-sm);
+  }
+
+  .aui-file-viewer__state--error {
+    color: var(--aui-state-danger-fg);
+  }
+
+  .aui-file-viewer__markdown {
+    flex: 1 1 auto;
+    padding: var(--aui-space-4) var(--aui-space-5);
+  }
+
+  .aui-file-viewer__markdown-body {
+    max-inline-size: 72ch;
+    margin-inline: auto;
+  }
+
+  .aui-file-viewer__source {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    padding-block: var(--aui-space-2);
+    font: var(--aui-font-code-sm);
+  }
+
+  .aui-file-viewer__lines {
+    display: flex;
+    flex-direction: column;
+    min-inline-size: max-content;
+  }
+
+  .aui-file-viewer__source[data-wrap="true"] .aui-file-viewer__lines {
+    min-inline-size: 0;
+  }
+
+  .aui-file-viewer__line {
+    display: grid;
+    grid-template-columns: 3.5rem minmax(0, 1fr);
+    align-items: baseline;
+    padding-inline-end: var(--aui-space-4);
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 20px;
+  }
+
+  .aui-file-viewer__line[data-flash="true"] {
+    background: var(--aui-interactive-selected);
+  }
+
+  .aui-file-viewer__gutter {
+    padding-inline: var(--aui-space-2) var(--aui-space-3);
+    text-align: end;
+    color: var(--aui-ink-muted);
+    user-select: none;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .aui-file-viewer__code {
+    white-space: pre;
+    color: var(--aui-ink-primary);
+  }
+
+  .aui-file-viewer__source[data-wrap="true"] .aui-file-viewer__code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .aui-file-viewer__load-more {
+    display: flex;
+    justify-content: center;
+    padding: var(--aui-space-3);
+  }
+
+  .aui-file-viewer__editor-wrap {
+    flex: 1 0 auto;
+    min-inline-size: 0;
+    min-block-size: 100%;
+    display: flex;
+    flex-direction: column;
+    background: var(--aui-surface-base);
+  }
+
+  .aui-file-viewer__editor-surface {
+    position: relative;
+    flex: 1 0 auto;
+    display: grid;
+    grid-template-columns: var(--aui-editor-gutter-width, 3.5rem) minmax(0, 1fr);
+    min-inline-size: 0;
+    min-block-size: 100%;
+    padding-block: var(--aui-space-3);
+  }
+
+  .aui-file-viewer__editor-surface[data-gutter="off"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .aui-file-viewer__editor-surface[data-gutter="off"]
+    > .aui-file-viewer__editor {
+    grid-column: 1;
+    overflow: auto;
+    min-block-size: 100%;
+  }
+
+  .aui-file-viewer__editor-wrap[data-wrap="false"]
+    .aui-file-viewer__editor-surface {
+    min-inline-size: max-content;
+  }
+
+  .aui-file-viewer__editor-lines {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    display: flex;
+    flex-direction: column;
+    min-inline-size: 0;
+    font: var(--aui-font-code-sm);
+    pointer-events: none;
+  }
+
+  .aui-file-viewer__editor-row {
+    display: grid;
+    grid-template-columns: var(--aui-editor-gutter-width, 3.5rem) minmax(0, 1fr);
+    align-items: start;
+    contain: layout style;
+  }
+
+  .aui-file-viewer__editor-row > .aui-file-viewer__gutter {
+    box-sizing: border-box;
+    padding-inline: var(--aui-space-2) var(--aui-space-3);
+    text-align: end;
+    color: var(--aui-ink-muted);
+    user-select: none;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .aui-file-viewer__editor-wrap[data-wrap="false"]
+    .aui-file-viewer__editor-row
+    > .aui-file-viewer__gutter {
+    position: sticky;
+    inset-inline-start: 0;
+    z-index: 2;
+    background: var(--aui-surface-base);
+  }
+
+  .aui-file-viewer__editor-row[data-active="true"] > .aui-file-viewer__gutter {
+    color: var(--aui-ink-primary);
+  }
+
+  .aui-file-viewer__editor-mirror {
+    box-sizing: border-box;
+    min-inline-size: 0;
+    padding-block: 0;
+    padding-inline: var(--aui-space-2) var(--aui-space-4);
+    font: var(--aui-font-code-sm);
+    letter-spacing: normal;
+    word-spacing: normal;
+    tab-size: 2;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    visibility: hidden;
+  }
+
+  .aui-file-viewer__editor-wrap[data-wrap="false"]
+    .aui-file-viewer__editor-mirror {
+    white-space: pre;
+    overflow-wrap: normal;
+  }
+
+  .aui-file-viewer__editor {
+    grid-column: 2;
+    grid-row: 1;
+    position: relative;
+    z-index: 1;
+    box-sizing: border-box;
+    inline-size: 100%;
+    block-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 0;
+    margin: 0;
+    padding-block: 0;
+    padding-inline: var(--aui-space-2) var(--aui-space-4);
+    border: 0;
+    outline: 0;
+    box-shadow: none;
+    resize: none;
+    overflow: hidden;
+    background: transparent;
+    color: var(--aui-ink-primary);
+    font: var(--aui-font-code-sm);
+    letter-spacing: normal;
+    word-spacing: normal;
+    tab-size: 2;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+  }
+
+  .aui-file-viewer__editor-wrap[data-wrap="false"] .aui-file-viewer__editor {
+    white-space: pre;
+    overflow-wrap: normal;
+  }
+
+  .aui-file-viewer__image-view {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .aui-file-viewer__zoom-bar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--aui-space-1);
+    padding: var(--aui-space-1-5);
+    border-block-end: var(--aui-border-hairline) solid var(--aui-border-l1);
+  }
+
+  .aui-file-viewer__zoom-btn {
+    min-block-size: var(--aui-space-row-compact);
+    padding: var(--aui-space-0-5) var(--aui-space-2);
+    border: 0;
+    border-radius: var(--aui-radius-sm);
+    color: var(--aui-ink-tertiary);
+    font: var(--aui-font-ui-xs);
+  }
+
+  .aui-file-viewer__zoom-btn[aria-pressed="true"] {
+    background: var(--aui-interactive-selected);
+    color: var(--aui-ink-primary);
+  }
+
+  .aui-file-viewer__image-stage {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--aui-space-4);
+    background: var(--aui-surface-layer-1);
+  }
+
+  .aui-file-viewer__img {
+    display: block;
+    max-inline-size: 100%;
+    max-block-size: 100%;
+    object-fit: contain;
+    transform-origin: center center;
+  }
+
+  .aui-file-viewer__image-stage:not([data-zoom="fit"]) .aui-file-viewer__img {
+    max-inline-size: none;
+    max-block-size: none;
+    transform: scale(var(--aui-image-scale, 1));
+  }
+
+  @media (pointer: coarse) {
+    .aui-file-viewer__icon-btn.aui-btn--icon,
+    .aui-file-viewer__zoom-btn {
+      min-inline-size: var(--aui-space-touch-min);
+      min-block-size: var(--aui-space-touch-min);
+    }
+  }
+
+  @media (hover: hover) {
+    .aui-file-viewer__zoom-btn:hover:not(:disabled) {
+      color: var(--aui-ink-primary);
+    }
+  }
+
+  @media (forced-colors: active) {
+    .aui-file-viewer__line[data-flash="true"] {
+      outline: 1px solid Highlight;
+    }
+  }
+}

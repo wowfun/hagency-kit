@@ -9,6 +9,7 @@ export type IconName =
   | "copy"
   | "check"
   | "close"
+  | "edit"
   | "plus"
   | "image"
   | "stop"
@@ -16,6 +17,13 @@ export type IconName =
   | "search"
   | "terminal"
   | "file"
+  | "file-code"
+  | "file-markdown"
+  | "file-image"
+  | "file-json"
+  | "file-text"
+  | "files"
+  | "chat"
   | "diff"
   | "globe"
   | "sliders"
@@ -24,6 +32,7 @@ export type IconName =
   | "archive"
   | "unarchive"
   | "pin"
+  | "pin-filled"
   | "more"
   | "history"
   | "clock"
@@ -36,7 +45,15 @@ export type IconName =
   | "folder-plus"
   | "sidebar-left"
   | "panel-right"
+  | "maximize"
+  | "minimize"
+  | "compass"
+  | "preview"
   | "eye"
+  | "eye-off"
+  | "wrap"
+  | "save"
+  | "undo"
   | "agent";
 
 function buildSvg(
@@ -84,6 +101,7 @@ const ICON_PATHS: Record<IconName, string> = {
   copy: "M6 6h7v7H6zM3 10V3h7",
   check: "M3.5 8.5l3 3 6-6.5",
   close: "M4.5 4.5l7 7M11.5 4.5l-7 7",
+  edit: "M3 13h2.4l7.1-7.1a1.4 1.4 0 0 0 0-2l-.4-.4a1.4 1.4 0 0 0-2 0L3 10.6V13zM9.2 4.4l2.4 2.4M8.5 13H13.5",
   plus: "M8 3.5v9M3.5 8h9",
   image: "M2.5 3.5h11v9h-11zM2.5 10l3-3 2.5 2.5 2-2 3.5 3.5",
   stop: "M5.25 3.5h5.5A1.75 1.75 0 0 1 12.5 5.25v5.5a1.75 1.75 0 0 1-1.75 1.75h-5.5A1.75 1.75 0 0 1 3.5 10.75v-5.5A1.75 1.75 0 0 1 5.25 3.5z",
@@ -91,6 +109,17 @@ const ICON_PATHS: Record<IconName, string> = {
   search: "M7 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8zM10 10l3 3",
   terminal: "M3 5l3 3-3 3M8 11h5",
   file: "M4 2.5h5.5L12.5 5.5v8H4zM9.5 2.5v3h3",
+  "file-code":
+    "M4 2.5h5.5L12.5 5.5v8H4zM9.5 2.5v3h3M6.8 8.2 5.4 9.6l1.4 1.4M9.2 8.2l1.4 1.4-1.4 1.4",
+  "file-markdown":
+    "M4 2.5h5.5L12.5 5.5v8H4zM9.5 2.5v3h3M5.6 11V8l1.2 1.5L8 8v3M10 8v3m0 0-1-1m1 1 1-1",
+  "file-image":
+    "M4 2.5h5.5L12.5 5.5v8H4zM9.5 2.5v3h3M5.4 11.4 7.1 9.6l1.3 1.2 1.2-1.2 1.4 1.8",
+  "file-json":
+    "M4 2.5h5.5L12.5 5.5v8H4zM9.5 2.5v3h3M6.7 7.8c-.5 0-.8.3-.8.8v.4c0 .3-.2.5-.5.5.3 0 .5.2.5.5v.4c0 .5.3.8.8.8M9.3 7.8c.5 0 .8.3.8.8v.4c0 .3.2.5.5.5-.3 0-.5.2-.5.5v.4c0 .5-.3.8-.8.8",
+  "file-text": "M4 2.5h5.5L12.5 5.5v8H4zM9.5 2.5v3h3M5.8 8.3h4.4M5.8 10.6h3.2",
+  files: "M5.5 2.5h5l2.5 2.5v6.5h-7.5zM10.5 2.5v2.5H13M3 5.5v8h7.5",
+  chat: "M2.8 4.2A1.7 1.7 0 0 1 4.5 2.5h7a1.7 1.7 0 0 1 1.7 1.7v5.3a1.7 1.7 0 0 1-1.7 1.7H6.6L3.4 13.5v-2.3h-.1a1.7 1.7 0 0 1-.5-1.7z",
   diff: "M5 5h6M8 2v6M5 12h6",
   globe: "M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM2 8h12M8 2c1.8 1.8 1.8 10.2 0 12",
   sliders: "M3 5h10M3 11h10M6 3.5v3M10 9.5v3",
@@ -105,6 +134,8 @@ const ICON_PATHS: Record<IconName, string> = {
   archive: "M2 3h12v3H2zM3.2 6v7h9.6V6M6.4 8.5h3.2",
   unarchive: "M2 3h12v3H2zM3.2 6v7h9.6V6M8 11.5V8M6.4 9.6 8 8l1.6 1.6",
   pin: "m8.5 2.5 5 5-1.8.2-2 2 .1 1.9-2.7-1.5-3.7 3.7M7.1 10.1 4.4 7.4l1.9.1 2-2z",
+  "pin-filled":
+    "M8.6 2.1a.6.6 0 0 1 .85 0l4.45 4.45a.6.6 0 0 1-.35 1.02l-1.5.17-1.75 1.75.08 1.56a.6.6 0 0 1-.9.55L7.1 10.25 3.65 13.7a.6.6 0 1 1-.85-.85l3.45-3.45-1.35-2.38a.6.6 0 0 1 .55-.9l1.56.08 1.75-1.75.17-1.5a.6.6 0 0 1 .17-.35Z",
   more: "M3 8h.4M7.8 8h.4M12.6 8h.4",
   history: "M2 4v4h4M2.3 7.4a5.8 5.8 0 1 1 1.2 4.5M8 4.7v3.5l2.4 1.5",
   clock: "M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11zM8 5v3.2l2.2 1.3",
@@ -116,10 +147,121 @@ const ICON_PATHS: Record<IconName, string> = {
     "M2 4.5A1 1 0 0 1 3 3.5h3.2l1.3 1.5H13a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1zM8 7v3.5M6.25 8.75h3.5",
   "sidebar-left": "M2.5 3h11v10h-11zM6 3v10",
   "panel-right": "M2.5 3h11v10h-11zM10 3v10",
+  maximize:
+    "M2.5 5.5v-2a1 1 0 0 1 1-1h2M10.5 2.5h2a1 1 0 0 1 1 1v2M13.5 10.5v2a1 1 0 0 1-1 1h-2M5.5 13.5h-2a1 1 0 0 1-1-1v-2",
+  minimize: "M9.5 2.5v3a1 1 0 0 0 1 1h3M6.5 13.5v-3a1 1 0 0 0-1-1h-3",
+  compass: "M8 14a6 6 0 1 0 0-12 6 6 0 0 0 0 12zM10.4 5.6 9 9l-3.4 1.4L7 7z",
+  preview: "M2.5 3h11v10h-11zM5 5.75h2.5v2.5H5zM9.5 6h2M9.5 8.25h2M5 10.5h6.5",
   eye: "M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8zM8 6.2a1.8 1.8 0 1 0 0 3.6 1.8 1.8 0 0 0 0-3.6z",
+  "eye-off":
+    "M2.5 2.5l11 11M6.6 4a6.4 6.4 0 0 1 1.4-.2c3.9 0 6.2 4.2 6.2 4.2a11.3 11.3 0 0 1-2.1 2.6M4.2 5.4A11.4 11.4 0 0 0 1.8 8s2.3 4.2 6.2 4.2c.8 0 1.6-.2 2.3-.5M6.7 6.7a1.8 1.8 0 0 0 2.6 2.6",
+  wrap: "M2.5 4.5h11M2.5 8h8.5a2 2 0 0 1 0 4H8M9.5 10.5 8 12l1.5 1.5M2.5 11.5h3",
+  save: "M3 2.5h8.2L13 4.3V13a.5.5 0 0 1-.5.5h-9A.5.5 0 0 1 3 13V2.5zM5.5 2.5v3.5h4.5V2.5M5.5 13.5v-4h5v4",
+  undo: "M5 6.5H2.5V4M2.7 6.3A5.2 5.2 0 1 1 4.5 12",
   agent:
     "M8 2v2M4.5 4h7A1.5 1.5 0 0 1 13 5.5v6a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 3 11.5v-6A1.5 1.5 0 0 1 4.5 4zM6 8h.5M9.5 8h.5M6 10.5h4",
 };
+
+const FILLED_ICONS: ReadonlySet<IconName> = new Set<IconName>([
+  "stop",
+  "triangle-right-fill",
+  "folder-open",
+  "pin-filled",
+]);
+
+const CODE_FILE_EXTENSIONS = new Set([
+  "ts",
+  "tsx",
+  "mts",
+  "cts",
+  "js",
+  "jsx",
+  "mjs",
+  "cjs",
+  "py",
+  "rs",
+  "go",
+  "java",
+  "kt",
+  "kts",
+  "swift",
+  "c",
+  "cc",
+  "cpp",
+  "h",
+  "hpp",
+  "cs",
+  "rb",
+  "php",
+  "sh",
+  "bash",
+  "zsh",
+  "ps1",
+  "sql",
+  "css",
+  "scss",
+  "less",
+  "html",
+  "htm",
+  "xml",
+  "vue",
+  "svelte",
+  "astro",
+  "lua",
+  "zig",
+  "dart",
+  "ex",
+  "exs",
+  "clj",
+  "scala",
+  "r",
+]);
+
+const MARKDOWN_FILE_EXTENSIONS = new Set(["md", "mdx", "markdown", "mkd"]);
+
+const IMAGE_FILE_EXTENSIONS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "ico",
+  "avif",
+  "bmp",
+  "svg",
+]);
+
+const JSON_CONFIG_FILE_EXTENSIONS = new Set([
+  "json",
+  "jsonc",
+  "json5",
+  "yaml",
+  "yml",
+  "toml",
+  "ini",
+  "env",
+]);
+
+const TEXT_FILE_EXTENSIONS = new Set(["txt", "log", "csv", "tsv", "rtf"]);
+
+const CODE_FILE_BASENAMES = new Set(["dockerfile", "makefile", "rakefile"]);
+
+export function classifyFileIcon(nameOrPath: string): IconName {
+  const normalized = nameOrPath.replace(/\\/g, "/");
+  const base = normalized.slice(normalized.lastIndexOf("/") + 1);
+  const lower = base.toLowerCase();
+  if (CODE_FILE_BASENAMES.has(lower)) return "file-code";
+  if (lower.startsWith(".env")) return "file-json";
+  const dot = lower.lastIndexOf(".");
+  if (dot <= 0) return "file";
+  const ext = lower.slice(dot + 1);
+  if (MARKDOWN_FILE_EXTENSIONS.has(ext)) return "file-markdown";
+  if (IMAGE_FILE_EXTENSIONS.has(ext)) return "file-image";
+  if (JSON_CONFIG_FILE_EXTENSIONS.has(ext)) return "file-json";
+  if (CODE_FILE_EXTENSIONS.has(ext)) return "file-code";
+  if (TEXT_FILE_EXTENSIONS.has(ext)) return "file-text";
+  return "file";
+}
 
 export interface CreateIconOptions {
   readonly doc?: Document;
@@ -145,11 +287,7 @@ export function createIcon(options: CreateIconOptions): SVGSVGElement {
     svg.setAttribute("stroke-linecap", "butt");
     svg.firstElementChild?.setAttribute("vector-effect", "non-scaling-stroke");
   }
-  if (
-    options.name === "stop" ||
-    options.name === "triangle-right-fill" ||
-    options.name === "folder-open"
-  ) {
+  if (FILLED_ICONS.has(options.name)) {
     svg.setAttribute("fill", "currentColor");
     svg.setAttribute("stroke", "none");
   }

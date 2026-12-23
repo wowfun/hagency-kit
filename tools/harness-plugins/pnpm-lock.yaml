@@ -353,11 +353,11 @@ packages:
         optional: true
 
   '@pretty-aui/core@file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1.tgz':
-    resolution: {integrity: sha512-JU1+o/yUrIBqg06GWLYaDx6Km4zAT5XQITE4PoA1jKWvI1DAKNryxzt+W5OiJ0ReIzoy7yvmoFToaY6Eoe1fkw==, tarball: file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1.tgz}
+    resolution: {integrity: sha512-BLE0mBWyI9Mw3PUR8MYUvPJm3+6elBxP7XHwM6wp04vTb+rwG0qWG9+SptVJ9rYkqAP9muqWhofA9pMPFMfLVQ==, tarball: file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1.tgz}
     version: 0.3.0-rc.1
 
   '@pretty-aui/session@file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1.tgz':
-    resolution: {integrity: sha512-RshMWkGlqb33Lhs5qbtFUwHvWmXpL2mputMqxOAHGM3uaAxJ8x6UEdJ/yx+Y3kAJIekGR5AFRH1zQdGQC2Q7Fg==, tarball: file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1.tgz}
+    resolution: {integrity: sha512-TA5V5gSkBLAXgHtnJki3tFjCiHCw0xMPNwr6lwQYGHC3pEvHDQ6OENkid3g38KIrltKG5ZBCvmZYqenIV/mS8w==, tarball: file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1.tgz}
     version: 0.3.0-rc.1
 
   '@rollup/rollup-android-arm-eabi@4.69.1':
@@ -950,7 +950,7 @@ packages:
     engines: {node: ^10 || ^12 || >=14}
 
   pretty-aui@file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1.tgz:
-    resolution: {integrity: sha512-ii7lsgZg63dCqQFiFoh5dmCeHa0Tio9GDAlpD76gzpk0sMLiWKkfdqxZZM4IQXVh+0aoMKpZHuPDLxtofaYZwg==, tarball: file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1.tgz}
+    resolution: {integrity: sha512-zx2ZEOKFwNPeo+n4RqyNZpnePabUwwnOK5d+7ouU4aVkufgjCvQHdW+rqv80lULMnhiyBLRVP9TiVO+0F3smDg==, tarball: file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1.tgz}
     version: 0.3.0-rc.1
     hasBin: true
 

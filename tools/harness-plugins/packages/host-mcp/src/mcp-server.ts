@@ -9,6 +9,7 @@ import {
   readFileSync,
   readSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -37,6 +38,7 @@ import {
   INSPECT_ACTIONS,
   isExactUuid,
   isPathWithinAllowedRoots,
+  MAX_EXCLUSION_RULES,
   MAX_HOST_WAIT_MS,
   MAX_IPC_LINE_BYTES,
   NdjsonLineFramer,
@@ -52,12 +54,14 @@ import {
   SUBAGENT_STUB_EXTENSION,
   truncateUtf8Safe,
   TURN_INTENTS,
+  WorkspaceFileError,
   type CallerPrincipalPayload,
   type ContextSeedCommit,
   type ContextSeedPreview,
   type GlobalPreferencesPatch,
   type PromptAttachmentInput,
   type ReadTranscriptResult,
+  type ReadWorkspaceFileMode,
   type SessionRole,
   type UpdateSessionMetadataPatch,
   type WaitSnapshot,
@@ -123,6 +127,8 @@ export interface McpHostOptions {
   readonly sharedTransport?: boolean;
   readonly progressHeartbeatIntervalMs?: number;
   readonly leaseOptions?: UiLeaseRegistryOptions;
+  readonly conversationServiceBaseUrl?: string;
+  readonly conversationServiceCsrfToken?: string;
   readonly daemonClient?: DaemonClient;
   readonly stdin?: Readable;
   readonly stdout?: Writable;
@@ -165,6 +171,7 @@ const SUBAGENT_TOOL_NAMES = new Set([
 
 export const UI_GATED_TOOL_NAMES = new Set([
   'open_side_chat',
+  'open_files',
   'view_transcript',
   'app_activate_view',
   'app_get_workbench_state',
@@ -182,6 +189,15 @@ export const UI_GATED_TOOL_NAMES = new Set([
   'app_read_turn_output',
   'app_focus_transcript',
   'app_search_workspace_files',
+  'app_list_workspace_directory',
+  'app_read_workspace_file',
+  'app_write_workspace_file',
+  'app_create_workspace_file',
+  'app_create_workspace_directory',
+  'app_rename_workspace_entry',
+  'app_reveal_in_file_manager',
+  'app_delete_workspace_entry',
+  'app_update_pinned_file',
   'app_list_slash_items',
   'app_send_session_message',
   'app_set_session_choices',
@@ -373,51 +389,212 @@ function readTailLinesFromJsonl(filePath: string, maxScanBytes: number): string[
   }
 }
 
+function extractWorkspaceFromMetadata(
+  meta: Record<string, unknown> | undefined,
+): string | undefined {
+  if (!meta) return undefined;
+  const pickFromArray = (list: unknown): string | undefined => {
+    if (!Array.isArray(list)) return undefined;
+    for (const item of list) {
+      const direct = normalizeCandidateDirectory(item);
+      if (direct) return direct;
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        for (const v of [rec.uri, rec.path, rec.cwd, rec.rootUri]) {
+          const dir = normalizeCandidateDirectory(v);
+          if (dir) return dir;
+        }
+      }
+    }
+    return undefined;
+  };
+  const pickFromRecord = (rec: Record<string, unknown>): string | undefined => {
+    for (const candidate of [
+      rec['antigravity.google/cwd'],
+      rec['com.google.antigravity/cwd'],
+      rec['antigravity.google/workspace_path'],
+      rec['com.google.antigravity/workspace_path'],
+      rec['antigravity.google/workspace_uri'],
+      rec['com.google.antigravity/workspace_uri'],
+      rec['antigravity.google/project_path'],
+      rec['com.google.antigravity/project_path'],
+      rec.cwd,
+      rec.workspacePath,
+      rec.workspaceUri,
+      rec.workspaceRoot,
+      rec.projectPath,
+      rec.rootUri,
+      rec.path,
+      rec.uri,
+    ]) {
+      const dir = normalizeCandidateDirectory(candidate);
+      if (dir) return dir;
+    }
+    for (const listCandidate of [
+      rec['antigravity.google/workspace_paths'],
+      rec['com.google.antigravity/workspace_paths'],
+      rec['antigravity.google/workspace_uris'],
+      rec['com.google.antigravity/workspace_uris'],
+      rec.workspacePaths,
+      rec.workspaceUris,
+      rec.workspaceRoots,
+      rec.paths,
+      rec.uris,
+      rec.roots,
+    ]) {
+      const dir = pickFromArray(listCandidate);
+      if (dir) return dir;
+    }
+    return undefined;
+  };
+
+  const direct = pickFromRecord(meta);
+  if (direct) return direct;
+
+  for (const nestedKey of [
+    'com.google.antigravity/workspace',
+    'antigravity.google/workspace',
+    'com.google.antigravity/ui',
+    'workspace',
+    'project',
+  ]) {
+    const nested = meta[nestedKey];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const dir = pickFromRecord(nested as Record<string, unknown>);
+      if (dir) return dir;
+    }
+  }
+  return undefined;
+}
+
+function extractProjectIdFromMetadata(
+  meta: Record<string, unknown> | undefined,
+): string | undefined {
+  if (!meta) return undefined;
+  for (const candidate of [
+    meta['antigravity.google/project_id'],
+    meta['com.google.antigravity/project_id'],
+    meta.projectId,
+    meta.project_id,
+  ]) {
+    if (typeof candidate === 'string' && isSafeBrainSubdirId(candidate.trim())) {
+      return candidate.trim();
+    }
+  }
+  for (const nestedKey of ['project', 'workspace', 'com.google.antigravity/workspace']) {
+    const nested = meta[nestedKey];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const rec = nested as Record<string, unknown>;
+      for (const candidate of [rec.projectId, rec.project_id, nestedKey === 'project' ? rec.id : undefined]) {
+        if (typeof candidate === 'string' && isSafeBrainSubdirId(candidate.trim())) {
+          return candidate.trim();
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function readHeadLinesFromJsonl(filePath: string, maxScanBytes: number): string[] {
+  let fd: number;
+  try {
+    fd = openSync(filePath, 'r');
+  } catch {
+    return [];
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size <= 0) return [];
+    const readLen = Math.min(st.size, maxScanBytes);
+    const buf = Buffer.allocUnsafe(readLen);
+    let offset = 0;
+    while (offset < readLen) {
+      const n = readSync(fd, buf, offset, readLen - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    const raw = buf.subarray(0, offset).toString('utf8');
+    const lines = raw.split('\n');
+    if (readLen < st.size && lines.length > 1) {
+      lines.pop();
+    }
+    return lines;
+  } catch {
+    return [];
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {}
+  }
+}
+
+function extractWorkspaceFromTranscriptLines(lines: readonly string[]): string | undefined {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    const cwdMatch = /Command Working Directory:\s*([^\n\\"]+)/.exec(line);
+    if (cwdMatch?.[1]) {
+      const dir = normalizeCandidateDirectory(cwdMatch[1]);
+      if (dir) return dir;
+    }
+    const activeWsMatch = /Active Workspaces:\s*(?:\\n|\n)\s*-\s*([^\n\\"]+)/.exec(line);
+    if (activeWsMatch?.[1]) {
+      const dir = normalizeCandidateDirectory(activeWsMatch[1]);
+      if (dir) return dir;
+    }
+    const pathMatches = line.matchAll(/"Path"\s*:\s*"([^"]+)"/g);
+    for (const m of pathMatches) {
+      const rawP = m[1];
+      if (
+        !rawP ||
+        !isAbsolute(rawP) ||
+        rawP.includes('/.gemini/') ||
+        rawP.includes('\\.gemini\\')
+      ) {
+        continue;
+      }
+      let cur = resolve(rawP);
+      try {
+        if (existsSync(cur) && !statSync(cur).isDirectory()) {
+          cur = dirname(cur);
+        }
+      } catch {
+        cur = dirname(cur);
+      }
+      let probe = cur;
+      for (let depth = 0; depth < 12; depth++) {
+        if (existsSync(join(probe, '.git')) && !isLikelyPluginRootDir(probe)) {
+          return probe;
+        }
+        const parent = dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+      }
+    }
+  }
+  return undefined;
+}
+
 function inferWorkspaceFromConversationTranscript(
   ownerId: string,
   brainRoots: readonly string[],
 ): string | undefined {
   if (!isSafeBrainSubdirId(ownerId)) return undefined;
+  const candidateNames = ['transcript.jsonl', 'transcript_full.jsonl'] as const;
   for (const brainRoot of brainRoots) {
-    const transcriptPath = join(brainRoot, ownerId, '.system_generated', 'logs', 'transcript.jsonl');
-    if (!existsSync(transcriptPath)) continue;
-    const lines = readTailLinesFromJsonl(transcriptPath, 256 * 1024);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i]!;
-      const cwdMatch = /Command Working Directory:\s*([^\n\\"]+)/.exec(line);
-      if (cwdMatch?.[1]) {
-        const dir = normalizeCandidateDirectory(cwdMatch[1]);
-        if (dir) return dir;
-      }
-      const pathMatches = line.matchAll(/"Path"\s*:\s*"([^"]+)"/g);
-      for (const m of pathMatches) {
-        const rawP = m[1];
-        if (
-          !rawP ||
-          !isAbsolute(rawP) ||
-          rawP.includes('/.gemini/') ||
-          rawP.includes('\\.gemini\\')
-        ) {
-          continue;
+    for (const fileName of candidateNames) {
+      const transcriptPath = join(brainRoot, ownerId, '.system_generated', 'logs', fileName);
+      if (!existsSync(transcriptPath)) continue;
+      const tailLines = readTailLinesFromJsonl(transcriptPath, 256 * 1024);
+      const fromTail = extractWorkspaceFromTranscriptLines(tailLines);
+      if (fromTail) return fromTail;
+      try {
+        const st = statSync(transcriptPath);
+        if (st.size > 256 * 1024) {
+          const headLines = readHeadLinesFromJsonl(transcriptPath, 64 * 1024);
+          const fromHead = extractWorkspaceFromTranscriptLines(headLines);
+          if (fromHead) return fromHead;
         }
-        let cur = resolve(rawP);
-        try {
-          if (existsSync(cur) && !statSync(cur).isDirectory()) {
-            cur = dirname(cur);
-          }
-        } catch {
-          cur = dirname(cur);
-        }
-        let probe = cur;
-        for (let depth = 0; depth < 12; depth++) {
-          if (existsSync(join(probe, '.git')) && !isLikelyPluginRootDir(probe)) {
-            return probe;
-          }
-          const parent = dirname(probe);
-          if (parent === probe) break;
-          probe = parent;
-        }
-      }
+      } catch {}
     }
   }
   return undefined;
@@ -1325,6 +1502,25 @@ export function buildToolDefinitions(uiNegotiated = false): McpToolDefinition[] 
       },
     },
     {
+      name: 'open_files',
+      title: 'Extra Files',
+      description: 'Open Extra Files in the side pane for the current conversation workspace.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string' },
+        },
+      },
+      _meta: {
+        ui: { resourceUri: WORKBENCH_RESOURCE_URI, visibility: ['app'] },
+        'com.google.antigravity/ui': {
+          entrypoints: [
+            { type: 'aux_pane', title: 'Extra Files', hideFloatingComposer: true },
+          ],
+        },
+      },
+    },
+    {
       name: 'view_transcript',
       title: 'Extra Subagent Transcript',
       description: 'Open a live or retained extra subagent transcript in the side pane.',
@@ -1549,7 +1745,8 @@ export function buildToolDefinitions(uiNegotiated = false): McpToolDefinition[] 
     },
     {
       name: 'app_search_workspace_files',
-      description: 'Search authorized workspace directories and files for composer @ references.',
+      description:
+        'Search authorized workspace directories and files for composer @ references and the Files pane.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1557,7 +1754,150 @@ export function buildToolDefinitions(uiNegotiated = false): McpToolDefinition[] 
           cwd: { type: 'string' },
           query: { type: 'string' },
           limit: { type: 'number' },
+          includeHidden: { type: 'boolean' },
+          respectGitignore: { type: 'boolean' },
+          excludeRules: {
+            type: 'array',
+            items: { type: 'string' },
+          },
         },
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_list_workspace_directory',
+      description:
+        'List one level of an authorized workspace directory for the right-dock Files tree.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string' },
+          relativePath: { type: 'string' },
+        },
+        required: ['cwd'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_read_workspace_file',
+      description:
+        'Read a bounded text page or raster image payload from an authorized workspace file.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string' },
+          relativePath: { type: 'string' },
+          mode: { type: 'string', enum: ['text', 'bytes'] },
+          offset: { type: 'number' },
+          maxBytes: { type: 'number' },
+          expectedVersion: { type: 'string' },
+        },
+        required: ['cwd', 'relativePath'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_write_workspace_file',
+      description:
+        'Atomically overwrite an existing regular text file inside an authorized workspace with SHA-256 optimistic concurrency.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string' },
+          relativePath: { type: 'string' },
+          content: { type: 'string' },
+          expectedSha256: { type: 'string' },
+          force: { type: 'boolean' },
+        },
+        required: ['cwd', 'relativePath', 'content'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_create_workspace_file',
+      description:
+        'Create a new file (and any missing parent directories) inside an authorized workspace.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string' },
+          relativePath: { type: 'string' },
+          content: { type: 'string' },
+        },
+        required: ['cwd', 'relativePath'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_create_workspace_directory',
+      description:
+        'Create a new folder (and any missing parent directories) inside an authorized workspace.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string' },
+          relativePath: { type: 'string' },
+        },
+        required: ['cwd', 'relativePath'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_rename_workspace_entry',
+      description:
+        'Rename or move an existing file or folder inside an authorized workspace and update pinned-file records.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string' },
+          oldRelativePath: { type: 'string' },
+          newRelativePath: { type: 'string' },
+        },
+        required: ['cwd', 'oldRelativePath', 'newRelativePath'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_reveal_in_file_manager',
+      description:
+        'Reveal a workspace file, folder, or workspace root in the host OS file manager.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string' },
+          relativePath: { type: 'string' },
+        },
+        required: ['cwd'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_delete_workspace_entry',
+      description:
+        'Delete a file or directory inside an authorized workspace (Windows Recycle Bin when permanent=false on win32, permanent removal when permanent=true).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string' },
+          relativePath: { type: 'string' },
+          permanent: { type: 'boolean' },
+        },
+        required: ['cwd', 'relativePath', 'permanent'],
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_update_pinned_file',
+      description:
+        'Pin or unpin an authorized workspace file in the workbench left-sidebar Pinned section.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          workspaceCwd: { type: 'string' },
+          relativePath: { type: 'string' },
+          pinned: { type: 'boolean' },
+        },
+        required: ['workspaceCwd', 'relativePath', 'pinned'],
       },
       _meta: appOnlyMeta,
     },
@@ -1569,6 +1909,7 @@ export function buildToolDefinitions(uiNegotiated = false): McpToolDefinition[] 
         properties: {
           sessionId: { type: 'string' },
           cwd: { type: 'string' },
+          agentId: { type: 'string' },
           query: { type: 'string' },
         },
       },
@@ -1832,18 +2173,37 @@ export async function createAndStartMcpServer(
     {
       readonly mtimeMs: number;
       readonly size: number;
-      readonly value: { readonly cwd?: string; readonly transcriptPath?: string } | undefined;
+      readonly checkedAt: number;
+      readonly value:
+        | { readonly cwd?: string; readonly transcriptPath?: string; readonly projectId?: string }
+        | undefined;
+    }
+  >();
+  const projectWorkspaceRecordCache = new Map<
+    string,
+    {
+      readonly mtimeMs: number;
+      readonly size: number;
+      readonly checkedAt: number;
+      readonly cwd: string | undefined;
     }
   >();
   const inferredTranscriptWorkspaceCache = new Map<
     string,
-    { readonly stamp: string; readonly cwd: string | undefined }
+    { readonly stamp: string; readonly cwd: string | undefined; readonly checkedAt: number }
   >();
+  const EPHEMERAL_META_WORKSPACE_TTL_MS = 5 * 60_000;
+  const ephemeralMetaWorkspaceByOwner = new Map<
+    string,
+    { readonly cwd: string; readonly expiresAt: number }
+  >();
+  const conversationServiceLookupCache = new Map<
+    string,
+    { readonly expiresAt: number; readonly cwd: string | undefined }
+  >();
+  const inFlightConversationServiceLookup = new Map<string, Promise<string | undefined>>();
 
-  const readRecordedHookWorkspaceRecord = (
-    ownerId: string | undefined,
-  ): { readonly cwd?: string; readonly transcriptPath?: string } | undefined => {
-    if (!isSafeBrainSubdirId(ownerId)) return undefined;
+  const listCandidatePluginDataDirs = (): string[] => {
     const dataDirs: string[] = [];
     if (options.pluginDataDir && isAbsolute(options.pluginDataDir)) {
       dataDirs.push(options.pluginDataDir);
@@ -1852,8 +2212,34 @@ export async function createAndStartMcpServer(
     if (defaultDataDir && isAbsolute(defaultDataDir) && !dataDirs.includes(defaultDataDir)) {
       dataDirs.push(defaultDataDir);
     }
-    for (const dir of dataDirs) {
+    return dataDirs;
+  };
+
+  const rememberEphemeralMetaWorkspace = (ownerId: string | undefined, cwd: string | undefined): void => {
+    if (!ownerId || !cwd) return;
+    if (ephemeralMetaWorkspaceByOwner.size >= 64 && !ephemeralMetaWorkspaceByOwner.has(ownerId)) {
+      const oldest = ephemeralMetaWorkspaceByOwner.keys().next().value;
+      if (oldest) ephemeralMetaWorkspaceByOwner.delete(oldest);
+    }
+    ephemeralMetaWorkspaceByOwner.set(ownerId, {
+      cwd,
+      expiresAt: Date.now() + EPHEMERAL_META_WORKSPACE_TTL_MS,
+    });
+  };
+
+  const readRecordedHookWorkspaceRecord = (
+    ownerId: string | undefined,
+  ): { readonly cwd?: string; readonly transcriptPath?: string; readonly projectId?: string } | undefined => {
+    if (!isSafeBrainSubdirId(ownerId)) return undefined;
+    const now = Date.now();
+    for (const dir of listCandidatePluginDataDirs()) {
       const recordPath = join(dir, 'workspaces', `${ownerId}.json`);
+      const cachedFast = hookWorkspaceRecordCache.get(recordPath);
+      if (cachedFast && now - cachedFast.checkedAt < 2_000) {
+        if (now - cachedFast.mtimeMs >= HOOK_WORKSPACE_RECORD_TTL_MS) continue;
+        if (cachedFast.value) return cachedFast.value;
+        continue;
+      }
       let st: ReturnType<typeof statSync>;
       try {
         st = statSync(recordPath);
@@ -1862,10 +2248,10 @@ export async function createAndStartMcpServer(
         continue;
       }
       if (!st.isFile()) continue;
-      const now = Date.now();
       const cached = hookWorkspaceRecordCache.get(recordPath);
       if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
         if (now - st.mtimeMs >= HOOK_WORKSPACE_RECORD_TTL_MS) continue;
+        hookWorkspaceRecordCache.set(recordPath, { ...cached, checkedAt: now });
         if (cached.value) return cached.value;
         continue;
       }
@@ -1874,6 +2260,7 @@ export async function createAndStartMcpServer(
           cwd?: unknown;
           workspacePaths?: unknown;
           transcriptPath?: unknown;
+          projectId?: unknown;
           updatedAt?: unknown;
         };
         const recordTs =
@@ -1898,11 +2285,16 @@ export async function createAndStartMcpServer(
           typeof parsed.transcriptPath === 'string' && isAbsolute(parsed.transcriptPath.trim())
             ? parsed.transcriptPath.trim()
             : undefined;
+        const projectId =
+          typeof parsed.projectId === 'string' && isSafeBrainSubdirId(parsed.projectId.trim())
+            ? parsed.projectId.trim()
+            : undefined;
         const value =
-          resolvedCwd || transcriptPath
+          resolvedCwd || transcriptPath || projectId
             ? {
                 ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
                 ...(transcriptPath ? { transcriptPath } : {}),
+                ...(projectId ? { projectId } : {}),
               }
             : undefined;
         if (hookWorkspaceRecordCache.size >= 128 && !hookWorkspaceRecordCache.has(recordPath)) {
@@ -1912,6 +2304,7 @@ export async function createAndStartMcpServer(
         hookWorkspaceRecordCache.set(recordPath, {
           mtimeMs: st.mtimeMs,
           size: st.size,
+          checkedAt: now,
           value,
         });
         if (value) return value;
@@ -1923,82 +2316,453 @@ export async function createAndStartMcpServer(
   const readRecordedHookWorkspaceCwd = (ownerId: string | undefined): string | undefined =>
     readRecordedHookWorkspaceRecord(ownerId)?.cwd;
 
+  const readRecordedProjectWorkspaceCwd = (projectId: string | undefined): string | undefined => {
+    if (!isSafeBrainSubdirId(projectId)) return undefined;
+    const now = Date.now();
+    for (const dir of listCandidatePluginDataDirs()) {
+      const recordPath = join(dir, 'projects', `${projectId}.json`);
+      const cachedFast = projectWorkspaceRecordCache.get(recordPath);
+      if (cachedFast && now - cachedFast.checkedAt < 2_000) {
+        if (now - cachedFast.mtimeMs >= HOOK_WORKSPACE_RECORD_TTL_MS) continue;
+        if (cachedFast.cwd) return cachedFast.cwd;
+        continue;
+      }
+      let st: ReturnType<typeof statSync>;
+      try {
+        st = statSync(recordPath);
+      } catch {
+        projectWorkspaceRecordCache.delete(recordPath);
+        continue;
+      }
+      if (!st.isFile()) continue;
+      const cached = projectWorkspaceRecordCache.get(recordPath);
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        if (now - st.mtimeMs >= HOOK_WORKSPACE_RECORD_TTL_MS) continue;
+        projectWorkspaceRecordCache.set(recordPath, { ...cached, checkedAt: now });
+        if (cached.cwd) return cached.cwd;
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(readFileSync(recordPath, 'utf8')) as {
+          cwd?: unknown;
+          updatedAt?: unknown;
+        };
+        const recordTs =
+          typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
+            ? parsed.updatedAt
+            : st.mtimeMs;
+        if (now - recordTs >= HOOK_WORKSPACE_RECORD_TTL_MS) {
+          projectWorkspaceRecordCache.delete(recordPath);
+          continue;
+        }
+        const resolvedCwd = normalizeCandidateDirectory(parsed.cwd);
+        if (
+          projectWorkspaceRecordCache.size >= 128 &&
+          !projectWorkspaceRecordCache.has(recordPath)
+        ) {
+          const oldest = projectWorkspaceRecordCache.keys().next().value;
+          if (oldest) projectWorkspaceRecordCache.delete(oldest);
+        }
+        projectWorkspaceRecordCache.set(recordPath, {
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          checkedAt: now,
+          cwd: resolvedCwd,
+        });
+        if (resolvedCwd) return resolvedCwd;
+      } catch {}
+    }
+    return undefined;
+  };
+
+  const resolveTranscriptWorkspaceCwd = (ownerId: string | undefined): string | undefined => {
+    if (!isSafeBrainSubdirId(ownerId)) return undefined;
+    const now = Date.now();
+    const cachedInferred = inferredTranscriptWorkspaceCache.get(ownerId);
+    // Avoid re-stat/re-reading 256 KiB transcript tails on every tool call within a short TTL window.
+    if (cachedInferred && now - cachedInferred.checkedAt < 5_000) {
+      return cachedInferred.cwd;
+    }
+    const transcriptPath =
+      resolveTranscriptFilePath(ownerId, discoveredBrainRoots) ??
+      discoveredBrainRoots
+        .map((root) => join(root, ownerId, '.system_generated', 'logs', 'transcript_full.jsonl'))
+        .find((p) => existsSync(p));
+    let stamp = 'missing';
+    if (transcriptPath) {
+      try {
+        const st = statSync(transcriptPath);
+        stamp = `${transcriptPath}:${st.mtimeMs}:${st.size}`;
+      } catch {
+        stamp = 'missing';
+      }
+    }
+    if (cachedInferred && cachedInferred.stamp === stamp) {
+      inferredTranscriptWorkspaceCache.set(ownerId, {
+        stamp,
+        cwd: cachedInferred.cwd,
+        checkedAt: now,
+      });
+      return cachedInferred.cwd;
+    }
+    const fromTranscript =
+      stamp === 'missing'
+        ? undefined
+        : inferWorkspaceFromConversationTranscript(ownerId, discoveredBrainRoots);
+    if (
+      inferredTranscriptWorkspaceCache.size >= 64 &&
+      !inferredTranscriptWorkspaceCache.has(ownerId)
+    ) {
+      const oldest = inferredTranscriptWorkspaceCache.keys().next().value;
+      if (oldest) inferredTranscriptWorkspaceCache.delete(oldest);
+    }
+    inferredTranscriptWorkspaceCache.set(ownerId, {
+      stamp,
+      cwd: fromTranscript,
+      checkedAt: now,
+    });
+    return fromTranscript;
+  };
+
+  const postConversationServiceJson = async (
+    method: 'GetConversation' | 'ListConversations',
+    body: Record<string, unknown>,
+  ): Promise<{ readonly ok: boolean; readonly data?: Record<string, unknown> }> => {
+    const rawAddr =
+      options.conversationServiceBaseUrl?.trim() ||
+      (process.env.ANTIGRAVITY_LS_ADDRESS?.trim()
+        ? `http://${process.env.ANTIGRAVITY_LS_ADDRESS.trim()}`
+        : '');
+    const csrfToken =
+      options.conversationServiceCsrfToken?.trim() ||
+      process.env.ANTIGRAVITY_CSRF_TOKEN?.trim() ||
+      '';
+    if (!rawAddr || !csrfToken || typeof fetch !== 'function') {
+      return { ok: true };
+    }
+    const baseUrl = rawAddr.replace(/\/+$/, '');
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 400);
+    timer.unref?.();
+    try {
+      const res = await fetch(`${baseUrl}/product.v1.ConversationService/${method}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrfToken,
+        },
+        body: JSON.stringify(body),
+        signal: ac.signal,
+      });
+      if (!res.ok) return { ok: false };
+      const json = (await res.json()) as unknown;
+      return {
+        ok: true,
+        ...(json && typeof json === 'object' && !Array.isArray(json)
+          ? { data: json as Record<string, unknown> }
+          : {}),
+      };
+    } catch {
+      return { ok: false };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const raceWithAbortSignal = <T>(
+    promise: Promise<T>,
+    signal: AbortSignal | undefined,
+    fallbackValue: T,
+  ): Promise<T> => {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.resolve(fallbackValue);
+    return new Promise<T>((resolveRace) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        resolveRace(fallbackValue);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (val) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolveRace(val);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          resolveRace(fallbackValue);
+        },
+      );
+    });
+  };
+
+  const resolveWorkspaceViaConversationService = async (
+    ownerId: string | undefined,
+    callMeta: Record<string, unknown> | undefined,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> => {
+    if (signal?.aborted) return undefined;
+    const metaProjectId = extractProjectIdFromMetadata(callMeta);
+    if (metaProjectId) {
+      const fromCache = readRecordedProjectWorkspaceCwd(metaProjectId);
+      if (fromCache) return fromCache;
+    }
+    const lookupKey = ownerId ? `conv:${ownerId}` : metaProjectId ? `proj:${metaProjectId}` : '';
+    if (!lookupKey) return undefined;
+
+    const now = Date.now();
+    const cached = conversationServiceLookupCache.get(lookupKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.cwd;
+    }
+    const existingFlight = inFlightConversationServiceLookup.get(lookupKey);
+    if (existingFlight) {
+      return raceWithAbortSignal(existingFlight, signal, undefined);
+    }
+
+    // Detach the shared in-flight request from any single caller's AbortSignal so one aborted
+    // caller never cancels or poisons the lookup for concurrent waiters; only cache definitive
+    // (non-error) lookups.
+    const flight = (async (): Promise<string | undefined> => {
+      let hadTransientError = false;
+      let projectId = metaProjectId;
+      if (!projectId && ownerId && isSafeBrainSubdirId(ownerId)) {
+        const convRes = await postConversationServiceJson('GetConversation', {
+          conversationId: ownerId,
+        });
+        if (!convRes.ok) hadTransientError = true;
+        const convObj = convRes.data;
+        const convMeta =
+          convObj?.metadata && typeof convObj.metadata === 'object' && !Array.isArray(convObj.metadata)
+            ? (convObj.metadata as Record<string, unknown>)
+            : undefined;
+        if (
+          typeof convMeta?.projectId === 'string' &&
+          isSafeBrainSubdirId(convMeta.projectId.trim())
+        ) {
+          projectId = convMeta.projectId.trim();
+        }
+      }
+
+      let resolved: string | undefined;
+      if (projectId) {
+        resolved = readRecordedProjectWorkspaceCwd(projectId);
+        if (!resolved) {
+          const listRes = await postConversationServiceJson('ListConversations', {
+            projectId,
+            pageSize: 10,
+            includeArchived: true,
+          });
+          if (!listRes.ok) hadTransientError = true;
+          const listed = listRes.data;
+          const convs = Array.isArray(listed?.conversations) ? listed.conversations : [];
+          // Only adopt a sibling-derived workspace if all discovered siblings agree on a single
+          // workspace; never persist a sibling guess to disk as an authoritative project mapping.
+          let candidate: string | undefined;
+          let candidateKey: string | undefined;
+          let ambiguous = false;
+          for (const item of convs) {
+            if (!item || typeof item !== 'object') continue;
+            const siblingId =
+              typeof (item as { id?: unknown }).id === 'string'
+                ? (item as { id: string }).id.trim()
+                : '';
+            if (!siblingId || !isSafeBrainSubdirId(siblingId)) continue;
+            const siblingCwd =
+              readRecordedHookWorkspaceCwd(siblingId) ?? resolveTranscriptWorkspaceCwd(siblingId);
+            if (!siblingCwd) continue;
+            const normKey =
+              process.platform === 'win32' ? siblingCwd.toLowerCase() : siblingCwd;
+            if (!candidateKey) {
+              candidate = siblingCwd;
+              candidateKey = normKey;
+            } else if (normKey !== candidateKey) {
+              ambiguous = true;
+              break;
+            }
+          }
+          if (!ambiguous && candidate) {
+            resolved = candidate;
+          }
+        }
+      }
+
+      if (resolved || !hadTransientError) {
+        const doneAt = Date.now();
+        if (
+          conversationServiceLookupCache.size >= 64 &&
+          !conversationServiceLookupCache.has(lookupKey)
+        ) {
+          const oldest = conversationServiceLookupCache.keys().next().value;
+          if (oldest) conversationServiceLookupCache.delete(oldest);
+        }
+        conversationServiceLookupCache.set(lookupKey, {
+          expiresAt: doneAt + (resolved ? 30_000 : 10_000),
+          cwd: resolved,
+        });
+      }
+      return resolved;
+    })().finally(() => {
+      if (inFlightConversationServiceLookup.get(lookupKey) === flight) {
+        inFlightConversationServiceLookup.delete(lookupKey);
+      }
+    });
+
+    inFlightConversationServiceLookup.set(lookupKey, flight);
+    return raceWithAbortSignal(flight, signal, undefined);
+  };
+
+  type ResolvedWorkspaceResult = {
+    readonly cwd?: string;
+    readonly confidence: 'explicit' | 'conversation' | 'roots' | 'fallback' | 'none';
+  };
+
+  const resolveProcessCwdFallback = (identity: ResolvedCallIdentity): string | undefined => {
+    // In shared multiplexed transport serving multiple Antigravity conversations,
+    // process.cwd() reflects where the server launched, not the active conversation's workspace.
+    if (isSharedMultiplexedTransport && identity.ownerId) {
+      return undefined;
+    }
+    const procCwd = process.cwd();
+    if (isLikelyPluginRootDir(procCwd)) {
+      return undefined;
+    }
+    const home = homedir();
+    if (home && resolve(procCwd) === resolve(home)) {
+      return undefined;
+    }
+    return procCwd;
+  };
+
+  const resolvePerConversationWorkspaceSync = (
+    rawCwd: unknown,
+    identity: ResolvedCallIdentity,
+    callMeta?: Record<string, unknown>,
+  ): ResolvedWorkspaceResult => {
+    const explicit = parseOptionalWorkspaceCwd(rawCwd);
+    if (explicit) return { cwd: explicit, confidence: 'explicit' };
+
+    const fromMeta = extractWorkspaceFromMetadata(callMeta);
+    if (fromMeta) {
+      rememberEphemeralMetaWorkspace(identity.ownerId, fromMeta);
+      return { cwd: fromMeta, confidence: 'conversation' };
+    }
+
+    const hookRecord = readRecordedHookWorkspaceRecord(identity.ownerId);
+    if (hookRecord?.cwd) {
+      return { cwd: hookRecord.cwd, confidence: 'conversation' };
+    }
+
+    if (identity.ownerId) {
+      const ephemeralEntry = ephemeralMetaWorkspaceByOwner.get(identity.ownerId);
+      if (ephemeralEntry) {
+        if (ephemeralEntry.expiresAt > Date.now()) {
+          const fromEphemeralMeta = normalizeCandidateDirectory(ephemeralEntry.cwd);
+          if (fromEphemeralMeta) {
+            return { cwd: fromEphemeralMeta, confidence: 'conversation' };
+          }
+        } else {
+          ephemeralMetaWorkspaceByOwner.delete(identity.ownerId);
+        }
+      }
+    }
+
+    const fromTranscript = resolveTranscriptWorkspaceCwd(identity.ownerId);
+    if (fromTranscript) {
+      return { cwd: fromTranscript, confidence: 'conversation' };
+    }
+
+    const projectId = extractProjectIdFromMetadata(callMeta) ?? hookRecord?.projectId;
+    if (projectId) {
+      const fromProject = readRecordedProjectWorkspaceCwd(projectId);
+      if (fromProject) {
+        return { cwd: fromProject, confidence: 'conversation' };
+      }
+    }
+
+    return { confidence: 'none' };
+  };
+
+  const resolveConversationWorkspaceCwdDetailedSync = (
+    rawCwd: unknown,
+    identity: ResolvedCallIdentity,
+    callMeta?: Record<string, unknown>,
+  ): ResolvedWorkspaceResult => {
+    const perConv = resolvePerConversationWorkspaceSync(rawCwd, identity, callMeta);
+    if (perConv.cwd) return perConv;
+
+    if (negotiatedWorkspaceRoots.length > 0) {
+      return { cwd: negotiatedWorkspaceRoots[0], confidence: 'roots' };
+    }
+
+    const procFallback = resolveProcessCwdFallback(identity);
+    if (procFallback) {
+      return { cwd: procFallback, confidence: 'fallback' };
+    }
+    return { confidence: 'none' };
+  };
+
   const resolveConversationWorkspaceCwd = (
     rawCwd: unknown,
     identity: ResolvedCallIdentity,
     callMeta?: Record<string, unknown>,
-  ): string | undefined => {
-    const explicit = parseOptionalWorkspaceCwd(rawCwd);
-    if (explicit) return explicit;
+  ): string | undefined =>
+    resolveConversationWorkspaceCwdDetailedSync(rawCwd, identity, callMeta).cwd;
 
-    if (callMeta) {
-      for (const candidate of [
-        callMeta['antigravity.google/cwd'],
-        callMeta.cwd,
-        callMeta.workspacePath,
-      ]) {
-        const dir = normalizeCandidateDirectory(candidate);
-        if (dir) return dir;
-      }
-      for (const listCandidate of [
-        callMeta['antigravity.google/workspace_paths'],
-        callMeta.workspacePaths,
-      ]) {
-        if (Array.isArray(listCandidate)) {
-          for (const item of listCandidate) {
-            const dir = normalizeCandidateDirectory(item);
-            if (dir) return dir;
-          }
-        }
-      }
+  const resolveConversationWorkspaceCwdAsync = async (
+    rawCwd: unknown,
+    identity: ResolvedCallIdentity,
+    callMeta: Record<string, unknown> | undefined,
+    signal?: AbortSignal,
+    opts?: { readonly refreshRoots?: boolean },
+  ): Promise<ResolvedWorkspaceResult> => {
+    const perConv = resolvePerConversationWorkspaceSync(rawCwd, identity, callMeta);
+    if (perConv.cwd) return perConv;
+
+    const fromConvService = await resolveWorkspaceViaConversationService(
+      identity.ownerId,
+      callMeta,
+      signal,
+    );
+    if (fromConvService) {
+      return { cwd: fromConvService, confidence: 'conversation' };
     }
 
-    const fromHook = readRecordedHookWorkspaceCwd(identity.ownerId);
-    if (fromHook) return fromHook;
-
+    if (opts?.refreshRoots !== false && clientSupportsRoots) {
+      await refreshClientRoots(300);
+    }
     if (negotiatedWorkspaceRoots.length > 0) {
-      return negotiatedWorkspaceRoots[0];
+      return { cwd: negotiatedWorkspaceRoots[0], confidence: 'roots' };
     }
 
-    if (identity.ownerId) {
-      const transcriptPath = resolveTranscriptFilePath(identity.ownerId, discoveredBrainRoots);
-      let stamp = 'missing';
-      if (transcriptPath) {
-        try {
-          const st = statSync(transcriptPath);
-          stamp = `${transcriptPath}:${st.mtimeMs}:${st.size}`;
-        } catch {
-          stamp = 'missing';
-        }
-      }
-      const cachedInferred = inferredTranscriptWorkspaceCache.get(identity.ownerId);
-      if (cachedInferred && cachedInferred.stamp === stamp) {
-        if (cachedInferred.cwd) return cachedInferred.cwd;
-      } else {
-        const fromTranscript =
-          stamp === 'missing'
-            ? undefined
-            : inferWorkspaceFromConversationTranscript(identity.ownerId, discoveredBrainRoots);
-        if (
-          inferredTranscriptWorkspaceCache.size >= 64 &&
-          !inferredTranscriptWorkspaceCache.has(identity.ownerId)
-        ) {
-          const oldest = inferredTranscriptWorkspaceCache.keys().next().value;
-          if (oldest) inferredTranscriptWorkspaceCache.delete(oldest);
-        }
-        inferredTranscriptWorkspaceCache.set(identity.ownerId, {
-          stamp,
-          cwd: fromTranscript,
-        });
-        if (fromTranscript) return fromTranscript;
-      }
+    const procFallback = resolveProcessCwdFallback(identity);
+    if (procFallback) {
+      return { cwd: procFallback, confidence: 'fallback' };
     }
+    return { confidence: 'none' };
+  };
 
-    const procCwd = process.cwd();
-    if (!isLikelyPluginRootDir(procCwd)) {
-      return procCwd;
-    }
-    return undefined;
+  const resolveDefaultWorkspaceForAppCall = async (
+    authDefaultWorkspaceCwd: string | undefined,
+    identity: ResolvedCallIdentity,
+    callMeta: Record<string, unknown> | undefined,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> => {
+    if (authDefaultWorkspaceCwd) return authDefaultWorkspaceCwd;
+    const resolved = await resolveConversationWorkspaceCwdAsync(
+      undefined,
+      identity,
+      callMeta,
+      signal,
+      { refreshRoots: false },
+    );
+    return resolved.cwd;
   };
 
   const normalizeIncomingTurnAttachments = (
@@ -2529,25 +3293,36 @@ export async function createAndStartMcpServer(
         }
 
         // --- UI-gated MCP App entrypoints & two-legged lease tools ---
-        case 'open_side_chat': {
-          const defaultWorkspaceCwd = resolveConversationWorkspaceCwd(
+        case 'open_side_chat':
+        case 'open_files': {
+          const isFilesEntrypoint = toolName === 'open_files';
+          const resolvedWs = await resolveConversationWorkspaceCwdAsync(
             args.cwd,
             identity,
             callMeta,
+            callSignal,
+            { refreshRoots: true },
           );
+          const ticketWorkspaceCwd =
+            resolvedWs.confidence === 'explicit' || resolvedWs.confidence === 'conversation'
+              ? resolvedWs.cwd
+              : undefined;
           const launchTicket = leaseRegistry.mintLaunchTicket(
             {
               ticketClass: 'workbench',
-              ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+              ...(ticketWorkspaceCwd ? { defaultWorkspaceCwd: ticketWorkspaceCwd } : {}),
             },
             callMeta,
           );
           return {
-            content: [{ type: 'text', text: 'Opened Extra Harness.' }],
+            content: [
+              { type: 'text', text: isFilesEntrypoint ? 'Opened Extra Files.' : 'Opened Extra Harness.' },
+            ],
             structuredContent: {
               mode: 'boot',
               protocolVersion: 2,
               launchTicket,
+              ...(isFilesEntrypoint ? { initialView: 'files' } : {}),
             },
           };
         }
@@ -2700,9 +3475,25 @@ export async function createAndStartMcpServer(
 
           if (activated.viewClass === 'workbench') {
             const wbEntrypoint = activated.entrypoint === 'aux_pane' ? 'aux_pane' : 'global';
+            const liveResolved = await resolveConversationWorkspaceCwdAsync(
+              undefined,
+              identity,
+              callMeta,
+              callSignal,
+              { refreshRoots: true },
+            );
             const defaultWorkspaceCwd =
-              activated.defaultWorkspaceCwd ??
-              resolveConversationWorkspaceCwd(undefined, identity, callMeta);
+              liveResolved.confidence === 'conversation'
+                ? liveResolved.cwd
+                : (activated.defaultWorkspaceCwd ?? liveResolved.cwd);
+            const conversationWorkspaceCwd =
+              liveResolved.confidence === 'conversation'
+                ? liveResolved.cwd
+                : activated.defaultWorkspaceCwd
+                  ? activated.defaultWorkspaceCwd
+                  : liveResolved.confidence === 'roots'
+                    ? liveResolved.cwd
+                    : undefined;
             const mainContextPreview =
               wbEntrypoint === 'aux_pane'
                 ? previewMainConversationSeed(identity.ownerId)
@@ -2711,6 +3502,7 @@ export async function createAndStartMcpServer(
               {
                 entrypoint: wbEntrypoint,
                 ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+                ...(conversationWorkspaceCwd ? { conversationWorkspaceCwd } : {}),
                 ...(mainContextPreview ? { mainContextPreview } : {}),
                 ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
               },
@@ -2783,11 +3575,18 @@ export async function createAndStartMcpServer(
             viewAuth,
           );
           const wbEntrypoint = auth.entrypoint === 'aux_pane' ? 'aux_pane' : 'global';
-          const defaultWorkspaceCwd = resolveConversationWorkspaceCwd(
+          const resolvedWs = await resolveConversationWorkspaceCwdAsync(
             args.cwd,
             identity,
             callMeta,
+            callSignal,
+            { refreshRoots: !args.cwd },
           );
+          const defaultWorkspaceCwd = resolvedWs.cwd ?? auth.defaultWorkspaceCwd;
+          const conversationWorkspaceCwd =
+            resolvedWs.confidence === 'conversation' || resolvedWs.confidence === 'roots'
+              ? resolvedWs.cwd
+              : auth.defaultWorkspaceCwd;
           const agentId = parseOptionalTrimmedString(args.agentId);
           const focusSessionId = parseOptionalTrimmedString(args.focusSessionId);
           const mainContextPreview =
@@ -2798,6 +3597,7 @@ export async function createAndStartMcpServer(
             {
               entrypoint: wbEntrypoint,
               ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+              ...(conversationWorkspaceCwd ? { conversationWorkspaceCwd } : {}),
               ...(agentId ? { agentId } : {}),
               ...(typeof args.includeSubagents === 'boolean'
                 ? { includeSubagents: args.includeSubagents }
@@ -2825,11 +3625,22 @@ export async function createAndStartMcpServer(
           const cwd = parseOptionalWorkspaceCwd(args.cwd);
           const cursor = parseOptionalTrimmedString(args.cursor);
           const focusSessionId = parseOptionalTrimmedString(args.focusSessionId);
-          const defaultWorkspaceCwd = resolveConversationWorkspaceCwd(
+          const resolvedWs = await resolveConversationWorkspaceCwdAsync(
             undefined,
             identity,
             callMeta,
+            callSignal,
+            { refreshRoots: false },
           );
+          const defaultWorkspaceCwd =
+            resolvedWs.confidence === 'conversation'
+              ? resolvedWs.cwd
+              : (auth.defaultWorkspaceCwd ?? resolvedWs.cwd);
+          const conversationWorkspaceCwd =
+            resolvedWs.confidence === 'conversation'
+              ? resolvedWs.cwd
+              : (auth.defaultWorkspaceCwd ??
+                (resolvedWs.confidence === 'roots' ? resolvedWs.cwd : undefined));
           const result = await daemonClient.queryWorkbenchSessions(
             {
               ...(cwd ? { cwd } : {}),
@@ -2846,6 +3657,7 @@ export async function createAndStartMcpServer(
               ...(typeof args.searchQuery === 'string' ? { searchQuery: args.searchQuery } : {}),
               ...(focusSessionId ? { focusSessionId } : {}),
               ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+              ...(conversationWorkspaceCwd ? { conversationWorkspaceCwd } : {}),
               ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
             },
             { principal: auth.principal, signal: callSignal },
@@ -3330,27 +4142,441 @@ export async function createAndStartMcpServer(
               ? undefined
               : parseOptionalTrimmedString(args.cwd);
           const query = typeof args.query === 'string' ? args.query : '';
+          const includeHidden =
+            typeof args.includeHidden === 'boolean' ? args.includeHidden : undefined;
+          const respectGitignore =
+            typeof args.respectGitignore === 'boolean' ? args.respectGitignore : undefined;
+          const excludeRules = Array.isArray(args.excludeRules)
+            ? args.excludeRules
+                .filter((item): item is string => typeof item === 'string')
+                .slice(0, MAX_EXCLUSION_RULES)
+            : undefined;
           const limit =
             typeof args.limit === 'number' && Number.isFinite(args.limit)
-              ? Math.max(1, Math.min(48, Math.floor(args.limit)))
-              : 24;
-          const defaultWorkspaceCwd =
-            auth.defaultWorkspaceCwd ??
-            resolveConversationWorkspaceCwd(undefined, identity, callMeta);
+              ? Math.floor(args.limit)
+              : undefined;
+          const defaultWorkspaceCwd = await resolveDefaultWorkspaceForAppCall(
+            auth.defaultWorkspaceCwd,
+            identity,
+            callMeta,
+            callSignal,
+          );
+          const pluginDataDir = effectivePluginDataDir();
           const found = await daemonClient.searchWorkspaceFiles(
             {
               ...(sessionId ? { sessionId } : {}),
               ...(cwd ? { cwd } : {}),
               query,
-              limit,
+              ...(limit !== undefined ? { limit } : {}),
+              ...(includeHidden !== undefined ? { includeHidden } : {}),
+              ...(respectGitignore !== undefined ? { respectGitignore } : {}),
+              ...(excludeRules !== undefined ? { excludeRules } : {}),
               ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
-              ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+              ...(pluginDataDir ? { pluginDataDir } : {}),
             },
             { principal: auth.principal, signal: callSignal },
           );
           return {
             content: [{ type: 'text', text: `Found ${found.items.length} workspace entries.` }],
             structuredContent: found as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_list_workspace_directory': {
+          const auth = leaseRegistry.authenticateAppCall(
+            toolName,
+            args,
+            callMeta,
+            identity.ownerId,
+            viewAuth,
+          );
+          const cwd = parseOptionalTrimmedString(args.cwd);
+          if (!cwd) {
+            throw new Error('app_list_workspace_directory requires cwd.');
+          }
+          const relativePath =
+            typeof args.relativePath === 'string' ? args.relativePath : undefined;
+          const defaultWorkspaceCwd = await resolveDefaultWorkspaceForAppCall(
+            auth.defaultWorkspaceCwd,
+            identity,
+            callMeta,
+            callSignal,
+          );
+          const pluginDataDir = effectivePluginDataDir();
+          const listed = await daemonClient.listWorkspaceDirectory(
+            {
+              cwd,
+              ...(relativePath !== undefined ? { relativePath } : {}),
+              ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+              ...(pluginDataDir ? { pluginDataDir } : {}),
+            },
+            { principal: auth.principal, signal: callSignal },
+          );
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Listed ${listed.entries.length} entries in ${listed.relativePath || '.'}.`,
+              },
+            ],
+            structuredContent: listed as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_read_workspace_file': {
+          const auth = leaseRegistry.authenticateAppCall(
+            toolName,
+            args,
+            callMeta,
+            identity.ownerId,
+            viewAuth,
+          );
+          const cwd = parseOptionalTrimmedString(args.cwd);
+          const relativePath = parseOptionalTrimmedString(args.relativePath);
+          if (!cwd || !relativePath) {
+            throw new Error('app_read_workspace_file requires cwd and relativePath.');
+          }
+          if (args.mode !== undefined && args.mode !== 'text' && args.mode !== 'bytes') {
+            throw new Error('app_read_workspace_file mode must be "text" or "bytes".');
+          }
+          const mode: ReadWorkspaceFileMode | undefined =
+            args.mode === 'text' || args.mode === 'bytes' ? args.mode : undefined;
+          let offset: number | undefined;
+          if (args.offset !== undefined) {
+            if (typeof args.offset !== 'number' || !Number.isFinite(args.offset) || args.offset < 0) {
+              throw new Error('app_read_workspace_file offset must be a non-negative finite number.');
+            }
+            offset = Math.floor(args.offset);
+          }
+          let maxBytes: number | undefined;
+          if (args.maxBytes !== undefined) {
+            if (
+              typeof args.maxBytes !== 'number' ||
+              !Number.isFinite(args.maxBytes) ||
+              args.maxBytes < 1
+            ) {
+              throw new Error('app_read_workspace_file maxBytes must be a positive finite number.');
+            }
+            maxBytes = Math.floor(args.maxBytes);
+          }
+          const expectedVersion = parseOptionalTrimmedString(args.expectedVersion);
+          const defaultWorkspaceCwd = await resolveDefaultWorkspaceForAppCall(
+            auth.defaultWorkspaceCwd,
+            identity,
+            callMeta,
+            callSignal,
+          );
+          const pluginDataDir = effectivePluginDataDir();
+          const fileData = await daemonClient.readWorkspaceFile(
+            {
+              cwd,
+              relativePath,
+              ...(mode ? { mode } : {}),
+              ...(offset !== undefined ? { offset } : {}),
+              ...(maxBytes !== undefined ? { maxBytes } : {}),
+              ...(expectedVersion ? { expectedVersion } : {}),
+              ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+              ...(pluginDataDir ? { pluginDataDir } : {}),
+            },
+            { principal: auth.principal, signal: callSignal },
+          );
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Read ${fileData.relativePath} (${fileData.size} bytes, eof=${fileData.eof}).`,
+              },
+            ],
+            structuredContent: fileData as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_write_workspace_file': {
+          const auth = leaseRegistry.authenticateAppCall(
+            toolName,
+            args,
+            callMeta,
+            identity.ownerId,
+            viewAuth,
+          );
+          const cwd = parseOptionalTrimmedString(args.cwd);
+          const relativePath = parseOptionalTrimmedString(args.relativePath);
+          if (!cwd || !relativePath || typeof args.content !== 'string') {
+            throw new Error('app_write_workspace_file requires cwd, relativePath, and string content.');
+          }
+          const expectedSha256 = parseOptionalTrimmedString(args.expectedSha256);
+          const force = typeof args.force === 'boolean' ? args.force : undefined;
+          const defaultWorkspaceCwd = await resolveDefaultWorkspaceForAppCall(
+            auth.defaultWorkspaceCwd,
+            identity,
+            callMeta,
+            callSignal,
+          );
+          const pluginDataDir = effectivePluginDataDir();
+          const written = await daemonClient.writeWorkspaceFile(
+            {
+              cwd,
+              relativePath,
+              content: args.content,
+              ...(expectedSha256 ? { expectedSha256 } : {}),
+              ...(force !== undefined ? { force } : {}),
+              ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+              ...(pluginDataDir ? { pluginDataDir } : {}),
+            },
+            { principal: auth.principal, signal: callSignal },
+          );
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Saved ${written.relativePath} (${written.size} bytes).`,
+              },
+            ],
+            structuredContent: written as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_create_workspace_file': {
+          const auth = leaseRegistry.authenticateAppCall(
+            toolName,
+            args,
+            callMeta,
+            identity.ownerId,
+            viewAuth,
+          );
+          const cwd = parseOptionalTrimmedString(args.cwd);
+          const relativePath = parseOptionalTrimmedString(args.relativePath);
+          if (!cwd || !relativePath) {
+            throw new Error('app_create_workspace_file requires cwd and relativePath.');
+          }
+          if (args.content !== undefined && typeof args.content !== 'string') {
+            throw new Error('app_create_workspace_file content must be a string when provided.');
+          }
+          const content = typeof args.content === 'string' ? args.content : undefined;
+          const defaultWorkspaceCwd = await resolveDefaultWorkspaceForAppCall(
+            auth.defaultWorkspaceCwd,
+            identity,
+            callMeta,
+            callSignal,
+          );
+          const pluginDataDir = effectivePluginDataDir();
+          const created = await daemonClient.createWorkspaceFile(
+            {
+              cwd,
+              relativePath,
+              ...(content !== undefined ? { content } : {}),
+              ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+              ...(pluginDataDir ? { pluginDataDir } : {}),
+            },
+            { principal: auth.principal, signal: callSignal },
+          );
+          return {
+            content: [{ type: 'text', text: `Created file ${created.relativePath}.` }],
+            structuredContent: created as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_create_workspace_directory': {
+          const auth = leaseRegistry.authenticateAppCall(
+            toolName,
+            args,
+            callMeta,
+            identity.ownerId,
+            viewAuth,
+          );
+          const cwd = parseOptionalTrimmedString(args.cwd);
+          const relativePath = parseOptionalTrimmedString(args.relativePath);
+          if (!cwd || !relativePath) {
+            throw new Error('app_create_workspace_directory requires cwd and relativePath.');
+          }
+          const defaultWorkspaceCwd = await resolveDefaultWorkspaceForAppCall(
+            auth.defaultWorkspaceCwd,
+            identity,
+            callMeta,
+            callSignal,
+          );
+          const pluginDataDir = effectivePluginDataDir();
+          const created = await daemonClient.createWorkspaceDirectory(
+            {
+              cwd,
+              relativePath,
+              ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+              ...(pluginDataDir ? { pluginDataDir } : {}),
+            },
+            { principal: auth.principal, signal: callSignal },
+          );
+          return {
+            content: [{ type: 'text', text: `Created folder ${created.relativePath}.` }],
+            structuredContent: created as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_rename_workspace_entry': {
+          const auth = leaseRegistry.authenticateAppCall(
+            toolName,
+            args,
+            callMeta,
+            identity.ownerId,
+            viewAuth,
+          );
+          const cwd = parseOptionalTrimmedString(args.cwd);
+          const oldRelativePath = parseOptionalTrimmedString(args.oldRelativePath);
+          const newRelativePath = parseOptionalTrimmedString(args.newRelativePath);
+          if (!cwd || !oldRelativePath || !newRelativePath) {
+            throw new Error(
+              'app_rename_workspace_entry requires cwd, oldRelativePath, and newRelativePath.',
+            );
+          }
+          const defaultWorkspaceCwd = await resolveDefaultWorkspaceForAppCall(
+            auth.defaultWorkspaceCwd,
+            identity,
+            callMeta,
+            callSignal,
+          );
+          const pluginDataDir = effectivePluginDataDir();
+          const renamed = await daemonClient.renameWorkspaceEntry(
+            {
+              cwd,
+              oldRelativePath,
+              newRelativePath,
+              ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+              ...(pluginDataDir ? { pluginDataDir } : {}),
+            },
+            { principal: auth.principal, signal: callSignal },
+          );
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `Renamed ${renamed.oldRelativePath} to ${renamed.newRelativePath}.`,
+              },
+            ],
+            structuredContent: renamed as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_reveal_in_file_manager': {
+          const auth = leaseRegistry.authenticateAppCall(
+            toolName,
+            args,
+            callMeta,
+            identity.ownerId,
+            viewAuth,
+          );
+          const cwd = parseOptionalTrimmedString(args.cwd);
+          if (!cwd) {
+            throw new Error('app_reveal_in_file_manager requires cwd.');
+          }
+          const relativePath =
+            typeof args.relativePath === 'string' ? args.relativePath : undefined;
+          const defaultWorkspaceCwd = await resolveDefaultWorkspaceForAppCall(
+            auth.defaultWorkspaceCwd,
+            identity,
+            callMeta,
+            callSignal,
+          );
+          const pluginDataDir = effectivePluginDataDir();
+          const revealed = await daemonClient.revealWorkspaceEntryInFileManager(
+            {
+              cwd,
+              ...(relativePath !== undefined ? { relativePath } : {}),
+              ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+              ...(pluginDataDir ? { pluginDataDir } : {}),
+            },
+            { principal: auth.principal, signal: callSignal },
+          );
+          return {
+            content: [{ type: 'text', text: `Revealed ${revealed.revealedPath}.` }],
+            structuredContent: revealed as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_delete_workspace_entry': {
+          const auth = leaseRegistry.authenticateAppCall(
+            toolName,
+            args,
+            callMeta,
+            identity.ownerId,
+            viewAuth,
+          );
+          const cwd = parseOptionalTrimmedString(args.cwd);
+          const relativePath = parseOptionalTrimmedString(args.relativePath);
+          if (!cwd || !relativePath || typeof args.permanent !== 'boolean') {
+            throw new Error(
+              'app_delete_workspace_entry requires cwd, relativePath, and boolean permanent.',
+            );
+          }
+          const defaultWorkspaceCwd = await resolveDefaultWorkspaceForAppCall(
+            auth.defaultWorkspaceCwd,
+            identity,
+            callMeta,
+            callSignal,
+          );
+          const pluginDataDir = effectivePluginDataDir();
+          const deleted = await daemonClient.deleteWorkspaceEntry(
+            {
+              cwd,
+              relativePath,
+              permanent: args.permanent,
+              ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+              ...(pluginDataDir ? { pluginDataDir } : {}),
+            },
+            { principal: auth.principal, signal: callSignal },
+          );
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `${deleted.permanent ? 'Permanently deleted' : 'Moved to Recycle Bin'}: ${deleted.relativePath}.`,
+              },
+            ],
+            structuredContent: deleted as unknown as Record<string, unknown>,
+          };
+        }
+
+        case 'app_update_pinned_file': {
+          const auth = leaseRegistry.authenticateAppCall(
+            toolName,
+            args,
+            callMeta,
+            identity.ownerId,
+            viewAuth,
+          );
+          const workspaceCwd = parseOptionalTrimmedString(args.workspaceCwd);
+          const relativePath = parseOptionalTrimmedString(args.relativePath);
+          if (!workspaceCwd || !relativePath || typeof args.pinned !== 'boolean') {
+            throw new Error(
+              'app_update_pinned_file requires workspaceCwd, relativePath, and boolean pinned.',
+            );
+          }
+          const pluginDataDir = effectivePluginDataDir();
+          if (!pluginDataDir) {
+            throw new Error('app_update_pinned_file requires pluginDataDir.');
+          }
+          const defaultWorkspaceCwd = await resolveDefaultWorkspaceForAppCall(
+            auth.defaultWorkspaceCwd,
+            identity,
+            callMeta,
+            callSignal,
+          );
+          const updated = await daemonClient.updatePinnedFile(
+            {
+              workspaceCwd,
+              relativePath,
+              pinned: args.pinned,
+              ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+              pluginDataDir,
+            },
+            { principal: auth.principal, signal: callSignal },
+          );
+          return {
+            content: [
+              {
+                type: 'text',
+                text: `${args.pinned ? 'Pinned' : 'Unpinned'} ${relativePath}.`,
+              },
+            ],
+            structuredContent: updated as unknown as Record<string, unknown>,
           };
         }
 
@@ -3370,17 +4596,23 @@ export async function createAndStartMcpServer(
             auth.leaseScope === 'session_scoped'
               ? undefined
               : parseOptionalTrimmedString(args.cwd);
+          const agentId = parseOptionalTrimmedString(args.agentId);
           const query = typeof args.query === 'string' ? args.query : '';
-          const defaultWorkspaceCwd =
-            auth.defaultWorkspaceCwd ??
-            resolveConversationWorkspaceCwd(undefined, identity, callMeta);
+          const defaultWorkspaceCwd = await resolveDefaultWorkspaceForAppCall(
+            auth.defaultWorkspaceCwd,
+            identity,
+            callMeta,
+            callSignal,
+          );
+          const pluginDataDir = effectivePluginDataDir();
           const found = await daemonClient.listSlashItems(
             {
               ...(sessionId ? { sessionId } : {}),
               ...(cwd ? { cwd } : {}),
+              ...(agentId ? { agentId } : {}),
               query,
               ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
-              ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+              ...(pluginDataDir ? { pluginDataDir } : {}),
             },
             { principal: auth.principal, signal: callSignal },
           );
@@ -3700,7 +4932,9 @@ export async function createAndStartMcpServer(
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       const errorCode =
-        err instanceof UiLeaseError || err instanceof AuthorizationError
+        err instanceof UiLeaseError ||
+        err instanceof AuthorizationError ||
+        err instanceof WorkspaceFileError
           ? err.code
           : msg.startsWith('STALE_CONTEXT_SEED:')
             ? 'STALE_CONTEXT_SEED'
@@ -3709,9 +4943,18 @@ export async function createAndStartMcpServer(
               : msg.startsWith('CONFLICT_IDEMPOTENCY_PAYLOAD_MISMATCH:')
                 ? 'CONFLICT_IDEMPOTENCY_PAYLOAD_MISMATCH'
                 : undefined;
+      const errorDetails = err instanceof WorkspaceFileError ? err.details : undefined;
       return {
         content: [{ type: 'text', text: `Error in ${toolName}: ${msg}` }],
-        ...(errorCode ? { structuredContent: { errorCode, error: msg } } : {}),
+        ...(errorCode
+          ? {
+              structuredContent: {
+                errorCode,
+                error: msg,
+                ...(errorDetails ? { details: errorDetails } : {}),
+              },
+            }
+          : {}),
         isError: true,
       };
     }
@@ -3749,32 +4992,83 @@ export async function createAndStartMcpServer(
     return undefined;
   };
 
-  const requestClientRoots = (): void => {
-    if (!clientSupportsRoots || closed) return;
+  let inFlightRootsRefresh: Promise<readonly string[]> | undefined;
+
+  const refreshClientRoots = (timeoutMs = 300): Promise<readonly string[]> => {
+    if (!clientSupportsRoots || closed) return Promise.resolve(negotiatedWorkspaceRoots);
+    if (inFlightRootsRefresh) {
+      const shared = inFlightRootsRefresh;
+      return new Promise<readonly string[]>((resolveWaiter) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          resolveWaiter(negotiatedWorkspaceRoots);
+        }, timeoutMs);
+        timer.unref?.();
+        shared.then(
+          (roots) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolveWaiter(roots);
+          },
+          () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolveWaiter(negotiatedWorkspaceRoots);
+          },
+        );
+      });
+    }
     const rpcId = `srv-roots-${nextServerRpcId++}`;
-    const timer = setTimeout(() => {
-      pendingServerRpcs.delete(rpcId);
-    }, 3_000);
-    timer.unref?.();
-    pendingServerRpcs.set(rpcId, {
-      timer,
-      resolve(res) {
-        const obj = res && typeof res === 'object' ? (res as { roots?: unknown }) : undefined;
-        if (!Array.isArray(obj?.roots)) return;
-        const dirs: string[] = [];
-        for (const r of obj.roots) {
-          if (!r || typeof r !== 'object') continue;
-          const uri = (r as { uri?: unknown }).uri;
-          const dir = normalizeCandidateDirectory(uri);
-          if (dir && !dirs.includes(dir)) dirs.push(dir);
-        }
-        if (dirs.length > 0) {
-          negotiatedWorkspaceRoots = dirs;
-        }
-      },
-      reject() {},
+    const pendingPromise = new Promise<readonly string[]>((resolveRefresh) => {
+      const timer = setTimeout(() => {
+        pendingServerRpcs.delete(rpcId);
+        resolveRefresh(negotiatedWorkspaceRoots);
+      }, timeoutMs);
+      timer.unref?.();
+      pendingServerRpcs.set(rpcId, {
+        timer,
+        resolve(res) {
+          const obj = res && typeof res === 'object' ? (res as { roots?: unknown }) : undefined;
+          if (Array.isArray(obj?.roots)) {
+            const dirs: string[] = [];
+            for (const r of obj.roots) {
+              if (!r || typeof r !== 'object') continue;
+              const uri = (r as { uri?: unknown }).uri;
+              const dir = normalizeCandidateDirectory(uri);
+              if (dir && !dirs.includes(dir)) dirs.push(dir);
+            }
+            if (dirs.length > 0) {
+              negotiatedWorkspaceRoots = dirs;
+            }
+          }
+          resolveRefresh(negotiatedWorkspaceRoots);
+        },
+        reject() {
+          resolveRefresh(negotiatedWorkspaceRoots);
+        },
+      });
+      try {
+        writeRpc({ jsonrpc: '2.0', id: rpcId, method: 'roots/list', params: {} });
+      } catch {
+        clearTimeout(timer);
+        pendingServerRpcs.delete(rpcId);
+        resolveRefresh(negotiatedWorkspaceRoots);
+      }
+    }).finally(() => {
+      if (inFlightRootsRefresh === pendingPromise) {
+        inFlightRootsRefresh = undefined;
+      }
     });
-    writeRpc({ jsonrpc: '2.0', id: rpcId, method: 'roots/list', params: {} });
+    inFlightRootsRefresh = pendingPromise;
+    return pendingPromise;
+  };
+
+  const requestClientRoots = (): void => {
+    void refreshClientRoots(3_000);
   };
 
   const dispatchMcpRequest = async (msg: Record<string, unknown>): Promise<void> => {
@@ -3929,6 +5223,18 @@ export async function createAndStartMcpServer(
             params._meta && typeof params._meta === 'object' && !Array.isArray(params._meta)
               ? (params._meta as Record<string, unknown>)
               : undefined;
+          if (readMeta && !isSharedMultiplexedTransport) {
+            const readOwnerId = pickFirstNonEmptyString([
+              readMeta['antigravity.google/root_conversation_id'],
+              readMeta.rootConversationId,
+              readMeta['antigravity.google/conversation_id'],
+              readMeta.conversationId,
+            ]);
+            const readWs = extractWorkspaceFromMetadata(readMeta);
+            if (readOwnerId && isSafeBrainSubdirId(readOwnerId) && readWs) {
+              rememberEphemeralMetaWorkspace(readOwnerId, readWs);
+            }
+          }
           const uri = typeof params.uri === 'string' ? params.uri : '';
           if (
             uri === CARD_RESOURCE_URI ||
@@ -4193,6 +5499,7 @@ export async function createAndStartMcpServer(
     inFlightToolCalls.clear();
     for (const pending of pendingServerRpcs.values()) {
       clearTimeout(pending.timer);
+      pending.reject(new Error('MCP server closed'));
     }
     pendingServerRpcs.clear();
     input.off('data', onData);

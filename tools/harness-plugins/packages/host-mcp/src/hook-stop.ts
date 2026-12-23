@@ -107,23 +107,33 @@ function recordConversationWorkspace(
     typeof rawTranscript === 'string' && isAbsolute(rawTranscript.trim())
       ? rawTranscript.trim()
       : undefined;
+  const rawProjectId =
+    payload.projectId ?? payload.project_id ?? process.env.ANTIGRAVITY_PROJECT_ID;
+  const projectId = isSafeConversationId(rawProjectId) ? rawProjectId : undefined;
   if (!rawCwd && !transcriptPath) return;
 
   const now = Date.now();
-  const workspacesDir = join(resolveHookPluginDataDir(), 'workspaces');
+  const pluginDataDir = resolveHookPluginDataDir();
+  const workspacesDir = join(pluginDataDir, 'workspaces');
   const targetFile = join(workspacesDir, `${conversationId}.json`);
   let existedBefore = false;
   let preservedTranscriptPath = transcriptPath;
+  let preservedProjectId = projectId;
+  let needsWorkspaceWrite = true;
   try {
     if (existsSync(targetFile)) {
       existedBefore = true;
       const existing = JSON.parse(readFileSync(targetFile, 'utf8')) as {
         cwd?: string;
         transcriptPath?: string;
+        projectId?: string;
         updatedAt?: number;
       };
       if (!preservedTranscriptPath && typeof existing.transcriptPath === 'string') {
         preservedTranscriptPath = existing.transcriptPath;
+      }
+      if (!preservedProjectId && isSafeConversationId(existing.projectId)) {
+        preservedProjectId = existing.projectId;
       }
       const isFresh =
         typeof existing.updatedAt === 'number' &&
@@ -131,29 +141,74 @@ function recordConversationWorkspace(
       if (
         isFresh &&
         existing.cwd === rawCwd &&
-        existing.transcriptPath === preservedTranscriptPath
+        existing.transcriptPath === preservedTranscriptPath &&
+        existing.projectId === preservedProjectId
       ) {
-        return;
+        needsWorkspaceWrite = false;
       }
     }
   } catch {
     // Overwrite malformed cache entry below.
   }
 
-  mkdirSync(workspacesDir, { recursive: true, mode: 0o700 });
-  const tmpFile = `${targetFile}.${process.pid}-${now}.tmp`;
-  writeFileSync(
-    tmpFile,
-    JSON.stringify({
-      ...(rawCwd ? { cwd: rawCwd } : {}),
-      ...(preservedTranscriptPath ? { transcriptPath: preservedTranscriptPath } : {}),
-      updatedAt: now,
-    }),
-    { encoding: 'utf8', mode: 0o600 },
-  );
-  renameSync(tmpFile, targetFile);
-  if (!skipDirectoryPrune && !existedBefore) {
-    pruneRecordedWorkspaces(workspacesDir, now);
+  if (needsWorkspaceWrite) {
+    mkdirSync(workspacesDir, { recursive: true, mode: 0o700 });
+    const tmpFile = `${targetFile}.${process.pid}-${now}.tmp`;
+    writeFileSync(
+      tmpFile,
+      JSON.stringify({
+        ...(rawCwd ? { cwd: rawCwd } : {}),
+        ...(preservedTranscriptPath ? { transcriptPath: preservedTranscriptPath } : {}),
+        ...(preservedProjectId ? { projectId: preservedProjectId } : {}),
+        updatedAt: now,
+      }),
+      { encoding: 'utf8', mode: 0o600 },
+    );
+    renameSync(tmpFile, targetFile);
+    if (!skipDirectoryPrune && !existedBefore) {
+      pruneRecordedWorkspaces(workspacesDir, now);
+    }
+  }
+
+  if (preservedProjectId && rawCwd) {
+    const projectsDir = join(pluginDataDir, 'projects');
+    const projectFile = join(projectsDir, `${preservedProjectId}.json`);
+    let projectExistedBefore = false;
+    let needsProjectWrite = true;
+    try {
+      if (existsSync(projectFile)) {
+        projectExistedBefore = true;
+        const existingProj = JSON.parse(readFileSync(projectFile, 'utf8')) as {
+          cwd?: string;
+          updatedAt?: number;
+        };
+        const isFresh =
+          typeof existingProj.updatedAt === 'number' &&
+          now - existingProj.updatedAt < RECORDED_WORKSPACE_TOUCH_INTERVAL_MS;
+        if (isFresh && existingProj.cwd === rawCwd) {
+          needsProjectWrite = false;
+        }
+      }
+    } catch {
+      // Overwrite malformed cache entry below.
+    }
+    if (needsProjectWrite) {
+      mkdirSync(projectsDir, { recursive: true, mode: 0o700 });
+      const tmpProjectFile = `${projectFile}.${process.pid}-${now}.tmp`;
+      writeFileSync(
+        tmpProjectFile,
+        JSON.stringify({
+          projectId: preservedProjectId,
+          cwd: rawCwd,
+          updatedAt: now,
+        }),
+        { encoding: 'utf8', mode: 0o600 },
+      );
+      renameSync(tmpProjectFile, projectFile);
+      if (!skipDirectoryPrune && !projectExistedBefore) {
+        pruneRecordedWorkspaces(projectsDir, now);
+      }
+    }
   }
 }
 

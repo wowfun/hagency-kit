@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createServer as createHttpServer } from 'node:http';
 import {
   chmodSync,
   existsSync,
@@ -550,10 +551,20 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
       expect(tuiTools).toEqual(expectedModelTools);
       expect(tuiTools.some((n) => UI_GATED_TOOL_NAMES.has(n))).toBe(false);
       expect(guiTools).toContain('open_side_chat');
+      expect(guiTools).toContain('open_files');
       expect(guiTools).toContain('view_transcript');
       expect(guiTools).toContain('app_search_workspace_files');
+      expect(guiTools).toContain('app_list_workspace_directory');
+      expect(guiTools).toContain('app_read_workspace_file');
+      expect(guiTools).toContain('app_write_workspace_file');
+      expect(guiTools).toContain('app_create_workspace_file');
+      expect(guiTools).toContain('app_create_workspace_directory');
+      expect(guiTools).toContain('app_rename_workspace_entry');
+      expect(guiTools).toContain('app_reveal_in_file_manager');
+      expect(guiTools).toContain('app_delete_workspace_entry');
+      expect(guiTools).toContain('app_update_pinned_file');
       expect(guiTools).toContain('app_list_slash_items');
-      expect(guiDefs.length).toBe(32);
+      expect(guiDefs.length).toBe(42);
       for (const name of guiTools) {
         if (!expectedModelTools.includes(name)) {
           expect(UI_GATED_TOOL_NAMES.has(name), `Missing "${name}" in UI_GATED_TOOL_NAMES`).toBe(
@@ -587,6 +598,18 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
         { type: 'aux_pane', title: 'Extra Side Chat', hideFloatingComposer: true },
         { type: 'global', title: 'Extra Harness' },
       ]);
+
+      const openFilesDef = guiDefs.find((t) => t.name === 'open_files')!;
+      expect((openFilesDef._meta?.ui as { visibility?: readonly string[] }).visibility).toEqual([
+        'app',
+      ]);
+      expect(
+        (
+          openFilesDef._meta?.['com.google.antigravity/ui'] as {
+            entrypoints: ReadonlyArray<Record<string, unknown>>;
+          }
+        ).entrypoints,
+      ).toEqual([{ type: 'aux_pane', title: 'Extra Files', hideFloatingComposer: true }]);
 
       // Boot an in-process GUI-negotiated shared MCP server over PassThrough streams
       const guiIn = new PassThrough();
@@ -2039,4 +2062,1038 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
       }
     }
   });
+
+  it('serves workspace file browsing, reading, pinning, and filtered search strictly over authorized workbench leases', async () => {
+    const base = makeTempDir('hagency-mcp-files-');
+    const stateDir = join(base, 'state');
+    const dataDir = join(base, 'data');
+    const wsAuth = join(base, 'ws-auth');
+    const wsOther = join(base, 'ws-other');
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') chmodSync(stateDir, 0o700);
+    mkdirSync(dataDir, { recursive: true });
+    mkdirSync(join(wsAuth, 'src'), { recursive: true });
+    mkdirSync(wsOther, { recursive: true });
+    writeFileSync(join(wsAuth, '.gitignore'), 'ignored.log\n');
+    writeFileSync(join(wsAuth, 'ignored.log'), 'hello ignored\n');
+    writeFileSync(join(wsAuth, 'src', 'hello.ts'), 'export const x = 1;\n');
+    writeFileSync(join(wsOther, 'secret.txt'), 'secret\n');
+
+    const guiIn = new PassThrough();
+    const guiOut = new PassThrough();
+    const nextMsg = createLineReader(guiOut);
+    const guiServer = await createAndStartMcpServer({
+      pluginDataDir: dataDir,
+      customStateDir: stateDir,
+      sharedTransport: true,
+      stdin: guiIn,
+      stdout: guiOut,
+    });
+    const daemonAdmin = new DaemonClient({
+      daemonEntryScript: join(workspaceRoot, 'packages', 'host-mcp', 'dist', 'daemon-main.js'),
+      customStateDir: stateDir,
+      autoStart: true,
+    });
+
+    try {
+      await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {
+            extensions: {
+              'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] },
+            },
+          },
+          clientInfo: { name: 'AgyFilesTest', version: '1.0' },
+        },
+      });
+
+      const wbRead = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'resources/read',
+        params: { uri: WORKBENCH_RESOURCE_URI },
+      });
+      const wbNonce = /<meta\s+name="extra-view-boot"\s+content="([^"]+)">/.exec(
+        (wbRead.result as { contents: Array<{ text: string }> }).contents[0]!.text,
+      )![1]!;
+
+      const opened = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'open_side_chat',
+          arguments: { cwd: wsAuth },
+        },
+      });
+      const launchTicket = (opened.result as { structuredContent: { launchTicket: string } })
+        .structuredContent.launchTicket;
+
+      const activated = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'app_activate_view',
+          arguments: {
+            [VIEW_AUTH_ARG_KEY]: {
+              bootNonce: wbNonce,
+              launchTicket,
+              hostSurfaceCaps: { message: false },
+            },
+          },
+        },
+      });
+      const leaseToken = (activated.result as { structuredContent: { leaseToken: string } })
+        .structuredContent.leaseToken;
+
+      // Register wsAuth explicitly so it is authorized
+      await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: {
+          name: 'app_register_workspace',
+          arguments: { path: wsAuth, [VIEW_AUTH_ARG_KEY]: { leaseToken } },
+        },
+      });
+
+      // 1. Authorized directory list succeeds; unauthorized arbitrary cwd fails closed (P1-1)
+      const listOk = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'app_list_workspace_directory',
+          arguments: { cwd: wsAuth, [VIEW_AUTH_ARG_KEY]: { leaseToken } },
+        },
+      });
+      expect((listOk.result as { isError?: boolean }).isError).toBeUndefined();
+      const entries = (
+        listOk.result as { structuredContent: { entries: Array<{ name: string }> } }
+      ).structuredContent.entries;
+      expect(entries.map((e) => e.name)).toContain('src');
+
+      const listDenied = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'tools/call',
+        params: {
+          name: 'app_list_workspace_directory',
+          arguments: { cwd: wsOther, [VIEW_AUTH_ARG_KEY]: { leaseToken } },
+        },
+      });
+      expect((listDenied.result as { isError?: boolean }).isError).toBe(true);
+      expect(
+        (listDenied.result as { structuredContent?: { errorCode?: string } }).structuredContent
+          ?.errorCode,
+      ).toBe('AUTH_POLICY_VIOLATION');
+
+      // 2. Read file succeeds; reading directory returns IS_DIRECTORY structured errorCode across daemon IPC
+      const readOk = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'tools/call',
+        params: {
+          name: 'app_read_workspace_file',
+          arguments: {
+            cwd: wsAuth,
+            relativePath: 'src/hello.ts',
+            [VIEW_AUTH_ARG_KEY]: { leaseToken },
+          },
+        },
+      });
+      expect(
+        (readOk.result as { structuredContent: { content: string } }).structuredContent.content,
+      ).toBe('export const x = 1;\n');
+
+      const readDir = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 9,
+        method: 'tools/call',
+        params: {
+          name: 'app_read_workspace_file',
+          arguments: {
+            cwd: wsAuth,
+            relativePath: 'src',
+            [VIEW_AUTH_ARG_KEY]: { leaseToken },
+          },
+        },
+      });
+      expect((readDir.result as { isError?: boolean }).isError).toBe(true);
+      expect(
+        (readDir.result as { structuredContent?: { errorCode?: string } }).structuredContent
+          ?.errorCode,
+      ).toBe('IS_DIRECTORY');
+
+      // 3. Pin file -> projected in app_query_workbench_sessions, then unpin
+      const pinRes = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: {
+          name: 'app_update_pinned_file',
+          arguments: {
+            workspaceCwd: wsAuth,
+            relativePath: 'src/hello.ts',
+            pinned: true,
+            [VIEW_AUTH_ARG_KEY]: { leaseToken },
+          },
+        },
+      });
+      expect(
+        (pinRes.result as { structuredContent: { pinnedFiles: Array<{ relativePath: string }> } })
+          .structuredContent.pinnedFiles[0]?.relativePath,
+      ).toBe('src/hello.ts');
+
+      const queried = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: {
+          name: 'app_query_workbench_sessions',
+          arguments: { [VIEW_AUTH_ARG_KEY]: { leaseToken } },
+        },
+      });
+      expect(
+        (queried.result as { structuredContent: { pinnedFiles: Array<{ relativePath: string }> } })
+          .structuredContent.pinnedFiles[0]?.relativePath,
+      ).toBe('src/hello.ts');
+
+      // 4. Custom workbench search filters (`respectGitignore: false`, `limit: 100`)
+      const searchIgnored = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: {
+          name: 'app_search_workspace_files',
+          arguments: {
+            cwd: wsAuth,
+            query: 'ignored',
+            limit: 100,
+            respectGitignore: false,
+            [VIEW_AUTH_ARG_KEY]: { leaseToken },
+          },
+        },
+      });
+      expect(
+        (searchIgnored.result as { structuredContent: { items: Array<{ path: string }> } })
+          .structuredContent.items
+          .map((i) => i.path),
+      ).toContain('ignored.log');
+
+      // 5. Atomic write-back with expectedSha256, conflict detection, and force overwrite
+      const readSha = (
+        readOk.result as { structuredContent: { contentSha256: string } }
+      ).structuredContent.contentSha256;
+      expect(readSha).toMatch(/^[0-9a-f]{64}$/);
+      const writeOk = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 14,
+        method: 'tools/call',
+        params: {
+          name: 'app_write_workspace_file',
+          arguments: {
+            cwd: wsAuth,
+            relativePath: 'src/hello.ts',
+            content: 'export const greeting = "saved";\n',
+            expectedSha256: readSha,
+            [VIEW_AUTH_ARG_KEY]: { leaseToken },
+          },
+        },
+      });
+      const writeOkRes = writeOk.result as {
+        isError?: boolean;
+        structuredContent: { contentSha256: string; size: number };
+      };
+      expect(writeOkRes.isError).toBeUndefined();
+      expect(writeOkRes.structuredContent.contentSha256).not.toBe(readSha);
+
+      // Stale expectedSha256 rejected with structured CONFLICT_FILE_MODIFIED
+      const writeConflict = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 15,
+        method: 'tools/call',
+        params: {
+          name: 'app_write_workspace_file',
+          arguments: {
+            cwd: wsAuth,
+            relativePath: 'src/hello.ts',
+            content: 'stale overwrite',
+            expectedSha256: readSha,
+            [VIEW_AUTH_ARG_KEY]: { leaseToken },
+          },
+        },
+      });
+      expect((writeConflict.result as { isError?: boolean }).isError).toBe(true);
+      expect(
+        (writeConflict.result as { structuredContent?: { errorCode?: string; details?: { currentSha256?: string } } })
+          .structuredContent,
+      ).toMatchObject({
+        errorCode: 'CONFLICT_FILE_MODIFIED',
+        details: { currentSha256: writeOkRes.structuredContent.contentSha256 },
+      });
+
+      // Model-flagged write call denied
+      const modelWriteCall = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 16,
+        method: 'tools/call',
+        params: {
+          name: 'app_write_workspace_file',
+          arguments: {
+            cwd: wsAuth,
+            relativePath: 'src/hello.ts',
+            content: 'blocked',
+            force: true,
+            [VIEW_AUTH_ARG_KEY]: { leaseToken },
+          },
+          _meta: { progressToken: 'model-tok' },
+        },
+      });
+      expect((modelWriteCall.result as { isError?: boolean }).isError).toBe(true);
+      expect(
+        (modelWriteCall.result as { structuredContent?: { errorCode?: string } }).structuredContent
+          ?.errorCode,
+      ).toBe('AUTH_DENIED');
+
+      // 6. Create file/folder, rename/move with pinned migration, conflict error, reveal traversal check, and model-caller AUTH_DENIED
+      const createDirOk = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 17,
+        method: 'tools/call',
+        params: {
+          name: 'app_create_workspace_directory',
+          arguments: {
+            cwd: wsAuth,
+            relativePath: 'archive',
+            [VIEW_AUTH_ARG_KEY]: { leaseToken },
+          },
+        },
+      });
+      expect((createDirOk.result as { isError?: boolean }).isError).toBeUndefined();
+      expect(
+        (createDirOk.result as { structuredContent: { relativePath: string; kind: string } })
+          .structuredContent,
+      ).toMatchObject({ relativePath: 'archive', kind: 'directory' });
+
+      const createFileOk = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 18,
+        method: 'tools/call',
+        params: {
+          name: 'app_create_workspace_file',
+          arguments: {
+            cwd: wsAuth,
+            relativePath: 'archive/new-note.md',
+            [VIEW_AUTH_ARG_KEY]: { leaseToken },
+          },
+        },
+      });
+      expect((createFileOk.result as { isError?: boolean }).isError).toBeUndefined();
+      expect(
+        (createFileOk.result as { structuredContent: { relativePath: string; kind: string } })
+          .structuredContent,
+      ).toMatchObject({ relativePath: 'archive/new-note.md', kind: 'file' });
+
+      // Duplicate file creation returns structured ALREADY_EXISTS
+      const createDup = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 19,
+        method: 'tools/call',
+        params: {
+          name: 'app_create_workspace_file',
+          arguments: {
+            cwd: wsAuth,
+            relativePath: 'archive/new-note.md',
+            [VIEW_AUTH_ARG_KEY]: { leaseToken },
+          },
+        },
+      });
+      expect((createDup.result as { isError?: boolean }).isError).toBe(true);
+      expect(
+        (createDup.result as { structuredContent?: { errorCode?: string } }).structuredContent
+          ?.errorCode,
+      ).toBe('ALREADY_EXISTS');
+
+      // Move/rename pinned file `src/hello.ts` -> `archive/hello-moved.ts` migrates pinnedFiles!
+      const movePinned = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 20,
+        method: 'tools/call',
+        params: {
+          name: 'app_rename_workspace_entry',
+          arguments: {
+            cwd: wsAuth,
+            oldRelativePath: 'src/hello.ts',
+            newRelativePath: 'archive/hello-moved.ts',
+            [VIEW_AUTH_ARG_KEY]: { leaseToken },
+          },
+        },
+      });
+      expect((movePinned.result as { isError?: boolean }).isError).toBeUndefined();
+      expect(
+        (
+          movePinned.result as {
+            structuredContent: {
+              newRelativePath: string;
+              pinnedFiles?: Array<{ relativePath: string }>;
+            };
+          }
+        ).structuredContent,
+      ).toMatchObject({
+        newRelativePath: 'archive/hello-moved.ts',
+      });
+      expect(
+        (
+          movePinned.result as {
+            structuredContent: { pinnedFiles?: Array<{ relativePath: string }> };
+          }
+        ).structuredContent.pinnedFiles?.map((p) => p.relativePath),
+      ).toContain('archive/hello-moved.ts');
+
+      // Reveal traversal outside workspace rejected before spawning anything
+      const revealTraversal = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: {
+          name: 'app_reveal_in_file_manager',
+          arguments: {
+            cwd: wsAuth,
+            relativePath: '../ws-other/secret.txt',
+            [VIEW_AUTH_ARG_KEY]: { leaseToken },
+          },
+        },
+      });
+      expect((revealTraversal.result as { isError?: boolean }).isError).toBe(true);
+      expect(
+        (revealTraversal.result as { structuredContent?: { errorCode?: string } })
+          .structuredContent?.errorCode,
+      ).toBe('OUTSIDE_WORKSPACE');
+
+      // 7. Delete workspace entry (permanent delete with pinned cleanup, non-win32 permanent=false rejection, traversal rejection, model-caller AUTH_DENIED)
+      if (process.platform !== 'win32') {
+        const trashRejected = await sendRawJsonRpc(guiIn, nextMsg, {
+          jsonrpc: '2.0',
+          id: 26,
+          method: 'tools/call',
+          params: {
+            name: 'app_delete_workspace_entry',
+            arguments: {
+              cwd: wsAuth,
+              relativePath: 'archive/new-note.md',
+              permanent: false,
+              [VIEW_AUTH_ARG_KEY]: { leaseToken },
+            },
+          },
+        });
+        expect((trashRejected.result as { isError?: boolean }).isError).toBe(true);
+        expect(
+          (trashRejected.result as { structuredContent?: { errorCode?: string } }).structuredContent
+            ?.errorCode,
+        ).toBe('INVALID_NAME');
+      }
+
+      const deleteDirOk = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 27,
+        method: 'tools/call',
+        params: {
+          name: 'app_delete_workspace_entry',
+          arguments: {
+            cwd: wsAuth,
+            relativePath: 'archive',
+            permanent: true,
+            [VIEW_AUTH_ARG_KEY]: { leaseToken },
+          },
+        },
+      });
+      expect((deleteDirOk.result as { isError?: boolean }).isError).toBeUndefined();
+      expect(
+        (
+          deleteDirOk.result as {
+            structuredContent: {
+              relativePath: string;
+              kind: string;
+              permanent: boolean;
+              pinnedFiles?: Array<{ relativePath: string }>;
+            };
+          }
+        ).structuredContent,
+      ).toMatchObject({
+        relativePath: 'archive',
+        kind: 'directory',
+        permanent: true,
+      });
+      expect(
+        (
+          deleteDirOk.result as {
+            structuredContent: { pinnedFiles?: Array<{ relativePath: string }> };
+          }
+        ).structuredContent.pinnedFiles?.some((p) => p.relativePath === 'archive/hello-moved.ts'),
+      ).toBe(false);
+      expect(existsSync(join(wsAuth, 'archive'))).toBe(false);
+
+      const deleteTraversal = await sendRawJsonRpc(guiIn, nextMsg, {
+        jsonrpc: '2.0',
+        id: 28,
+        method: 'tools/call',
+        params: {
+          name: 'app_delete_workspace_entry',
+          arguments: {
+            cwd: wsAuth,
+            relativePath: '../ws-other/secret.txt',
+            permanent: true,
+            [VIEW_AUTH_ARG_KEY]: { leaseToken },
+          },
+        },
+      });
+      expect((deleteTraversal.result as { isError?: boolean }).isError).toBe(true);
+      expect(
+        (deleteTraversal.result as { structuredContent?: { errorCode?: string } }).structuredContent
+          ?.errorCode,
+      ).toBe('OUTSIDE_WORKSPACE');
+
+      // Model-flagged calls denied across create, rename, reveal, delete, and read
+      for (const [id, toolName, toolArgs] of [
+        [13, 'app_read_workspace_file', { cwd: wsAuth, relativePath: 'README.md' }],
+        [22, 'app_create_workspace_file', { cwd: wsAuth, relativePath: 'blocked.ts' }],
+        [23, 'app_create_workspace_directory', { cwd: wsAuth, relativePath: 'blocked-dir' }],
+        [
+          24,
+          'app_rename_workspace_entry',
+          { cwd: wsAuth, oldRelativePath: 'README.md', newRelativePath: 'x.ts' },
+        ],
+        [25, 'app_reveal_in_file_manager', { cwd: wsAuth, relativePath: 'README.md' }],
+        [
+          29,
+          'app_delete_workspace_entry',
+          { cwd: wsAuth, relativePath: 'README.md', permanent: true },
+        ],
+      ] as const) {
+        const modelCall = await sendRawJsonRpc(guiIn, nextMsg, {
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: {
+            name: toolName,
+            arguments: {
+              ...toolArgs,
+              [VIEW_AUTH_ARG_KEY]: { leaseToken },
+            },
+            _meta: { progressToken: 'model-tok' },
+          },
+        });
+        expect((modelCall.result as { isError?: boolean }).isError).toBe(true);
+        expect(
+          (modelCall.result as { structuredContent?: { errorCode?: string } }).structuredContent
+            ?.errorCode,
+        ).toBe('AUTH_DENIED');
+      }
+    } finally {
+      await daemonAdmin.shutdownDaemon(true).catch(() => {});
+      daemonAdmin.disconnect();
+      guiServer.close();
+    }
+  }, 30_000);
+
+  it('aligns aux_pane workspace across per-conversation transcripts, ConversationService projectId resolution, live roots/list refresh, and open_files entrypoint', async () => {
+    const tmpRoot = makeTempDir('agy-align-');
+    const wsHagency = join(tmpRoot, 'hagency-kit');
+    const wsPsycheval = join(tmpRoot, 'psycheval');
+    const wsGamma = join(tmpRoot, 'gamma');
+    mkdirSync(wsHagency, { recursive: true });
+    mkdirSync(wsPsycheval, { recursive: true });
+    mkdirSync(wsGamma, { recursive: true });
+
+    const dataDir = join(tmpRoot, 'plugin-data');
+    const stateDir = join(tmpRoot, 'state');
+    const brainRoot = join(tmpRoot, 'brain');
+    mkdirSync(dataDir, { recursive: true });
+
+    // Record a past psycheval conversation via hook-stop with projectId="proj-psycheval"
+    const pastPsyConvId = 'conv-psy-past';
+    const newPsyConvId = 'conv-psy-new-empty';
+    const transcriptConvId = 'conv-gamma-transcript';
+    const rootsConvId = 'conv-roots-dynamic';
+
+    // Write transcript with Command Working Directory at the HEAD (followed by >260 KiB padding so tail scan misses it!)
+    const gammaLogDir = join(brainRoot, transcriptConvId, '.system_generated', 'logs');
+    mkdirSync(gammaLogDir, { recursive: true });
+    writeFileSync(
+      join(gammaLogDir, 'transcript.jsonl'),
+      `${JSON.stringify({ source: 'SYSTEM', type: 'INIT', content: `Active Workspaces:\n- ${wsGamma}\nCommand Working Directory: ${wsGamma}` })}\n` +
+        `${JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: 'x'.repeat(270 * 1024) })}\n`,
+    );
+
+    // Pre-populate projectId mapping via hook-stop record for pastPsyConvId -> wsPsycheval
+    mkdirSync(join(dataDir, 'workspaces'), { recursive: true });
+    writeFileSync(
+      join(dataDir, 'workspaces', `${pastPsyConvId}.json`),
+      JSON.stringify({ cwd: wsPsycheval, projectId: 'proj-psycheval', updatedAt: Date.now() }),
+    );
+
+    // Mock Antigravity ConversationService HTTP+JSON server
+    const convServer = createHttpServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<
+          string,
+          unknown
+        >;
+        if (req.url === '/product.v1.ConversationService/GetConversation') {
+          if (body.conversationId === newPsyConvId) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                id: newPsyConvId,
+                metadata: { projectId: 'proj-psycheval', rootConversationId: newPsyConvId },
+              }),
+            );
+            return;
+          }
+          res.writeHead(404);
+          res.end('{}');
+          return;
+        }
+        if (req.url === '/product.v1.ConversationService/ListConversations') {
+          if (body.projectId === 'proj-psycheval') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                conversations: [
+                  { id: newPsyConvId, metadata: { projectId: 'proj-psycheval' } },
+                  { id: pastPsyConvId, metadata: { projectId: 'proj-psycheval' } },
+                ],
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ conversations: [] }));
+          return;
+        }
+        res.writeHead(404);
+        res.end('{}');
+      });
+    });
+    await new Promise<void>((r) => convServer.listen(0, '127.0.0.1', () => r()));
+    const convPort = (convServer.address() as { port: number }).port;
+
+    // Plugin data dir sits at <tmpRoot>/plugin_data/agy-extra-harness so discoverBrainRootDirs finds <tmpRoot>/brain
+    const structuredPluginDataDir = join(tmpRoot, 'plugin_data', 'agy-extra-harness');
+    mkdirSync(join(structuredPluginDataDir, 'workspaces'), { recursive: true });
+    writeFileSync(
+      join(structuredPluginDataDir, 'workspaces', `${pastPsyConvId}.json`),
+      JSON.stringify({ cwd: wsPsycheval, projectId: 'proj-psycheval', updatedAt: Date.now() }),
+    );
+
+    const guiIn = new PassThrough();
+    const guiOut = new PassThrough();
+    const nextMsg = createLineReader(guiOut);
+    let currentClientRoots = [`file://${wsHagency}`];
+
+    // Helper that automatically answers server->client `roots/list` requests while awaiting client RPC response
+    const rpcWithRoots = async (payload: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      guiIn.write(`${JSON.stringify(payload)}\n`);
+      while (true) {
+        const msg = await nextMsg();
+        if (msg.method === 'roots/list' && msg.id !== undefined) {
+          guiIn.write(
+            `${JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { roots: currentClientRoots.map((uri) => ({ uri })) },
+            })}\n`,
+          );
+          continue;
+        }
+        if (msg.id === payload.id) return msg;
+      }
+    };
+
+    const guiServer = await createAndStartMcpServer({
+      pluginDataDir: structuredPluginDataDir,
+      customStateDir: stateDir,
+      sharedTransport: true,
+      conversationServiceBaseUrl: `http://127.0.0.1:${convPort}`,
+      conversationServiceCsrfToken: 'test-csrf',
+      stdin: guiIn,
+      stdout: guiOut,
+    });
+    const daemonAdmin = new DaemonClient({
+      daemonEntryScript: join(workspaceRoot, 'packages', 'host-mcp', 'dist', 'daemon-main.js'),
+      customStateDir: stateDir,
+      autoStart: true,
+    });
+
+    try {
+      await rpcWithRoots({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {
+            roots: { listChanged: true },
+            extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } },
+          },
+          clientInfo: { name: 'antigravity-app', version: '2.0.0' },
+        },
+      });
+      // Initialized triggers initial roots/list -> caches wsHagency!
+      guiIn.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
+      const initRootsReq = await nextMsg();
+      expect(initRootsReq.method).toBe('roots/list');
+      guiIn.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: initRootsReq.id,
+          result: { roots: [{ uri: `file://${wsHagency}` }] },
+        })}\n`,
+      );
+
+      const wbRead = await rpcWithRoots({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'resources/read',
+        params: { uri: WORKBENCH_RESOURCE_URI },
+      });
+      const wbNonce = /<meta\s+name="extra-view-boot"\s+content="([^"]+)">/.exec(
+        (wbRead.result as { contents: Array<{ text: string }> }).contents[0]!.text,
+      )![1]!;
+
+      // 1. Long transcript conversation (wsGamma) MUST beat stale connection-global roots/list (wsHagency)!
+      const openGamma = await rpcWithRoots({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'open_side_chat',
+          arguments: {},
+          _meta: { 'antigravity.google/root_conversation_id': transcriptConvId },
+        },
+      });
+      const gammaTicket = (openGamma.result as { structuredContent: { launchTicket: string } })
+        .structuredContent.launchTicket;
+      const actGamma = await rpcWithRoots({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'app_activate_view',
+          arguments: {
+            [VIEW_AUTH_ARG_KEY]: {
+              bootNonce: wbNonce,
+              launchTicket: gammaTicket,
+              hostSurfaceCaps: { message: true, updateModelContext: true },
+            },
+          },
+          _meta: { 'antigravity.google/root_conversation_id': transcriptConvId },
+        },
+      });
+      const gammaSnap = (
+        actGamma.result as {
+          structuredContent: {
+            snapshot: { defaultWorkspaceCwd?: string; conversationWorkspaceCwd?: string };
+          };
+        }
+      ).structuredContent.snapshot;
+      expect(gammaSnap.defaultWorkspaceCwd).toBe(wsGamma);
+      expect(gammaSnap.conversationWorkspaceCwd).toBe(wsGamma);
+
+      // 2. Brand-new empty psycheval conversation (zero hook record, zero transcript) aligns via ConversationService projectId + open_files returns initialView="files"!
+      const openPsyFiles = await rpcWithRoots({
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: {
+          name: 'open_files',
+          arguments: {},
+          _meta: { 'antigravity.google/root_conversation_id': newPsyConvId },
+        },
+      });
+      const psySc = (
+        openPsyFiles.result as {
+          structuredContent: { mode: string; launchTicket: string; initialView?: string };
+        }
+      ).structuredContent;
+      expect(psySc.mode).toBe('boot');
+      expect(psySc.initialView).toBe('files');
+
+      const actPsy = await rpcWithRoots({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'app_activate_view',
+          arguments: {
+            [VIEW_AUTH_ARG_KEY]: {
+              bootNonce: wbNonce,
+              launchTicket: psySc.launchTicket,
+              hostSurfaceCaps: { message: true, updateModelContext: true },
+            },
+          },
+          _meta: { 'antigravity.google/root_conversation_id': newPsyConvId },
+        },
+      });
+      const psySnap = (
+        actPsy.result as {
+          structuredContent: {
+            snapshot: { defaultWorkspaceCwd?: string; conversationWorkspaceCwd?: string };
+          };
+        }
+      ).structuredContent.snapshot;
+      expect(psySnap.defaultWorkspaceCwd).toBe(wsPsycheval);
+      expect(psySnap.conversationWorkspaceCwd).toBe(wsPsycheval);
+      // Sibling-derived hints MUST remain in-memory only and NEVER overwrite projects/<id>.json on disk!
+      expect(existsSync(join(structuredPluginDataDir, 'projects', 'proj-psycheval.json'))).toBe(
+        false,
+      );
+
+      // 3. When host switches active roots dynamically without list_changed, open_side_chat live-refreshes roots/list instead of staying stuck on wsHagency!
+      currentClientRoots = [`file://${wsPsycheval}`];
+      const openRoots = await rpcWithRoots({
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'tools/call',
+        params: {
+          name: 'open_side_chat',
+          arguments: {},
+          _meta: { 'antigravity.google/root_conversation_id': rootsConvId },
+        },
+      });
+      const rootsTicket = (openRoots.result as { structuredContent: { launchTicket: string } })
+        .structuredContent.launchTicket;
+      const actRoots = await rpcWithRoots({
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'tools/call',
+        params: {
+          name: 'app_activate_view',
+          arguments: {
+            [VIEW_AUTH_ARG_KEY]: {
+              bootNonce: wbNonce,
+              launchTicket: rootsTicket,
+              hostSurfaceCaps: { message: true, updateModelContext: true },
+            },
+          },
+          _meta: { 'antigravity.google/root_conversation_id': rootsConvId },
+        },
+      });
+      const rootsSnap = (
+        actRoots.result as {
+          structuredContent: {
+            snapshot: { defaultWorkspaceCwd?: string; conversationWorkspaceCwd?: string };
+          };
+        }
+      ).structuredContent.snapshot;
+      expect(rootsSnap.defaultWorkspaceCwd).toBe(wsPsycheval);
+      expect(rootsSnap.conversationWorkspaceCwd).toBe(wsPsycheval);
+    } finally {
+      await new Promise<void>((r) => convServer.close(() => r()));
+      await daemonAdmin.shutdownDaemon(true).catch(() => {});
+      daemonAdmin.disconnect();
+      guiServer.close();
+    }
+  }, 30_000);
+
+  it('uses effectivePluginDataDir for app_update_pinned_file (#17), does not cache transient ConversationService errors (#15), and settles pending roots/list RPCs on close (#18)', async () => {
+    const tmpRoot = makeTempDir('hagency-mcp-review-');
+    const stateDir = join(tmpRoot, 'state');
+    const ws = join(tmpRoot, 'ws');
+    const defaultPluginDataDir = join(tmpRoot, 'plugin_data', 'agy-extra-harness');
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    chmodSync(stateDir, 0o700);
+    mkdirSync(ws, { recursive: true });
+    mkdirSync(join(defaultPluginDataDir, 'projects'), { recursive: true });
+    writeFileSync(join(ws, 'note.md'), '# Note\n', 'utf8');
+
+    const flakyConvId = '55555555-5555-4555-8555-555555555555';
+    writeFileSync(
+      join(defaultPluginDataDir, 'projects', 'proj-flaky.json'),
+      JSON.stringify({ cwd: ws, projectId: 'proj-flaky', updatedAt: Date.now() }),
+    );
+
+    let convAttempts = 0;
+    const convServer = createHttpServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => {
+        body += String(c);
+      });
+      req.on('end', () => {
+        if (req.url === '/product.v1.ConversationService/GetConversation') {
+          convAttempts += 1;
+          if (convAttempts === 1) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'transient upstream failure' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ metadata: { projectId: 'proj-flaky' } }));
+          return;
+        }
+        res.writeHead(404);
+        res.end('{}');
+      });
+    });
+    await new Promise<void>((r) => convServer.listen(0, '127.0.0.1', () => r()));
+    const convPort = (convServer.address() as { port: number }).port;
+
+    const origPluginData = process.env.PLUGIN_DATA;
+    process.env.PLUGIN_DATA = defaultPluginDataDir;
+
+    const guiIn = new PassThrough();
+    const guiOut = new PassThrough();
+    const nextMsg = createLineReader(guiOut);
+    const rpcNoRoots = async (payload: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      guiIn.write(`${JSON.stringify(payload)}\n`);
+      while (true) {
+        const msg = await nextMsg();
+        if (msg.id === payload.id && !('method' in msg)) return msg;
+      }
+    };
+
+    // Intentionally omit `pluginDataDir` so effectivePluginDataDir() resolves via PLUGIN_DATA!
+    const guiServer = await createAndStartMcpServer({
+      customStateDir: stateDir,
+      sharedTransport: true,
+      conversationServiceBaseUrl: `http://127.0.0.1:${convPort}`,
+      conversationServiceCsrfToken: 'test-csrf',
+      stdin: guiIn,
+      stdout: guiOut,
+    });
+    const daemonAdmin = new DaemonClient({
+      daemonEntryScript: join(workspaceRoot, 'packages', 'host-mcp', 'dist', 'daemon-main.js'),
+      customStateDir: stateDir,
+      autoStart: true,
+    });
+
+    try {
+      await rpcNoRoots({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {
+            roots: { listChanged: true },
+            extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } },
+          },
+          clientInfo: { name: 'antigravity-app', version: '2.0.0' },
+        },
+      });
+      // Send initialized but deliberately DO NOT reply to server's `roots/list` request yet so we also test close() cleanup!
+      guiIn.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
+      const pendingRootsReq = await nextMsg();
+      expect(pendingRootsReq.method).toBe('roots/list');
+
+      const wbRead = await rpcNoRoots({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'resources/read',
+        params: { uri: WORKBENCH_RESOURCE_URI },
+      });
+      const wbNonce = /<meta\s+name="extra-view-boot"\s+content="([^"]+)">/.exec(
+        (wbRead.result as { contents: Array<{ text: string }> }).contents[0]!.text,
+      )![1]!;
+
+      // Attempt 1 hits transient 500 on ConversationService (NOT cached!)
+      const open1 = await rpcNoRoots({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'open_files',
+          arguments: {},
+          _meta: { 'antigravity.google/root_conversation_id': flakyConvId },
+        },
+      });
+      expect(convAttempts).toBe(1);
+      expect((open1.result as { isError?: boolean }).isError).not.toBe(true);
+
+      // Attempt 2 retries ConversationService and resolves `ws`!
+      const open2 = await rpcNoRoots({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'open_files',
+          arguments: {},
+          _meta: { 'antigravity.google/root_conversation_id': flakyConvId },
+        },
+      });
+      expect(convAttempts).toBe(2);
+      const launchTicket = (open2.result as { structuredContent: { launchTicket: string } })
+        .structuredContent.launchTicket;
+
+      const act = await rpcNoRoots({
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: {
+          name: 'app_activate_view',
+          arguments: {
+            [VIEW_AUTH_ARG_KEY]: {
+              bootNonce: wbNonce,
+              launchTicket,
+              hostSurfaceCaps: { message: true, updateModelContext: true },
+            },
+          },
+          _meta: { 'antigravity.google/root_conversation_id': flakyConvId },
+        },
+      });
+      expect(act.error).toBeUndefined();
+      expect((act.result as { isError?: boolean; content?: unknown }).isError, JSON.stringify(act)).not.toBe(true);
+      const actSc = (
+        act.result as {
+          structuredContent: {
+            leaseToken: string;
+            snapshot: { defaultWorkspaceCwd?: string; conversationWorkspaceCwd?: string };
+          };
+        }
+      ).structuredContent;
+      expect(actSc.snapshot.conversationWorkspaceCwd).toBe(ws);
+
+      // #17: app_update_pinned_file succeeds even when options.pluginDataDir was omitted
+      const pinRes = await rpcNoRoots({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'app_update_pinned_file',
+          arguments: {
+            [VIEW_AUTH_ARG_KEY]: { leaseToken: actSc.leaseToken },
+            workspaceCwd: ws,
+            relativePath: 'note.md',
+            pinned: true,
+          },
+          _meta: { 'antigravity.google/root_conversation_id': flakyConvId },
+        },
+      });
+      expect((pinRes.result as { isError?: boolean }).isError).not.toBe(true);
+      const pinnedFiles = (
+        pinRes.result as { structuredContent: { pinnedFiles: Array<{ relativePath: string }> } }
+      ).structuredContent.pinnedFiles;
+      expect(pinnedFiles.map((p) => p.relativePath)).toEqual(['note.md']);
+      expect(existsSync(join(defaultPluginDataDir, 'pinned-files.json'))).toBe(true);
+    } finally {
+      if (origPluginData === undefined) {
+        delete process.env.PLUGIN_DATA;
+      } else {
+        process.env.PLUGIN_DATA = origPluginData;
+      }
+      // #18: closing server with an unanswered `roots/list` RPC settles cleanly without hanging
+      guiServer.close();
+      await new Promise<void>((r) => convServer.close(() => r()));
+      await daemonAdmin.shutdownDaemon(true).catch(() => {});
+      daemonAdmin.disconnect();
+    }
+  }, 30_000);
 });

@@ -161,7 +161,7 @@ export function mountModelPicker(
     },
   });
 
-  function groups(field: ModelPickerField) {
+  function buildGroups(field: ModelPickerField) {
     const choices = field.config.options ?? [];
     if (field.isModel) return groupSessionConfigModels(choices).groups;
     return [
@@ -171,18 +171,26 @@ export function mountModelPicker(
       },
     ];
   }
+  const catalog = new Map<string, ReturnType<typeof buildGroups>>();
+  function groups(field: ModelPickerField) {
+    let result = catalog.get(field.config.id);
+    if (!result) {
+      result = buildGroups(field);
+      catalog.set(field.config.id, result);
+    }
+    return result;
+  }
   function selection(field: ModelPickerField) {
     for (const group of groups(field)) {
       const match = group.items.find((item) => item.id === field.value);
       if (match) return match.shortName;
     }
-    if (field.isModel && field.value) {
-      return (
-        groupSessionConfigModels([{ id: field.value, name: field.value }])
-          .groups[0]?.items[0]?.shortName ?? field.value
-      );
-    }
-    return field.value;
+    if (!field.isModel || !field.value) return field.value;
+    const fallback = { id: field.value, name: field.value };
+    return (
+      groupSessionConfigModels([fallback]).groups[0]?.items[0]?.shortName ??
+      field.value
+    );
   }
   function row(label: string, action: () => void) {
     const button = doc.createElement("button");
@@ -275,7 +283,7 @@ export function mountModelPicker(
       }
     };
     const indexed = choices.map((group) => ({
-      provider: group.provider,
+      provider: group.provider || (field.isModel ? field.label : ""),
       items: group.items.map((item) => ({
         item,
         term: [
@@ -304,8 +312,7 @@ export function mountModelPicker(
         if (group.provider) {
           const heading = doc.createElement("div");
           heading.className = "aui-picker-provider";
-          heading.textContent =
-            group.provider === "Models" ? activeField.label : group.provider;
+          heading.textContent = group.provider;
           section.setAttribute("role", "group");
           section.setAttribute("aria-label", heading.textContent);
           section.append(heading);
@@ -509,6 +516,7 @@ export function mountModelPicker(
         (a, b) => Number(b.isModel) - Number(a.isModel),
       );
       const sameCatalog = samePickerCatalog(fields, sorted);
+      if (!sameCatalog) catalog.clear();
       const sameValues =
         sameCatalog &&
         fields.every((field, idx) => field.value === sorted[idx]!.value);
@@ -525,14 +533,16 @@ export function mountModelPicker(
       else delete trigger.dataset["readonly"];
       chevron.toggleAttribute("hidden", allReadOnly);
       chevron.style.display = allReadOnly ? "none" : "";
-      name.textContent = fields
-        .filter((field) => field.isModel)
-        .map(selection)
-        .join(" · ");
-      effort.textContent = fields
-        .filter((field) => !field.isModel)
-        .map(selection)
-        .join(" · ");
+      if (!sameValues) {
+        name.textContent = fields
+          .filter((field) => field.isModel)
+          .map(selection)
+          .join(" · ");
+        effort.textContent = fields
+          .filter((field) => !field.isModel)
+          .map(selection)
+          .join(" · ");
+      }
       const summaryLabel = [name.textContent, effort.textContent]
         .filter(Boolean)
         .join(" · ");

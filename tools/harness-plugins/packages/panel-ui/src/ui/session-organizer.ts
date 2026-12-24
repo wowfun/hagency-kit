@@ -8,6 +8,7 @@ import {
 } from "@pretty-aui/core/dom";
 import type { SessionPhase } from "@pretty-aui/session/store";
 import { copyTextWithFallback } from "./button.js";
+import { computeDisambiguatedFileDescriptions } from "./file-tree-controller.js";
 import {
   createConfirmDialog,
   mountDialog,
@@ -3260,71 +3261,6 @@ export function mountSessionOrganizer(
     return rowEl;
   };
 
-  const computePinnedFileSuffixes = (
-    files: readonly SessionOrganizerPinnedFile[],
-  ): Map<string, string> => {
-    const suffixes = new Map<string, string>();
-    const byName = new Map<
-      string,
-      Array<{
-        readonly file: SessionOrganizerPinnedFile;
-        readonly wsKey: string;
-        readonly normRel: string;
-      }>
-    >();
-    for (const file of files) {
-      const k = file.name.trim().toLowerCase();
-      if (!k) continue;
-      const cleanWs = file.workspaceCwd
-        .trim()
-        .replace(/\\/g, "/")
-        .replace(/\/+$/, "");
-      const wsKey = /^[a-zA-Z]:/.test(cleanWs)
-        ? cleanWs.toLowerCase()
-        : cleanWs || (file.workspaceLabel?.trim().toLowerCase() ?? "");
-      const normRel = file.relativePath
-        .trim()
-        .replace(/\\/g, "/")
-        .replace(/^(?:\.\/)+/, "")
-        .replace(/^\/+|\/+$/g, "");
-      const entry = { file, wsKey, normRel };
-      const bucket = byName.get(k);
-      if (bucket) bucket.push(entry);
-      else byName.set(k, [entry]);
-    }
-    for (const group of byName.values()) {
-      const distinctKeys = new Set<string>();
-      const distinctWorkspaces = new Set<string>();
-      for (const entry of group) {
-        distinctKeys.add(`${entry.wsKey}\0${entry.normRel}`);
-        distinctWorkspaces.add(entry.wsKey);
-      }
-      if (distinctKeys.size <= 1) continue;
-      const multipleWorkspaces = distinctWorkspaces.size > 1;
-      for (const { file, normRel } of group) {
-        const wl = file.workspaceLabel?.trim() ?? "";
-        const slash = normRel.lastIndexOf("/");
-        const parentDir = slash > 0 ? normRel.slice(0, slash) : "";
-        if (multipleWorkspaces) {
-          if (parentDir && wl) {
-            suffixes.set(file.id, `${wl}/${parentDir}`);
-          } else if (parentDir) {
-            suffixes.set(file.id, parentDir);
-          } else if (wl) {
-            suffixes.set(file.id, wl);
-          }
-        } else if (parentDir) {
-          suffixes.set(file.id, parentDir);
-        } else if (wl) {
-          suffixes.set(file.id, wl);
-        } else {
-          suffixes.set(file.id, ".");
-        }
-      }
-    }
-    return suffixes;
-  };
-
   const renderPinnedSection = (
     sectionEl: HTMLElement,
     listEl: HTMLElement,
@@ -3353,7 +3289,7 @@ export function mountSessionOrganizer(
       (f) => f.description === undefined,
     );
     const suffixById = needsFallbackSuffixes
-      ? computePinnedFileSuffixes(pinnedFiles)
+      ? computeDisambiguatedFileDescriptions(pinnedFiles)
       : null;
 
     const keepFileIds = new Set<string>();

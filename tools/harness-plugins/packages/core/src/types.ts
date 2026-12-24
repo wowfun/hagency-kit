@@ -928,7 +928,15 @@ export interface SearchWorkspaceFilesResult {
 
 export type WorkspaceDirectoryEntryKind = 'directory' | 'file' | 'other';
 
-export interface WorkspaceDirectoryEntry {
+export interface WorkspaceFilePathInfo {
+  /** Set for writable aliases only. The public relativePath always follows the tree. */
+  readonly canonicalRelativePath?: string;
+  readonly readOnly?: boolean;
+}
+
+export interface WorkspaceDirectoryEntry extends WorkspaceFilePathInfo {
+  readonly linkState?: 'resolved' | 'broken' | 'cycle' | 'unavailable';
+  readonly canUnlink?: boolean;
   readonly name: string;
   readonly relativePath: string;
   readonly kind: WorkspaceDirectoryEntryKind;
@@ -961,7 +969,7 @@ export type WorkspaceFileErrorCode =
 
 export type ReadWorkspaceFileMode = 'text' | 'bytes';
 
-export interface ReadWorkspaceFileResult {
+export interface ReadWorkspaceFileResult extends WorkspaceFilePathInfo {
   readonly workspaceCwd: string;
   readonly relativePath: string;
   readonly mode: ReadWorkspaceFileMode;

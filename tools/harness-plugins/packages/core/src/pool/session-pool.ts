@@ -8263,6 +8263,7 @@ export class SessionPool {
     const canonicalRoot = this.resolveAuthorizedWorkbenchWorkspaceRoot(principal, input.cwd, input);
     return listWorkspaceDirectoryFs({
       canonicalRoot,
+      followWorkspaceLinks: true,
       ...(input.relativePath !== undefined ? { relativePath: input.relativePath } : {}),
     });
   }
@@ -8286,6 +8287,7 @@ export class SessionPool {
     const canonicalRoot = this.resolveAuthorizedWorkbenchWorkspaceRoot(principal, input.cwd, input);
     return readWorkspaceFileFs({
       canonicalRoot,
+      followWorkspaceLinks: true,
       relativePath: input.relativePath,
       ...(input.mode !== undefined ? { mode: input.mode } : {}),
       ...(input.offset !== undefined ? { offset: input.offset } : {}),
@@ -8612,6 +8614,7 @@ export class SessionPool {
       readonly cwd: string;
       readonly relativePath: string;
       readonly permanent: boolean;
+      readonly linkOnly?: boolean;
       readonly defaultWorkspaceCwd?: string;
       readonly pluginDataDir?: string;
       readonly callerEnv?: Readonly<Record<string, string>>;
@@ -8629,6 +8632,7 @@ export class SessionPool {
           canonicalRoot,
           relativePath: input.relativePath,
           permanent: input.permanent,
+          linkOnly: input.linkOnly,
           hostEnv: detectHostEnvironment(),
         });
         this.discoveryCache.invalidateRoot(canonicalRoot);

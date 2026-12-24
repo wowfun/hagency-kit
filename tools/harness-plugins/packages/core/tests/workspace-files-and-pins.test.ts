@@ -2,6 +2,7 @@ import {
   chmodSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -97,6 +98,121 @@ function createNoopDriver(): SubagentDriver {
 }
 
 describe('Workspace files, profile-keyed search, unified authorization, and durable pins', () => {
+  it('browses linked workbench directories by alias, rejects cycles and keeps external targets read-only', async () => {
+    const root = makeTempDir('hagency-linked-');
+    const cwd = join(root, 'workspace');
+    const outside = join(root, 'outside');
+    const pluginDataDir = join(root, 'data');
+    const ctx = { cwd, pluginDataDir };
+    const linkDir = (target: string, path: string) =>
+      symlinkSync(target, path, process.platform === 'win32' ? 'junction' : 'dir');
+    mkdirSync(join(cwd, '.references'), { recursive: true });
+    mkdirSync(join(cwd, 'src'));
+    mkdirSync(join(outside, 'docs'), { recursive: true });
+    writeFileSync(join(outside, 'docs', 'README.md'), '# Linked');
+    writeFileSync(join(outside, 'empty'), '');
+    writeFileSync(join(cwd, 'src', 'note.txt'), 'inside');
+    linkDir(outside, join(cwd, '.references', 'lib'));
+    linkDir(outside, join(cwd, 'second'));
+    linkDir(cwd, join(outside, 'back'));
+    linkDir(join(cwd, 'src'), join(outside, 'back-to-src'));
+    linkDir(join(cwd, 'src'), join(cwd, 'alias'));
+    linkDir(join(root, 'missing'), join(cwd, 'dangling'));
+    if (process.platform !== 'win32') {
+      symlinkSync('../outside/docs/README.md', join(cwd, 'linked.md'));
+      symlinkSync('loop', join(cwd, 'loop'));
+      symlinkSync('/', join(cwd, 'root'));
+      if (process.getuid?.() !== 0) {
+        writeFileSync(join(outside, 'private'), 'private', { mode: 0 });
+        symlinkSync('../outside/private', join(cwd, 'denied'));
+      }
+    }
+    const pool = new SessionPool({
+      drivers: new Map([['acp', createNoopDriver()]]),
+      stateDir: makeTempDir('hagency-link-state-'),
+      persistDir: makeTempDir('hagency-link-persist-'),
+      disableExternalDiscoveryCli: true,
+    });
+    const wb = mintCallerPrincipal({
+      kind: 'mcp_app', appScope: 'workbench', verifiedOwnerConversationId: 'conv-links',
+    });
+    const list = (relativePath: string) => pool.listWorkspaceDirectory(wb, { ...ctx, relativePath });
+    const read = (relativePath: string) => pool.readWorkspaceFile(wb, { ...ctx, relativePath });
+    try {
+      pool.registerWorkspace(wb, { path: cwd, pluginDataDir });
+      const rootList = await list('');
+      const find = (name: string) => rootList.entries.find((entry) => entry.name === name);
+      expect(find('second')).toMatchObject({ kind: 'directory', linkState: 'resolved', readOnly: true });
+      expect(find('dangling')).toMatchObject({ kind: 'other', linkState: 'broken', canUnlink: true });
+      if (process.platform !== 'win32') {
+        expect(find('loop')?.linkState).toBe('cycle');
+        expect(find('root')?.linkState).toBe('unavailable');
+        if (process.getuid?.() !== 0) {
+          expect(find('denied')).toMatchObject({ linkState: 'resolved', readOnly: true });
+          await expect(read('denied')).rejects.toMatchObject({ code: 'PERMISSION_DENIED' });
+        }
+        await expect(list('root/tmp')).rejects.toMatchObject({ code: 'OUTSIDE_WORKSPACE' });
+        expect(await read('linked.md')).toMatchObject({
+          relativePath: 'linked.md', content: '# Linked', readOnly: true, editable: false,
+        });
+      }
+      expect((await list('alias')).entries[0]).toMatchObject({
+        relativePath: 'alias/note.txt', canonicalRelativePath: 'src/note.txt',
+      });
+      expect(await read('alias/note.txt')).toMatchObject({
+        relativePath: 'alias/note.txt', canonicalRelativePath: 'src/note.txt', editable: true,
+      });
+      const link = '.references/lib';
+      expect((await list('.references')).entries[0]).toMatchObject({
+        relativePath: link, kind: 'directory', linkState: 'resolved', readOnly: true, canUnlink: true,
+      });
+      const linked = await list(link);
+      expect(linked.relativePath).toBe(link);
+      expect(linked.entries.find((entry) => entry.name === 'back')).toMatchObject({
+        kind: 'other', linkState: 'cycle', readOnly: true,
+      });
+      expect(linked.entries.find((entry) => entry.name === 'back')?.canUnlink).toBeFalsy();
+      expect(linked.entries.find((entry) => entry.name === 'docs')).toMatchObject({
+        relativePath: link + '/docs', kind: 'directory', readOnly: true,
+      });
+      await expect(list(link + '/back/src')).rejects.toThrow();
+      await expect(list(link + '/../docs')).rejects.toMatchObject({ code: 'OUTSIDE_WORKSPACE' });
+      await expect(list(outside)).rejects.toMatchObject({ code: 'OUTSIDE_WORKSPACE' });
+      const relativePath = link + '/docs/README.md';
+      const file = { ...ctx, relativePath };
+      const first = await pool.readWorkspaceFile(wb, { ...file, maxBytes: 2 });
+      expect(first).toMatchObject({ workspaceCwd: cwd, relativePath, content: '# ', editable: false, readOnly: true });
+      expect(await pool.readWorkspaceFile(wb, {
+        ...file, offset: first.nextOffset, expectedVersion: first.version,
+      })).toMatchObject({ content: 'Linked', editable: false });
+      expect(await pool.readWorkspaceFile(wb, { ...file, mode: 'bytes' })).toMatchObject({
+        base64: Buffer.from('# Linked').toString('base64'), readOnly: true,
+      });
+      expect((await read('second/empty')).editable).toBe(false);
+      expect((await read('second/back-to-src/note.txt')).editable).toBe(false);
+      const search = await pool.searchWorkspaceFiles(wb, {
+        ...ctx, query: 'README', includeHidden: true, respectGitignore: false,
+      });
+      expect(search.items.some((item) => item.path.endsWith('docs/README.md'))).toBe(false);
+      for (const rel of [relativePath, 'second/back-to-src/note.txt']) {
+        await expect(pool.writeWorkspaceFile(wb, { ...ctx, relativePath: rel, content: 'oops', force: true }))
+          .rejects.toMatchObject({ code: 'OUTSIDE_WORKSPACE' });
+        await expect(pool.updatePinnedFile(wb, { workspaceCwd: cwd, relativePath: rel, pluginDataDir, pinned: true }))
+          .rejects.toMatchObject({ code: 'OUTSIDE_WORKSPACE' });
+      }
+      await expect(pool.deleteWorkspaceEntry(wb, { ...file, permanent: true }))
+        .rejects.toMatchObject({ code: 'OUTSIDE_WORKSPACE' });
+      await expect(pool.deleteWorkspaceEntry(wb, { ...ctx, relativePath: 'src', permanent: true, linkOnly: true }))
+        .rejects.toMatchObject({ code: 'CONFLICT_FILE_MODIFIED' });
+      await pool.deleteWorkspaceEntry(wb, { ...ctx, relativePath: link, permanent: true, linkOnly: true });
+      expect(existsSync(join(cwd, link))).toBe(false);
+      expect(readFileSync(join(outside, 'docs', 'README.md'), 'utf8')).toBe('# Linked');
+      expect(readFileSync(join(cwd, 'src', 'note.txt'), 'utf8')).toBe('inside');
+    } finally {
+      await pool.closeAll();
+    }
+  });
+
   it('server-sorts listWorkspaceDirectory directories-first naturally before 1,000 cutoff and reports escaping symlinks as kind=other', async () => {
     const ws = makeTempDir('hagency-ws-list-');
     const outside = makeTempDir('hagency-ws-outside-');
@@ -537,6 +653,57 @@ describe('Workspace files, profile-keyed search, unified authorization, and dura
     }
   });
 
+  it('writes an editable file alias through to its contained target and keeps the link', async () => {
+    const ws = makeTempDir('hagency-file-link-');
+    mkdirSync(join(ws, 'docs'));
+    const target = join(ws, 'docs', 'note.md');
+    const link = join(ws, 'linked.md');
+    writeFileSync(target, 'original');
+    symlinkSync(target, link, 'file');
+    const path = { canonicalRoot: ws, relativePath: 'linked.md' };
+    const page = await readWorkspaceFile({ ...path, followWorkspaceLinks: true });
+    expect(page).toMatchObject({
+      editable: true, relativePath: 'linked.md', canonicalRelativePath: 'docs/note.md',
+    });
+    const save = () => writeWorkspaceFile({
+      ...path, content: 'edited', expectedSha256: page.contentSha256,
+    });
+    expect(await save()).toMatchObject({ relativePath: 'docs/note.md' });
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe('edited');
+    await expect(save()).rejects.toMatchObject({ code: 'CONFLICT_FILE_MODIFIED' });
+    await deleteWorkspaceEntry({ ...path, permanent: true, linkOnly: true });
+    expect(readFileSync(target, 'utf8')).toBe('edited');
+  });
+
+  it('rejects mutation paths that traverse an ancestor cycle without touching the target', async () => {
+    const ws = makeTempDir('hagency-cycle-');
+    const path = { canonicalRoot: ws, relativePath: 'back/note.txt' };
+    writeFileSync(join(ws, 'note.txt'), 'keep');
+    symlinkSync(ws, join(ws, 'back'), process.platform === 'win32' ? 'junction' : 'dir');
+    await expect(createWorkspaceDirectory({ ...path, relativePath: 'back/folder' }))
+      .rejects.toMatchObject({ code: 'IO_ERROR' });
+    await expect(renameWorkspaceEntry({
+      canonicalRoot: ws, oldRelativePath: path.relativePath, newRelativePath: 'moved.txt',
+    })).rejects.toMatchObject({ code: 'IO_ERROR' });
+    await expect(deleteWorkspaceEntry({ ...path, permanent: true }))
+      .rejects.toMatchObject({ code: 'IO_ERROR' });
+    expect(readFileSync(join(ws, 'note.txt'), 'utf8')).toBe('keep');
+    expect(existsSync(join(ws, 'folder'))).toBe(false);
+    await deleteWorkspaceEntry({ ...path, relativePath: 'back', linkOnly: true, permanent: true });
+    expect(existsSync(join(ws, 'back'))).toBe(false);
+  });
+
+  it('returns the created target paths under a directory alias', async () => {
+    const ws = makeTempDir('hagency-create-alias-');
+    mkdirSync(join(ws, 'src'));
+    symlinkSync(join(ws, 'src'), join(ws, 'alias'), process.platform === 'win32' ? 'junction' : 'dir');
+    expect(await createWorkspaceDirectory({ canonicalRoot: ws, relativePath: 'alias/foo' }))
+      .toMatchObject({ relativePath: 'src/foo' });
+    expect(await createWorkspaceFile({ canonicalRoot: ws, relativePath: 'alias/foo/note.txt' }))
+      .toMatchObject({ relativePath: 'src/foo/note.txt' });
+  });
+
   it('writeWorkspaceFile enforces SHA-256 conflict detection (same size & mtime), mode preservation, hardlink/symlink/1MiB caps, and DrvFs rename retry', async () => {
     const ws = makeTempDir('ws-write-');
     const outside = makeTempDir('ws-write-out-');
@@ -606,17 +773,6 @@ describe('Workspace files, profile-keyed search, unified authorization, and dura
         canonicalRoot: ws,
         relativePath: 'escape.txt',
         content: 'pwned',
-        force: true,
-      }),
-    ).rejects.toMatchObject({ code: 'OUTSIDE_WORKSPACE' });
-
-    // Even in-workspace symlink refused (atomic rename would replace link with file)
-    symlinkSync(targetPath, join(ws, 'local-link.sh'));
-    await expect(
-      writeWorkspaceFile({
-        canonicalRoot: ws,
-        relativePath: 'local-link.sh',
-        content: 'broken',
         force: true,
       }),
     ).rejects.toMatchObject({ code: 'OUTSIDE_WORKSPACE' });

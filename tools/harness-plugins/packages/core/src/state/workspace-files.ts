@@ -27,7 +27,7 @@ import type {
   RenameWorkspaceEntryResult,
   RevealWorkspaceEntryResult,
   WorkspaceDirectoryEntry,
-  WorkspaceDirectoryEntryKind,
+  WorkspaceFilePathInfo,
   WorkspaceFileErrorCode,
   WriteWorkspaceFileResult,
 } from '../types.js';
@@ -108,6 +108,12 @@ export function normalizeWorkspaceRelativePath(raw?: string): string {
       );
     }
     clean.push(seg);
+  }
+  if (clean.length > MAX_NESTED_PARENT_SEGMENTS + 1) {
+    throw new WorkspaceFileError(
+      'INVALID_NAME',
+      `Path nesting exceeds maximum depth (${MAX_NESTED_PARENT_SEGMENTS} parent segments).`,
+    );
   }
   return clean.join('/');
 }
@@ -265,6 +271,76 @@ async function readBoundedFileBuffer(
   }
 }
 
+function pathKey(path: string): string {
+  return process.platform === 'win32' ? path.toLowerCase() : path;
+}
+
+async function resolveOrCreateParent(child: string, createdDirs: string[]): Promise<string> {
+  try {
+    return await realpath(child);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  try {
+    await mkdir(child, { mode: 0o755 });
+    createdDirs.push(child);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+  }
+  // A competing creator may have installed a link. Check its target like any other segment.
+  return realpath(child);
+}
+
+// A single final realpath would miss ancestor cycles and routes that leave the
+// workspace and come back. Only browsing may cross the boundary.
+async function resolveNormalizedWorkspacePath(
+  canonicalRoot: string,
+  normalizedRel: string,
+  mode: 'contained' | 'browse' | 'create-parents' = 'contained',
+) {
+  if (isFilesystemRootPath(canonicalRoot)) {
+    throw new WorkspaceFileError('OUTSIDE_WORKSPACE', 'Filesystem root is not an allowed workspace.');
+  }
+  const segments = normalizedRel ? normalizedRel.split('/') : [];
+  let realPath = canonicalRoot;
+  let readOnly = false;
+  const ancestors = new Set([pathKey(canonicalRoot)]);
+  const createdDirs: string[] = [];
+  try {
+    if (pathKey(await realpath(canonicalRoot)) !== pathKey(canonicalRoot)) {
+      throw new WorkspaceFileError('OUTSIDE_WORKSPACE', 'Workspace root has changed.');
+    }
+    for (const segment of segments) {
+      const child = join(realPath, segment);
+      const target = mode === 'create-parents'
+        ? await resolveOrCreateParent(child, createdDirs)
+        : await realpath(child);
+      if (isFilesystemRootPath(target)) {
+        throw new WorkspaceFileError('OUTSIDE_WORKSPACE', 'Links to filesystem roots are blocked.');
+      }
+      if (!readOnly && !isRealpathWithinRoot(target, canonicalRoot)) {
+        if (mode !== 'browse' || !(await lstat(child)).isSymbolicLink()) {
+          throw new WorkspaceFileError(
+            'OUTSIDE_WORKSPACE',
+            `Resolved path escapes workspace root: "${normalizedRel}".`,
+          );
+        }
+        readOnly = true;
+      }
+      const key = pathKey(target);
+      if (ancestors.has(key)) {
+        throw new WorkspaceFileError('IO_ERROR', `Circular workspace link: "${normalizedRel}".`);
+      }
+      ancestors.add(key);
+      realPath = target;
+    }
+  } catch (err) {
+    if (createdDirs.length) await rollbackCreatedParentDirs(createdDirs);
+    throw mapFsError(err, normalizedRel || '.');
+  }
+  return { realPath, relativePath: normalizedRel, readOnly, ancestors, createdDirs };
+}
+
 export async function resolveContainedRealPath(
   canonicalRoot: string,
   relativePath: string,
@@ -272,31 +348,22 @@ export async function resolveContainedRealPath(
   readonly realPath: string;
   readonly canonicalRelativePath: string;
 }> {
-  if (isFilesystemRootPath(canonicalRoot)) {
-    throw new WorkspaceFileError('OUTSIDE_WORKSPACE', 'Filesystem root is not an allowed workspace.');
-  }
-  const normalizedRel = normalizeWorkspaceRelativePath(relativePath);
-  const candidateAbs = normalizedRel
-    ? join(canonicalRoot, ...normalizedRel.split('/'))
-    : canonicalRoot;
+  const { realPath } = await resolveNormalizedWorkspacePath(
+    canonicalRoot,
+    normalizeWorkspaceRelativePath(relativePath),
+  );
+  return { realPath, canonicalRelativePath: toPosixRelPath(relative(canonicalRoot, realPath)) };
+}
 
-  let realTarget: string;
-  try {
-    realTarget = await realpath(candidateAbs);
-  } catch (err) {
-    throw mapFsError(err, normalizedRel || '.');
-  }
-  if (!isRealpathWithinRoot(realTarget, canonicalRoot)) {
-    throw new WorkspaceFileError(
-      'OUTSIDE_WORKSPACE',
-      `Resolved path escapes workspace root: "${normalizedRel}".`,
-    );
-  }
-  const canonicalRel = toPosixRelPath(relative(canonicalRoot, realTarget));
-  return {
-    realPath: realTarget,
-    canonicalRelativePath: canonicalRel,
-  };
+function workspacePathInfo(
+  root: string,
+  logicalPath: string,
+  physicalPath: string,
+  readOnly: boolean,
+): WorkspaceFilePathInfo {
+  if (readOnly) return { readOnly: true };
+  const canonicalRelativePath = toPosixRelPath(relative(root, physicalPath));
+  return canonicalRelativePath === logicalPath ? {} : { canonicalRelativePath };
 }
 
 function compareWorkspaceDirectoryEntries(
@@ -309,28 +376,29 @@ function compareWorkspaceDirectoryEntries(
   return NATURAL_ENTRY_COLLATOR.compare(a.name, b.name);
 }
 
-/**
- * Zero-`stat` server-sorted directory listing (`<= 10,000` Dirents scanned,
- * sorted directories-first naturally, sliced to `<= 1,000` returned entries).
- * Symlinks are the ONLY entries calling `realpath` / `stat` for containment verification.
- */
+// Use Dirent metadata for ordinary children. Resolve only links to sort by target
+// kind, deferring permission checks for both kinds of entry to the actual open.
 export async function listWorkspaceDirectory(options: {
   readonly canonicalRoot: string;
   readonly relativePath?: string;
+  readonly followWorkspaceLinks?: boolean;
 }): Promise<ListWorkspaceDirectoryResult> {
-  const { realPath: realDir, canonicalRelativePath } = await resolveContainedRealPath(
-    options.canonicalRoot,
-    options.relativePath ?? '',
+  const { canonicalRoot, followWorkspaceLinks } = options;
+  const { realPath: realDir, relativePath, ancestors, readOnly } = await resolveNormalizedWorkspacePath(
+    canonicalRoot,
+    normalizeWorkspaceRelativePath(options.relativePath),
+    followWorkspaceLinks ? 'browse' : 'contained',
   );
 
   let dh;
   try {
     dh = await opendir(realDir);
   } catch (err) {
-    throw mapFsError(err, canonicalRelativePath || '.');
+    throw mapFsError(err, relativePath || '.');
   }
 
   const collected: WorkspaceDirectoryEntry[] = [];
+  const canonicalDir = readOnly ? undefined : toPosixRelPath(relative(canonicalRoot, realDir));
   const pendingSymlinks: Array<{
     readonly name: string;
     readonly relativePath: string;
@@ -349,35 +417,23 @@ export async function listWorkspaceDirectory(options: {
       }
       scanned += 1;
 
-      const entryRel = canonicalRelativePath ? `${canonicalRelativePath}/${name}` : name;
-      if (dirent.isDirectory()) {
-        collected.push({
-          name,
-          relativePath: entryRel,
-          kind: 'directory',
-          hidden: name.startsWith('.'),
-        });
-      } else if (dirent.isFile()) {
-        collected.push({
-          name,
-          relativePath: entryRel,
-          kind: 'file',
-          hidden: name.startsWith('.'),
-        });
-      } else if (dirent.isSymbolicLink()) {
-        pendingSymlinks.push({
-          name,
-          relativePath: entryRel,
-          hidden: name.startsWith('.'),
-        });
-      } else {
-        collected.push({
-          name,
-          relativePath: entryRel,
-          kind: 'other',
-          hidden: name.startsWith('.'),
-        });
+      const entry = {
+        name,
+        relativePath: relativePath ? `${relativePath}/${name}` : name,
+        hidden: name.startsWith('.'),
+      };
+      if (dirent.isSymbolicLink()) {
+        pendingSymlinks.push(entry);
+        continue;
       }
+      collected.push({
+        ...entry,
+        kind: dirent.isDirectory() ? 'directory' : dirent.isFile() ? 'file' : 'other',
+        ...(readOnly ? { readOnly: true } : {}),
+        ...(canonicalDir !== undefined && canonicalDir !== relativePath
+          ? { canonicalRelativePath: canonicalDir ? `${canonicalDir}/${name}` : name }
+          : {}),
+      });
     }
   } finally {
     await dh.close().catch(() => {});
@@ -388,23 +444,29 @@ export async function listWorkspaceDirectory(options: {
       const batch = pendingSymlinks.slice(i, i + SYMLINK_RESOLVE_BATCH_SIZE);
       const resolvedBatch = await Promise.all(
         batch.map(async (sym): Promise<WorkspaceDirectoryEntry> => {
-          let kind: WorkspaceDirectoryEntryKind = 'other';
+          const blocked = (linkState: 'broken' | 'cycle' | 'unavailable'): WorkspaceDirectoryEntry =>
+            ({ ...sym, kind: 'other', linkState, readOnly: true, canUnlink: !readOnly });
           try {
-            const targetReal = await realpath(join(realDir, sym.name));
-            if (isRealpathWithinRoot(targetReal, options.canonicalRoot)) {
-              const targetStat = await stat(targetReal);
-              if (targetStat.isDirectory()) kind = 'directory';
-              else if (targetStat.isFile()) kind = 'file';
+            const target = await realpath(join(realDir, sym.name));
+            const external = readOnly || !isRealpathWithinRoot(target, canonicalRoot);
+            if (isFilesystemRootPath(target) || (external && !followWorkspaceLinks)) {
+              return blocked('unavailable');
             }
-          } catch {
-            kind = 'other';
+            if (ancestors.has(pathKey(target))) return blocked('cycle');
+            const targetStat = await stat(target);
+            if (!targetStat.isDirectory() && !targetStat.isFile()) return blocked('unavailable');
+            return {
+              ...sym,
+              kind: targetStat.isDirectory() ? 'directory' : 'file',
+              linkState: 'resolved',
+              canUnlink: !readOnly,
+              ...workspacePathInfo(canonicalRoot, sym.relativePath, target, external),
+            };
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            if (code === 'ELOOP') return blocked('cycle');
+            return blocked(code === 'ENOENT' || code === 'ENOTDIR' ? 'broken' : 'unavailable');
           }
-          return {
-            name: sym.name,
-            relativePath: sym.relativePath,
-            kind,
-            hidden: sym.hidden,
-          };
         }),
       );
       collected.push(...resolvedBatch);
@@ -417,8 +479,8 @@ export async function listWorkspaceDirectory(options: {
 
   return {
     workspaceCwd: options.canonicalRoot,
-    relativePath: canonicalRelativePath,
-    absolutePath: realDir,
+    relativePath,
+    absolutePath: join(canonicalRoot, relativePath),
     entries,
     truncated,
   };
@@ -480,6 +542,7 @@ function adjustTextSliceEndForBoundary(
 export async function readWorkspaceFile(options: {
   readonly canonicalRoot: string;
   readonly relativePath: string;
+  readonly followWorkspaceLinks?: boolean;
   readonly mode?: ReadWorkspaceFileMode;
   readonly offset?: number;
   readonly maxBytes?: number;
@@ -490,24 +553,35 @@ export async function readWorkspaceFile(options: {
     throw new WorkspaceFileError('IS_DIRECTORY', 'Workspace root is a directory, not a file.');
   }
 
-  const { realPath: realFile, canonicalRelativePath } = await resolveContainedRealPath(
+  const { realPath: realFile, readOnly } = await resolveNormalizedWorkspacePath(
     options.canonicalRoot,
     normalizedRel,
+    options.followWorkspaceLinks ? 'browse' : 'contained',
   );
+  const identity = {
+    workspaceCwd: options.canonicalRoot,
+    relativePath: normalizedRel,
+    ...workspacePathInfo(options.canonicalRoot, normalizedRel, realFile, readOnly),
+  };
+  const readOnlyReason = 'Files outside the workspace are read-only.';
 
-  // Open ONCE with O_NOFOLLOW before fstat/reading to eliminate stat->open TOCTOU races.
+  // O_NOFOLLOW rejects a swapped link. O_NONBLOCK lets fstat reject a FIFO
+  // without waiting for a writer to open the other end.
   let fh: FileHandle;
   try {
-    fh = await open(realFile, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    fh = await open(
+      realFile,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
   } catch (err) {
     const errno = (err as NodeJS.ErrnoException)?.code;
     if (errno === 'ELOOP') {
       throw new WorkspaceFileError(
         'OUTSIDE_WORKSPACE',
-        `Target became a symlink before open: "${canonicalRelativePath}".`,
+        `Target became a symlink before open: "${normalizedRel}".`,
       );
     }
-    throw mapFsError(err, canonicalRelativePath);
+    throw mapFsError(err, normalizedRel);
   }
 
   try {
@@ -515,18 +589,18 @@ export async function readWorkspaceFile(options: {
     try {
       st = await fh.stat();
     } catch (err) {
-      throw mapFsError(err, canonicalRelativePath);
+      throw mapFsError(err, normalizedRel);
     }
     if (st.isDirectory()) {
       throw new WorkspaceFileError(
         'IS_DIRECTORY',
-        `Path is a directory: "${canonicalRelativePath}".`,
+        `Path is a directory: "${normalizedRel}".`,
       );
     }
     if (!st.isFile()) {
       throw new WorkspaceFileError(
         'NOT_REGULAR_FILE',
-        `Path is not a regular file: "${canonicalRelativePath}".`,
+        `Path is not a regular file: "${normalizedRel}".`,
       );
     }
 
@@ -534,7 +608,7 @@ export async function readWorkspaceFile(options: {
     if (options.expectedVersion !== undefined && options.expectedVersion !== version) {
       throw new WorkspaceFileError(
         'CONFLICT_FILE_MODIFIED',
-        `File "${canonicalRelativePath}" changed on disk while paging.`,
+        `File "${normalizedRel}" changed on disk while paging.`,
         {
           currentVersion: version,
           mtimeMs: st.mtimeMs,
@@ -544,17 +618,16 @@ export async function readWorkspaceFile(options: {
     }
 
     const mode: ReadWorkspaceFileMode = options.mode ?? 'text';
-    const mimeType = inferMimeTypeFromPath(canonicalRelativePath, mode);
+    const mimeType = inferMimeTypeFromPath(normalizedRel, mode);
 
     if (mode === 'bytes') {
       const raw = await readBoundedOpenFileHandle(
         fh,
         MAX_BINARY_PREVIEW_BYTES,
-        canonicalRelativePath,
+        normalizedRel,
       );
       return {
-        workspaceCwd: options.canonicalRoot,
-        relativePath: canonicalRelativePath,
+        ...identity,
         mode: 'bytes',
         base64: raw.toString('base64'),
         mimeType,
@@ -573,7 +646,11 @@ export async function readWorkspaceFile(options: {
       1,
       Math.min(MAX_TEXT_PAGE_BYTES, Math.floor(options.maxBytes ?? DEFAULT_TEXT_PAGE_BYTES)),
     );
-    const withinEditLimit = st.size <= MAX_EDITABLE_FILE_BYTES;
+    const restriction = readOnly
+      ? readOnlyReason
+      : st.size > MAX_EDITABLE_FILE_BYTES
+        ? 'Files larger than 1 MiB are read-only.'
+        : undefined;
 
     if (safeOffset >= st.size) {
       const emptySha =
@@ -581,8 +658,7 @@ export async function readWorkspaceFile(options: {
           ? createHash('sha256').update(Buffer.alloc(0)).digest('hex')
           : undefined;
       return {
-        workspaceCwd: options.canonicalRoot,
-        relativePath: canonicalRelativePath,
+        ...identity,
         mode: 'text',
         content: '',
         mimeType,
@@ -593,10 +669,8 @@ export async function readWorkspaceFile(options: {
         nextOffset: st.size,
         eof: true,
         ...(emptySha ? { contentSha256: emptySha } : {}),
-        editable: withinEditLimit,
-        ...(!withinEditLimit
-          ? { notEditableReason: 'Files larger than 1 MiB are read-only.' }
-          : {}),
+        editable: !restriction,
+        ...(restriction ? { notEditableReason: restriction } : {}),
       };
     }
 
@@ -630,7 +704,7 @@ export async function readWorkspaceFile(options: {
         if (expectedLen > bytesBeforeOffset && bytesBeforeOffset < 4) {
           throw new WorkspaceFileError(
             'INVALID_NAME',
-            `Offset ${safeOffset} lands inside a multi-byte UTF-8 character in "${canonicalRelativePath}".`,
+            `Offset ${safeOffset} lands inside a multi-byte UTF-8 character in "${normalizedRel}".`,
           );
         }
       }
@@ -647,8 +721,8 @@ export async function readWorkspaceFile(options: {
     if (slice.includes(0)) {
       throw new WorkspaceFileError(
         'NOT_TEXT',
-        `File "${canonicalRelativePath}" contains binary NUL bytes.`,
-        { size: st.size, mimeType },
+        `File "${normalizedRel}" contains binary NUL bytes.`,
+        { size: st.size, mimeType, ...(readOnly ? { readOnly: true } : {}) },
       );
     }
 
@@ -659,22 +733,15 @@ export async function readWorkspaceFile(options: {
     const content = slice.toString('utf8');
     const isLosslessUtf8 = Buffer.from(content, 'utf8').equals(slice);
     const mixedEol = isLosslessUtf8 && hasMixedLineEndings(content);
-    let editable = withinEditLimit && isLosslessUtf8 && !mixedEol;
-    let notEditableReason: string | undefined;
-    if (!isLosslessUtf8) {
-      editable = false;
+    let notEditableReason: string | undefined = restriction;
+    if (!restriction && !isLosslessUtf8) {
       notEditableReason = 'File is not valid UTF-8 and cannot be edited safely.';
-    } else if (!withinEditLimit) {
-      editable = false;
-      notEditableReason = 'Files larger than 1 MiB are read-only.';
-    } else if (mixedEol) {
-      editable = false;
+    } else if (!restriction && mixedEol) {
       notEditableReason = 'Files with mixed line endings are read-only.';
     }
 
     return {
-      workspaceCwd: options.canonicalRoot,
-      relativePath: canonicalRelativePath,
+      ...identity,
       mode: 'text',
       content,
       mimeType,
@@ -685,7 +752,7 @@ export async function readWorkspaceFile(options: {
       nextOffset,
       eof,
       ...(contentSha256 ? { contentSha256 } : {}),
-      editable,
+      editable: !notEditableReason,
       ...(notEditableReason ? { notEditableReason } : {}),
     };
   } finally {
@@ -787,10 +854,14 @@ export async function writeWorkspaceFile(options: {
   }
   const payloadBuf = Buffer.from(options.content, 'utf8');
 
-  const rawCandidate = join(options.canonicalRoot, ...normalizedRel.split('/'));
+  // Replace the contained regular file atomically, preserving any leaf symlink.
+  const { realPath: realTarget, canonicalRelativePath } = await resolveContainedRealPath(
+    options.canonicalRoot,
+    normalizedRel,
+  );
   let initialLstat;
   try {
-    initialLstat = await lstat(rawCandidate);
+    initialLstat = await lstat(realTarget);
   } catch (err) {
     throw mapFsError(err, normalizedRel);
   }
@@ -824,17 +895,7 @@ export async function writeWorkspaceFile(options: {
     );
   }
 
-  const { realPath: realTarget, canonicalRelativePath } = await resolveContainedRealPath(
-    options.canonicalRoot,
-    normalizedRel,
-  );
   const realParent = dirname(realTarget);
-  if (!isRealpathWithinRoot(realParent, options.canonicalRoot)) {
-    throw new WorkspaceFileError(
-      'OUTSIDE_WORKSPACE',
-      `Parent directory escapes workspace root: "${canonicalRelativePath}".`,
-    );
-  }
 
   // Strict SHA-256 optimistic concurrency check unless force: true
   const expectedSha = options.force ? undefined : options.expectedSha256?.trim().toLowerCase();
@@ -880,18 +941,7 @@ export async function writeWorkspaceFile(options: {
     }
 
     // Re-verify parent containment and target identity/content right before rename to close TOCTOU window
-    let recheckedParent: string;
-    try {
-      recheckedParent = await realpath(realParent);
-    } catch (err) {
-      throw mapFsError(err, canonicalRelativePath);
-    }
-    if (!isRealpathWithinRoot(recheckedParent, options.canonicalRoot)) {
-      throw new WorkspaceFileError(
-        'OUTSIDE_WORKSPACE',
-        `Parent directory escaped workspace root before rename: "${canonicalRelativePath}".`,
-      );
-    }
+    await revalidateParentContainment(realParent, options.canonicalRoot, canonicalRelativePath);
     let recheck;
     try {
       recheck = await lstat(realTarget);
@@ -1008,75 +1058,13 @@ async function ensureContainedParentDirectory(
   parentSegments: readonly string[],
   createMissing: boolean,
 ): Promise<{ readonly realDir: string; readonly createdDirs: string[] }> {
-  if (isFilesystemRootPath(canonicalRoot)) {
-    throw new WorkspaceFileError(
-      'OUTSIDE_WORKSPACE',
-      'Filesystem root is not an allowed workspace.',
-    );
-  }
-  if (parentSegments.length > MAX_NESTED_PARENT_SEGMENTS) {
-    throw new WorkspaceFileError(
-      'INVALID_NAME',
-      `Path nesting exceeds maximum depth (${MAX_NESTED_PARENT_SEGMENTS} segments).`,
-    );
-  }
-  let currentAbs = await realpath(canonicalRoot);
-  if (!isRealpathWithinRoot(currentAbs, canonicalRoot)) {
-    throw new WorkspaceFileError('OUTSIDE_WORKSPACE', 'Workspace root is invalid.');
-  }
-  const createdDirs: string[] = [];
-  let relPrefix = '';
-  for (let i = 0; i < parentSegments.length; i += 1) {
-    const seg = parentSegments[i]!;
-    relPrefix = relPrefix ? `${relPrefix}/${seg}` : seg;
-    const nextCandidate = join(currentAbs, seg);
-    let existingStat;
-    try {
-      existingStat = await lstat(nextCandidate);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== 'ENOENT') {
-        throw mapFsError(err, relPrefix);
-      }
-      if (!createMissing) {
-        throw new WorkspaceFileError(
-          'NOT_FOUND',
-          `Parent directory does not exist: "${relPrefix}".`,
-        );
-      }
-      try {
-        await mkdir(nextCandidate, { mode: 0o755 });
-        createdDirs.push(nextCandidate);
-      } catch (mkErr) {
-        if ((mkErr as NodeJS.ErrnoException)?.code !== 'EEXIST') {
-          throw mapFsError(mkErr, relPrefix);
-        }
-      }
-      existingStat = await lstat(nextCandidate);
-    }
-
-    let resolvedDir: string;
-    try {
-      resolvedDir = await realpath(nextCandidate);
-    } catch (err) {
-      throw mapFsError(err, relPrefix);
-    }
-    if (!isRealpathWithinRoot(resolvedDir, canonicalRoot)) {
-      throw new WorkspaceFileError(
-        'OUTSIDE_WORKSPACE',
-        `Parent directory escapes workspace root: "${relPrefix}".`,
-      );
-    }
-    const targetStat = existingStat.isSymbolicLink() ? await stat(resolvedDir) : existingStat;
-    if (!targetStat.isDirectory()) {
-      throw new WorkspaceFileError(
-        'NOT_DIRECTORY',
-        `Path component is not a directory: "${relPrefix}".`,
-      );
-    }
-    currentAbs = resolvedDir;
-  }
-  return { realDir: currentAbs, createdDirs };
+  const { realPath: realDir, createdDirs } = await resolveNormalizedWorkspacePath(
+    canonicalRoot,
+    parentSegments.join('/'),
+    createMissing ? 'create-parents' : 'contained',
+  );
+  // The next segment lookup (or the leaf operation) reports ENOTDIR for a file.
+  return { realDir, createdDirs };
 }
 
 async function rollbackCreatedParentDirs(createdDirs: readonly string[]): Promise<void> {
@@ -1130,10 +1118,7 @@ export async function createWorkspaceFile(options: {
     throw mapFsError(err, normalizedRel);
   }
 
-  const { canonicalRelativePath } = await resolveContainedRealPath(
-    options.canonicalRoot,
-    normalizedRel,
-  );
+  const canonicalRelativePath = toPosixRelPath(relative(options.canonicalRoot, targetAbs));
   return {
     workspaceCwd: options.canonicalRoot,
     relativePath: canonicalRelativePath,
@@ -1165,10 +1150,7 @@ export async function createWorkspaceDirectory(options: {
     throw mapFsError(err, normalizedRel);
   }
 
-  const { canonicalRelativePath } = await resolveContainedRealPath(
-    options.canonicalRoot,
-    normalizedRel,
-  );
+  const canonicalRelativePath = toPosixRelPath(relative(options.canonicalRoot, targetAbs));
   return {
     workspaceCwd: options.canonicalRoot,
     relativePath: canonicalRelativePath,
@@ -1518,6 +1500,7 @@ export async function deleteWorkspaceEntry(options: {
   readonly canonicalRoot: string;
   readonly relativePath: string;
   readonly permanent: boolean;
+  readonly linkOnly?: boolean;
   readonly hostEnv?: HostEnvironment;
   readonly trashImpl?: (targetAbs: string, kind: 'file' | 'directory') => Promise<void>;
 }): Promise<DeleteWorkspaceEntryResult> {
@@ -1543,16 +1526,24 @@ export async function deleteWorkspaceEntry(options: {
   }
 
   const isSymlink = targetStat.isSymbolicLink();
+  if (options.linkOnly && !options.permanent) {
+    throw new WorkspaceFileError('INVALID_NAME', 'Link removal requires permanent deletion.');
+  }
+  if (options.linkOnly && !isSymlink) {
+    throw new WorkspaceFileError('CONFLICT_FILE_MODIFIED', 'The entry is no longer a link.');
+  }
   let kind: 'file' | 'directory';
   if (isSymlink) {
     kind = 'file';
   } else if (targetStat.isDirectory()) {
     kind = 'directory';
-    const realRoot = await realpath(options.canonicalRoot);
     const realTarget = await realpath(targetAbs).catch((err) => {
       throw mapFsError(err, rel);
     });
-    if (!isRealpathWithinRoot(realTarget, realRoot) || realTarget === realRoot) {
+    if (
+      !isRealpathWithinRoot(realTarget, options.canonicalRoot) ||
+      pathKey(realTarget) === pathKey(options.canonicalRoot)
+    ) {
       throw new WorkspaceFileError(
         'OUTSIDE_WORKSPACE',
         `Refusing to delete directory outside workspace root: "${rel}".`,
@@ -1591,6 +1582,10 @@ export async function deleteWorkspaceEntry(options: {
   } else {
     try {
       if (isSymlink) {
+        const current = await lstat(targetAbs);
+        if (!current.isSymbolicLink() || current.dev !== targetStat.dev || current.ino !== targetStat.ino) {
+          throw new WorkspaceFileError('CONFLICT_FILE_MODIFIED', 'The link changed before removal.');
+        }
         await unlink(targetAbs);
       } else if (kind === 'directory') {
         await rm(targetAbs, { recursive: true, force: false });

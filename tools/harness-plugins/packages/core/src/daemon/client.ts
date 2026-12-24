@@ -1024,6 +1024,7 @@ export class DaemonClient {
       readonly cwd: string;
       readonly relativePath: string;
       readonly permanent: boolean;
+      readonly linkOnly?: boolean;
       readonly defaultWorkspaceCwd?: string;
       readonly pluginDataDir?: string;
     },

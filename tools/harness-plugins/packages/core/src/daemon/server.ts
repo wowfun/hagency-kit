@@ -1266,7 +1266,8 @@ export async function startDaemonServer(
           p.cwd.trim().length === 0 ||
           typeof p.relativePath !== 'string' ||
           p.relativePath.trim().length === 0 ||
-          typeof p.permanent !== 'boolean'
+          typeof p.permanent !== 'boolean' ||
+          (p.linkOnly !== undefined && typeof p.linkOnly !== 'boolean')
         ) {
           throw new Error('workspaces.deleteEntry requires cwd, relativePath, and boolean permanent.');
         }
@@ -1274,6 +1275,7 @@ export async function startDaemonServer(
           cwd: p.cwd,
           relativePath: p.relativePath,
           permanent: p.permanent,
+          linkOnly: p.linkOnly === true,
           ...(typeof p.defaultWorkspaceCwd === 'string' && p.defaultWorkspaceCwd.length > 0
             ? { defaultWorkspaceCwd: p.defaultWorkspaceCwd }
             : {}),

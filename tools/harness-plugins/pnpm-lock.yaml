@@ -357,7 +357,7 @@ packages:
     version: 0.3.0-rc.1
 
   '@pretty-aui/session@file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1.tgz':
-    resolution: {integrity: sha512-TA5V5gSkBLAXgHtnJki3tFjCiHCw0xMPNwr6lwQYGHC3pEvHDQ6OENkid3g38KIrltKG5ZBCvmZYqenIV/mS8w==, tarball: file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1.tgz}
+    resolution: {integrity: sha512-DqNGDSUaH1R2UXrNbqO5+ObPYs5hb0cFbLdD9g1tw5IxOLEDMdU7M9QHzEGlYdGedsYw40wfE82Z9xBVmI/GSw==, tarball: file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1.tgz}
     version: 0.3.0-rc.1
 
   '@rollup/rollup-android-arm-eabi@4.69.1':
@@ -950,7 +950,7 @@ packages:
     engines: {node: ^10 || ^12 || >=14}
 
   pretty-aui@file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1.tgz:
-    resolution: {integrity: sha512-zx2ZEOKFwNPeo+n4RqyNZpnePabUwwnOK5d+7ouU4aVkufgjCvQHdW+rqv80lULMnhiyBLRVP9TiVO+0F3smDg==, tarball: file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1.tgz}
+    resolution: {integrity: sha512-x/vHh7zZcqfq0qbB7vcbqQRAmt9aTSrY+O4ICg55uxhN10ysqALHmF+ojZ7OAKQI9BFvhkVaTXv5ACghbAyaiw==, tarball: file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1.tgz}
     version: 0.3.0-rc.1
     hasBin: true
 

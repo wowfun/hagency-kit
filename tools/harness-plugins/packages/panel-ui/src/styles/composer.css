@@ -287,7 +287,8 @@
     inline-size: 100%;
   }
   .aui-composer__model-fields .aui-menu__item:focus-visible {
-    outline: none;
+    outline: 2px solid var(--aui-focus-ring);
+    outline-offset: -2px;
     background: var(--aui-interactive-hover);
   }
   @media (forced-colors: active) {
@@ -307,6 +308,7 @@
   }
   .aui-picker-choices {
     overflow-y: auto;
+    scroll-padding-block-start: var(--aui-space-row-compact);
     min-block-size: 0;
   }
   .aui-picker-choices > [role="group"] + [role="group"] {

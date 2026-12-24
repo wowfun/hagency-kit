@@ -2578,6 +2578,14 @@ test('Auto-fetches model catalog on demand when opening an empty Model picker ("
     'Gemini 2.5 Pro',
   ]);
 
+  await chatOption.press('ArrowDown');
+  const focusedOption = frame.locator(
+    '.panel-primary-pane .aui-composer__model-fields [role="option"]:focus-visible',
+  );
+  assert.deepEqual(await focusedOption.evaluate((option) => {
+    const style = getComputedStyle(option);
+    return [style.outlineStyle, style.outlineWidth, style.outlineOffset];
+  }), ['solid', '2px', '-2px']);
   await chatOption.click();
   await frame
     .locator('.panel-primary-pane .aui-composer__model > button', { hasText: 'DeepSeek V4 Chat' })

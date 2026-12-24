@@ -89,42 +89,83 @@
   .aui-code-block {
     display: flex;
     flex-direction: column;
+    min-inline-size: 0;
     border: 1px solid var(--aui-border-l2);
     border-radius: var(--aui-radius-md);
     background: var(--aui-surface-code);
-    overflow: hidden;
+    overflow: clip;
   }
 
   .aui-code-block__toolbar {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 1;
+    flex: none;
     display: flex;
     align-items: center;
-    justify-content: space-between;
     gap: var(--aui-space-2);
-    min-block-size: var(--aui-space-control-md);
-    padding: var(--aui-space-1) var(--aui-space-3);
-    background: var(--aui-surface-code-banner);
-    border-block-end: var(--aui-border-hairline) solid var(--aui-border-l2);
+    padding: var(--aui-space-1) var(--aui-space-2) 0 var(--aui-space-3);
+    background: var(--aui-surface-code);
+    user-select: none;
   }
 
   .aui-code-block__lang {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
     font: 500 var(--aui-font-ui-xxs-size) / 1.25 var(--aui-font-mono);
     color: var(--aui-ink-tertiary);
     text-transform: lowercase;
   }
 
   .aui-code-block__actions {
+    flex: none;
     display: inline-flex;
     align-items: center;
     gap: var(--aui-space-1);
     margin-inline-start: auto;
   }
 
+  .aui-code-block__actions [data-icon="check"] {
+    color: var(--aui-state-success-fg);
+  }
+
   .aui-code-block pre {
+    min-inline-size: 0;
     margin: 0;
-    padding: var(--aui-space-3);
+    padding: var(--aui-space-1) var(--aui-space-3) var(--aui-space-3);
     overflow-x: auto;
     color: var(--aui-ink-primary);
     font: 400 var(--aui-code-font-size) / 1.55 var(--aui-font-mono);
+  }
+
+  /* Reserve a separate column so even a scrolled line never runs under Copy. */
+  .aui-code-block:not([data-language]) {
+    flex-direction: row-reverse;
+    align-items: flex-start;
+  }
+
+  .aui-code-block:not([data-language]) .aui-code-block__toolbar {
+    padding: var(--aui-space-2) var(--aui-space-2) 0 0;
+  }
+
+  .aui-code-block:not([data-language]) pre {
+    flex: 1 1 auto;
+    padding-block-start: var(--aui-space-3);
+  }
+
+  @media (pointer: coarse) {
+    .aui-code-block:not([data-language]) .aui-code-block__toolbar {
+      padding: 0;
+    }
+
+    .aui-code-block__actions .aui-btn--icon {
+      min-inline-size: var(--aui-space-touch-min);
+    }
+
+    .aui-code-block__actions .aui-btn--icon::after {
+      inset: 0;
+    }
   }
 
   .aui-code-block[data-wrap="true"] pre {

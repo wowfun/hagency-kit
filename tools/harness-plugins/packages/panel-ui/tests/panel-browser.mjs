@@ -82,6 +82,7 @@ async function mountIframeApp(
     leaseScope,
     entrypoint = 'global',
     viewport = { width: 1280, height: 800 },
+    hasTouch = false,
     theme = 'dark',
     hostStyleVars = {},
     initialResultPayload,
@@ -90,6 +91,7 @@ async function mountIframeApp(
 ) {
   const page = await browser.newPage({
     viewport,
+    hasTouch,
     colorScheme: theme,
   });
   t.after(() => page.close());
@@ -1457,6 +1459,84 @@ test('DSH composer height rhythm (52px hero / 36px docked / 336px 14-line cap) a
   const userBubbleCount = await env.frame.locator('.panel-primary-pane .aui-msg--user').count();
   assert.equal(userBubbleCount, 1);
   env.assertZeroTokenConsoleLeak();
+});
+
+test('Transcript code fences keep Copy beside plain text and outside horizontal scrolling', async (t) => {
+  const fixture = buildSampleWorkbenchFixture();
+  const sessionId = fixture.subSession.sessionId;
+  const subject = 'feat(web): show counts in table filter options';
+  const transcript = fixture.handleCall('app_read_transcript', { sessionId });
+  transcript.events = [];
+  transcript.turns[0].outputText = [
+    'Committed as `eda5f8e`.', '', '~~~', subject, '~~~', '',
+    '~~~ts', 'const count = filteredRows.length;', '~~~', '',
+    '~~~', 'git log --oneline ' + 'src/'.repeat(50), '~~~',
+  ].join('\n');
+  for (const hasTouch of [false, true]) {
+    const env = await mountIframeApp(t, {
+      rawHtml: VIEWER_HTML,
+      bootNonce: 'bn_fences',
+      launchTicket: 'lt_fences',
+      expectedViewClass: 'viewer',
+      leaseScope: 'readonly_viewer',
+      entrypoint: 'viewer',
+      viewport: { width: hasTouch ? 360 : 740, height: 560 },
+      hasTouch,
+      theme: hasTouch ? 'light' : 'dark',
+      initialResultPayload: { mode: 'transcript_boot', protocolVersion: 2, launchTicket: 'lt_fences', sessionId },
+      onToolCall: (name, args) => {
+        if (name === 'app_activate_view') return { boundSessionId: sessionId, transcript };
+        if (name === 'app_read_transcript') return transcript;
+        return fixture.handleCall(name, args);
+      },
+    });
+    const { frame, page } = env;
+    page.setDefaultTimeout(6000);
+    const blocks = frame.locator('.aui-code-block');
+    await blocks.nth(2).waitFor();
+    const first = blocks.first();
+    const copy = first.getByRole('button', { name: 'Copy', exact: true });
+    const icon = await copy.boundingBox();
+    const line = await first.locator('code').boundingBox();
+    assert.ok(Math.abs(icon.y + icon.height / 2 - line.y - line.height / 2) < 4);
+    assert.ok((await first.boundingBox()).height < 54);
+    if (hasTouch) assert.ok(icon.width >= 44 && icon.height >= 44);
+    assert.equal(await blocks.nth(1).locator('.aui-code-block__lang').textContent(), 'ts');
+    const wide = blocks.last();
+    const scroll = wide.locator('pre');
+    const fixed = wide.getByRole('button', { name: 'Copy', exact: true });
+    const before = await fixed.boundingBox();
+    assert.ok(await scroll.evaluate((el) => {
+      el.scrollLeft = el.scrollWidth;
+      return el.scrollLeft > 0;
+    }));
+    assert.deepEqual(await fixed.boundingBox(), before);
+    const scroller = await scroll.boundingBox();
+    assert.ok(scroller.x + scroller.width <= before.x);
+    assert.ok(before.x + before.width <= page.viewportSize().width);
+    await first.evaluate(() => {
+      document.execCommand = (command) => {
+        if (command !== 'copy') return false;
+        window.__copiedCode = document.activeElement.value;
+        return true;
+      };
+    });
+    if (screenshotDir && !hasTouch) {
+      const top = await first.boundingBox();
+      const end = await blocks.nth(1).boundingBox();
+      await page.screenshot({
+        path: join(screenshotDir, 'transcript-code.png'),
+        clip: { x: 0, y: top.y - 40, width: page.viewportSize().width, height: end.y + end.height - top.y + 48 },
+      });
+    }
+    if (hasTouch) await copy.tap();
+    else await copy.press('Enter');
+    const copied = first.getByRole('button', { name: 'Copied', exact: true });
+    await copied.waitFor();
+    assert.deepEqual(await copied.boundingBox(), icon);
+    assert.equal(await first.evaluate(() => window.__copiedCode), subject + '\n');
+    env.assertZeroTokenConsoleLeak();
+  }
 });
 
 test('DSH transcript tool blocks: collapsed ToolRow chrome and independent scrollable command/IN + output/OUT viewports showing 100% of content', async (t) => {

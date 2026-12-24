@@ -1,4 +1,5 @@
 import { bindCopyFeedback } from "./button.js";
+import { setButtonIcon } from "./icons.js";
 import { getOwnerDocument, type Destroyable } from "@pretty-aui/core/dom";
 import {
   StreamingMarkdownBuffer,
@@ -72,12 +73,7 @@ export function createCodeBlock(options: {
   const wrapper = el(doc, "div", "aui-code-block");
   if (currentLanguage) wrapper.dataset["language"] = currentLanguage;
   const toolbar = el(doc, "div", "aui-code-block__toolbar");
-  const lang = el(
-    doc,
-    "span",
-    "aui-code-block__lang",
-    currentLanguage || "text",
-  );
+  const lang = el(doc, "span", "aui-code-block__lang", currentLanguage);
   lang.hidden = !currentLanguage;
 
   const actions = el(doc, "div", "aui-code-block__actions");
@@ -94,9 +90,22 @@ export function createCodeBlock(options: {
     actions.append(wb);
   }
 
-  const cl = options.labels?.copy ?? "Copy";
-  const copyButton = el(doc, "button", "aui-btn aui-btn--ghost", cl);
+  const copyButton = el(
+    doc,
+    "button",
+    "aui-btn aui-btn--ghost aui-btn--quiet-icon",
+  );
   copyButton.type = "button";
+  const renderCopy = (copied: boolean) => {
+    setButtonIcon(
+      copyButton,
+      copied ? "check" : "copy",
+      copied
+        ? (options.labels?.copied ?? "Copied")
+        : (options.labels?.copy ?? "Copy"),
+    );
+  };
+  renderCopy(false);
   actions.append(copyButton);
 
   const pre = el(doc, "pre");
@@ -122,6 +131,7 @@ export function createCodeBlock(options: {
     () => rawCode,
     false,
     options.labels,
+    renderCopy,
   );
 
   toolbar.append(lang, actions);
@@ -155,7 +165,7 @@ export function createCodeBlock(options: {
     setLanguage(nextLang) {
       if (nextLang === currentLanguage) return;
       currentLanguage = nextLang;
-      lang.textContent = nextLang || "text";
+      lang.textContent = nextLang;
       lang.hidden = !nextLang;
       if (nextLang) {
         wrapper.dataset["language"] = nextLang;

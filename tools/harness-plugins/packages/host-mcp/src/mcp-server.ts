@@ -1799,7 +1799,7 @@ export function buildToolDefinitions(uiNegotiated = false): McpToolDefinition[] 
     {
       name: 'app_write_workspace_file',
       description:
-        'Atomically overwrite an existing regular text file inside an authorized workspace with SHA-256 optimistic concurrency.',
+        'Atomically update an existing regular text file inside an authorized workspace with SHA-256 optimistic concurrency. In-workspace aliases preserve the link and update its target.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1881,6 +1881,7 @@ export function buildToolDefinitions(uiNegotiated = false): McpToolDefinition[] 
           cwd: { type: 'string' },
           relativePath: { type: 'string' },
           permanent: { type: 'boolean' },
+          linkOnly: { type: 'boolean', description: 'Only unlink a link entry, never its target.' },
         },
         required: ['cwd', 'relativePath', 'permanent'],
       },
@@ -4501,7 +4502,12 @@ export async function createAndStartMcpServer(
           );
           const cwd = parseOptionalTrimmedString(args.cwd);
           const relativePath = parseOptionalTrimmedString(args.relativePath);
-          if (!cwd || !relativePath || typeof args.permanent !== 'boolean') {
+          if (
+            !cwd ||
+            !relativePath ||
+            typeof args.permanent !== 'boolean' ||
+            (args.linkOnly !== undefined && typeof args.linkOnly !== 'boolean')
+          ) {
             throw new Error(
               'app_delete_workspace_entry requires cwd, relativePath, and boolean permanent.',
             );
@@ -4518,6 +4524,7 @@ export async function createAndStartMcpServer(
               cwd,
               relativePath,
               permanent: args.permanent,
+              ...(args.linkOnly === true ? { linkOnly: true } : {}),
               ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
               ...(pluginDataDir ? { pluginDataDir } : {}),
             },

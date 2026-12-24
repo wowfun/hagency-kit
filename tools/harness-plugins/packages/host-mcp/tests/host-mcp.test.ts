@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -2078,6 +2079,7 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
     writeFileSync(join(wsAuth, 'ignored.log'), 'hello ignored\n');
     writeFileSync(join(wsAuth, 'src', 'hello.ts'), 'export const x = 1;\n');
     writeFileSync(join(wsOther, 'secret.txt'), 'secret\n');
+    symlinkSync(wsOther, join(wsAuth, 'library'), process.platform === 'win32' ? 'junction' : 'dir');
 
     const guiIn = new PassThrough();
     const guiOut = new PassThrough();
@@ -2177,6 +2179,32 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
         listOk.result as { structuredContent: { entries: Array<{ name: string }> } }
       ).structuredContent.entries;
       expect(entries.map((e) => e.name)).toContain('src');
+      expect(entries.find((e) => e.name === 'library')).toMatchObject({
+        kind: 'directory', linkState: 'resolved', readOnly: true, canUnlink: true,
+      });
+      const linkedCall = (id: number, name: string, relativePath: string, extra = {}) =>
+        sendRawJsonRpc(guiIn, nextMsg, {
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: {
+            name,
+            arguments: { cwd: wsAuth, relativePath, ...extra, [VIEW_AUTH_ARG_KEY]: { leaseToken } },
+          },
+        });
+      const linkedRead = await linkedCall(101, 'app_read_workspace_file', 'library/secret.txt');
+      expect(linkedRead.result).toMatchObject({
+        structuredContent: { relativePath: 'library/secret.txt', content: 'secret\n', editable: false, readOnly: true },
+      });
+      const unlink = { permanent: true, linkOnly: true };
+      const staleLink = await linkedCall(102, 'app_delete_workspace_entry', 'src', unlink);
+      expect(staleLink.result).toMatchObject({
+        isError: true, structuredContent: { errorCode: 'CONFLICT_FILE_MODIFIED' },
+      });
+      const removed = await linkedCall(103, 'app_delete_workspace_entry', 'library', unlink);
+      expect(removed.result).toMatchObject({ structuredContent: { relativePath: 'library' } });
+      expect(existsSync(join(wsAuth, 'library'))).toBe(false);
+      expect(readFileSync(join(wsOther, 'secret.txt'), 'utf8')).toBe('secret\n');
 
       const listDenied = await sendRawJsonRpc(guiIn, nextMsg, {
         jsonrpc: '2.0',

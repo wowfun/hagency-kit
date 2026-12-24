@@ -62,6 +62,65 @@
     font: var(--aui-font-ui-sm-medium);
   }
 
+  .aui-file-viewer__breadcrumbs {
+    flex: 1 1 auto;
+    container-type: inline-size;
+    /* Keep the filename in view when the dock narrows. */
+    direction: rtl;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .aui-file-viewer__crumbs {
+    flex: none;
+    min-inline-size: 100%;
+    display: flex;
+    align-items: center;
+    direction: ltr;
+    color: var(--aui-ink-tertiary);
+  }
+
+  .aui-file-viewer__crumb {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--aui-space-1);
+    max-inline-size: min(28rem, 100cqi);
+    min-block-size: var(--aui-space-row-compact);
+    padding: 0 var(--aui-space-1);
+    border: 0;
+    border-radius: var(--aui-radius-sm);
+    background: transparent;
+    color: var(--aui-ink-secondary);
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .aui-file-viewer__crumb bdi {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .aui-file-viewer__crumb svg {
+    flex: none;
+    color: var(--aui-accent-brand);
+  }
+
+  .aui-file-viewer__crumb[aria-current] {
+    font: var(--aui-font-ui-sm-medium);
+    color: var(--aui-ink-primary);
+  }
+
+  .aui-file-viewer__crumb:is(:hover, [aria-expanded="true"]) {
+    color: var(--aui-ink-primary);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  .aui-file-viewer__crumb:focus-visible {
+    outline-offset: -2px;
+  }
+
   .aui-file-viewer__toolbar {
     flex: none;
     display: inline-flex;

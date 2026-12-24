@@ -1,6 +1,17 @@
 export type FileTreeEntryKind = "directory" | "file" | "other";
 
-export interface FileTreeEntry {
+export interface FileTreeEntryAccess {
+  readonly linkState?: "resolved" | "broken" | "cycle" | "unavailable";
+  readonly readOnly?: boolean;
+  readonly canUnlink?: boolean;
+  readonly canonicalRelativePath?: string;
+}
+
+export function isBlockedTreeLink(entry: FileTreeEntryAccess): boolean {
+  return Boolean(entry.linkState && entry.linkState !== "resolved");
+}
+
+export interface FileTreeEntry extends FileTreeEntryAccess {
   readonly name: string;
   readonly relativePath: string;
   readonly kind: FileTreeEntryKind;
@@ -14,7 +25,7 @@ export interface FileTreeDirListing {
   readonly truncated?: boolean;
 }
 
-export interface FileTreeSearchMatch {
+export interface FileTreeSearchMatch extends FileTreeEntryAccess {
   readonly relativePath: string;
   readonly name?: string;
 }
@@ -45,11 +56,8 @@ export interface FileTreeDirCacheState {
   readonly error?: string;
 }
 
-export interface FileTreeNode {
+export interface FileTreeNode extends FileTreeEntry {
   readonly key: string;
-  readonly name: string;
-  readonly relativePath: string;
-  readonly kind: FileTreeEntryKind;
   readonly hidden: boolean;
   readonly depth: number;
   readonly expanded?: boolean;
@@ -97,7 +105,9 @@ export interface WorkspaceFileTreeControllerOptions {
   readonly workspaceCwd: string;
   readonly workspaceLabel?: string;
   readonly listDirectory: (relativePath: string) => Promise<FileTreeDirListing>;
-  readonly searchFiles: (
+  /** Browse this directory as the root while retaining workspace-relative keys. */
+  readonly rootRelativePath?: string;
+  readonly searchFiles?: (
     query: string,
     prefs: WorkspaceSearchPreferences,
     signal: AbortSignal,
@@ -421,13 +431,14 @@ interface SearchTreeBranch {
   readonly kind: FileTreeEntryKind;
   readonly hidden: boolean;
   readonly children: Map<string, SearchTreeBranch>;
-  isMatch: boolean;
+  match?: FileTreeSearchMatch;
 }
 
 export function buildSearchResultTree(
   matches: readonly FileTreeSearchMatch[],
   query: string,
   collapsedSearchDirs?: ReadonlySet<string>,
+  dirCache?: ReadonlyMap<string, FileTreeDirCacheState>,
 ): readonly FileTreeNode[] {
   const terms = query
     .trim()
@@ -454,44 +465,76 @@ export function buildSearchResultTree(
           kind: isLeaf ? "file" : "directory",
           hidden: seg.startsWith("."),
           children: new Map(),
-          isMatch: isLeaf,
         };
         map.set(seg, node);
-      } else if (isLeaf) {
-        node.isMatch = true;
       }
+      if (isLeaf) node.match = match;
       map = node.children;
     }
   }
 
   const out: FileTreeNode[] = [];
-  const walk = (map: Map<string, SearchTreeBranch>, depth: number) => {
-    const sorted = Array.from(map.values()).sort((a, b) =>
-      compareFileTreeEntries(a, b),
+  const walk = (
+    map: Map<string, SearchTreeBranch>,
+    depth: number,
+    parent: string,
+    parentReadOnly: boolean,
+  ) => {
+    // Resolve both leaves and synthetic ancestors from the same listing as
+    // browse mode. A search result cannot relax a known restriction.
+    const listing = dirCache?.get(parent);
+    const entries = new Map(
+      listing?.entries.map((entry) => [entry.relativePath, entry]),
     );
+    const sorted = Array.from(map.values()).sort(compareFileTreeEntries);
     for (const branch of sorted) {
-      const isDir = branch.kind === "directory";
-      const expanded = isDir
-        ? !(collapsedSearchDirs?.has(branch.relativePath) ?? false)
-        : false;
+      const entry = entries.get(branch.relativePath);
+      const match = branch.match;
+      const kind = entry?.kind ?? branch.kind;
+      const readOnly = parentReadOnly || entry?.readOnly || match?.readOnly;
+      const linkState =
+        match && isBlockedTreeLink(match)
+          ? match.linkState
+          : (entry?.linkState ?? match?.linkState);
+      const canonical =
+        entry?.canonicalRelativePath ?? match?.canonicalRelativePath;
+      const access: FileTreeEntryAccess = {
+        ...(linkState ? { linkState } : {}),
+        ...(readOnly ? { readOnly: true } : {}),
+        ...(canonical ? { canonicalRelativePath: canonical } : {}),
+        ...(!parentReadOnly && (entry ? entry.canUnlink : match?.canUnlink)
+          ? { canUnlink: true }
+          : {}),
+      };
+      const isDir = kind === "directory";
+      const expanded =
+        isDir &&
+        !isBlockedTreeLink(access) &&
+        !collapsedSearchDirs?.has(branch.relativePath);
       out.push({
         key: `search:${branch.relativePath}`,
+        ...access,
         name: branch.name,
         relativePath: branch.relativePath,
-        kind: branch.kind,
-        hidden: branch.hidden,
+        kind,
+        hidden: entry?.hidden ?? branch.hidden,
         depth,
         ...(isDir ? { expanded } : {}),
-        isMatch: branch.isMatch,
+        isMatch: Boolean(match),
         matchRanges: findMatchRanges(branch.name, terms),
       });
-      if (isDir && expanded && branch.children.size > 0) {
-        walk(branch.children, depth + 1);
+      if (expanded && branch.children.size > 0) {
+        walk(
+          branch.children,
+          depth + 1,
+          branch.relativePath,
+          Boolean(readOnly),
+        );
       }
     }
   };
 
-  walk(rootChildren, 0);
+  walk(rootChildren, 0, "", false);
   return out;
 }
 
@@ -499,6 +542,8 @@ export function createWorkspaceFileTreeController(
   options: WorkspaceFileTreeControllerOptions,
 ): WorkspaceFileTreeController {
   const workspaceCwd = options.workspaceCwd;
+  const root = normalizeTreeRelativePath(options.rootRelativePath ?? "");
+  const searchFiles = options.searchFiles;
   const workspaceLabel =
     options.workspaceLabel?.trim() ||
     formatPathLabelParts(workspaceCwd).fileName;
@@ -538,13 +583,14 @@ export function createWorkspaceFileTreeController(
       for (const entry of cached.entries) {
         if (!prefs.showHidden && entry.hidden) continue;
         const isDir = entry.kind === "directory";
-        const expanded = isDir ? expandedDirs.has(entry.relativePath) : false;
+        const expanded =
+          isDir &&
+          !isBlockedTreeLink(entry) &&
+          expandedDirs.has(entry.relativePath);
         const childState = isDir ? dirCache.get(entry.relativePath) : undefined;
         nodes.push({
           key: `browse:${entry.relativePath}`,
-          name: entry.name,
-          relativePath: entry.relativePath,
-          kind: entry.kind,
+          ...entry,
           hidden: Boolean(entry.hidden ?? entry.name.startsWith(".")),
           depth,
           ...(isDir
@@ -563,7 +609,7 @@ export function createWorkspaceFileTreeController(
         }
       }
     };
-    walkDir("", 0);
+    walkDir(root, 0);
     return nodes;
   };
 
@@ -572,14 +618,19 @@ export function createWorkspaceFileTreeController(
   const buildState = (): WorkspaceFileTreeState => {
     const trimmed = query.trim();
     const visibleNodes = trimmed
-      ? buildSearchResultTree(searchMatches, trimmed, collapsedSearchDirs)
+      ? buildSearchResultTree(
+          searchMatches,
+          trimmed,
+          collapsedSearchDirs,
+          dirCache,
+        )
       : computeBrowseNodes();
     return {
       workspaceCwd,
       workspaceLabel,
       expandedDirs,
       dirCache,
-      rootDirState: dirCache.get(""),
+      rootDirState: dirCache.get(root),
       query,
       searchStatus,
       searchError,
@@ -599,12 +650,20 @@ export function createWorkspaceFileTreeController(
     }
   };
 
+  const blockedDirectory = (path: string) => {
+    const entry = dirCache
+      .get(getTreeParentRelativePath(path))
+      ?.entries.find((item) => item.relativePath === path);
+    return Boolean(entry && isBlockedTreeLink(entry));
+  };
+
   const loadDirectoryInternal = async (
     rawRelPath: string,
     loadOptions?: { readonly force?: boolean; readonly silent?: boolean },
   ): Promise<void> => {
     if (destroyed) return;
-    const relPath = normalizeTreeRelativePath(rawRelPath);
+    const relPath = normalizeTreeRelativePath(rawRelPath) || root;
+    if (relPath && blockedDirectory(relPath)) return;
     const existing = dirCache.get(relPath);
     if (
       !loadOptions?.force &&
@@ -634,9 +693,8 @@ export function createWorkspaceFileTreeController(
         if (destroyed || dirRequestGen.get(relPath) !== gen) return;
         const normalizedEntries: FileTreeEntry[] = result.entries
           .map((entry) => ({
-            name: entry.name,
+            ...entry,
             relativePath: normalizeTreeRelativePath(entry.relativePath),
-            kind: entry.kind,
             hidden: entry.hidden ?? entry.name.startsWith("."),
           }))
           .sort(compareFileTreeEntries);
@@ -680,7 +738,7 @@ export function createWorkspaceFileTreeController(
   ): Promise<void> => {
     if (destroyed) return;
     const relPath = normalizeTreeRelativePath(rawRelPath);
-    if (!relPath) return;
+    if (!relPath || (expanded && blockedDirectory(relPath))) return;
 
     if (query.trim().length > 0) {
       if (expanded) collapsedSearchDirs.delete(relPath);
@@ -783,7 +841,7 @@ export function createWorkspaceFileTreeController(
 
   const refreshAllExpanded = async (): Promise<void> => {
     if (destroyed) return;
-    const dirsToRefresh = ["", ...Array.from(expandedDirs)];
+    const dirsToRefresh = [root, ...expandedDirs];
     const MAX_CONCURRENCY = 6;
     notify();
     for (let i = 0; i < dirsToRefresh.length; i += MAX_CONCURRENCY) {
@@ -808,16 +866,20 @@ export function createWorkspaceFileTreeController(
     if (query.trim().length > 0) {
       clearSearchState();
     }
-    if (!relPath) {
-      await loadDirectory("");
+    if (!relPath || relPath === root) {
+      await loadDirectory(root);
       return;
     }
-    const segments = relPath.split("/");
-    const dirsToLoad: string[] = [""];
-    let prefix = "";
+    if (root && !relPath.startsWith(root + "/")) return;
+    const segments = (root ? relPath.slice(root.length + 1) : relPath).split(
+      "/",
+    );
+    const dirsToLoad: string[] = [root];
+    let prefix = root;
     // Expand every ancestor directory leading to the target in parallel with batched notifications.
     for (let i = 0; i < segments.length - 1; i += 1) {
       prefix = prefix ? `${prefix}/${segments[i]!}` : segments[i]!;
+      if (blockedDirectory(prefix)) return;
       expandedDirs.add(prefix);
       dirsToLoad.push(prefix);
     }
@@ -828,12 +890,12 @@ export function createWorkspaceFileTreeController(
     await Promise.all(pending);
     if (destroyed) return;
     // If target itself is already known to be a directory in its parent listing, expand it too.
-    const parentPath = segments.slice(0, -1).join("/");
+    const parentPath = getTreeParentRelativePath(relPath);
     const parentListing = dirCache.get(parentPath);
     const targetEntry = parentListing?.entries.find(
       (entry) => entry.relativePath === relPath,
     );
-    if (targetEntry?.kind === "directory") {
+    if (targetEntry?.kind === "directory" && !isBlockedTreeLink(targetEntry)) {
       expandedDirs.add(relPath);
       await loadDirectoryInternal(relPath, { silent: true });
       if (destroyed) return;
@@ -841,18 +903,18 @@ export function createWorkspaceFileTreeController(
     notify();
   };
 
-  const clearSearchTimer = () => {
+  const invalidateSearch = () => {
     if (searchTimer !== null) {
       clearTimeout(searchTimer);
       searchTimer = null;
     }
-  };
-
-  const clearSearchState = () => {
-    clearSearchTimer();
     searchSeq += 1;
     searchAbort?.abort();
     searchAbort = null;
+  };
+
+  const clearSearchState = () => {
+    invalidateSearch();
     query = "";
     searchStatus = "idle";
     searchError = null;
@@ -864,23 +926,22 @@ export function createWorkspaceFileTreeController(
   };
 
   const executeSearchNow = () => {
-    clearSearchTimer();
+    if (!searchFiles) return;
     const trimmed = query.trim();
     if (!trimmed) {
       clearSearchState();
       return;
     }
-    searchAbort?.abort();
+    invalidateSearch();
     const controller = new AbortController();
     searchAbort = controller;
-    const seq = ++searchSeq;
+    const seq = searchSeq;
     searchStatus = "searching";
     searchError = null;
     collapsedSearchDirs.clear();
     notify();
 
-    void options
-      .searchFiles(trimmed, prefs, controller.signal)
+    void searchFiles(trimmed, prefs, controller.signal)
       .then((result) => {
         if (seq !== searchSeq) return;
         searchMatches = result.matches;
@@ -900,20 +961,17 @@ export function createWorkspaceFileTreeController(
   };
 
   const setQuery = (nextQuery: string) => {
-    if (destroyed) return;
+    if (destroyed || !searchFiles) return;
     query = nextQuery;
     if (!nextQuery.trim()) {
       clearSearchState();
       return;
     }
-    clearSearchTimer();
-    searchSeq += 1;
-    searchAbort?.abort();
-    searchAbort = null;
-    searchError = null;
     if (searchDebounceMs === 0) {
       executeSearchNow();
     } else {
+      invalidateSearch();
+      searchError = null;
       searchStatus = "searching";
       searchMatches = [];
       searchTruncated = false;
@@ -967,10 +1025,7 @@ export function createWorkspaceFileTreeController(
     },
     destroy() {
       destroyed = true;
-      searchSeq += 1;
-      clearSearchTimer();
-      searchAbort?.abort();
-      searchAbort = null;
+      invalidateSearch();
       listeners.clear();
     },
   };

@@ -9,8 +9,10 @@ import {
 import { copyTextWithFallback } from "./button.js";
 import { createConfirmDialog, type MountedConfirmDialog } from "./dialog.js";
 import {
+  createWorkspaceFileTreeController,
   formatPathLabelParts,
   getTreeParentRelativePath,
+  isBlockedTreeLink as isBlocked,
   isValidTreeMoveTarget,
   joinWorkspaceAbsolutePath,
   normalizeTreeRelativePath,
@@ -19,6 +21,8 @@ import {
   type FileTreeEntryKind,
   type FileTreeNode,
   type WorkspaceFileTreeController,
+  type WorkspaceFileTreeControllerOptions,
+  type WorkspaceFileTreeState,
 } from "./file-tree-controller.js";
 import { classifyFileIcon, createIcon, setButtonIcon } from "./icons.js";
 import {
@@ -27,6 +31,8 @@ import {
   type MountedMenu,
 } from "./menu.js";
 import { createPopover, type MountedPopover } from "./popover.js";
+
+let nextDescriptionId = 0;
 
 export type FileNavigatorMode = "page" | "push" | "overlay" | "fill";
 
@@ -57,6 +63,16 @@ export interface FileTreeLabels {
   readonly pinFile?: string;
   readonly unpinFile?: string;
   readonly openFile?: string;
+  readonly linked?: string;
+  readonly brokenLink?: string;
+  readonly circularLink?: string;
+  readonly unavailableLink?: string;
+  readonly readOnlyEntry?: string;
+  readonly removeLink?: string;
+  readonly removedLink?: (name: string) => string;
+  readonly entryNotWritable?: string;
+  readonly entryChanged?: string;
+  readonly confirmRemoveLink?: (name: string, relativePath: string) => string;
   readonly newFile?: string;
   readonly newFolder?: string;
   readonly newFilePlaceholder?: string;
@@ -91,6 +107,10 @@ export interface FileTreeLabels {
   readonly loadDirectoryFailed?: string;
 }
 
+export type FileTreeDeleteOptions =
+  | { readonly permanent: boolean; readonly linkOnly?: false }
+  | { readonly permanent: true; readonly linkOnly: true };
+
 export interface FileTreeMutationCallbacks {
   readonly onTogglePinFile?: (
     relativePath: string,
@@ -123,12 +143,13 @@ export interface FileTreeMutationCallbacks {
   readonly onDelete?: (
     relativePath: string,
     kind: FileTreeEntryKind,
-    options: { readonly permanent: boolean },
+    options: FileTreeDeleteOptions,
   ) => void | Promise<void>;
   readonly confirmPermanentDelete?: (
     relativePath: string,
     kind: FileTreeEntryKind,
     name: string,
+    options: FileTreeDeleteOptions,
   ) => boolean | Promise<boolean>;
   readonly onRevealInFileManager?: (
     relativePath: string,
@@ -137,6 +158,8 @@ export interface FileTreeMutationCallbacks {
 }
 
 export interface MountFileTreeOptions extends FileTreeMutationCallbacks {
+  /** Navigation only, without row actions or context menus. */
+  readonly picker?: boolean;
   readonly container: HTMLElement;
   readonly doc?: Document;
   readonly controller: WorkspaceFileTreeController;
@@ -416,7 +439,8 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
   const win = getOwnerWindow(options.container);
   const bag = new DisposeBag();
   const labels = options.labels;
-  const readOnly = Boolean(options.readOnly);
+  const navigationOnly = Boolean(options.picker);
+  const readOnly = Boolean(options.readOnly || navigationOnly);
   let supportsTrash = Boolean(options.supportsTrash);
 
   const root = doc.createElement("div");
@@ -441,6 +465,37 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
   options.container.appendChild(root);
 
   const canMove = !readOnly && Boolean(options.onMove || options.onRename);
+  const isWritable = (node: FileTreeNode) =>
+    !readOnly && !node.readOnly && !isBlocked(node);
+  const canTogglePin = (node: FileTreeNode) =>
+    !readOnly &&
+    node.kind !== "directory" &&
+    !isBlocked(node) &&
+    (!node.readOnly ||
+      pinnedPaths.has(node.canonicalRelativePath ?? node.relativePath));
+  const canRemove = (node: FileTreeNode) =>
+    !readOnly &&
+    Boolean(options.onDelete) &&
+    (node.linkState ? Boolean(node.canUnlink) : isWritable(node));
+  // Share the few possible descriptions between rows, including off-screen siblings.
+  const descriptionIds = new Map<string, string>();
+  const describeAccess = (status: string) => {
+    const existing = descriptionIds.get(status);
+    if (existing) return existing;
+    const description = doc.createElement("span");
+    description.id = "aui-tree-access-" + ++nextDescriptionId;
+    description.hidden = true;
+    description.textContent = status;
+    root.append(description);
+    descriptionIds.set(status, description.id);
+    return description.id;
+  };
+  const linkLabels = {
+    resolved: labels?.linked ?? "Link",
+    broken: labels?.brokenLink ?? "Broken link",
+    cycle: labels?.circularLink ?? "Circular link",
+    unavailable: labels?.unavailableLink ?? "Link unavailable",
+  };
   const DRAG_EXPAND_DELAY_MS = 550;
 
   let controller = options.controller;
@@ -572,12 +627,26 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     }
   };
 
+  const writableDestination = (targetDir: string) => {
+    if (!targetDir) return !readOnly;
+    const target = rowCache.get(`browse:${targetDir}`)?.node;
+    return target?.kind === "directory" && isWritable(target);
+  };
+
   const performTreeMove = async (
     sourceRelativePath: string,
     sourceKind: FileTreeEntryKind,
     targetDir: string,
   ): Promise<void> => {
-    if (bag.isDestroyed || readOnly || moveInFlight) return;
+    const source = rowCache.get(`browse:${sourceRelativePath}`)?.node;
+    if (
+      bag.isDestroyed ||
+      moveInFlight ||
+      !source ||
+      !isWritable(source) ||
+      !writableDestination(targetDir)
+    )
+      return;
     const resolved = resolveTreeMoveTarget(
       sourceRelativePath,
       sourceKind,
@@ -671,7 +740,6 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     readonly iconSlot: HTMLSpanElement;
     readonly nameSpan: HTMLSpanElement;
     readonly statusSpan: HTMLSpanElement;
-    readonly actionsEl: HTMLSpanElement;
     pinBtn: HTMLButtonElement | null;
     moreBtn: HTMLButtonElement | null;
     node: FileTreeNode;
@@ -689,6 +757,11 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
   let renderedItemButtons: HTMLButtonElement[] = [];
   let overflowNoticeEl: HTMLDivElement | null = null;
   let activeRovingBtn: HTMLButtonElement | null = null;
+
+  const visibleNode = (path: string) =>
+    rowCache.get(
+      `${controller.getState().query.trim() ? "search" : "browse"}:${path}`,
+    )?.node;
 
   const hasVisiblePath = (relativePath: string): boolean => {
     if (!relativePath) return false;
@@ -711,6 +784,8 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     if (!targetBtn) return;
     setRovingTabStop(targetBtn);
     targetBtn.focus({ preventScroll: true });
+    if (navigationOnly)
+      targetBtn.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   };
 
   const focusPathNow = (relativePath: string) => {
@@ -720,7 +795,8 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     )) {
       if (btn.dataset["path"] === relativePath) {
         focusTreeItem(btn);
-        btn.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+        if (!navigationOnly)
+          btn.scrollIntoView?.({ block: "nearest", inline: "nearest" });
         break;
       }
     }
@@ -733,6 +809,15 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     });
   };
 
+  const removeLinkLabel = labels?.removeLink ?? "Remove Link";
+  const permanentLabel = labels?.deletePermanently ?? "Delete Permanently";
+  const deleteOptions = (
+    node: FileTreeNode,
+    shift: boolean,
+  ): FileTreeDeleteOptions =>
+    node.linkState
+      ? { permanent: true, linkOnly: true }
+      : { permanent: !supportsTrash || shift };
   let confirmDialog: MountedConfirmDialog | null = null;
 
   const promptBuiltInPermanentDeleteConfirm = (
@@ -743,10 +828,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     if (!confirmDialog) {
       confirmDialog = createConfirmDialog({
         doc,
-        title:
-          labels?.confirmDeleteTitle ??
-          labels?.deletePermanently ??
-          "Delete Permanently",
+        title: labels?.confirmDeleteTitle ?? permanentLabel,
         dialogClassName: "aui-file-tree__confirm-dialog",
         textClassName: "aui-file-tree__confirm-text",
         cancelValue: "cancel",
@@ -758,7 +840,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
           },
           {
             id: "delete",
-            label: labels?.deletePermanently ?? "Delete Permanently",
+            label: permanentLabel,
             tone: "danger",
           },
         ],
@@ -771,16 +853,25 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       node.relativePath && node.relativePath !== node.name
         ? ` (${node.relativePath})`
         : "";
-    const message = isDir
-      ? labels?.confirmDeleteFolder
-        ? labels.confirmDeleteFolder(node.name, node.relativePath)
-        : `Permanently delete folder "${node.name}"${pathSuffix} and all of its contents? This action cannot be undone.`
-      : labels?.confirmDeleteFile
-        ? labels.confirmDeleteFile(node.name, node.relativePath)
-        : `Permanently delete "${node.name}"${pathSuffix}? This action cannot be undone.`;
+    const message = node.linkState
+      ? (labels?.confirmRemoveLink?.(node.name, node.relativePath) ??
+        `Permanently remove the link "${node.name}"${pathSuffix}? The target will be kept.`)
+      : isDir
+        ? labels?.confirmDeleteFolder
+          ? labels.confirmDeleteFolder(node.name, node.relativePath)
+          : `Permanently delete folder "${node.name}"${pathSuffix} and all of its contents? This action cannot be undone.`
+        : labels?.confirmDeleteFile
+          ? labels.confirmDeleteFile(node.name, node.relativePath)
+          : `Permanently delete "${node.name}"${pathSuffix}? This action cannot be undone.`;
 
+    const title = node.linkState
+      ? removeLinkLabel
+      : (labels?.confirmDeleteTitle ?? permanentLabel);
+    confirmDialog.getActionButton("delete")!.textContent = node.linkState
+      ? removeLinkLabel
+      : permanentLabel;
     return confirmDialog
-      .prompt({ message, opener })
+      .prompt({ title, message, opener })
       .then((choice) => choice === "delete");
   };
 
@@ -789,28 +880,42 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     permanent: boolean,
     opener: HTMLElement | null,
   ): Promise<void> => {
-    if (bag.isDestroyed || readOnly || !options.onDelete) return;
-    const effectivePermanent = !supportsTrash || permanent;
-    if (effectivePermanent) {
-      const confirmed = options.confirmPermanentDelete
-        ? await options.confirmPermanentDelete(
-            node.relativePath,
-            node.kind,
-            node.name,
-          )
-        : await promptBuiltInPermanentDeleteConfirm(node, opener);
-      if (!confirmed || bag.isDestroyed) return;
-    }
-    clearActionError();
+    if (bag.isDestroyed || !canRemove(node) || !options.onDelete) return;
+    const intent = deleteOptions(node, permanent);
     try {
-      await options.onDelete(node.relativePath, node.kind, {
-        permanent: effectivePermanent,
-      });
+      if (intent.permanent) {
+        const origin = controller;
+        const confirmed = options.confirmPermanentDelete
+          ? await options.confirmPermanentDelete(
+              node.relativePath,
+              node.kind,
+              node.name,
+              intent,
+            )
+          : await promptBuiltInPermanentDeleteConfirm(node, opener);
+        if (!confirmed || bag.isDestroyed || origin !== controller) return;
+      }
+      const current = visibleNode(node.relativePath);
+      if (
+        !current ||
+        !canRemove(current) ||
+        current.kind !== node.kind ||
+        current.linkState !== node.linkState ||
+        current.canonicalRelativePath !== node.canonicalRelativePath
+      ) {
+        showActionError(
+          labels?.entryChanged ??
+            "This entry changed. Review it before deleting.",
+        );
+        return;
+      }
+      clearActionError();
+      await options.onDelete(node.relativePath, node.kind, intent);
       if (bag.isDestroyed) return;
       announce(
-        labels?.deletedItem
-          ? labels.deletedItem(node.name)
-          : `Deleted ${node.name}.`,
+        intent.linkOnly
+          ? (labels?.removedLink?.(node.name) ?? `Removed link ${node.name}.`)
+          : (labels?.deletedItem?.(node.name) ?? `Deleted ${node.name}.`),
       );
     } catch (err) {
       showActionError(err);
@@ -854,6 +959,15 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       edit.committing ||
       edit.cancelling
     ) {
+      return;
+    }
+    const affectedPath = edit.targetRelativePath ?? edit.parentRelativePath;
+    const current = visibleNode(affectedPath);
+    if (affectedPath && (!current || !isWritable(current))) {
+      cancelInlineEdit(true);
+      showActionError(
+        labels?.entryNotWritable ?? "This entry is no longer writable.",
+      );
       return;
     }
     const rawVal = edit.input.value;
@@ -1138,27 +1252,26 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
 
     const parentRel = normalizeTreeRelativePath(rawParentRelativePath);
     const launch = async () => {
-      if (controller.getState().query.trim()) {
-        controller.setQuery("");
+      const selectedParent = visibleNode(parentRel);
+      if (selectedParent && !isWritable(selectedParent)) return;
+      const current = controller;
+      await current.revealPath(parentRel);
+      if (
+        bag.isDestroyed ||
+        current !== controller ||
+        current.getState().query.trim()
+      )
+        return;
+      const parentNode = visibleNode(parentRel);
+      if (
+        parentRel &&
+        (parentNode?.kind !== "directory" || !isWritable(parentNode))
+      ) {
+        showActionError(
+          labels?.entryNotWritable ?? "This entry is no longer writable.",
+        );
+        return;
       }
-      await controller.loadDirectory("");
-      if (parentRel) {
-        const segs = parentRel.split("/");
-        let prefix = "";
-        for (const seg of segs) {
-          prefix = prefix ? `${prefix}/${seg}` : seg;
-          await controller.setDirectoryExpanded(prefix, true);
-          if (bag.isDestroyed) return;
-        }
-      }
-      if (bag.isDestroyed) return;
-      const parentNode = parentRel
-        ? controller
-            .getState()
-            .visibleNodes.find(
-              (n) => n.kind === "directory" && n.relativePath === parentRel,
-            )
-        : undefined;
       const depth = parentNode ? parentNode.depth + 1 : 0;
       inlineEdit = buildInlineEditWidget({
         mode: kind === "file" ? "create-file" : "create-folder",
@@ -1182,10 +1295,8 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     closeMenu();
     cancelInlineEdit(false);
 
-    const targetNode = controller
-      .getState()
-      .visibleNodes.find((n) => n.relativePath === rel);
-    if (!targetNode) return;
+    const targetNode = visibleNode(rel);
+    if (!targetNode || !isWritable(targetNode)) return;
 
     inlineEdit = buildInlineEditWidget({
       mode: "rename",
@@ -1235,10 +1346,12 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       : getTreeParentRelativePath(relPath);
     const items: MenuEntryDescriptor[] = [];
 
-    if (!isDir) {
+    const writable = isWritable(node);
+    const pinPath = node.canonicalRelativePath ?? relPath;
+    if (!isDir && !isBlocked(node)) {
       items.push({ id: "open", label: labels?.openFile ?? "Open" });
-      if (!readOnly && options.onTogglePinFile) {
-        const isPinned = pinnedPaths.has(relPath);
+      if (canTogglePin(node) && options.onTogglePinFile) {
+        const isPinned = pinnedPaths.has(pinPath);
         items.push({
           id: "pin",
           label: isPinned
@@ -1248,8 +1361,8 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       }
     }
 
-    const canCreateFile = !readOnly && Boolean(options.onCreateFile);
-    const canCreateFolder = !readOnly && Boolean(options.onCreateFolder);
+    const canCreateFile = writable && Boolean(options.onCreateFile);
+    const canCreateFolder = writable && Boolean(options.onCreateFolder);
     if (canCreateFile || canCreateFolder) {
       if (items.length > 0) items.push({ kind: "separator" });
       if (canCreateFile) {
@@ -1263,7 +1376,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       }
     }
 
-    if (options.onRevealInFileManager) {
+    if (!node.readOnly && !isBlocked(node) && options.onRevealInFileManager) {
       if (items.length > 0) items.push({ kind: "separator" });
       items.push({
         id: "reveal-in-file-manager",
@@ -1284,14 +1397,15 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       },
     );
 
-    const canRename = !readOnly && Boolean(options.onRename);
-    const canDelete = !readOnly && Boolean(options.onDelete);
+    const canRename = writable && Boolean(options.onRename);
+    const canDelete = canRemove(node);
     let shiftHeld = Boolean(initialShiftKey);
     let clickShiftHeld = false;
-    const isDeletePermanent = (): boolean => !supportsTrash || shiftHeld;
+    const isDeletePermanent = () => deleteOptions(node, shiftHeld).permanent;
     const deleteTrashLabel = labels?.delete ?? "Delete";
-    const deletePermanentLabel =
-      labels?.deletePermanently ?? "Delete Permanently";
+    const deletePermanentLabel = node.linkState
+      ? removeLinkLabel
+      : permanentLabel;
 
     if (canRename || canDelete) {
       items.push({ kind: "separator" });
@@ -1324,7 +1438,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
         }
       },
       onAction(actionId) {
-        const permanentAtAction = !supportsTrash || shiftHeld || clickShiftHeld;
+        const permanentAtAction = shiftHeld || clickShiftHeld;
         queueMicrotask(() => {
           if (bag.isDestroyed) return;
           if (actionId === "open") {
@@ -1335,7 +1449,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
           } else if (actionId === "pin" && options.onTogglePinFile) {
             clearActionError();
             void Promise.resolve(
-              options.onTogglePinFile(relPath, !pinnedPaths.has(relPath)),
+              options.onTogglePinFile(pinPath, !pinnedPaths.has(pinPath)),
             ).catch(showActionError);
           } else if (actionId === "new-file") {
             startCreate("file", createParentRel);
@@ -1395,7 +1509,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
         deleteBtn.addEventListener("pointerdown", onDeletePointerDown);
         menuEl.addEventListener("click", onMenuClickCapture, true);
 
-        if (supportsTrash) {
+        if (supportsTrash && !node.linkState) {
           const onShiftKeyDown = (ev: KeyboardEvent) => {
             if (ev.key === "Shift" && !shiftHeld) {
               shiftHeld = true;
@@ -1505,9 +1619,12 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     hasActiveQuery: boolean,
   ): CachedTreeRow => {
     const isDir = node.kind === "directory";
-    const isPinned = !isDir && pinnedPaths.has(node.relativePath);
-    const isActive =
+    const writable = isWritable(node);
+    const isPinned =
       !isDir &&
+      pinnedPaths.has(node.canonicalRelativePath ?? node.relativePath);
+    const isActive =
+      (!isDir || navigationOnly) &&
       activeRelativePath !== null &&
       activeRelativePath === node.relativePath;
     const iconName = isDir
@@ -1518,7 +1635,14 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
 
     let cached = rowCache.get(node.key);
     let createdFresh = false;
-    if (!cached || cached.isDir !== isDir) {
+    if (
+      !cached ||
+      cached.node.kind !== node.kind ||
+      cached.node.linkState !== node.linkState ||
+      cached.node.readOnly !== node.readOnly ||
+      Boolean(cached.pinBtn) !==
+        Boolean(options.onTogglePinFile && canTogglePin(node))
+    ) {
       createdFresh = true;
       const rowEl = doc.createElement("div");
       rowEl.className = "aui-file-tree__row";
@@ -1546,17 +1670,32 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       const iconSlot = doc.createElement("span");
       iconSlot.className = "aui-file-tree__icon";
       iconSlot.setAttribute("aria-hidden", "true");
-      iconSlot.appendChild(
-        createIcon({
-          doc,
-          name: isDir
-            ? node.expanded
-              ? "folder-open"
-              : "folder"
-            : classifyFileIcon(node.name),
-          size: 15,
-        }),
-      );
+      iconSlot.appendChild(createIcon({ doc, name: iconName, size: 15 }));
+      if (node.linkState) {
+        iconSlot.appendChild(
+          createIcon({
+            doc,
+            name: "link",
+            size: 11,
+            className: "aui-file-tree__link",
+          }),
+        );
+        rowEl.dataset["linkState"] = node.linkState;
+      }
+      if (isBlocked(node)) selectBtn.setAttribute("aria-disabled", "true");
+      const status = [
+        node.linkState && linkLabels[node.linkState],
+        node.readOnly &&
+          !isBlocked(node) &&
+          (labels?.readOnlyEntry ?? "Read-only"),
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      if (status)
+        selectBtn.setAttribute("aria-describedby", describeAccess(status));
+      selectBtn.title = status
+        ? `${node.relativePath} · ${status}`
+        : node.relativePath;
 
       const nameSpan = doc.createElement("span");
       nameSpan.className = "aui-file-tree__name";
@@ -1566,39 +1705,51 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       statusSpan.hidden = true;
 
       selectBtn.append(chevronSlot, iconSlot, nameSpan, statusSpan);
-
-      const actionsEl = doc.createElement("span");
-      actionsEl.className = "aui-file-tree__actions";
-      actionsEl.setAttribute("role", "none");
+      if (node.readOnly && !isBlocked(node)) {
+        selectBtn.append(
+          createIcon({
+            doc,
+            name: "lock",
+            size: 13,
+            className: "aui-file-tree__readonly",
+          }),
+        );
+      }
 
       let pinBtn: HTMLButtonElement | null = null;
       let moreBtn: HTMLButtonElement | null = null;
+      rowEl.appendChild(selectBtn);
+      if (!navigationOnly) {
+        const actionsEl = doc.createElement("span");
+        actionsEl.className = "aui-file-tree__actions";
+        actionsEl.setAttribute("role", "none");
 
-      if (!isDir && !readOnly && options.onTogglePinFile) {
-        pinBtn = doc.createElement("button");
-        pinBtn.type = "button";
-        pinBtn.tabIndex = -1;
-        pinBtn.className = "aui-btn aui-btn--ghost aui-file-tree__pin-btn";
-        pinBtn.dataset["treeAction"] = "pin";
-        actionsEl.appendChild(pinBtn);
+        if (canTogglePin(node) && options.onTogglePinFile) {
+          pinBtn = doc.createElement("button");
+          pinBtn.type = "button";
+          pinBtn.tabIndex = -1;
+          pinBtn.className = "aui-btn aui-btn--ghost aui-file-tree__pin-btn";
+          pinBtn.dataset["treeAction"] = "pin";
+          actionsEl.appendChild(pinBtn);
+        }
+
+        moreBtn = doc.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.tabIndex = -1;
+        moreBtn.className = "aui-btn aui-btn--ghost aui-file-tree__more-btn";
+        moreBtn.dataset["treeAction"] = "more";
+        moreBtn.setAttribute("aria-haspopup", "menu");
+        setButtonIcon(
+          moreBtn,
+          "more",
+          labels?.rowActionsAria
+            ? labels.rowActionsAria(node.name)
+            : `Actions for ${node.name}`,
+        );
+        actionsEl.appendChild(moreBtn);
+
+        rowEl.appendChild(actionsEl);
       }
-
-      moreBtn = doc.createElement("button");
-      moreBtn.type = "button";
-      moreBtn.tabIndex = -1;
-      moreBtn.className = "aui-btn aui-btn--ghost aui-file-tree__more-btn";
-      moreBtn.dataset["treeAction"] = "more";
-      moreBtn.setAttribute("aria-haspopup", "menu");
-      setButtonIcon(
-        moreBtn,
-        "more",
-        labels?.rowActionsAria
-          ? labels.rowActionsAria(node.name)
-          : `Actions for ${node.name}`,
-      );
-      actionsEl.appendChild(moreBtn);
-
-      rowEl.append(selectBtn, actionsEl);
       cached = {
         rowEl,
         selectBtn,
@@ -1606,7 +1757,6 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
         iconSlot,
         nameSpan,
         statusSpan,
-        actionsEl,
         pinBtn,
         moreBtn,
         node,
@@ -1622,7 +1772,8 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     }
 
     cached.node = node;
-    const isRowDraggable = canMove && !inlineEdit && !hasActiveQuery;
+    const isRowDraggable =
+      canMove && writable && !inlineEdit && !hasActiveQuery;
     if (cached.rowEl.draggable !== isRowDraggable) {
       cached.rowEl.draggable = isRowDraggable;
     }
@@ -1642,9 +1793,6 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     const activeStr = String(isActive);
     if (cached.rowEl.dataset["active"] !== activeStr) {
       cached.rowEl.dataset["active"] = activeStr;
-    }
-    if (cached.selectBtn.title !== node.relativePath) {
-      cached.selectBtn.title = node.relativePath;
     }
 
     if (isDir) {
@@ -1668,16 +1816,8 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
 
     if (cached.iconName !== iconName) {
       cached.iconName = iconName;
-      cached.iconSlot.replaceChildren(
-        createIcon({
-          doc,
-          name: isDir
-            ? node.expanded
-              ? "folder-open"
-              : "folder"
-            : classifyFileIcon(node.name),
-          size: 15,
-        }),
+      cached.iconSlot.firstElementChild?.replaceWith(
+        createIcon({ doc, name: iconName, size: 15 }),
       );
     }
 
@@ -1895,10 +2035,10 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     const pinBtn = targetEl?.closest<HTMLButtonElement>(
       '[data-tree-action="pin"]',
     );
-    if (pinBtn && options.onTogglePinFile) {
+    if (pinBtn && canTogglePin(cached.node) && options.onTogglePinFile) {
       event.stopPropagation();
       clearActionError();
-      const rel = cached.node.relativePath;
+      const rel = cached.node.canonicalRelativePath ?? cached.node.relativePath;
       void Promise.resolve(
         options.onTogglePinFile(rel, !pinnedPaths.has(rel)),
       ).catch(showActionError);
@@ -1915,6 +2055,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     if (targetEl?.closest(".aui-file-tree__item")) {
       clearActionError();
       setRovingTabStop(cached.selectBtn);
+      if (isBlocked(cached.node)) return;
       if (cached.isDir) {
         void controller.toggleDirectory(cached.node.relativePath);
       } else {
@@ -1926,6 +2067,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
   });
 
   bag.listen(listEl, "contextmenu", (event: MouseEvent) => {
+    if (navigationOnly) return;
     const cached = lookupRowFromTarget(event.target);
     if (!cached) return;
     event.preventDefault();
@@ -1940,6 +2082,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     if (!cached) return;
     if (
       !canMove ||
+      !isWritable(cached.node) ||
       moveInFlight ||
       inlineEdit ||
       controller.getState().query.trim().length > 0 ||
@@ -1982,6 +2125,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       ? cached.node.relativePath
       : getTreeParentRelativePath(cached.node.relativePath);
     if (
+      !writableDestination(targetDir) ||
       !isValidTreeMoveTarget(
         activeDrag.relativePath,
         activeDrag.kind,
@@ -2007,7 +2151,10 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       ? cached.node.relativePath
       : getTreeParentRelativePath(cached.node.relativePath);
     clearDragState();
-    if (!isValidTreeMoveTarget(drag.relativePath, drag.kind, targetDir)) {
+    if (
+      !writableDestination(targetDir) ||
+      !isValidTreeMoveTarget(drag.relativePath, drag.kind, targetDir)
+    ) {
       return;
     }
     event.preventDefault();
@@ -2023,6 +2170,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
   });
 
   bag.listen(root, "contextmenu", (event: MouseEvent) => {
+    if (navigationOnly) return;
     const target = event.target as HTMLElement | null;
     if (
       target?.closest(".aui-file-tree__row") ||
@@ -2105,11 +2253,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
         if (cached.selectBtn === itemBtn) {
           event.preventDefault();
           event.stopPropagation();
-          void requestDeleteNode(
-            cached.node,
-            !supportsTrash || event.shiftKey,
-            itemBtn,
-          );
+          void requestDeleteNode(cached.node, event.shiftKey, itemBtn);
           return;
         }
       }
@@ -2128,6 +2272,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     }
 
     if (isContextMenuKey) {
+      if (navigationOnly) return;
       for (const cached of rowCache.values()) {
         if (cached.selectBtn === itemBtn) {
           event.preventDefault();
@@ -2174,6 +2319,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
 
     if (event.key === "ArrowRight" && isDir) {
       event.preventDefault();
+      if (itemBtn.getAttribute("aria-disabled") === "true") return;
       if (!isExpanded) {
         void controller.setDirectoryExpanded(relPath, true);
       } else {
@@ -2245,6 +2391,140 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       root.remove();
     },
   };
+}
+
+function createFileTreeStatus(doc: Document, labels?: FileTreeLabels) {
+  // Status banner
+  const statusBar = doc.createElement("div");
+  statusBar.className = "aui-file-nav__status";
+  statusBar.hidden = true;
+  const statusText = doc.createElement("span");
+  statusText.setAttribute("role", "status");
+  statusText.setAttribute("aria-live", "polite");
+  const retryBtn = doc.createElement("button");
+  retryBtn.type = "button";
+  retryBtn.className = "aui-btn aui-btn--ghost aui-file-nav__retry";
+  retryBtn.textContent = labels?.retry ?? "Retry";
+  retryBtn.hidden = true;
+  statusBar.append(statusText, retryBtn);
+  const syncDirectory = (state: WorkspaceFileTreeState) => {
+    const rootDir = state.rootDirState ?? state.dirCache.get("");
+    if (!rootDir || rootDir.status === "loading") {
+      statusBar.hidden = false;
+      statusText.setAttribute("aria-live", "off");
+      statusText.textContent = labels?.loading ?? "Loading files…";
+      retryBtn.hidden = true;
+    } else if (rootDir.status === "failed") {
+      statusBar.hidden = false;
+      statusText.setAttribute("aria-live", "polite");
+      statusText.textContent =
+        rootDir.error ??
+        labels?.loadDirectoryFailed ??
+        "Failed to load directory.";
+      retryBtn.hidden = false;
+    } else if (state.visibleNodes.length === 0) {
+      statusBar.hidden = false;
+      statusText.setAttribute("aria-live", "polite");
+      statusText.textContent = labels?.emptyDirectory ?? "No files";
+      retryBtn.hidden = true;
+    } else if (rootDir.truncated) {
+      statusBar.hidden = false;
+      statusText.setAttribute("aria-live", "polite");
+      statusText.textContent =
+        labels?.directoryTruncated ?? "Directory listing truncated";
+      retryBtn.hidden = true;
+    } else {
+      statusBar.hidden = true;
+      statusText.textContent = "";
+      retryBtn.hidden = true;
+    }
+  };
+  return { statusBar, statusText, retryBtn, syncDirectory };
+}
+
+export interface OpenFileBreadcrumbPickerOptions {
+  readonly trigger: HTMLButtonElement;
+  readonly relativePath: string;
+  readonly workspaceCwd: string;
+  readonly listDirectory: WorkspaceFileTreeControllerOptions["listDirectory"];
+  readonly onSelectFile: MountFileTreeOptions["onSelectFile"];
+  readonly labels?: FileTreeLabels;
+}
+
+export function openFileBreadcrumbPicker(
+  options: OpenFileBreadcrumbPickerOptions,
+): Destroyable {
+  const { trigger, relativePath, labels } = options;
+  const doc = getOwnerDocument(trigger);
+  const win = getOwnerWindow(trigger);
+  const bag = new DisposeBag();
+  const parent = getTreeParentRelativePath(relativePath);
+  const controller = createWorkspaceFileTreeController({
+    workspaceCwd: options.workspaceCwd,
+    rootRelativePath: parent,
+    listDirectory: options.listDirectory,
+    initialPrefs: { showHidden: true },
+  });
+  bag.add(controller);
+  const { statusBar, retryBtn, syncDirectory } = createFileTreeStatus(
+    doc,
+    labels,
+  );
+  const popover = createPopover({
+    trigger,
+    content: statusBar,
+    side: "bottom",
+    align: "start",
+    sideOffset: 2,
+    onOpenChange(open) {
+      if (!open) bag.destroy();
+    },
+  });
+  bag.add(popover);
+  popover.surface.classList.add("aui-file-breadcrumb-picker");
+  // The portal can outlive a parked tab or a segment scrolled out of view.
+  if (typeof win.IntersectionObserver === "function") {
+    const observer = new win.IntersectionObserver(([entry]) => {
+      if (entry && !entry.isIntersecting) bag.destroy();
+    });
+    observer.observe(trigger);
+    bag.add(() => observer.disconnect());
+  }
+  const tree = mountFileTree({
+    container: popover.surface,
+    controller,
+    activeRelativePath: relativePath,
+    picker: true,
+    labels: {
+      ...labels,
+      treeAria: labels?.treeAria ?? (parent || options.workspaceCwd),
+    },
+    onSelectFile(path) {
+      popover.behavior.close("selection");
+      if (trigger.isConnected) trigger.focus({ preventScroll: true });
+      return options.onSelectFile(path);
+    },
+  });
+  bag.add(tree);
+  const loadSiblings = async () => {
+    await controller.loadDirectory(parent);
+    if (bag.isDestroyed) return;
+    const state = controller.getState();
+    const selected = state.visibleNodes.find(
+      (node) => node.relativePath === relativePath,
+    );
+    if (selected?.kind === "directory" && !isBlocked(selected)) {
+      void controller.setDirectoryExpanded(relativePath, true);
+    }
+    const target = selected ?? state.visibleNodes[0];
+    if (target) tree.focusPath(target.relativePath);
+    else if (!retryBtn.hidden) retryBtn.focus();
+  };
+  bag.add(controller.subscribe(() => syncDirectory(controller.getState())));
+  bag.listen(retryBtn, "click", () => void loadSiblings());
+  popover.behavior.open();
+  void loadSiblings();
+  return bag;
 }
 
 export function mountFileNavigator(
@@ -2431,18 +2711,8 @@ export function mountFileNavigator(
     searchInput.focus({ preventScroll: true });
   });
 
-  // Status banner
-  const statusBar = doc.createElement("div");
-  statusBar.className = "aui-file-nav__status";
-  statusBar.hidden = true;
-  const statusText = doc.createElement("span");
-  statusText.setAttribute("role", "status");
-  statusText.setAttribute("aria-live", "polite");
-  const retryBtn = doc.createElement("button");
-  retryBtn.type = "button";
-  retryBtn.className = "aui-btn aui-btn--ghost aui-file-nav__retry";
-  retryBtn.textContent = labels?.retry ?? "Retry";
-  retryBtn.hidden = true;
+  const { statusBar, statusText, retryBtn, syncDirectory } =
+    createFileTreeStatus(doc, labels);
   bag.listen(retryBtn, "click", () => {
     const state = controller.getState();
     if (state.query.trim()) {
@@ -2451,7 +2721,6 @@ export function mountFileNavigator(
       void controller.loadDirectory("", { force: true });
     }
   });
-  statusBar.append(statusText, retryBtn);
 
   // Scrollable tree container
   const treeHost = doc.createElement("div");
@@ -2825,36 +3094,7 @@ export function mountFileNavigator(
       return;
     }
 
-    const rootDir = state.rootDirState ?? state.dirCache.get("");
-    if (!rootDir || rootDir.status === "loading") {
-      statusBar.hidden = false;
-      statusText.setAttribute("aria-live", "off");
-      statusText.textContent = labels?.loading ?? "Loading files…";
-      retryBtn.hidden = true;
-    } else if (rootDir.status === "failed") {
-      statusBar.hidden = false;
-      statusText.setAttribute("aria-live", "polite");
-      statusText.textContent =
-        rootDir.error ??
-        labels?.loadDirectoryFailed ??
-        "Failed to load directory.";
-      retryBtn.hidden = false;
-    } else if (state.visibleNodes.length === 0) {
-      statusBar.hidden = false;
-      statusText.setAttribute("aria-live", "polite");
-      statusText.textContent = labels?.emptyDirectory ?? "No files";
-      retryBtn.hidden = true;
-    } else if (rootDir.truncated) {
-      statusBar.hidden = false;
-      statusText.setAttribute("aria-live", "polite");
-      statusText.textContent =
-        labels?.directoryTruncated ?? "Directory listing truncated";
-      retryBtn.hidden = true;
-    } else {
-      statusBar.hidden = true;
-      statusText.textContent = "";
-      retryBtn.hidden = true;
-    }
+    syncDirectory(state);
   };
 
   const bindController = (nextController: WorkspaceFileTreeController) => {

@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 import { chromium } from 'playwright-core';
+import {
+  deleteWorkspaceEntry,
+  listWorkspaceDirectory,
+  readWorkspaceFile,
+  writeWorkspaceFile,
+} from '../../core/dist/state/workspace-files.js';
 import { CARD_HTML, VIEWER_HTML, WORKBENCH_HTML } from '../../host-mcp/dist/generated/ui-assets.js';
 
 const screenshotDir = process.env.AUDIT_SCREENSHOT_DIR
@@ -3786,6 +3793,221 @@ test('Right-dock CompanionDock (Side Chat + Files + per-file tabs), Pinned sessi
     .waitFor();
 
   env.assertZeroTokenConsoleLeak();
+});
+
+async function mountLinkedFiles(t) {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'agy-linked-tree-')));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const ws = join(base, 'work');
+  const outside = join(base, 'library');
+  const linked = '.references/pretty-aui';
+  const kind = process.platform === 'win32' ? 'junction' : 'dir';
+  mkdirSync(join(ws, '.references', 'docs'), { recursive: true });
+  mkdirSync(join(ws, '.references', 'tools'));
+  const longName = 'example-'.repeat(16) + 'notes.md';
+  writeFileSync(join(ws, '.references', 'docs', longName), '# Example');
+  mkdirSync(join(ws, 'src'));
+  mkdirSync(outside);
+  mkdirSync(join(outside, 'packages'));
+  writeFileSync(join(outside, 'CONTRIBUTING.md'), '# Contributing');
+  writeFileSync(join(outside, 'package.json'), '{}');
+  writeFileSync(join(outside, 'README.md'), '# Linked project\n');
+  writeFileSync(join(ws, 'src', 'note.txt'), 'Original');
+  writeFileSync(join(ws, 'src', 'task #2.txt'), 'Next task');
+  symlinkSync(outside, join(ws, linked), kind);
+  symlinkSync(ws, join(outside, 'back'), kind);
+  symlinkSync(join(ws, 'src'), join(ws, 'alias'), kind);
+  mkdirSync(join(ws, 'routes'));
+  symlinkSync(join(ws, 'src'), join(ws, 'routes', 'source'), kind);
+  const fixture = buildSampleWorkbenchFixture({ entrypoint: 'aux_pane' });
+  fixture.snapshot.defaultWorkspaceCwd = ws;
+  fixture.snapshot.conversationWorkspaceCwd = ws;
+  fixture.snapshot.workspaces[0].path = ws;
+  fixture.snapshot.workspaceGroups[0].cwd = ws;
+  const env = await mountIframeApp(t, {
+    rawHtml: WORKBENCH_HTML,
+    bootNonce: 'bn_linked',
+    launchTicket: 'lt_linked',
+    expectedViewClass: 'workbench',
+    leaseScope: 'workbench',
+    entrypoint: 'aux_pane',
+    viewport: { width: 720, height: 720 },
+    theme: 'dark',
+    initialResultPayload: {
+      mode: 'boot', protocolVersion: 2, launchTicket: 'lt_linked', initialView: 'files',
+    },
+    onToolCall: (name, args) => {
+      const options = { canonicalRoot: ws, relativePath: args.relativePath, followWorkspaceLinks: true };
+      if (name === 'app_list_workspace_directory') return listWorkspaceDirectory(options);
+      if (name === 'app_read_workspace_file') return readWorkspaceFile({ ...options, mode: args.mode });
+      if (name === 'app_write_workspace_file') {
+        return writeWorkspaceFile({ ...options, content: args.content, expectedSha256: args.expectedSha256 });
+      }
+      if (name === 'app_delete_workspace_entry') {
+        assert.equal(args.permanent, true);
+        const linkOnly = args.relativePath === linked || args.relativePath === 'alias';
+        assert.ok(linkOnly || args.relativePath === 'routes');
+        assert.equal(Boolean(args.linkOnly), linkOnly);
+        return deleteWorkspaceEntry({ ...options, permanent: true, linkOnly });
+      }
+      return fixture.handleCall(name, args);
+    },
+  });
+  const { frame, page } = env;
+  page.setDefaultTimeout(8000);
+  const row = (rel) => frame.locator(`.aui-file-tree__item[data-path="${rel}"]:visible`);
+  const active = frame.locator('.aui-dock__panel:not([hidden])');
+  const crumbs = active.locator('nav.aui-file-viewer__breadcrumbs button');
+  const picker = frame.locator('.aui-file-breadcrumb-picker:visible');
+  const item = (rel) => picker.locator(`[role="treeitem"][data-path="${rel}"]`);
+  return { ...env, ws, linked, outside, longName, active, crumbs, picker, item, row };
+}
+
+test('Extra Files follows directory links, keeps external previews read-only and removes only the link', async (t) => {
+  const { frame, page, rpcCalls, ws, linked, outside, longName, active, crumbs, picker, item, row, assertZeroTokenConsoleLeak } =
+    await mountLinkedFiles(t);
+  await row('.references').click();
+  const link = row(linked);
+  await link.locator('.aui-file-tree__link').waitFor();
+  await link.click();
+  await row(linked + '/back').waitFor();
+  assert.equal(await row(linked + '/back').getAttribute('aria-disabled'), 'true');
+  assert.ok(!rpcCalls.some((call) => call.name === 'app_read_workspace_file'));
+  await row(linked + '/README.md').locator('.aui-file-tree__readonly').waitFor();
+  await row(linked + '/README.md').click();
+  await active.locator('.aui-md', { hasText: 'Linked project' }).waitFor();
+  assert.equal(await active.locator('.aui-file-viewer__path-label').getAttribute('title'), linked + '/README.md');
+  assert.ok(await active.locator('[data-viewer-action="toggle-mode"]').isDisabled());
+  assert.deepEqual(await crumbs.allTextContents(), ['.references', 'pretty-aui', 'README.md']);
+  assert.deepEqual(await crumbs.evaluateAll((buttons) => buttons.map((b) => b.tabIndex)), [-1, -1, 0]);
+  await crumbs.nth(1).click();
+  await item(linked + '/README.md').locator('.aui-file-tree__readonly').waitFor();
+  assert.equal(await item(linked + '/back').getAttribute('aria-disabled'), 'true');
+  assert.equal(await item(linked).getAttribute('aria-expanded'), 'true');
+  assert.ok(await item(linked).evaluate((button) => button.matches(':focus')));
+  assert.ok(await item(linked + '/CONTRIBUTING.md').locator('.aui-file-tree__name')
+    .evaluate((el) => el.scrollWidth === el.clientWidth));
+  if (screenshotDir) await page.screenshot({ path: join(screenshotDir, 'breadcrumbs.png') });
+  const expandedWidth = (await picker.boundingBox()).width;
+  await page.keyboard.press('ArrowLeft');
+  await item(linked + '/README.md').waitFor({ state: 'hidden' });
+  assert.ok((await picker.boundingBox()).width < expandedWidth);
+  await item('.references/docs').click();
+  const longItem = item('.references/docs/' + longName);
+  await longItem.waitFor();
+  await picker.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  assert.ok(await picker.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    return box.width > 360 && box.left >= 0 && box.right <= innerWidth && el.scrollWidth === el.clientWidth;
+  }));
+  assert.ok(await longItem.locator('.aui-file-tree__name').evaluate((el) => el.scrollWidth > el.clientWidth));
+  await page.keyboard.press('Escape');
+  await picker.waitFor({ state: 'hidden' });
+  assert.ok(await crumbs.nth(1).evaluate((button) => button.matches(':focus')));
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowDown');
+  await item(linked + '/README.md').waitFor();
+  assert.equal(await item(linked + '/README.md').getAttribute('aria-current'), 'page');
+  await active.locator('.aui-md').click({ position: { x: 10, y: 10 } });
+  await picker.waitFor({ state: 'hidden' });
+  await page.setViewportSize({ width: 330, height: 600 });
+  assert.ok(await crumbs.last().evaluate((button) => {
+    const nav = button.closest('nav');
+    const bounds = nav.getBoundingClientRect();
+    const file = button.getBoundingClientRect();
+    return nav.scrollWidth > nav.clientWidth && file.left >= bounds.left && file.right <= bounds.right;
+  }));
+  await crumbs.last().focus();
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.press('ArrowLeft');
+  await page.keyboard.press('Enter');
+  await item('.references').waitFor();
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 720, height: 720 });
+  await frame.locator('.aui-dock__chip[data-active="true"]').click({ button: 'right' });
+  const menu = frame.locator('.aui-menu:visible');
+  await menu.locator('[data-menu-id="reveal-in-files"]').waitFor();
+  assert.equal(await menu.locator('[data-menu-id="toggle-pin"], [data-menu-id="rename"], [data-menu-id="save"]').count(), 0);
+  await page.keyboard.press('Escape');
+  if (!(await link.isVisible())) await active.locator('[data-files-navigator-toggle]').click();
+  await link.waitFor();
+  if (screenshotDir) await page.screenshot({ path: join(screenshotDir, 'linked-tree.png') });
+  await link.click({ button: 'right' });
+  await menu.locator('[data-menu-id="delete"]').click();
+  await frame.locator('dialog.aui-file-tree__confirm-dialog[open] [data-confirm-action="delete"]').click();
+  await link.waitFor({ state: 'hidden' });
+  assert.equal(existsSync(join(ws, linked)), false);
+  assert.equal(readFileSync(join(outside, 'README.md'), 'utf8'), '# Linked project\n');
+  assertZeroTokenConsoleLeak();
+});
+
+test('Extra Files preserves shared dirty and clean editors after removing their directory alias', async (t) => {
+  const { frame, rpcCalls, ws, active, crumbs, item, row, assertZeroTokenConsoleLeak } = await mountLinkedFiles(t);
+  await row('alias').click();
+  await row('alias/note.txt').click();
+  const editor = active.locator('textarea.aui-file-viewer__editor');
+  await editor.fill('Through alias');
+  await frame.locator('.aui-dock__chip[data-active="true"][data-dirty="true"]').waitFor();
+  const pathLabel = active.locator('.aui-file-viewer__path-label');
+  assert.equal(await pathLabel.getAttribute('title'), 'alias/note.txt');
+  await crumbs.last().click();
+  await item('alias/task #2.txt').click();
+  await active.locator('.aui-file-viewer__path-label[title="alias/task #2.txt"]').waitFor();
+  assert.equal(await editor.inputValue(), 'Next task');
+  assert.ok(await crumbs.last().evaluate((button) => button.matches(':focus')));
+  await crumbs.last().click();
+  await item('alias/note.txt').click();
+  await active.locator('.aui-file-viewer__path-label[title="alias/note.txt"]').waitFor();
+  assert.equal(await editor.inputValue(), 'Through alias');
+  assert.ok(await crumbs.last().evaluate((button) => button.matches(':focus')));
+  await frame.locator('[role="tab"][data-value="files"]').click();
+  await row('src').click();
+  await row('src/note.txt').click();
+  await active.locator('.aui-file-viewer__path-label[title="src/note.txt"]').waitFor();
+  assert.equal(await editor.inputValue(), 'Through alias');
+  await frame.locator('[role="tab"][data-value="files"]').click();
+  await row('alias/note.txt').click();
+  await active.locator('.aui-file-viewer__path-label[title="alias/note.txt"]').waitFor();
+  assert.equal(await frame.locator('.aui-dock__chip', { hasText: 'note.txt' }).count(), 1);
+  assert.equal(await editor.inputValue(), 'Through alias');
+  assert.equal(rpcCalls.filter((call) => call.name === 'app_read_workspace_file').length, 2);
+  await frame.locator('[role="tab"][data-value="files"]').click();
+  await row('alias').click({ button: 'right' });
+  await frame.locator('.aui-menu:visible [data-menu-id="delete"]').click();
+  await frame.locator('.aui-file-tree__confirm-dialog[open] [data-confirm-action="delete"]').click();
+  await row('alias').waitFor({ state: 'hidden' });
+  assert.equal(existsSync(join(ws, 'alias')), false);
+  assert.equal(await frame.locator('dialog[open]').count(), 0);
+  const chip = (name) => frame.locator('.aui-dock__chip', { hasText: name });
+  await chip('task #2.txt').click();
+  assert.equal(await pathLabel.getAttribute('title'), 'src/task #2.txt');
+  assert.equal(await editor.inputValue(), 'Next task');
+  await chip('note.txt').click();
+  assert.equal(await pathLabel.getAttribute('title'), 'src/note.txt');
+  assert.equal(await editor.inputValue(), 'Through alias');
+  await editor.press('ControlOrMeta+s');
+  await frame.locator('.aui-dock__chip[data-active="true"][data-dirty="false"]').waitFor();
+  assert.equal(readFileSync(join(ws, 'src', 'note.txt'), 'utf8'), 'Through alias');
+  assertZeroTokenConsoleLeak();
+});
+
+test('Extra Files keeps a dirty target outside a deleted directory containing its alias', async (t) => {
+  const { frame, ws, active, row } = await mountLinkedFiles(t);
+  await row('routes').click();
+  await row('routes/source').click();
+  await row('routes/source/note.txt').click();
+  const editor = active.locator('textarea.aui-file-viewer__editor');
+  await editor.fill('Keep this change');
+  await frame.locator('[role="tab"][data-value="files"]').click();
+  await row('routes').click({ button: 'right' });
+  await frame.locator('.aui-menu:visible [data-menu-id="delete"]').click();
+  await frame.locator('.aui-file-tree__confirm-dialog[open] [data-confirm-action="delete"]').click();
+  await row('routes').waitFor({ state: 'hidden' });
+  assert.equal(existsSync(join(ws, 'routes')), false);
+  assert.equal(readFileSync(join(ws, 'src', 'note.txt'), 'utf8'), 'Original');
+  await frame.locator('.aui-dock__chip[data-dirty="true"]', { hasText: 'note.txt' }).click();
+  assert.equal(await active.locator('.aui-file-viewer__path-label').getAttribute('title'), 'src/note.txt');
+  assert.equal(await editor.inputValue(), 'Keep this change');
 });
 
 test('Extra Files entrypoint (initialView="files"): opens workspace pinned files + inline tree and stays on Files when resized from wide to narrow (<768px) and back', async (t) => {

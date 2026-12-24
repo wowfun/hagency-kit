@@ -10,7 +10,6 @@ import {
 import type {
   ContextSeedCommit,
   ContextSeedPreview,
-  CreateWorkspaceEntryResult,
   DeleteWorkspaceEntryResult,
   ListHostDirectoryResult,
   ListSlashItemsResult,
@@ -92,6 +91,8 @@ import {
 import {
   mountFileNavigator,
   mountFilesPage,
+  openFileBreadcrumbPicker,
+  type FileTreeDeleteOptions,
   type FileTreeMutationCallbacks,
   type MountedFileNavigator,
   type MountedFilesPage,
@@ -491,7 +492,11 @@ export function PanelApp(
   interface OpenFileTabRecord {
     tabId: string;
     workspaceCwd: string;
+    /** Current navigation route for breadcrumbs, copy and relative links. */
     relativePath: string;
+    /** Editor identity for tabs, pins and saves. External previews keep their logical route. */
+    targetRelativePath: string;
+    readOnly: boolean;
     readonly hostEl: HTMLDivElement;
     viewer: MountedFileViewer;
     loadGeneration: number;
@@ -3277,6 +3282,10 @@ export function PanelApp(
     );
   }
 
+  function isFileRecordPinned(rec: OpenFileTabRecord): boolean {
+    return isWorkspaceFilePinned(rec.workspaceCwd, rec.targetRelativePath);
+  }
+
   function getPinnedPathsForWorkspace(workspaceCwd: string | null): ReadonlySet<string> {
     const set = new Set<string>();
     if (!workspaceCwd) return set;
@@ -3308,13 +3317,13 @@ export function PanelApp(
     const mountedIds = new Set(companionDock?.getTabIds() ?? []);
     for (const tabId of mountedIds) {
       const rec = fileTabsById.get(tabId);
-      if (rec && isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath)) {
+      if (rec && isFileRecordPinned(rec)) {
         openPinnedFileTabIds.add(tabId);
       }
     }
     for (const tabId of Array.from(openPinnedFileTabIds)) {
       const rec = fileTabsById.get(tabId);
-      if (!rec || !isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath)) {
+      if (!rec || !isFileRecordPinned(rec)) {
         openPinnedFileTabIds.delete(tabId);
         // Keep unpinned file open in the current session's tabOrder if it was visible here
         if (mountedIds.has(tabId) && activePrimaryContextKey) {
@@ -3338,7 +3347,7 @@ export function PanelApp(
     }
     for (const rec of fileTabsById.values()) {
       companionDock?.updateTab(rec.tabId, {
-        pinned: isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath),
+        pinned: isFileRecordPinned(rec),
       });
     }
   }
@@ -3374,37 +3383,50 @@ export function PanelApp(
     syncPinnedFilesUi();
   }
 
+  function setFileDisplayPath(rec: OpenFileTabRecord, path: string) {
+    if (rec.relativePath === path) return;
+    rec.relativePath = path;
+    rec.viewer.setRelativePath(path);
+    const fileName = path.split('/').at(-1) || path;
+    companionDock?.updateTab(rec.tabId, {
+      label: fileName,
+      title: `${path} · ${rec.workspaceCwd}`,
+      icon: classifyFileIcon(fileName),
+      pinned: isFileRecordPinned(rec),
+    });
+    if (inlineNavigator && getActiveFileTabRecord() === rec) inlineNavigator.setActivePath(path);
+  }
+
   function remapOpenFileTabsForRename(
     workspaceCwd: string,
     oldRelativePath: string,
     newRelativePath: string,
     kind: 'file' | 'directory',
+    logicalOld: string,
+    logicalNew: string,
   ): void {
     const wsKey = normalizeClientWorkspaceKey(workspaceCwd);
     const oldRel = normalizeClientRelativePath(oldRelativePath);
     const newRel = normalizeClientRelativePath(newRelativePath);
     if (!wsKey || !oldRel || !newRel || oldRel === newRel) return;
 
-    const affected: Array<{
-      readonly rec: OpenFileTabRecord;
-      readonly nextRel: string;
-    }> = [];
-    for (const rec of fileTabsById.values()) {
+    const remap = (path: string, from: string, to: string) => {
+      if (path === from) return to;
+      if (kind === 'directory' && path.startsWith(`${from}/`)) return to + path.slice(from.length);
+      return path;
+    };
+    for (const rec of Array.from(fileTabsById.values())) {
       if (normalizeClientWorkspaceKey(rec.workspaceCwd) !== wsKey) continue;
-      if (rec.relativePath === oldRel) {
-        affected.push({ rec, nextRel: newRel });
-      } else if (kind === 'directory' && rec.relativePath.startsWith(`${oldRel}/`)) {
-        affected.push({
-          rec,
-          nextRel: `${newRel}${rec.relativePath.slice(oldRel.length)}`,
-        });
+      const original = rec.targetRelativePath;
+      const canonical = remap(original, oldRel, newRel);
+      let nextRel = remap(rec.relativePath, logicalOld, logicalNew);
+      if (nextRel === rec.relativePath) {
+        if (canonical === original) continue;
+        nextRel = canonical;
       }
-    }
-    if (affected.length === 0) return;
-
-    for (const { rec, nextRel } of affected) {
+      rec.targetRelativePath = canonical;
       const oldTabId = rec.tabId;
-      const nextTabId = makeCanonicalFileTabId(rec.workspaceCwd, nextRel);
+      const nextTabId = makeCanonicalFileTabId(rec.workspaceCwd, canonical);
       const wasMounted = companionDock?.getTabIds().includes(oldTabId) ?? false;
       const wasActive = companionDock?.getActiveTabId() === oldTabId;
       const wasPinnedOpen = openPinnedFileTabIds.has(oldTabId);
@@ -3433,7 +3455,7 @@ export function PanelApp(
         rec.tabId = nextTabId;
         rec.relativePath = nextRel;
         fileTabsById.set(nextTabId, rec);
-        if (wasPinnedOpen || isWorkspaceFilePinned(rec.workspaceCwd, nextRel)) {
+        if (wasPinnedOpen || isFileRecordPinned(rec)) {
           openPinnedFileTabIds.add(nextTabId);
         }
         rec.viewer.setRelativePath(nextRel);
@@ -3443,17 +3465,7 @@ export function PanelApp(
           fileTabsParkHost.appendChild(rec.hostEl);
         }
       } else {
-        rec.relativePath = nextRel;
-        rec.viewer.setRelativePath(nextRel);
-        if (wasMounted) {
-          const fileName = nextRel.split('/').at(-1) || nextRel;
-          companionDock?.updateTab(nextTabId, {
-            label: fileName,
-            title: `${nextRel} · ${rec.workspaceCwd}`,
-            icon: classifyFileIcon(fileName),
-            pinned: isWorkspaceFilePinned(rec.workspaceCwd, nextRel),
-          });
-        }
+        setFileDisplayPath(rec, nextRel);
       }
     }
 
@@ -3510,59 +3522,66 @@ export function PanelApp(
       pinnedFiles = [...renamed.pinnedFiles];
     }
 
-    remapOpenFileTabsForRename(effectiveWs, effectiveOld, effectiveNew, effectiveKind);
+    remapOpenFileTabsForRename(
+      effectiveWs, effectiveOld, effectiveNew, effectiveKind, oldRelativePath, newRelativePath,
+    );
 
     const controller = getOrCreateFileController(workspaceCwd);
-    const oldParent = getTreeParentRelativePath(effectiveOld);
-    const newParent = getTreeParentRelativePath(effectiveNew);
+    const oldParent = getTreeParentRelativePath(oldRelativePath);
+    const newParent = getTreeParentRelativePath(newRelativePath);
     if (effectiveKind === 'directory') {
-      controller.renameDirectoryPrefix(effectiveOld, effectiveNew);
-    }
-    await controller.loadDirectory(oldParent, { force: true });
-    if (newParent !== oldParent) {
-      if (newParent) {
-        await controller.setDirectoryExpanded(newParent, true);
+      controller.renameDirectoryPrefix(oldRelativePath, newRelativePath);
+      if (effectiveOld !== oldRelativePath) {
+        controller.renameDirectoryPrefix(effectiveOld, effectiveNew);
       }
-      await controller.loadDirectory(newParent, { force: true });
+    }
+    if (newParent && newParent !== oldParent) {
+      await controller.setDirectoryExpanded(newParent, true);
     }
     if (
-      effectiveKind === 'directory' &&
-      controller.getState().expandedDirs.has(effectiveNew)
+      effectiveOld !== oldRelativePath ||
+      effectiveNew !== newRelativePath ||
+      (effectiveKind === 'directory' && controller.getState().expandedDirs.has(newRelativePath))
     ) {
       await controller.refreshAllExpanded();
+    } else {
+      await controller.loadDirectory(oldParent, { force: true });
+      if (newParent !== oldParent) await controller.loadDirectory(newParent, { force: true });
     }
     syncPinnedFilesUi();
     invalidateSlashItemsCache({ cwd: effectiveWs });
-    return effectiveNew;
+    return newRelativePath;
   }
 
-  function findOpenFileTabsMatchingPath(
-    workspaceCwd: string,
-    targetRelativePath: string,
-    kind: 'file' | 'directory',
-  ): OpenFileTabRecord[] {
+  function pathMatchesEntry(path: string, entry: string, kind: FileTreeEntryKind): boolean {
+    return path === entry || (kind === 'directory' && path.startsWith(entry + '/'));
+  }
+
+  function tabsInWorkspace(workspaceCwd: string): OpenFileTabRecord[] {
     const wsKey = normalizeClientWorkspaceKey(workspaceCwd);
-    const targetRel = normalizeClientRelativePath(targetRelativePath);
-    if (!wsKey || !targetRel) return [];
-    const matched: OpenFileTabRecord[] = [];
-    for (const rec of fileTabsById.values()) {
-      if (normalizeClientWorkspaceKey(rec.workspaceCwd) !== wsKey) continue;
-      if (
-        rec.relativePath === targetRel ||
-        (kind === 'directory' && rec.relativePath.startsWith(`${targetRel}/`))
+    return Array.from(fileTabsById.values()).filter(
+      (rec) => normalizeClientWorkspaceKey(rec.workspaceCwd) === wsKey,
+    );
+  }
+
+  function reconcileDeletedEntry(
+    workspaceCwd: string,
+    deletedPath: string,
+    logicalPath: string,
+    kind: FileTreeEntryKind,
+  ): void {
+    const toClose: OpenFileTabRecord[] = [];
+    for (const rec of tabsInWorkspace(workspaceCwd)) {
+      if (pathMatchesEntry(rec.targetRelativePath, deletedPath, kind)) {
+        toClose.push(rec);
+      } else if (
+        pathMatchesEntry(rec.relativePath, logicalPath, kind) ||
+        pathMatchesEntry(rec.relativePath, deletedPath, kind)
       ) {
-        matched.push(rec);
+        // Only the navigation route disappeared. The shared buffer still owns its target.
+        setFileDisplayPath(rec, rec.targetRelativePath);
       }
     }
-    return matched;
-  }
-
-  function closeOpenFileTabsForDeletedPath(
-    workspaceCwd: string,
-    deletedRelativePath: string,
-    kind: 'file' | 'directory',
-  ): void {
-    const toClose = findOpenFileTabsMatchingPath(workspaceCwd, deletedRelativePath, kind);
     if (toClose.length === 0) return;
 
     for (const rec of toClose) {
@@ -3592,14 +3611,15 @@ export function PanelApp(
     workspaceCwd: string,
     relativePath: string,
     kind: FileTreeEntryKind,
-    opts: { readonly permanent: boolean },
+    opts: FileTreeDeleteOptions,
   ): Promise<void> {
     const effectiveMatchKind: 'file' | 'directory' = kind === 'directory' ? 'directory' : 'file';
-    const dirtyTabs = findOpenFileTabsMatchingPath(
-      workspaceCwd,
-      relativePath,
-      effectiveMatchKind,
-    ).filter((rec) => rec.viewer.isDirty());
+    const controller = fileControllersByWsKey.get(normalizeClientWorkspaceKey(workspaceCwd));
+    const entry = getCachedTreeEntry(workspaceCwd, relativePath);
+    const target = opts.linkOnly ? relativePath : entry?.canonicalRelativePath ?? relativePath;
+    const dirtyTabs = tabsInWorkspace(workspaceCwd).filter(
+      (rec) => pathMatchesEntry(rec.targetRelativePath, target, effectiveMatchKind) && rec.viewer.isDirty(),
+    );
     const prevActiveTabId = companionDock?.getActiveTabId() ?? null;
     for (const rec of dirtyTabs) {
       if (companionDock && !companionDock.getTabIds().includes(rec.tabId)) {
@@ -3617,6 +3637,7 @@ export function PanelApp(
       cwd: workspaceCwd,
       relativePath,
       permanent: opts.permanent,
+      ...(opts.linkOnly ? { linkOnly: true } : {}),
     });
     if (res.isError) {
       throw new Error(parseWorkspaceFileError(res).message);
@@ -3624,7 +3645,7 @@ export function PanelApp(
     const deleted = res.structuredContent as unknown as DeleteWorkspaceEntryResult | undefined;
     const effectiveWs = deleted?.workspaceCwd ?? workspaceCwd;
     const effectiveRel = deleted?.relativePath ?? relativePath;
-    const effectiveKind = deleted?.kind ?? effectiveMatchKind;
+    const effectiveKind = opts.linkOnly ? effectiveMatchKind : deleted?.kind ?? effectiveMatchKind;
 
     if (typeof deleted?.stateRevision === 'number') {
       acceptDaemonRevision(deleted.daemonInstanceId, deleted.stateRevision);
@@ -3633,7 +3654,7 @@ export function PanelApp(
       pinnedFiles = [...deleted.pinnedFiles];
     }
 
-    closeOpenFileTabsForDeletedPath(effectiveWs, effectiveRel, effectiveKind);
+    reconcileDeletedEntry(effectiveWs, effectiveRel, relativePath, effectiveKind);
     if (
       dirtyTabs.length > 0 &&
       prevActiveTabId &&
@@ -3644,14 +3665,15 @@ export function PanelApp(
       companionDock.selectTab(prevActiveTabId);
     }
 
-    const controller =
-      fileControllersByWsKey.get(normalizeClientWorkspaceKey(effectiveWs)) ??
-      fileControllersByWsKey.get(normalizeClientWorkspaceKey(workspaceCwd));
     if (controller) {
       if (effectiveKind === 'directory') {
         controller.removeDirectoryPrefix(effectiveRel);
+        if (effectiveRel !== relativePath) controller.removeDirectoryPrefix(relativePath);
       }
-      await controller.loadDirectory(getTreeParentRelativePath(effectiveRel), { force: true });
+      await controller.loadDirectory(getTreeParentRelativePath(relativePath), { force: true });
+      if (effectiveRel !== relativePath) {
+        await controller.loadDirectory(getTreeParentRelativePath(effectiveRel), { force: true });
+      }
     }
 
     syncPinnedFilesUi();
@@ -3682,16 +3704,14 @@ export function PanelApp(
         if (res.isError) {
           throw new Error(parseWorkspaceFileError(res).message);
         }
-        const created = res.structuredContent as unknown as CreateWorkspaceEntryResult | undefined;
-        const createdRel = created?.relativePath ?? relativePath;
         const controller = getOrCreateFileController(ws);
         await controller.loadDirectory(parentRel, { force: true });
         if (name.includes('/')) {
-          await controller.revealPath(createdRel);
+          await controller.revealPath(relativePath);
         }
-        void openWorkspaceFileTab(ws, createdRel);
+        void openWorkspaceFileTab(ws, relativePath);
         invalidateSlashItemsCache({ cwd: ws });
-        return createdRel;
+        return relativePath;
       },
       onCreateFolder: async (parentRel, name) => {
         const ws = getTargetWorkspaceCwd();
@@ -3703,15 +3723,13 @@ export function PanelApp(
         if (res.isError) {
           throw new Error(parseWorkspaceFileError(res).message);
         }
-        const created = res.structuredContent as unknown as CreateWorkspaceEntryResult | undefined;
-        const createdRel = created?.relativePath ?? relativePath;
         const controller = getOrCreateFileController(ws);
         await controller.loadDirectory(parentRel, { force: true });
         if (name.includes('/')) {
-          await controller.revealPath(createdRel);
+          await controller.revealPath(relativePath);
         }
         invalidateSlashItemsCache({ cwd: ws });
-        return createdRel;
+        return relativePath;
       },
       onRename: (oldRel, newRel, kind) =>
         renameOrMoveWorkspaceEntry(getTargetWorkspaceCwd(), oldRel, newRel, kind),
@@ -3757,6 +3775,23 @@ export function PanelApp(
     return match?.distinguishingSuffix || match?.name || workspaceCwd;
   }
 
+  async function listFileTreeDirectory(workspaceCwd: string, relativePath: string) {
+    const res = await app.callActionTool('app_list_workspace_directory', {
+      cwd: workspaceCwd,
+      ...(relativePath ? { relativePath } : {}),
+    });
+    if (res.isError) {
+      throw new Error(parseWorkspaceFileError(res).message);
+    }
+    const raw = res.structuredContent as unknown as ListWorkspaceDirectoryResult | undefined;
+    return {
+      workspaceCwd: raw?.workspaceCwd ?? workspaceCwd,
+      relativePath: raw?.relativePath ?? relativePath,
+      entries: raw?.entries ?? [],
+      truncated: Boolean(raw?.truncated),
+    };
+  }
+
   function getOrCreateFileController(workspaceCwd: string): WorkspaceFileTreeController {
     const wsKey = normalizeClientWorkspaceKey(workspaceCwd);
     const existing = fileControllersByWsKey.get(wsKey);
@@ -3770,27 +3805,7 @@ export function PanelApp(
         showHidden: true,
         respectGitignore: false,
       },
-      listDirectory: async (relativePath) => {
-        const res = await app.callActionTool('app_list_workspace_directory', {
-          cwd: workspaceCwd,
-          ...(relativePath ? { relativePath } : {}),
-        });
-        if (res.isError) {
-          throw new Error(parseWorkspaceFileError(res).message);
-        }
-        const raw = res.structuredContent as unknown as ListWorkspaceDirectoryResult | undefined;
-        return {
-          workspaceCwd: raw?.workspaceCwd ?? workspaceCwd,
-          relativePath: raw?.relativePath ?? relativePath,
-          entries: (raw?.entries ?? []).map((entry) => ({
-            name: entry.name,
-            relativePath: entry.relativePath,
-            kind: entry.kind,
-            hidden: entry.hidden,
-          })),
-          truncated: Boolean(raw?.truncated),
-        };
-      },
+      listDirectory: (relativePath) => listFileTreeDirectory(workspaceCwd, relativePath),
       searchFiles: async (query, prefs, signal) => {
         // Serialize per-workspace search IPCs so rapid typing never spawns overlapping daemon searches;
         // aborted queries bail out before touching IPC once the previous call settles.
@@ -3837,6 +3852,14 @@ export function PanelApp(
     });
     fileControllersByWsKey.set(wsKey, controller);
     return controller;
+  }
+
+  function getCachedTreeEntry(workspaceCwd: string, relativePath: string) {
+    const controller = fileControllersByWsKey.get(normalizeClientWorkspaceKey(workspaceCwd));
+    const parent = getTreeParentRelativePath(relativePath);
+    return controller?.getState().dirCache.get(parent)?.entries.find(
+      (entry) => entry.relativePath === relativePath,
+    );
   }
 
   function syncInlineNavigatorForActiveTab() {
@@ -4115,7 +4138,7 @@ export function PanelApp(
         icon: classifyFileIcon(fileName),
         closable: true,
         dirty: rec.viewer.isDirty(),
-        pinned: isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath),
+        pinned: isFileRecordPinned(rec),
         content: rec.hostEl,
       },
       { activate },
@@ -4226,7 +4249,7 @@ export function PanelApp(
       const carriedPinnedTabIds: string[] = [];
       for (const pinnedTabId of openPinnedFileTabIds) {
         const rec = fileTabsById.get(pinnedTabId);
-        if (rec && isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath)) {
+        if (rec && isFileRecordPinned(rec)) {
           carriedPinnedTabIds.push(pinnedTabId);
         } else {
           openPinnedFileTabIds.delete(pinnedTabId);
@@ -4643,6 +4666,7 @@ export function PanelApp(
         return;
       }
       if (err.code === 'NOT_TEXT') {
+        if (err.details?.readOnly) record.readOnly = true;
         const size = typeof err.details?.size === 'number' ? err.details.size : 0;
         const mimeType =
           typeof err.details?.mimeType === 'string' ? err.details.mimeType : undefined;
@@ -4674,8 +4698,10 @@ export function PanelApp(
       return;
     }
 
-    // Re-key provisional tab if server returned a different canonical (workspaceCwd, relativePath)
-    const canonicalTabId = makeCanonicalFileTabId(data.workspaceCwd, data.relativePath);
+    // In-workspace aliases share a single editor and pin. Keep the selected path for navigation.
+    record.readOnly = Boolean(data.readOnly);
+    record.targetRelativePath = data.canonicalRelativePath ?? data.relativePath;
+    const canonicalTabId = makeCanonicalFileTabId(data.workspaceCwd, record.targetRelativePath);
     if (canonicalTabId !== record.tabId && companionDock) {
       const wasMounted = companionDock.getTabIds().includes(record.tabId);
       const existingCanonical = fileTabsById.get(canonicalTabId);
@@ -4690,6 +4716,7 @@ export function PanelApp(
         }
         destroyFileTabRecord(record);
         if (wasMounted) {
+          setFileDisplayPath(existingCanonical, data.relativePath);
           existingCanonical.lastAccessedAt = ++fileTabAccessSeq;
           if (!companionDock.getTabIds().includes(existingCanonical.tabId)) {
             mountFileRecordInDock(existingCanonical, true);
@@ -4717,7 +4744,7 @@ export function PanelApp(
       record.workspaceCwd = data.workspaceCwd;
       record.relativePath = data.relativePath;
       fileTabsById.set(canonicalTabId, record);
-      if (wasPinnedOpen || isWorkspaceFilePinned(data.workspaceCwd, data.relativePath)) {
+      if (wasPinnedOpen || isFileRecordPinned(record)) {
         openPinnedFileTabIds.add(canonicalTabId);
       }
       if (wasMounted) {
@@ -4736,7 +4763,7 @@ export function PanelApp(
     ) {
       viewerDoc = {
         kind: 'image',
-        relativePath: data.relativePath,
+        relativePath: record.relativePath,
         bytes: decodeBase64ToUint8Array(data.base64),
         mimeType: data.mimeType || 'application/octet-stream',
         size: data.size,
@@ -4745,7 +4772,7 @@ export function PanelApp(
     } else if (data.mode === 'text' && typeof data.content === 'string') {
       viewerDoc = {
         kind: viewerKindHint === 'markdown' ? 'markdown' : 'text',
-        relativePath: data.relativePath,
+        relativePath: record.relativePath,
         content: data.content,
         size: data.size,
         eof: data.eof,
@@ -4757,7 +4784,7 @@ export function PanelApp(
     } else {
       viewerDoc = {
         kind: 'binary',
-        relativePath: data.relativePath,
+        relativePath: record.relativePath,
         size: data.size,
         mimeType: data.mimeType,
       };
@@ -4836,15 +4863,22 @@ export function PanelApp(
       return;
     }
 
+    // A listing can identify an editor we already own. New tabs still read the requested
+    // path so the host verifies its current target and access before any edit.
+    const entry = getCachedTreeEntry(workspaceCwd, reqRel);
+    const knownTarget = entry?.kind === 'file' && !entry.readOnly && entry.canonicalRelativePath;
     const tabId = makeCanonicalFileTabId(workspaceCwd, reqRel);
-    const existing = fileTabsById.get(tabId);
+    const existing = fileTabsById.get(
+      knownTarget ? makeCanonicalFileTabId(workspaceCwd, knownTarget) : tabId,
+    );
     if (existing) {
       if (shouldActivate) {
+        setFileDisplayPath(existing, reqRel);
         existing.lastAccessedAt = ++fileTabAccessSeq;
       }
       if (opts?.line !== undefined) existing.pendingRevealLine = opts.line;
       if (opts?.heading !== undefined) existing.pendingScrollHeading = opts.heading;
-      if (isWorkspaceFilePinned(existing.workspaceCwd, existing.relativePath)) {
+      if (isFileRecordPinned(existing)) {
         openPinnedFileTabIds.add(existing.tabId);
       }
       if (!companionDock.getTabIds().includes(existing.tabId)) {
@@ -4888,6 +4922,8 @@ export function PanelApp(
       tabId,
       workspaceCwd,
       relativePath: reqRel,
+      targetRelativePath: reqRel,
+      readOnly: Boolean(entry?.readOnly),
       hostEl,
       viewer: undefined as unknown as MountedFileViewer,
       loadGeneration: 0,
@@ -4933,6 +4969,23 @@ export function PanelApp(
       doc,
       relativePath: reqRel,
       getAbsolutePath: () => joinWorkspaceAbsolutePath(record.workspaceCwd, record.relativePath),
+      openBreadcrumbPicker: (segment) =>
+        openFileBreadcrumbPicker({
+          ...segment,
+          workspaceCwd: record.workspaceCwd,
+          listDirectory: (path) => listFileTreeDirectory(record.workspaceCwd, path),
+          onSelectFile: async (path) => {
+            await openWorkspaceFileTab(record.workspaceCwd, path);
+            const active = getActiveFileTabRecord();
+            if (
+              active?.workspaceCwd === record.workspaceCwd &&
+              active.relativePath === path &&
+              (doc.activeElement === doc.body || doc.activeElement === segment.trigger)
+            ) {
+              active.viewer.focusPath();
+            }
+          },
+        }),
       defaultMode: 'edit',
       ...(!bootedAsFilesEntrypoint ? { onQuoteSelection: quoteSelectionToPrimaryChat } : {}),
       isWorkspacePath: (candidate) =>
@@ -4949,7 +5002,7 @@ export function PanelApp(
       onLoadMore: async ({ offset, expectedVersion }) => {
         const res = await app.callActionTool('app_read_workspace_file', {
           cwd: record.workspaceCwd,
-          relativePath: record.relativePath,
+          relativePath: record.targetRelativePath,
           mode: 'text',
           offset,
           maxBytes: INITIAL_FILE_READ_BYTES,
@@ -4976,7 +5029,7 @@ export function PanelApp(
       loadFullForEdit: async () => {
         const res = await app.callActionTool('app_read_workspace_file', {
           cwd: record.workspaceCwd,
-          relativePath: record.relativePath,
+          relativePath: record.targetRelativePath,
           mode: 'text',
           offset: 0,
           maxBytes: MAX_EDITABLE_FILE_BYTES,
@@ -4991,7 +5044,7 @@ export function PanelApp(
         const { viewerKindHint } = classifyFileReadMode(record.relativePath);
         return {
           kind: viewerKindHint === 'markdown' ? 'markdown' : 'text',
-          relativePath: full.relativePath,
+          relativePath: record.relativePath,
           content: full.content,
           size: full.size,
           eof: true,
@@ -5001,9 +5054,10 @@ export function PanelApp(
         };
       },
       onSave: async ({ content, expectedVersion, force }) => {
+        if (record.readOnly) return { ok: false, message: 'This file is read-only.' };
         const res = await app.callActionTool('app_write_workspace_file', {
           cwd: record.workspaceCwd,
-          relativePath: record.relativePath,
+          relativePath: record.targetRelativePath,
           content,
           ...(expectedVersion ? { expectedSha256: expectedVersion } : {}),
           ...(force ? { force: true } : {}),
@@ -5070,7 +5124,7 @@ export function PanelApp(
       if (rec) {
         const isPinnedOpen =
           openPinnedFileTabIds.has(tabId) ||
-          isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath);
+          isFileRecordPinned(rec);
         const ownedByOtherSession = isFileTabReferencedByOtherSession(
           tabId,
           activePrimaryContextKey,
@@ -5352,7 +5406,15 @@ export function PanelApp(
         }
         const rec = fileTabsById.get(tabId);
         if (!rec) return [];
-        const isPinned = isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath);
+        if (rec.readOnly) {
+          return [
+            { id: 'reveal-in-files', label: 'Reveal in Files' },
+            { kind: 'separator' },
+            { id: 'copy-absolute-path', label: 'Copy Path' },
+            { id: 'copy-relative-path', label: 'Copy Relative Path' },
+          ];
+        }
+        const isPinned = isFileRecordPinned(rec);
         return [
           {
             id: 'save',
@@ -5408,8 +5470,8 @@ export function PanelApp(
           return;
         }
         if (actionId === 'toggle-pin') {
-          const isPinned = isWorkspaceFilePinned(rec.workspaceCwd, rec.relativePath);
-          void togglePinWorkspaceFile(rec.workspaceCwd, rec.relativePath, !isPinned).catch((e) =>
+          const isPinned = isFileRecordPinned(rec);
+          void togglePinWorkspaceFile(rec.workspaceCwd, rec.targetRelativePath, !isPinned).catch((e) =>
             showError(errMsg(e)),
           );
           return;

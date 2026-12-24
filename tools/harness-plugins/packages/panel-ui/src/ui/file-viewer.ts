@@ -8,7 +8,7 @@ import {
 import { copyTextWithFallback } from "./button.js";
 import { createMarkdownDomView, type MarkdownDomView } from "./code-block.js";
 import { createConfirmDialog, type MountedConfirmDialog } from "./dialog.js";
-import { setButtonIcon } from "./icons.js";
+import { classifyFileIcon, createIcon, setButtonIcon } from "./icons.js";
 import {
   createMenu,
   type MenuEntryDescriptor,
@@ -111,6 +111,7 @@ export interface FileViewerLabels {
   readonly copiedContent?: string;
   readonly copyPath?: string;
   readonly copiedPath?: string;
+  readonly breadcrumbs?: string;
   readonly gutterHidden?: string;
   readonly reload?: string;
   readonly toggleNavigator?: string;
@@ -167,6 +168,10 @@ export interface MountFileViewerOptions {
   readonly doc?: Document;
   readonly relativePath: string;
   readonly getAbsolutePath?: () => string;
+  readonly openBreadcrumbPicker?: (params: {
+    readonly trigger: HTMLButtonElement;
+    readonly relativePath: string;
+  }) => Destroyable;
   readonly readOnly?: boolean;
   readonly defaultMode?: FileViewerMode;
   readonly initialWrap?: boolean;
@@ -201,6 +206,7 @@ export interface MountedFileViewer extends Destroyable {
     options?: { readonly force?: boolean },
   ): boolean;
   setRelativePath(relativePath: string): void;
+  focusPath(): void;
   setNavigatorOpen(open: boolean): void;
   setBodyInert(inert: boolean): void;
   revealLine(lineNumber: number): void;
@@ -681,41 +687,143 @@ export function mountFileViewer(
   const headerEl = doc.createElement("div");
   headerEl.className = "aui-file-viewer__header";
 
-  const pathBtn = doc.createElement("button");
-  pathBtn.type = "button";
-  pathBtn.className = "aui-btn aui-btn--ghost aui-file-viewer__path-btn";
-  pathBtn.dataset["viewerAction"] = "copy-path";
-  const pathLabelEl = doc.createElement("span");
-  pathLabelEl.className = "aui-file-viewer__path-label";
-  const pathDirSpan = doc.createElement("span");
-  pathDirSpan.className = "aui-file-viewer__path-dir";
-  const pathDirBdi = doc.createElement("bdi");
-  pathDirSpan.appendChild(pathDirBdi);
-  const pathNameSpan = doc.createElement("span");
-  pathNameSpan.className = "aui-file-viewer__path-name";
-  pathLabelEl.append(pathDirSpan, pathNameSpan);
-  pathBtn.appendChild(pathLabelEl);
+  const openPicker = options.openBreadcrumbPicker;
+  const pathControl = openPicker
+    ? doc.createElement("nav")
+    : doc.createElement("button");
+  let pathFocusTarget: HTMLElement = pathControl;
+  let displayedPath: string | undefined;
+  let picker: Destroyable | undefined;
+  const buttons: HTMLButtonElement[] = [];
+  const pathRow = doc.createElement(openPicker ? "div" : "span");
+  pathRow.className = openPicker
+    ? "aui-file-viewer__crumbs"
+    : "aui-file-viewer__path-label";
+  pathControl.append(pathRow);
+  const pathDir = doc.createElement("span");
+  const pathName = doc.createElement("span");
+  const pathDirText = doc.createElement("bdi");
+  const closePicker = () => {
+    picker?.destroy();
+    picker = undefined;
+  };
+  bag.add(closePicker);
+
+  if (openPicker) {
+    pathControl.className =
+      "aui-file-viewer__path-label aui-file-viewer__breadcrumbs";
+    pathControl.setAttribute("aria-label", labels?.breadcrumbs ?? "File path");
+    bag.listen(
+      pathControl,
+      "wheel",
+      (event: WheelEvent) => {
+        if (event.deltaX || event.ctrlKey || event.shiftKey) return;
+        const before = pathControl.scrollLeft;
+        pathControl.scrollLeft += event.deltaY;
+        if (pathControl.scrollLeft !== before) event.preventDefault();
+      },
+      { passive: false },
+    );
+  } else {
+    pathDir.className = "aui-file-viewer__path-dir";
+    pathName.className = "aui-file-viewer__path-name";
+    pathDir.append(pathDirText);
+    pathRow.append(pathDir, pathName);
+    pathControl.setAttribute("type", "button");
+    pathControl.className = "aui-btn aui-btn--ghost aui-file-viewer__path-btn";
+    pathControl.dataset["viewerAction"] = "copy-path";
+    bag.listen(pathControl, "click", () => {
+      void copyTextWithFallback(relativePath, doc).then((copied) => {
+        if (bag.isDestroyed || !copied) return;
+        announce(labels?.copiedPath ?? "Path copied.");
+      });
+    });
+  }
 
   const syncPathDisplay = () => {
-    const parts = splitPathParts(relativePath);
-    pathDirBdi.textContent = parts.dirPrefix;
-    pathDirSpan.hidden = !parts.dirPrefix;
-    pathNameSpan.textContent = parts.fileName;
-    pathLabelEl.title = relativePath;
-    pathBtn.title = `${relativePath} — ${labels?.copyPath ?? "Copy path"}`;
-    pathBtn.setAttribute(
-      "aria-label",
-      `${labels?.copyPath ?? "Copy path"}: ${relativePath}`,
-    );
+    if (displayedPath === relativePath) return;
+    displayedPath = relativePath;
+    if (!openPicker) {
+      const parts = splitPathParts(relativePath);
+      pathRow.title = relativePath;
+      pathDirText.textContent = parts.dirPrefix;
+      pathDir.hidden = !parts.dirPrefix;
+      pathName.textContent = parts.fileName;
+      pathControl.title = `${relativePath} — ${labels?.copyPath ?? "Copy path"}`;
+      pathControl.setAttribute(
+        "aria-label",
+        `${labels?.copyPath ?? "Copy path"}: ${relativePath}`,
+      );
+      return;
+    }
+    const restoreFocus = pathControl.contains(doc.activeElement);
+    closePicker();
+    pathControl.title = relativePath;
+    const segments = relativePath.split(/[\\/]/).filter(Boolean);
+    let prefix = "";
+    let keep = 0;
+    while (keep < segments.length - 1 && keep < buttons.length - 1) {
+      const next = prefix ? prefix + "/" + segments[keep] : segments[keep]!;
+      if (buttons[keep]!.title !== next) break;
+      prefix = next;
+      buttons[keep]!.tabIndex = -1;
+      keep++;
+    }
+    for (const old of buttons.splice(keep)) {
+      old.previousElementSibling?.remove();
+      old.remove();
+    }
+    pathFocusTarget = pathControl;
+    for (let index = keep; index < segments.length; index++) {
+      const segment = segments[index]!;
+      prefix = prefix ? `${prefix}/${segment}` : segment;
+      const segmentPath = prefix;
+      if (index)
+        pathRow.append(createIcon({ doc, name: "chevron-right", size: 12 }));
+      const trigger = doc.createElement("button");
+      trigger.type = "button";
+      trigger.className = "aui-file-viewer__crumb";
+      trigger.title = segmentPath;
+      trigger.tabIndex = index === segments.length - 1 ? 0 : -1;
+      trigger.setAttribute("aria-haspopup", "tree");
+      trigger.setAttribute("aria-expanded", "false");
+      if (index === segments.length - 1) {
+        trigger.setAttribute("aria-current", "page");
+        trigger.append(
+          createIcon({ doc, name: classifyFileIcon(segment), size: 14 }),
+        );
+        pathFocusTarget = trigger;
+      }
+      trigger.appendChild(doc.createElement("bdi")).textContent = segment;
+      trigger.addEventListener("focus", () => {
+        for (const button of buttons)
+          button.tabIndex = button === trigger ? 0 : -1;
+      });
+      trigger.addEventListener("click", () => {
+        if (bag.isDestroyed || buttons[index] !== trigger) return;
+        // An open popover already binds the trigger's toggle.
+        if (trigger.getAttribute("aria-expanded") === "true") return;
+        closePicker();
+        picker = openPicker({ trigger, relativePath: segmentPath });
+      });
+      trigger.addEventListener("keydown", (event: KeyboardEvent) => {
+        if (isComposingKeyEvent(event)) return;
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          trigger.click();
+          return;
+        }
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        event.preventDefault();
+        buttons[index + (event.key === "ArrowLeft" ? -1 : 1)]?.focus();
+      });
+      buttons.push(trigger);
+      pathRow.append(trigger);
+    }
+    pathControl.scrollLeft = 0;
+    if (restoreFocus) pathFocusTarget.focus({ preventScroll: true });
   };
   syncPathDisplay();
-
-  bag.listen(pathBtn, "click", () => {
-    void copyTextWithFallback(relativePath, doc).then((copied) => {
-      if (bag.isDestroyed || !copied) return;
-      announce(labels?.copiedPath ?? "Path copied.");
-    });
-  });
 
   const toolbarEl = doc.createElement("div");
   toolbarEl.className = "aui-file-viewer__toolbar";
@@ -772,7 +880,7 @@ export function mountFileViewer(
     reloadBtn,
     navigatorToggleBtn,
   );
-  headerEl.append(pathBtn, toolbarEl);
+  headerEl.append(pathControl, toolbarEl);
 
   // Banners (conflict / notice)
   const bannerHost = doc.createElement("div");
@@ -1471,7 +1579,7 @@ export function mountFileViewer(
           event.stopPropagation();
           (!modeToggleBtn.hidden && !modeToggleBtn.disabled
             ? modeToggleBtn
-            : pathBtn
+            : pathFocusTarget
           ).focus({
             preventScroll: true,
           });
@@ -2599,6 +2707,9 @@ export function mountFileViewer(
       relativePath = nextPath;
       syncPathDisplay();
     },
+    focusPath() {
+      pathFocusTarget.focus({ preventScroll: true });
+    },
     setNavigatorOpen(open: boolean) {
       navigatorHost.hidden = !open;
       navigatorToggleBtn.setAttribute("aria-expanded", String(open));
@@ -2644,6 +2755,7 @@ export function mountFileViewer(
     },
     dehydrate() {
       if (dirty || !options.onReload) return false;
+      closePicker();
       closeContextMenu();
       docGeneration += 1;
       savedScrollTop = bodyHost.scrollTop;

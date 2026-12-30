@@ -1,12 +1,6 @@
 /**
  * Single-pass O(N) newline-delimited frame extractor shared across daemon IPC,
  * MCP stdio, ACP stdio, and Codex `app-server` stdio streams.
- *
- * - Scans each incoming `Buffer` chunk strictly once via native `memchr` (`buf.indexOf(0x0a)`).
- * - Queues zero-copy `subarray` slices until `\n` arrives — eliminating V8 `ConsString`
- *   rope flattening and quadratic rescans on multi-MiB JSON-RPC payloads.
- * - Enforces a strict byte-length ceiling (`maxLineBytes`) and discards the remainder of
- *   any oversized line up to its terminating `\n` so non-closing callers resync cleanly.
  */
 export class NdjsonLineFramer {
   private pendingChunks: Buffer[] = [];

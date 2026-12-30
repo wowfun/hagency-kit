@@ -1,12 +1,8 @@
-import { execFile } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join, posix, win32 } from 'node:path';
-import { promisify } from 'node:util';
+import type { HarnessRuntimeCache } from '../cache.js';
 import type { ResolvedRuntime } from '../types.js';
-
-const execFileAsync = promisify(execFile);
 
 export interface HostEnvironment {
   readonly platform: NodeJS.Platform;
@@ -19,10 +15,10 @@ export interface HostEnvironment {
   readonly explicitWindowsUserDirs?: boolean;
 }
 
-let cachedHostEnv: HostEnvironment | undefined;
-const lazyWinUserDirsByMountRoot = new Map<string, Promise<readonly string[]>>();
-
-function mapWindowsDriveToMount(winPath: string, windowsMountRoot: string): string | undefined {
+export function mapWindowsDriveToMount(
+  winPath: string,
+  windowsMountRoot: string,
+): string | undefined {
   const driveMatch = /^([a-zA-Z]):(?:[\\/](.*))?$/.exec(winPath);
   if (!driveMatch || !driveMatch[1]) return undefined;
   const drive = driveMatch[1].toLowerCase();
@@ -31,14 +27,11 @@ function mapWindowsDriveToMount(winPath: string, windowsMountRoot: string): stri
   return sub.length > 0 ? posix.normalize(`${base}/${drive}/${sub}`) : `${base}/${drive}`;
 }
 
-/**
- * Fast, non-blocking check for the current Windows user directory in WSL without spawning
- * `cmd.exe` on the daemon event loop (checks `USERPROFILE` env or exact username match).
- * When Linux and Windows account names differ, `resolveWindowsUserDirsAsync` queries
- * `cmd.exe /d /c echo %USERPROFILE%` lazily off the event loop and caches the result.
- */
-function detectImmediateWindowsUserDirs(windowsMountRoot: string): string[] {
-  const envProfile = process.env.USERPROFILE?.trim();
+export function detectImmediateWindowsUserDirs(
+  windowsMountRoot: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string[] {
+  const envProfile = env.USERPROFILE?.trim();
   if (envProfile) {
     const mapped = envProfile.startsWith('/')
       ? posix.normalize(envProfile)
@@ -68,52 +61,19 @@ function detectImmediateWindowsUserDirs(windowsMountRoot: string): string[] {
   return [];
 }
 
-export async function resolveWindowsUserDirsAsync(
-  hostEnv: HostEnvironment = detectHostEnvironment(),
-): Promise<readonly string[]> {
-  if (!hostEnv.isWsl) return [];
-  if (hostEnv.windowsUserDirs.length > 0 || hostEnv.explicitWindowsUserDirs) {
-    return hostEnv.windowsUserDirs;
-  }
-
-  const mountKey = hostEnv.windowsMountRoot.replace(/\/+$/, '') || '/mnt';
-  let pending = lazyWinUserDirsByMountRoot.get(mountKey);
-  if (!pending) {
-    pending = (async () => {
-      const cmdExe = `${mountKey}/c/Windows/System32/cmd.exe`;
-      try {
-        await stat(cmdExe);
-        const { stdout } = await execFileAsync(cmdExe, ['/d', '/c', 'echo %USERPROFILE%'], {
-          encoding: 'utf8',
-          timeout: 1_500,
-        });
-        const out = stdout.trim();
-        if (out && !out.includes('%USERPROFILE%')) {
-          const mapped = mapWindowsDriveToMount(out, mountKey);
-          if (mapped && (await stat(mapped)).isDirectory()) {
-            if (cachedHostEnv && cachedHostEnv.windowsMountRoot === hostEnv.windowsMountRoot) {
-              cachedHostEnv = { ...cachedHostEnv, windowsUserDirs: [mapped] };
-            }
-            return [mapped];
-          }
-        }
-      } catch {
-        // Interop unavailable
-      }
-      return detectImmediateWindowsUserDirs(mountKey);
-    })();
-    lazyWinUserDirsByMountRoot.set(mountKey, pending);
-  }
-  return pending;
-}
-
 export function detectHostEnvironment(overrides?: Partial<HostEnvironment>): HostEnvironment {
   if (overrides) {
     const platform = overrides.platform ?? process.platform;
     const isWsl = overrides.isWsl ?? false;
     const hostRuntime: ResolvedRuntime =
       overrides.hostRuntime ??
-      (platform === 'win32' ? 'windows' : platform === 'darwin' ? 'darwin' : isWsl ? 'wsl' : 'linux');
+      (platform === 'win32'
+        ? 'windows'
+        : platform === 'darwin'
+          ? 'darwin'
+          : isWsl
+            ? 'wsl'
+            : 'linux');
     return {
       platform,
       isWsl,
@@ -127,7 +87,6 @@ export function detectHostEnvironment(overrides?: Partial<HostEnvironment>): Hos
       ...(overrides.windowsUserDirs !== undefined ? { explicitWindowsUserDirs: true } : {}),
     };
   }
-  if (cachedHostEnv) return cachedHostEnv;
 
   const platform = process.platform;
   let isWsl = false;
@@ -151,9 +110,15 @@ export function detectHostEnvironment(overrides?: Partial<HostEnvironment>): Hos
   const wslMirroredNetworking = isWsl ? existsSync('/sys/class/net/loopback0') : undefined;
 
   const hostRuntime: ResolvedRuntime =
-    platform === 'win32' ? 'windows' : platform === 'darwin' ? 'darwin' : isWsl ? 'wsl' : 'linux';
+    platform === 'win32'
+      ? 'windows'
+      : platform === 'darwin'
+        ? 'darwin'
+        : isWsl
+          ? 'wsl'
+          : 'linux';
 
-  cachedHostEnv = {
+  return {
     platform,
     isWsl,
     ...(wslDistroName ? { wslDistroName } : {}),
@@ -162,7 +127,6 @@ export function detectHostEnvironment(overrides?: Partial<HostEnvironment>): Hos
     windowsMountRoot,
     windowsUserDirs,
   };
-  return cachedHostEnv;
 }
 
 export function isWindowsPathMountInWsl(filePath: string, mountRoot = '/mnt'): boolean {
@@ -171,6 +135,53 @@ export function isWindowsPathMountInWsl(filePath: string, mountRoot = '/mnt'): b
   if (!normalized.startsWith(prefix)) return false;
   const rest = normalized.slice(prefix.length);
   return /^[a-zA-Z](\/|$)/.test(rest);
+}
+
+function readWorkspaceParent(parent: string, cache?: HarnessRuntimeCache): readonly string[] {
+  const { dev, ino, mtimeNs } = statSync(parent, { bigint: true });
+  const stamp = [dev, ino, mtimeNs].join(':');
+  const cached = cache?.getWorkspaceParentNames(parent, stamp);
+  if (cached) return cached;
+  const names = readdirSync(parent);
+  cache?.setWorkspaceParentNames(parent, stamp, names);
+  return names;
+}
+
+export function resolveWslWorkspaceCase(
+  cwd: string,
+  host = detectHostEnvironment(),
+  cache?: HarnessRuntimeCache,
+): string {
+  if (
+    !host.isWsl ||
+    !isWindowsPathMountInWsl(cwd, host.windowsMountRoot) ||
+    cwd !== posix.normalize(cwd)
+  ) {
+    return cwd;
+  }
+  const [drive, ...parts] = posix.relative(host.windowsMountRoot, cwd).split('/');
+  if (!drive || !parts.length) return cwd;
+  let parent = posix.join(host.windowsMountRoot, drive);
+  try {
+    for (const part of parts) {
+      const names = readWorkspaceParent(parent, cache);
+      if (names.includes(part)) {
+        parent = posix.join(parent, part);
+        continue;
+      }
+      const folded = part.toLowerCase();
+      const matches = names.filter((name) => name.toLowerCase() === folded);
+      if (matches.length !== 1) return cwd;
+      const candidate = posix.join(parent, matches[0]!);
+      const from = lstatSync(posix.join(parent, part), { bigint: true });
+      const to = lstatSync(candidate, { bigint: true });
+      if (!from.ino || from.dev !== to.dev || from.ino !== to.ino) return cwd;
+      parent = candidate;
+    }
+    return parent;
+  } catch {
+    return cwd;
+  }
 }
 
 function isWindowsExecutableName(commandOrPath: string): boolean {
@@ -197,7 +208,10 @@ export function classifyExecutableRuntime(
   return hostEnv.platform === 'darwin' ? 'darwin' : 'linux';
 }
 
-function mapPosixMountToWindowsDrive(normalized: string, hostEnv: HostEnvironment): string | undefined {
+function mapPosixMountToWindowsDrive(
+  normalized: string,
+  hostEnv: HostEnvironment,
+): string | undefined {
   const prefix = hostEnv.windowsMountRoot.endsWith('/')
     ? hostEnv.windowsMountRoot
     : `${hostEnv.windowsMountRoot}/`;
@@ -219,10 +233,6 @@ function mapWslRootToUnc(normalized: string, hostEnv: HostEnvironment): string {
   return rel.length > 0 ? `\\\\wsl.localhost\\${distro}\\${rel}` : `\\\\wsl.localhost\\${distro}`;
 }
 
-/**
- * Pure, zero-subprocess POSIX -> Windows path translation (`/mnt/<drive>` -> `<DRIVE>:\`
- * and `/...` -> `\\wsl.localhost\<distro>\...`). Never blocks the daemon event loop.
- */
 export function wslToWindowsPath(
   posixPath: string,
   hostEnv: HostEnvironment = detectHostEnvironment(),
@@ -239,12 +249,6 @@ export function wslToWindowsPath(
   return normalized;
 }
 
-/**
- * Pure, zero-subprocess checked Windows -> POSIX path translation.
- * Security invariant: `\\wsl.localhost\<distro>\...` is ONLY mapped to `/...` when
- * `<distro>` matches `hostEnv.wslDistroName` (case-insensitively); foreign UNC or
- * unconvertible strings return `undefined`.
- */
 export function windowsToWslPathChecked(
   winPath: string,
   hostEnv: HostEnvironment = detectHostEnvironment(),

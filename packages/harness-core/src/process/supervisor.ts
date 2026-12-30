@@ -11,16 +11,14 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, extname, join, win32 } from 'node:path';
+import { join, win32 } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
+import type { HarnessRuntimeCache } from '../cache.js';
 import type { ResolvedRuntime } from '../types.js';
-import {
-  detectHostEnvironment,
-  windowsToWslPath,
-  wslToWindowsPath,
-  type HostEnvironment,
-} from '../wsl/interop.js';
+import { detectHostEnvironment, type HostEnvironment } from '../wsl/interop.js';
+import { buildMinimalSystemEnv } from './env.js';
+import { unwrapResolvedEntrypointPath, type ResolvedProgramInvocation } from './invocation.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -35,16 +33,18 @@ export interface ProcessExitOutcome {
 }
 
 export interface SupervisedProcessSpec {
-  readonly command: string;
-  readonly args: readonly string[];
+  readonly invocation?: ResolvedProgramInvocation;
+  readonly command?: string;
+  readonly args?: readonly string[];
   readonly cwd: string;
-  readonly env: Readonly<Record<string, string>>;
-  readonly targetRuntime: ResolvedRuntime;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly targetRuntime?: ResolvedRuntime;
   readonly ledgerDir?: string;
   readonly eofGraceMs?: number;
   readonly termGraceMs?: number;
   readonly stderrTailBytes?: number;
   readonly hostEnv?: HostEnvironment;
+  readonly cache?: HarnessRuntimeCache;
 }
 
 export interface SupervisedProcess {
@@ -157,10 +157,7 @@ export function sweepOrphanedProcesses(ledgerDir: string): void {
       ) {
         const currentToken = readLinuxProcStartToken(record.pid);
         if (currentToken === record.procStartToken || currentToken === undefined) {
-          // Only signal `-pgid` when `pid` is either dead (`currentToken === undefined`, no recycled
-          // leader) OR still matches our recorded `procStartToken`!
           if (currentToken === undefined) {
-            // Leader exited; check if surviving grandchildren still occupy `-pgid` without a recycled leader.
             if (hasPosixProcessGroup(record.pgid)) {
               try {
                 process.kill(-record.pgid, 'SIGKILL');
@@ -212,7 +209,7 @@ export async function raceStartupHandshake<T>(options: {
   readonly proc: SupervisedProcess;
   readonly timeoutMs: number;
   readonly startupSignal?: AbortSignal;
-  readonly onCleanupClose: () => void;
+  readonly onCleanupClose?: () => void;
   readonly handshakeFn: () => Promise<T>;
 }): Promise<T> {
   const { label, proc, timeoutMs, startupSignal, onCleanupClose, handshakeFn } = options;
@@ -228,7 +225,7 @@ export async function raceStartupHandshake<T>(options: {
   const abortPromise = new Promise<never>((_resolve, reject) => {
     if (!startupSignal) return;
     const onAbort = (): void => {
-      reject(new Error(`${label} session startup aborted by caller`));
+      reject(startupSignal.reason ?? new Error(`${label} session startup aborted by caller`));
     };
     if (startupSignal.aborted) {
       onAbort();
@@ -254,8 +251,11 @@ export async function raceStartupHandshake<T>(options: {
       await waitWithTimeout(proc.exited.catch(() => undefined), 300);
     }
     const stderrTail = proc.getStderrTail();
-    onCleanupClose();
+    onCleanupClose?.();
     await proc.dispose({ fast: true }).catch(() => {});
+    if (startupSignal?.aborted) {
+      throw startupSignal.reason;
+    }
     const baseMsg = err instanceof Error ? err.message : String(err);
     if (stderrTail && !baseMsg.includes(stderrTail)) {
       throw new Error(`${baseMsg} (stderr: ${stderrTail})`);
@@ -295,84 +295,12 @@ export async function awaitCancelSettleOrDispose(options: {
   return settledCleanly;
 }
 
-export function quoteWinCmdExecutable(cmdPath: string): string {
-  if (/[\r\n\0"&|<>^%]/.test(cmdPath)) {
-    throw new Error(`Unsafe characters in Windows .cmd/.bat executable path: ${cmdPath}`);
-  }
-  return `"${cmdPath}"`;
-}
-
-function escapeWinCmdArgument(arg: string): string {
-  if (/[\r\n\0]/.test(arg)) {
-    throw new Error('Refusing to pass newline or NUL byte to Windows cmd.exe shim');
-  }
-  if (/^[a-zA-Z0-9_./:=\\-]+$/.test(arg)) {
-    return arg;
-  }
-  let quoted = `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1')}"`;
-  quoted = quoted.replace(/[()!^"<>&|%]/g, '^$&');
-  return quoted;
-}
-
-export function resolveWslCmdExePath(hostEnv: HostEnvironment): string | undefined {
-  if (process.env.COMSPEC) {
-    const mapped = windowsToWslPath(process.env.COMSPEC, hostEnv);
-    if (existsSync(mapped)) return mapped;
-  }
-  const standard = `${hostEnv.windowsMountRoot}/c/Windows/System32/cmd.exe`;
-  if (existsSync(standard)) return standard;
-  return undefined;
-}
-
-const NPM_SHIM_BOILERPLATE = [
-  '@ECHO off',
-  'GOTO start',
-  ':find_dp0',
-  'SET dp0=%~dp0',
-  'EXIT /b',
-  ':start',
-  'SETLOCAL',
-  'CALL :find_dp0',
-];
-
 function isRegularFileSync(filePath: string): boolean {
   try {
     return statSync(filePath).isFile();
   } catch {
     return false;
   }
-}
-
-/**
- * Unwraps standard Windows npm `.cmd` shims that strictly forward to a native `.exe`
- * (`"%dp0%\...\foo.exe" %*`) so `win32` launches the target `.exe` directly without
- * spawning an intermediate `cmd.exe` shell.
- */
-export function unwrapWindowsCmdShim(
-  shimPath: string,
-): { readonly command: string; readonly prefixArgs: readonly string[] } | undefined {
-  if (process.platform !== 'win32') return undefined;
-  if (extname(shimPath).toLowerCase() !== '.cmd') return undefined;
-  let content: string;
-  try {
-    content = readFileSync(shimPath, 'utf8');
-  } catch {
-    return undefined;
-  }
-  const lines = content.split(/\r?\n/).filter((l) => l.length > 0);
-  if (lines.length === NPM_SHIM_BOILERPLATE.length + 1) {
-    const headerMatches = NPM_SHIM_BOILERPLATE.every((exp, i) => lines[i] === exp);
-    if (headerMatches) {
-      const m = /^"%dp0%\\([^"%]+\.exe)" +%\*$/.exec(lines[lines.length - 1]!);
-      if (m?.[1]) {
-        const exePath = win32.join(dirname(shimPath), m[1]);
-        if (isRegularFileSync(exePath)) {
-          return { command: exePath, prefixArgs: [] };
-        }
-      }
-    }
-  }
-  return undefined;
 }
 
 const WIN32_JOB_RUNNER_CS = `
@@ -521,19 +449,20 @@ class Program {
 }
 `;
 
-let cachedWin32JobRunnerPath: string | null | undefined;
+const WIN32_JOB_RUNNER_CACHE_KEY = 'win32-job-runner-exe';
 
-function ensureWin32JobRunnerExe(): string | undefined {
+function ensureWin32JobRunnerExe(cache?: HarnessRuntimeCache): string | undefined {
   if (process.platform !== 'win32') return undefined;
-  if (cachedWin32JobRunnerPath !== undefined) {
-    return cachedWin32JobRunnerPath ?? undefined;
+  const cached = cache?.getCustom<string | null>(WIN32_JOB_RUNNER_CACHE_KEY);
+  if (cached !== undefined) {
+    return cached ?? undefined;
   }
 
   const hash = createHash('sha256').update(WIN32_JOB_RUNNER_CS).digest('hex').slice(0, 16);
   const helperDir = join(tmpdir(), 'hagency-win32-helpers');
   const exePath = join(helperDir, `job-runner-${hash}.exe`);
   if (isRegularFileSync(exePath)) {
-    cachedWin32JobRunnerPath = exePath;
+    cache?.setCustom(WIN32_JOB_RUNNER_CACHE_KEY, exePath, 86_400_000);
     return exePath;
   }
 
@@ -544,7 +473,7 @@ function ensureWin32JobRunnerExe(): string | undefined {
   ];
   const cscExe = cscCandidates.find((p) => isRegularFileSync(p));
   if (!cscExe) {
-    cachedWin32JobRunnerPath = null;
+    cache?.setCustom(WIN32_JOB_RUNNER_CACHE_KEY, null, 86_400_000);
     return undefined;
   }
 
@@ -558,6 +487,7 @@ function ensureWin32JobRunnerExe(): string | undefined {
       stdio: 'ignore',
       timeout: 10_000,
       windowsHide: true,
+      env: buildMinimalSystemEnv(process.env),
     });
     if (!isRegularFileSync(exePath)) {
       try {
@@ -567,7 +497,7 @@ function ensureWin32JobRunnerExe(): string | undefined {
       }
     }
     if (isRegularFileSync(exePath)) {
-      cachedWin32JobRunnerPath = exePath;
+      cache?.setCustom(WIN32_JOB_RUNNER_CACHE_KEY, exePath, 86_400_000);
       return exePath;
     }
   } catch {
@@ -577,7 +507,7 @@ function ensureWin32JobRunnerExe(): string | undefined {
     rmSync(tmpExe, { force: true });
   }
 
-  cachedWin32JobRunnerPath = null;
+  cache?.setCustom(WIN32_JOB_RUNNER_CACHE_KEY, null, 86_400_000);
   return undefined;
 }
 
@@ -587,6 +517,7 @@ async function killLiveNativeWindowsTreeAsync(win32Pid: number): Promise<void> {
     await execFileAsync('taskkill.exe', ['/PID', String(win32Pid), '/T', '/F'], {
       timeout: 3_000,
       windowsHide: true,
+      env: buildMinimalSystemEnv(process.env),
     });
   } catch {
     // Process already exited
@@ -600,62 +531,42 @@ export function spawnSupervisedProcess(spec: SupervisedProcessSpec): SupervisedP
   const eofGraceMs = spec.eofGraceMs ?? DEFAULT_EOF_GRACE_MS;
   const termGraceMs = spec.termGraceMs ?? DEFAULT_TERM_GRACE_MS;
 
-  let effectiveCommand = spec.command;
-  let effectiveArgs = [...spec.args];
+  let launchCommand: string;
+  let launchArgs: string[];
+  let launchEnv: Readonly<Record<string, string>>;
+  let targetRuntime: ResolvedRuntime;
+  let labelCommand: string;
 
-  if (hostEnv.platform === 'win32' && /\.(cmd|bat)$/i.test(effectiveCommand)) {
-    const unwrapped = unwrapWindowsCmdShim(effectiveCommand);
-    if (unwrapped) {
-      effectiveCommand = unwrapped.command;
-      effectiveArgs = [...unwrapped.prefixArgs, ...effectiveArgs];
+  if (spec.invocation) {
+    launchCommand = spec.invocation.executable;
+    launchArgs = [...spec.invocation.fixedPrefixArgs, ...(spec.args ?? [])];
+    launchEnv = spec.env ?? spec.invocation.resolvedEnv;
+    targetRuntime = spec.targetRuntime ?? spec.invocation.targetRuntime;
+    labelCommand = spec.invocation.entrypointPath;
+  } else {
+    if (!spec.command) {
+      throw new Error('spawnSupervisedProcess requires either `invocation` or `command`');
     }
+    if (!spec.env) {
+      throw new Error('spawnSupervisedProcess requires `env` when `invocation` is omitted');
+    }
+    const unwrapped = unwrapResolvedEntrypointPath(spec.command, { hostEnv });
+    launchCommand = unwrapped.executable;
+    launchArgs = [...unwrapped.fixedPrefixArgs, ...(spec.args ?? [])];
+    launchEnv = spec.env;
+    targetRuntime = spec.targetRuntime ?? unwrapped.targetRuntime;
+    labelCommand = unwrapped.entrypointPath;
   }
 
-  let launchCommand = effectiveCommand;
-  let launchArgs = [...effectiveArgs];
-  let windowsVerbatimArguments = false;
   let launchedViaWin32JobRunner = false;
 
-  if (/\.(cmd|bat)$/i.test(effectiveCommand)) {
-    if (hostEnv.platform === 'win32') {
-      launchCommand = process.env.ComSpec || 'cmd.exe';
-      const inner = [
-        quoteWinCmdExecutable(effectiveCommand),
-        ...effectiveArgs.map((a) => escapeWinCmdArgument(a)),
-      ].join(' ');
-      launchArgs = ['/d', '/s', '/c', `"${inner}"`];
-      windowsVerbatimArguments = true;
-    } else if (hostEnv.isWsl) {
-      const wslCmdExe = resolveWslCmdExePath(hostEnv);
-      if (wslCmdExe) {
-        const winCmdTarget = wslToWindowsPath(effectiveCommand, hostEnv);
-        if (/[\r\n\0"&|<>^%]/.test(winCmdTarget)) {
-          throw new Error(`Unsafe characters in Windows .cmd/.bat executable path: ${winCmdTarget}`);
-        }
-        for (const a of effectiveArgs) {
-          if (/[\r\n\0"&|<>^%!]/.test(a)) {
-            throw new Error(`Unsafe cmd.exe metacharacter in WSL .cmd/.bat argument: ${a}`);
-          }
-        }
-        launchCommand = wslCmdExe;
-        launchArgs = ['/d', '/c', 'call', winCmdTarget, ...effectiveArgs];
-      }
-    }
-  }
-
   if (hostEnv.platform === 'win32') {
-    const jobRunnerExe = ensureWin32JobRunnerExe();
+    const jobRunnerExe = ensureWin32JobRunnerExe(spec.cache);
     if (jobRunnerExe) {
       const targetExe = launchCommand;
       const targetArgs = launchArgs;
       launchCommand = jobRunnerExe;
-      launchArgs = [
-        String(process.pid),
-        windowsVerbatimArguments ? '1' : '0',
-        targetExe,
-        ...targetArgs,
-      ];
-      windowsVerbatimArguments = false;
+      launchArgs = [String(process.pid), '0', targetExe, ...targetArgs];
       launchedViaWin32JobRunner = true;
     }
   }
@@ -663,15 +574,14 @@ export function spawnSupervisedProcess(spec: SupervisedProcessSpec): SupervisedP
   const spawnedAtMs = Date.now();
   const child: ChildProcess = spawn(launchCommand, launchArgs, {
     cwd: spec.cwd,
-    env: { ...spec.env },
+    env: { ...launchEnv },
     stdio: ['pipe', 'pipe', 'pipe'],
     detached: usePosixProcessGroup,
     windowsHide: true,
-    windowsVerbatimArguments,
   });
 
   if (!child.stdin || !child.stdout || !child.stderr) {
-    throw new Error(`Failed to open stdio pipes for command: ${spec.command}`);
+    throw new Error(`Failed to open stdio pipes for command: ${labelCommand}`);
   }
 
   let stderrBuf: Buffer = Buffer.alloc(0);
@@ -704,7 +614,7 @@ export function spawnSupervisedProcess(spec: SupervisedProcessSpec): SupervisedP
       ? writeLedgerRecord(spec.ledgerDir, {
           pid: child.pid,
           pgid: child.pid,
-          targetRuntime: spec.targetRuntime,
+          targetRuntime,
           procStartToken,
           daemonPid: process.pid,
           ...(daemonStartToken ? { daemonStartToken } : {}),
@@ -833,9 +743,6 @@ export function spawnSupervisedProcess(spec: SupervisedProcessSpec): SupervisedP
             removeLedgerFile(ledgerFile);
           }
         } else if (launchedViaWin32JobRunner) {
-          // When `tier1.done`, `win32-job-runner` has already called `TerminateJobObject` on exit.
-          // When `!tier1.done`, killing `win32-job-runner` closes the last handle to `hJob` in the
-          // NT kernel (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), synchronously terminating all descendants!
           if (!directChildExited) {
             try {
               child.kill('SIGKILL');

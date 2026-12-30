@@ -1,62 +1,36 @@
-import { execFile, spawn } from 'node:child_process';
-import { constants, statSync } from 'node:fs';
-import { access, realpath, stat } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, normalize } from 'node:path';
+import type { CandidateBinary, HarnessRuntimeCache } from '../cache.js';
+import {
+  isExecutableFileAsync,
+  normalizeConfiguredExecutablePath,
+  probeExecutableVersionAsync,
+  resolveWindowsUserDirsAsync,
+} from '../process/invocation.js';
 import type { ResolvedRuntime, RuntimePreference } from '../types.js';
 import {
   classifyExecutableRuntime,
   detectHostEnvironment,
   isWindowsPathMountInWsl,
-  resolveWindowsUserDirsAsync,
-  windowsToWslPathChecked,
-  wslToWindowsPath,
   type HostEnvironment,
 } from '../wsl/interop.js';
-import { buildMinimalSystemEnv } from './env.js';
-import { quoteWinCmdExecutable, resolveWslCmdExePath } from './supervisor.js';
+
+export type { CandidateBinary };
 
 export const DEFAULT_VERSION_RANK_BUDGET_MS = 3_000;
-
-export interface CandidateBinary {
-  readonly path: string;
-  readonly runtime: ResolvedRuntime;
-}
+const MAX_DIR_PROBE_CONCURRENCY = 6;
+const MAX_VERSION_PROBE_CONCURRENCY = 4;
 
 export interface FindBinaryCandidatesOptions {
   readonly versionRankBudgetMs?: number;
   readonly disableImplicitSearchDirs?: boolean;
+  readonly cache?: HarnessRuntimeCache;
 }
 
 export interface ComparableVersion {
   readonly core: readonly number[];
   readonly prerelease: ReadonlyArray<number | string>;
-}
-
-const DISCOVERY_CACHE_TTL_MS = 120_000;
-const MAX_CACHE_ENTRIES = 128;
-const MAX_VERSION_PROBE_OUTPUT_BYTES = 16 * 1024;
-const MAX_DIR_PROBE_CONCURRENCY = 6;
-const MAX_VERSION_PROBE_CONCURRENCY = 4;
-
-interface CachedExecutableVersion {
-  readonly stamp: string;
-  readonly version: string | undefined;
-}
-
-const binarySearchCache = new Map<
-  string,
-  { readonly expiresAt: number; readonly results: readonly CandidateBinary[] }
->();
-const inFlightBinarySearches = new Map<string, Promise<readonly CandidateBinary[]>>();
-const executableVersionCache = new Map<string, CachedExecutableVersion>();
-
-function setBoundedMap<K, V>(map: Map<K, V>, key: K, val: V): void {
-  if (map.size >= MAX_CACHE_ENTRIES && !map.has(key)) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) map.delete(oldest);
-  }
-  map.set(key, val);
 }
 
 /**
@@ -133,218 +107,6 @@ export function compareVersionStringsDesc(
   return 0;
 }
 
-function getFileStampSync(filePath: string): string | undefined {
-  try {
-    const st = statSync(filePath);
-    if (!st.isFile()) return undefined;
-    return `${st.mtimeMs}:${st.size}`;
-  } catch {
-    return undefined;
-  }
-}
-
-export function getCachedExecutableVersion(command: string): string | undefined {
-  const cached = executableVersionCache.get(command);
-  if (!cached) return undefined;
-  const stamp = getFileStampSync(command);
-  if (!stamp || stamp !== cached.stamp) {
-    executableVersionCache.delete(command);
-    return undefined;
-  }
-  return cached.version;
-}
-
-function extractVersionLine(output: string): string | undefined {
-  for (const rawLine of output.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    if (parseComparableVersion(trimmed)) {
-      return trimmed;
-    }
-  }
-  return undefined;
-}
-
-function killProbeProcessTree(pid: number | undefined, usePosixGroup: boolean): void {
-  if (!pid || pid <= 0) return;
-  if (usePosixGroup) {
-    try {
-      process.kill(-pid, 'SIGKILL');
-      return;
-    } catch {}
-  }
-  try {
-    process.kill(pid, 'SIGKILL');
-  } catch {}
-  if (process.platform === 'win32') {
-    execFile('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {});
-  }
-}
-
-/**
- * Runs `<command> --version` with a credential-free minimal environment (`buildMinimalSystemEnv`),
- * closed `stdin` (`ignore`), bounded output capture, strict `exitCode === 0` verification, and
- * mtime/size-validated caching.
- */
-export async function probeExecutableVersionAsync(
-  command: string,
-  runtime: ResolvedRuntime,
-  hostEnv: HostEnvironment = detectHostEnvironment(),
-  options?: {
-    readonly timeoutMs?: number;
-    readonly signal?: AbortSignal;
-  },
-): Promise<string | undefined> {
-  if (options?.signal?.aborted) return undefined;
-
-  let fileStamp: string | undefined;
-  try {
-    const st = await stat(command);
-    if (!st.isFile()) return undefined;
-    fileStamp = `${st.mtimeMs}:${st.size}`;
-  } catch {
-    return undefined;
-  }
-
-  const cached = executableVersionCache.get(command);
-  if (cached && cached.stamp === fileStamp) {
-    return cached.version;
-  }
-
-  const timeoutMs = Math.max(1, options?.timeoutMs ?? DEFAULT_VERSION_RANK_BUDGET_MS);
-  const usePosixGroup = hostEnv.platform !== 'win32';
-  let launchCommand = command;
-  let launchArgs: string[] = ['--version'];
-  let windowsVerbatimArguments = false;
-
-  if (/\.(cmd|bat)$/i.test(command)) {
-    if (hostEnv.platform === 'win32') {
-      try {
-        launchCommand = process.env.ComSpec || 'cmd.exe';
-        launchArgs = ['/d', '/s', '/c', `"${quoteWinCmdExecutable(command)} --version"`];
-        windowsVerbatimArguments = true;
-      } catch {
-        return undefined;
-      }
-    } else if (hostEnv.isWsl && runtime === 'windows') {
-      const wslCmdExe = resolveWslCmdExePath(hostEnv);
-      if (!wslCmdExe) return undefined;
-      const winCmdTarget = wslToWindowsPath(command, hostEnv);
-      if (/[\r\n\0"&|<>^%]/.test(winCmdTarget)) return undefined;
-      launchCommand = wslCmdExe;
-      launchArgs = ['/d', '/c', 'call', winCmdTarget, '--version'];
-    } else {
-      return undefined;
-    }
-  }
-
-  const probeEnv = buildMinimalSystemEnv(process.env);
-  let abortedOrTimedOut = false;
-
-  const outcome = await new Promise<{ exitCode: number | null; stdout: string; stderr: string }>(
-    (resolveOutcome) => {
-      let settled = false;
-      let timer: NodeJS.Timeout | undefined;
-      let cleanupSignal: (() => void) | undefined;
-      let childPid: number | undefined;
-      const outChunks: Buffer[] = [];
-      const errChunks: Buffer[] = [];
-      let outBytes = 0;
-      let errBytes = 0;
-
-      const finish = (exitCode: number | null): void => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        cleanupSignal?.();
-        resolveOutcome({
-          exitCode,
-          stdout: Buffer.concat(outChunks).toString('utf8'),
-          stderr: Buffer.concat(errChunks).toString('utf8'),
-        });
-      };
-
-      let child;
-      try {
-        child = spawn(launchCommand, launchArgs, {
-          env: probeEnv,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          detached: usePosixGroup,
-          windowsHide: true,
-          windowsVerbatimArguments,
-        });
-        childPid = child.pid;
-      } catch {
-        finish(null);
-        return;
-      }
-
-      const abortNow = (): void => {
-        abortedOrTimedOut = true;
-        killProbeProcessTree(childPid, usePosixGroup);
-        finish(null);
-      };
-
-      timer = setTimeout(abortNow, timeoutMs);
-      timer.unref?.();
-
-      if (options?.signal) {
-        if (options.signal.aborted) {
-          abortNow();
-          return;
-        }
-        options.signal.addEventListener('abort', abortNow, { once: true });
-        cleanupSignal = () => options.signal?.removeEventListener('abort', abortNow);
-      }
-
-      child.stdout?.on('data', (chunk: Buffer) => {
-        if (outBytes < MAX_VERSION_PROBE_OUTPUT_BYTES) {
-          const slice = chunk.subarray(0, MAX_VERSION_PROBE_OUTPUT_BYTES - outBytes);
-          outChunks.push(slice);
-          outBytes += slice.length;
-        }
-      });
-      child.stderr?.on('data', (chunk: Buffer) => {
-        if (errBytes < MAX_VERSION_PROBE_OUTPUT_BYTES) {
-          const slice = chunk.subarray(0, MAX_VERSION_PROBE_OUTPUT_BYTES - errBytes);
-          errChunks.push(slice);
-          errBytes += slice.length;
-        }
-      });
-      child.once('error', () => finish(null));
-      child.once('close', (code) => finish(code));
-    },
-  );
-
-  if (abortedOrTimedOut) {
-    return undefined;
-  }
-
-  const version =
-    outcome.exitCode === 0
-      ? extractVersionLine(outcome.stdout) ?? extractVersionLine(outcome.stderr)
-      : undefined;
-
-  setBoundedMap(executableVersionCache, command, {
-    stamp: fileStamp,
-    version,
-  });
-  return version;
-}
-
-export async function isExecutableFileAsync(filePath: string): Promise<boolean> {
-  try {
-    const st = await stat(filePath);
-    if (!st.isFile()) return false;
-    if (process.platform !== 'win32') {
-      await access(filePath, constants.X_OK);
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function getExtraPosixSearchDirs(home = homedir()): string[] {
   return [
     dirname(process.execPath),
@@ -378,11 +140,6 @@ async function probeSingleDirDirect(
   return hits;
 }
 
-/**
- * Executes ordered directory probes with bounded concurrency (`MAX_DIR_PROBE_CONCURRENCY`)
- * and strictly honors `deadlineMs` on BOTH hits and misses — never awaiting stalled mounts
- * after the deadline expires.
- */
 async function runBoundedDirProbes(
   probeFns: ReadonlyArray<() => Promise<CandidateBinary[]>>,
   deadlineMs: number,
@@ -425,7 +182,6 @@ async function runBoundedDirProbes(
         deadlineExpired = true;
         resolveTimeout(false);
       }, Math.max(1, deadlineMs - Date.now()));
-      timer.unref?.();
     }),
   ]).finally(() => {
     if (timer) clearTimeout(timer);
@@ -441,10 +197,6 @@ async function runBoundedDirProbes(
   };
 }
 
-/**
- * Deduplicates candidate binaries whose paths resolve via symlinks (e.g. `/bin/foo` -> `/usr/bin/foo`)
- * to the exact same canonical file on disk, bounded by `deadlineMs`, without blocking the event loop.
- */
 async function dedupeCandidatesByRealpathBounded(
   candidates: readonly CandidateBinary[],
   isWin32: boolean,
@@ -474,14 +226,11 @@ async function dedupeCandidatesByRealpathBounded(
   return out;
 }
 
-/**
- * Ranks multi-candidate same-runtime groups by highest `--version` within `deadlineMs`
- * using bounded concurrency (`MAX_VERSION_PROBE_CONCURRENCY = 4`).
- */
 async function rankCandidatesByVersionWithinBudget(
   candidates: readonly CandidateBinary[],
   hostEnv: HostEnvironment,
   deadlineMs: number,
+  cache?: HarnessRuntimeCache,
 ): Promise<{ readonly ranked: CandidateBinary[]; readonly timedOut: boolean }> {
   if (candidates.length <= 1) {
     return { ranked: [...candidates], timedOut: false };
@@ -537,6 +286,7 @@ async function rankCandidatesByVersionWithinBudget(
         const ver = await probeExecutableVersionAsync(cand.path, cand.runtime, hostEnv, {
           timeoutMs: leftMs,
           signal: abortController.signal,
+          ...(cache ? { cache } : {}),
         });
         if (!abortController.signal.aborted) {
           settledVersions.set(origIdx, ver);
@@ -553,7 +303,6 @@ async function rankCandidatesByVersionWithinBudget(
         abortController.abort();
         resolveTimeout();
       }, Math.max(1, deadlineMs - Date.now()));
-      timer.unref?.();
     }),
   ]).finally(() => {
     if (timer) clearTimeout(timer);
@@ -605,16 +354,10 @@ async function rankCandidatesByVersionWithinBudget(
   return { ranked: result, timedOut };
 }
 
-export function normalizeConfiguredExecutablePath(
-  binaryName: string,
-  hostEnv: HostEnvironment,
-): string {
-  if (hostEnv.isWsl && /^[a-zA-Z]:[\\/]/.test(binaryName)) {
-    return windowsToWslPathChecked(binaryName, hostEnv) ?? binaryName;
-  }
-  return binaryName;
-}
-
+/**
+ * Interactive-only multi-candidate target discovery across `PATH` and standard user/package
+ * install roots. Uses an optional instance `HarnessRuntimeCache` (zero module-level caches).
+ */
 export async function findBinaryCandidatesAsync(
   binaryName: string,
   hostEnv: HostEnvironment = detectHostEnvironment(),
@@ -630,6 +373,7 @@ export async function findBinaryCandidatesAsync(
       : [];
   }
 
+  const cache = options?.cache;
   const budgetMs = options?.versionRankBudgetMs ?? DEFAULT_VERSION_RANK_BUDGET_MS;
   const disableImplicit =
     options?.disableImplicitSearchDirs ??
@@ -641,13 +385,13 @@ export async function findBinaryCandidatesAsync(
     .filter(Boolean)
     .join('|');
   const cacheKey = `${hostEnv.platform}|${hostEnv.isWsl ? '1' : '0'}|${hostEnv.windowsMountRoot}|${extraPosixHome ?? ''}|${runtimeHint ?? 'all'}|${normalizedTarget}|${envPath}${customFlags ? `|${customFlags}` : ''}`;
-  const now = Date.now();
-  const cached = binarySearchCache.get(cacheKey);
-  if (cached && cached.expiresAt > now) {
-    return [...cached.results];
+
+  const cached = cache?.getBinarySearch(cacheKey);
+  if (cached) {
+    return [...cached];
   }
 
-  let inFlight = inFlightBinarySearches.get(cacheKey);
+  let inFlight = cache?.getInFlightBinarySearch(cacheKey);
   if (!inFlight) {
     inFlight = (async () => {
       const deadlineMs = Date.now() + Math.max(1, budgetMs);
@@ -719,13 +463,11 @@ export async function findBinaryCandidatesAsync(
               found,
               hostEnv,
               deadlineMs,
+              cache,
             );
             if (rankedPosix.timedOut) anyTimedOut = true;
             if (!anyTimedOut) {
-              setBoundedMap(binarySearchCache, cacheKey, {
-                expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
-                results: rankedPosix.ranked,
-              });
+              cache?.setBinarySearch(cacheKey, rankedPosix.ranked);
             }
             return rankedPosix.ranked;
           }
@@ -733,9 +475,10 @@ export async function findBinaryCandidatesAsync(
 
         if (hostEnv.isWsl && runtimeHint !== 'native' && runtimeHint !== 'wsl') {
           if (!disableImplicit && Date.now() < deadlineMs) {
-            const winUserDirs = await resolveWindowsUserDirsAsync(hostEnv);
+            const winUserDirs = await resolveWindowsUserDirsAsync(hostEnv, cache);
             for (const u of winUserDirs) {
               pushUniqueWinMountDir(join(u, 'AppData', 'Roaming', 'npm'));
+              pushUniqueWinMountDir(join(u, 'AppData', 'Local', 'Volta', 'bin'));
               pushUniqueWinMountDir(join(u, 'scoop', 'shims'));
               pushUniqueWinMountDir(join(u, '.cargo', 'bin'));
             }
@@ -744,6 +487,7 @@ export async function findBinaryCandidatesAsync(
             `${normalizedTarget}.exe`,
             `${normalizedTarget}.cmd`,
             `${normalizedTarget}.bat`,
+            `${normalizedTarget}.ps1`,
           ];
           const winDirRes = await runBoundedDirProbes(
             winMountDirs.map((dir) => () => probeSingleDirDirect(dir, wantedWin, hostEnv)),
@@ -753,9 +497,14 @@ export async function findBinaryCandidatesAsync(
           appendUnique(winDirRes.hits);
         }
       } else if (runtimeHint !== 'wsl') {
-        const winNames = /\.(exe|cmd|bat)$/i.test(normalizedTarget)
+        const winNames = /\.(exe|cmd|bat|ps1)$/i.test(normalizedTarget)
           ? [normalizedTarget]
-          : [`${normalizedTarget}.exe`, `${normalizedTarget}.cmd`, `${normalizedTarget}.bat`];
+          : [
+              `${normalizedTarget}.exe`,
+              `${normalizedTarget}.cmd`,
+              `${normalizedTarget}.bat`,
+              `${normalizedTarget}.ps1`,
+            ];
         const winDirRes = await runBoundedDirProbes(
           nativeDirs.map((dir) => () => probeSingleDirDirect(dir, winNames, hostEnv)),
           deadlineMs,
@@ -764,20 +513,17 @@ export async function findBinaryCandidatesAsync(
         appendUnique(await dedupeCandidatesByRealpathBounded(winDirRes.hits, true, deadlineMs));
       }
 
-      const rankedAll = await rankCandidatesByVersionWithinBudget(found, hostEnv, deadlineMs);
+      const rankedAll = await rankCandidatesByVersionWithinBudget(found, hostEnv, deadlineMs, cache);
       if (rankedAll.timedOut) anyTimedOut = true;
 
       if (!anyTimedOut) {
-        setBoundedMap(binarySearchCache, cacheKey, {
-          expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
-          results: rankedAll.ranked,
-        });
+        cache?.setBinarySearch(cacheKey, rankedAll.ranked);
       }
       return rankedAll.ranked;
     })().finally(() => {
-      inFlightBinarySearches.delete(cacheKey);
+      cache?.setInFlightBinarySearch(cacheKey, undefined);
     });
-    inFlightBinarySearches.set(cacheKey, inFlight);
+    cache?.setInFlightBinarySearch(cacheKey, inFlight);
   }
 
   return [...(await inFlight)];
@@ -799,10 +545,7 @@ export function selectCandidateByPreference<T extends { readonly runtime: Resolv
     case 'windows':
       return candidates.find((c) => c.runtime === 'windows');
     case 'auto':
+    default:
       return sameEnv ?? candidates[0];
-    default: {
-      const _exhaustive: never = preference;
-      throw new Error(`Unhandled runtime preference: ${String(_exhaustive)}`);
-    }
   }
 }

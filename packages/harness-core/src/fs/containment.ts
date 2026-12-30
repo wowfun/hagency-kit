@@ -1,86 +1,6 @@
 import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
-import {
-  assertCancelScope,
-  assertCodexWindowsSandboxMode,
-  assertEffortIdentifier,
-  assertInspectAction,
-  assertOnApprovalRequest,
-  assertPermissionTier,
-  assertRuntimePreference,
-  assertTurnIntent,
-  CANCEL_SCOPES,
-  CODEX_WINDOWS_SANDBOX_MODES,
-  INSPECT_ACTIONS,
-  isCodexWindowsSandboxMode,
-  isEffortIdentifier,
-  isPermissionTier,
-  isRuntimePreference,
-  isTurnIntent,
-  minPermissionTier,
-  ON_APPROVAL_REQUEST_MODES,
-  PERMISSION_TIERS,
-  RUNTIME_PREFERENCES,
-  TIER_RANK,
-  tierRank,
-  TURN_INTENTS,
-} from '../pure/contracts.js';
-import type {
-  ElicitationAnswerValue,
-  PendingActionResolution,
-  PermissionTier,
-} from '../types.js';
 
-export {
-  assertCancelScope,
-  assertCodexWindowsSandboxMode,
-  assertEffortIdentifier,
-  assertInspectAction,
-  assertOnApprovalRequest,
-  assertPermissionTier,
-  assertRuntimePreference,
-  assertTurnIntent,
-  CANCEL_SCOPES,
-  CODEX_WINDOWS_SANDBOX_MODES,
-  INSPECT_ACTIONS,
-  isCodexWindowsSandboxMode,
-  isEffortIdentifier,
-  isPermissionTier,
-  isRuntimePreference,
-  isTurnIntent,
-  minPermissionTier,
-  ON_APPROVAL_REQUEST_MODES,
-  PERMISSION_TIERS,
-  RUNTIME_PREFERENCES,
-  TIER_RANK,
-  tierRank,
-  TURN_INTENTS,
-};
-
-const SESSION_ALIAS_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
-
-export function assertSessionAliasName(val: unknown, label = 'name'): string {
-  if (typeof val !== 'string') {
-    throw new Error(`Invalid ${label}: expected a lowercase alias string.`);
-  }
-  const trimmed = val.trim();
-  if (!SESSION_ALIAS_PATTERN.test(trimmed)) {
-    throw new Error(
-      `Invalid ${label} "${trimmed}": expected 1-32 lowercase letters, digits, or hyphens starting with a letter.`,
-    );
-  }
-  if (trimmed === 'lead') {
-    throw new Error(
-      `Invalid ${label} "${trimmed}": reserved identifier cannot be used as a session alias.`,
-    );
-  }
-  return trimmed;
-}
-
-/**
- * Truncates `text` to at most `maxUtf8Bytes` UTF-8 bytes without splitting UTF-16 surrogate
- * pairs so multi-byte CJK and astral emoji strings strictly obey byte caps.
- */
 export function truncateUtf8Safe(
   text: string,
   maxUtf8Bytes: number,
@@ -93,7 +13,6 @@ export function truncateUtf8Safe(
     return { slice: text, byteLength: totalBytes, truncated: false };
   }
 
-  // Every UTF-16 code unit encodes to >= 1 UTF-8 byte, so the truncated result can never exceed `maxUtf8Bytes` chars.
   let upperChars = Math.min(text.length, maxUtf8Bytes);
   if (
     upperChars > 0 &&
@@ -107,7 +26,6 @@ export function truncateUtf8Safe(
   }
   const buf = Buffer.from(text.slice(0, upperChars), 'utf8');
   let end = Math.min(buf.length, maxUtf8Bytes);
-  // Step back over UTF-8 continuation bytes (`10xxxxxx`) so multi-byte / 4-byte codepoints are never split.
   while (end > 0 && end < buf.length && (buf[end]! & 0xc0) === 0x80) {
     end -= 1;
   }
@@ -117,72 +35,6 @@ export function truncateUtf8Safe(
     byteLength: end,
     truncated: true,
   };
-}
-
-export function parseActionResolutionInput(
-  raw: unknown,
-  kindField: 'decision' | 'outcome' = 'outcome',
-): PendingActionResolution {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('Invalid resolution payload: expected an object.');
-  }
-  const r = raw as Record<string, unknown>;
-  const kindVal = String(r[kindField] ?? '');
-
-  switch (kindVal) {
-    case 'selected':
-      if (typeof r.optionId !== 'string' || r.optionId.length === 0) {
-        throw new Error(`optionId must be a non-empty string when ${kindField}="selected"`);
-      }
-      return { outcome: 'selected', optionId: r.optionId };
-
-    case 'approved':
-      return {
-        outcome: 'approved',
-        ...(typeof r.rememberForSession === 'boolean'
-          ? { rememberForSession: r.rememberForSession }
-          : {}),
-      };
-
-    case 'denied':
-      return {
-        outcome: 'denied',
-        ...(typeof r.reason === 'string' ? { reason: r.reason } : {}),
-      };
-
-    case 'cancelled':
-      return { outcome: 'cancelled' };
-
-    case 'answers': {
-      if (
-        r.answers === undefined
-          ? kindField === 'outcome'
-          : typeof r.answers !== 'object' || r.answers === null || Array.isArray(r.answers)
-      ) {
-        throw new Error(`answers must be a plain object when ${kindField}="answers"`);
-      }
-      const answers: Record<string, ElicitationAnswerValue> = {};
-      if (r.answers) {
-        for (const [k, v] of Object.entries(r.answers as Record<string, unknown>)) {
-          if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
-            answers[k] = v;
-          } else if (Array.isArray(v) && v.every((item) => typeof item === 'string')) {
-            answers[k] = [...v];
-          } else {
-            throw new Error(
-              `Invalid answer value for "${k}": expected string, number, boolean, or string[].`,
-            );
-          }
-        }
-      }
-      return { outcome: 'answers', answers };
-    }
-
-    default:
-      throw new Error(
-        `Invalid ${kindField} "${kindVal}": expected one of approved, denied, cancelled, selected, answers.`,
-      );
-  }
 }
 
 const MAX_SYMLINK_HOPS = 32;
@@ -197,13 +49,6 @@ function stripWinDevicePrefix(raw: string): string {
   return raw;
 }
 
-/**
- * Strict Windows root parser for workspace containment checks:
- * - Accepts `C:\...` / `C:/...`, `\\?\C:\...`, `\\?\UNC\server\share\...`, and `\\server\share\...`
- * - Rejects drive-relative (`C:foo`) and drive-less rooted (`\Windows\...`, `/foo`) paths where
- *   Node's `path.win32.isAbsolute('/foo') === true` would otherwise resolve against the daemon's
- *   current working drive rather than an explicit root.
- */
 export function parseWindowsPathRoot(
   rawPath: string,
 ): { readonly root: string; readonly segments: string[] } | undefined {
@@ -250,7 +95,11 @@ function splitPosixRootedPath(rawPath: string): { root: string; segments: string
   if (!rawPath || rawPath.includes('\0')) {
     throw new Error('Path must be non-empty and must not contain NUL bytes');
   }
-  if (/^[a-zA-Z]:(?:[\\/]|$)/.test(rawPath) || rawPath.startsWith('\\\\') || rawPath.startsWith('//')) {
+  if (
+    /^[a-zA-Z]:(?:[\\/]|$)/.test(rawPath) ||
+    rawPath.startsWith('\\\\') ||
+    rawPath.startsWith('//')
+  ) {
     throw new Error(`Untranslatable Windows/UNC path on POSIX host: ${rawPath}`);
   }
   if (!rawPath.startsWith('/')) {
@@ -292,9 +141,7 @@ export function canonicalizePathWithAncestor(
     current =
       precanonicalizedBaseCwd ??
       canonicalizePathWithAncestor(baseCwd ?? process.cwd(), undefined, depth + 1);
-    queue = targetPath
-      .split(process.platform === 'win32' ? /[\\/]+/ : '/')
-      .filter(Boolean);
+    queue = targetPath.split(process.platform === 'win32' ? /[\\/]+/ : '/').filter(Boolean);
   }
 
   let hops = depth;
@@ -353,7 +200,6 @@ export function canonicalizePathWithAncestor(
   }
 
   if (process.platform === 'win32') {
-    // Expand Windows 8.3 short filenames (`PROGRA~1`) and resolve NTFS junctions on the deepest existing ancestor
     try {
       current = stripWinDevicePrefix(realpathSync.native(current));
     } catch {}
@@ -417,62 +263,4 @@ export function isPathWithinAllowedRoots(
     }
   }
   return false;
-}
-
-export interface EvaluatePermissionInput {
-  readonly tier: PermissionTier;
-  readonly operation: 'read' | 'write' | 'delete' | 'execute' | 'other';
-  readonly cwd: string;
-  readonly additionalDirectories?: readonly string[];
-  readonly canonicalRoots?: readonly string[];
-  readonly paths?: readonly string[];
-  readonly allowEmptyPaths?: boolean;
-}
-
-export function evaluatePermissionPolicy(
-  input: EvaluatePermissionInput,
-): 'allow' | 'escalate' {
-  const tier = assertPermissionTier(input.tier, 'permissionTier');
-  const {
-    operation,
-    cwd,
-    additionalDirectories = [],
-    canonicalRoots,
-    paths = [],
-    allowEmptyPaths = false,
-  } = input;
-
-  if (tier === 'full-access') {
-    return 'allow';
-  }
-
-  const hasVerifiedContainment =
-    paths.length > 0
-      ? paths.every((p) =>
-          isPathWithinAllowedRoots(p, cwd, additionalDirectories, canonicalRoots),
-        )
-      : allowEmptyPaths;
-
-  switch (tier) {
-    case 'read-only':
-      if (operation === 'read') {
-        return hasVerifiedContainment ? 'allow' : 'escalate';
-      }
-      return 'escalate';
-
-    case 'workspace-write':
-    case 'auto-review':
-      if (operation === 'read') {
-        return hasVerifiedContainment ? 'allow' : 'escalate';
-      }
-      if (operation === 'write' || operation === 'delete') {
-        return paths.length > 0 && hasVerifiedContainment ? 'allow' : 'escalate';
-      }
-      return 'escalate';
-
-    default: {
-      const _exhaustive: never = tier;
-      throw new Error(`Unhandled permissionTier: ${String(_exhaustive)}`);
-    }
-  }
 }

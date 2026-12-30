@@ -6199,4 +6199,347 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
       container.remove();
     }
   });
+
+  it('opens outside-workspace files in line-numbered Raw mode by default with Preview/View toggle, and switches file-tree workspaces above search', async () => {
+    const container = makeHost();
+    Object.defineProperty(container, 'clientWidth', { configurable: true, value: 1360 });
+    const app = createMockApp();
+    const wsApp = '/workspace/app';
+    const wsDocs = '/workspace/docs';
+
+    app.callActionTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'app_list_workspace_directory') {
+        const cwd = String(args.cwd ?? '');
+        const rel = String(args.relativePath ?? '');
+        if (cwd === wsApp) {
+          if (rel === '') {
+            return {
+              content: [],
+              structuredContent: {
+                workspaceCwd: wsApp,
+                relativePath: '',
+                absolutePath: wsApp,
+                truncated: false,
+                entries: [
+                  { name: '.references', relativePath: '.references', kind: 'directory', hidden: true },
+                  { name: 'ws.md', relativePath: 'ws.md', kind: 'file', hidden: false },
+                ],
+              },
+            };
+          }
+          if (rel === '.references') {
+            return {
+              content: [],
+              structuredContent: {
+                workspaceCwd: wsApp,
+                relativePath: '.references',
+                absolutePath: `${wsApp}/.references`,
+                truncated: false,
+                entries: [
+                  {
+                    name: 'pretty-aui',
+                    relativePath: '.references/pretty-aui',
+                    kind: 'directory',
+                    hidden: false,
+                    linkState: 'resolved',
+                    readOnly: true,
+                  },
+                ],
+              },
+            };
+          }
+          if (rel === '.references/pretty-aui') {
+            return {
+              content: [],
+              structuredContent: {
+                workspaceCwd: wsApp,
+                relativePath: '.references/pretty-aui',
+                absolutePath: `${wsApp}/.references/pretty-aui`,
+                truncated: false,
+                entries: [
+                  {
+                    name: 'README.md',
+                    relativePath: '.references/pretty-aui/README.md',
+                    kind: 'file',
+                    hidden: false,
+                    readOnly: true,
+                  },
+                  {
+                    name: 'index.ts',
+                    relativePath: '.references/pretty-aui/index.ts',
+                    kind: 'file',
+                    hidden: false,
+                    readOnly: true,
+                  },
+                ],
+              },
+            };
+          }
+        }
+        if (cwd === wsDocs && rel === '') {
+          return {
+            content: [],
+            structuredContent: {
+              workspaceCwd: wsDocs,
+              relativePath: '',
+              absolutePath: wsDocs,
+              truncated: false,
+              entries: [
+                { name: 'ARCHITECTURE.md', relativePath: 'ARCHITECTURE.md', kind: 'file', hidden: false },
+              ],
+            },
+          };
+        }
+      }
+      if (name === 'app_read_workspace_file') {
+        const cwd = String(args.cwd ?? '');
+        const rel = String(args.relativePath ?? '');
+        if (cwd === wsApp && rel === 'ws.md') {
+          return {
+            content: [],
+            structuredContent: {
+              workspaceCwd: wsApp,
+              relativePath: 'ws.md',
+              mode: 'text',
+              content: '# Workspace Notes\nLine two\n',
+              mimeType: 'text/markdown; charset=utf-8',
+              size: 27,
+              mtimeMs: 1000,
+              version: '1000:27',
+              offset: 0,
+              nextOffset: 27,
+              eof: true,
+              contentSha256: 'sha-ws',
+              editable: true,
+            },
+          };
+        }
+        if (cwd === wsApp && rel === '.references/pretty-aui/README.md') {
+          return {
+            content: [],
+            structuredContent: {
+              workspaceCwd: wsApp,
+              relativePath: '.references/pretty-aui/README.md',
+              mode: 'text',
+              content: '# pretty-aui\n\nExternal linked README\nLine four\n',
+              mimeType: 'text/markdown; charset=utf-8',
+              size: 47,
+              mtimeMs: 2000,
+              version: '2000:47',
+              offset: 0,
+              nextOffset: 47,
+              eof: true,
+              contentSha256: 'sha-ext',
+              readOnly: true,
+              editable: false,
+              notEditableReason: 'Files outside the workspace are read-only.',
+            },
+          };
+        }
+        if (cwd === wsApp && rel === '.references/pretty-aui/index.ts') {
+          return {
+            content: [],
+            structuredContent: {
+              workspaceCwd: wsApp,
+              relativePath: '.references/pretty-aui/index.ts',
+              mode: 'text',
+              content: 'export const version = 1;\nexport const ready = true;\n',
+              mimeType: 'text/typescript; charset=utf-8',
+              size: 53,
+              mtimeMs: 2100,
+              version: '2100:53',
+              offset: 0,
+              nextOffset: 53,
+              eof: true,
+              contentSha256: 'sha-ext-ts',
+              readOnly: true,
+              editable: false,
+              notEditableReason: 'Files outside the workspace are read-only.',
+            },
+          };
+        }
+        if (cwd === wsDocs && rel === 'ARCHITECTURE.md') {
+          return {
+            content: [],
+            structuredContent: {
+              workspaceCwd: wsDocs,
+              relativePath: 'ARCHITECTURE.md',
+              mode: 'text',
+              content: '# Docs Architecture\n',
+              mimeType: 'text/markdown; charset=utf-8',
+              size: 20,
+              mtimeMs: 3000,
+              version: '3000:20',
+              offset: 0,
+              nextOffset: 20,
+              eof: true,
+              contentSha256: 'sha-docs',
+              editable: true,
+            },
+          };
+        }
+      }
+      return { content: [], structuredContent: {} };
+    });
+
+    const snap = makeWorkbenchSnapshot({
+      defaultWorkspaceCwd: wsApp,
+      conversationWorkspaceCwd: wsApp,
+      pinnedFiles: [
+        { workspaceCwd: wsApp, relativePath: 'ws.md', name: 'ws.md', pinnedAt: 1000 },
+      ],
+    });
+
+    const panel = PanelApp(container, app);
+    try {
+      app.ontoolresult?.({
+        content: [],
+        structuredContent: {
+          ...(snap as unknown as Record<string, unknown>),
+          initialView: 'files',
+        },
+      });
+
+      // 1. Inline file navigator mounts workspace selector directly above the search bar
+      const navBody = await vi.waitFor(() => {
+        const el = container.querySelector<HTMLElement>('.aui-file-nav--inline .aui-file-nav__body');
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      expect(navBody.firstElementChild?.classList.contains('aui-file-nav__workspace')).toBe(true);
+      expect(navBody.children[1]?.classList.contains('aui-file-nav__search-bar')).toBe(true);
+      const navWsTrigger = navBody.querySelector<HTMLButtonElement>(
+        '.aui-file-nav__workspace .aui-workspace-picker__trigger',
+      )!;
+      expect(navWsTrigger.textContent).toContain('app');
+
+      // 2. Navigate into .references/pretty-aui/README.md (outside workspace)
+      const refsBtn = await vi.waitFor(() => {
+        const btn = container.querySelector<HTMLButtonElement>(
+          '.aui-file-nav--inline .aui-file-tree__item[data-path=".references"]',
+        );
+        expect(btn).not.toBeNull();
+        return btn!;
+      });
+      refsBtn.click();
+      const pauiBtn = await vi.waitFor(() => {
+        const btn = container.querySelector<HTMLButtonElement>(
+          '.aui-file-nav--inline .aui-file-tree__item[data-path=".references/pretty-aui"]',
+        );
+        expect(btn).not.toBeNull();
+        return btn!;
+      });
+      pauiBtn.click();
+      const extReadmeBtn = await vi.waitFor(() => {
+        const btn = container.querySelector<HTMLButtonElement>(
+          '.aui-file-nav--inline .aui-file-tree__item[data-path=".references/pretty-aui/README.md"]',
+        );
+        expect(btn).not.toBeNull();
+        return btn!;
+      });
+      extReadmeBtn.click();
+
+      // Starts in Raw mode by default (line numbers + read-only textarea aligned with Edit mode)
+      const activePanel = await vi.waitFor(() => {
+        const p = container.querySelector<HTMLElement>('.aui-dock__panel:not([hidden])');
+        const ta = p?.querySelector<HTMLTextAreaElement>('textarea.aui-file-viewer__editor');
+        expect(ta?.value).toBe('# pretty-aui\n\nExternal linked README\nLine four\n');
+        return p!;
+      });
+      const rawTextarea = activePanel.querySelector<HTMLTextAreaElement>(
+        'textarea.aui-file-viewer__editor',
+      )!;
+      expect(rawTextarea.readOnly).toBe(true);
+      const lineNumbers = Array.from(
+        activePanel.querySelectorAll('.aui-file-viewer__editor-row > .aui-file-viewer__gutter'),
+        (g) => g.textContent,
+      );
+      expect(lineNumbers).toEqual(['1', '2', '3', '4', '5']);
+      const modeToggle = activePanel.querySelector<HTMLButtonElement>(
+        'button[data-viewer-action="toggle-mode"]',
+      )!;
+      expect(modeToggle.disabled).toBe(false);
+      expect(modeToggle.getAttribute('aria-label')).toBe('Preview');
+
+      // Toggle Raw -> Preview -> Raw
+      modeToggle.click();
+      await vi.waitFor(() => {
+        expect(activePanel.querySelector('.aui-file-viewer__markdown')?.textContent).toContain(
+          'External linked README',
+        );
+      });
+      expect(modeToggle.getAttribute('aria-label')).toBe('Raw');
+
+      modeToggle.click();
+      await vi.waitFor(() => {
+        expect(
+          activePanel.querySelector<HTMLTextAreaElement>('textarea.aui-file-viewer__editor')
+            ?.readOnly,
+        ).toBe(true);
+      });
+      expect(modeToggle.getAttribute('aria-label')).toBe('Preview');
+
+      // Outside-workspace code file (.ts) also opens in Raw mode by default and toggles Raw <-> View
+      const extTsBtn = container.querySelector<HTMLButtonElement>(
+        '.aui-file-nav--inline .aui-file-tree__item[data-path=".references/pretty-aui/index.ts"]',
+      )!;
+      extTsBtn.click();
+      const tsPanel = await vi.waitFor(() => {
+        const p = container.querySelector<HTMLElement>('.aui-dock__panel:not([hidden])');
+        const ta = p?.querySelector<HTMLTextAreaElement>('textarea.aui-file-viewer__editor');
+        expect(ta?.value).toBe('export const version = 1;\nexport const ready = true;\n');
+        return p!;
+      });
+      const tsModeToggle = tsPanel.querySelector<HTMLButtonElement>(
+        'button[data-viewer-action="toggle-mode"]',
+      )!;
+      expect(tsModeToggle.getAttribute('aria-label')).toBe('View');
+      tsModeToggle.click();
+      await vi.waitFor(() => {
+        expect(tsPanel.querySelector('.aui-file-viewer__source')).not.toBeNull();
+      });
+      expect(tsModeToggle.getAttribute('aria-label')).toBe('Raw');
+      tsModeToggle.click();
+      await vi.waitFor(() => {
+        expect(
+          tsPanel.querySelector<HTMLTextAreaElement>('textarea.aui-file-viewer__editor')?.readOnly,
+        ).toBe(true);
+      });
+
+      // 3. Switch file-tree workspace from /workspace/app -> /workspace/docs via workspace picker above search bar
+      const liveWsTrigger = tsPanel.querySelector<HTMLButtonElement>(
+        '.aui-file-nav__workspace .aui-workspace-picker__trigger',
+      )!;
+      liveWsTrigger.click();
+      const docsOption = await vi.waitFor(() => {
+        const opt = document.querySelector<HTMLButtonElement>(
+          `.aui-workspace-picker__popover:not([hidden]) button[data-workspace-path="${wsDocs}"]`,
+        );
+        expect(opt).not.toBeNull();
+        return opt!;
+      });
+      docsOption.click();
+
+      const docsFileBtn = await vi.waitFor(() => {
+        const btn = tsPanel.querySelector<HTMLButtonElement>(
+          '.aui-file-nav--inline .aui-file-tree__item[data-path="ARCHITECTURE.md"]',
+        );
+        expect(btn).not.toBeNull();
+        return btn!;
+      });
+      expect(liveWsTrigger.textContent).toContain('docs');
+
+      // Opening a file from the switched workspace opens a tab in /workspace/docs
+      docsFileBtn.click();
+      await vi.waitFor(() => {
+        const curPanel = container.querySelector<HTMLElement>('.aui-dock__panel:not([hidden])')!;
+        const ta = curPanel.querySelector<HTMLTextAreaElement>('textarea.aui-file-viewer__editor');
+        expect(ta?.value).toBe('# Docs Architecture\n');
+        expect(ta?.readOnly).toBe(false);
+      });
+    } finally {
+      panel.destroy();
+      container.remove();
+    }
+  });
 });

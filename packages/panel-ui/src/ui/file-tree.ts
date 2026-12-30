@@ -218,6 +218,7 @@ export interface MountFileNavigatorOptions extends FileTreeMutationCallbacks {
   readonly container: HTMLElement;
   readonly doc?: Document;
   readonly controller: WorkspaceFileTreeController;
+  readonly workspaceControl?: HTMLElement;
   readonly page?: boolean;
   readonly searchBarVisible?: boolean;
   readonly showHiddenToggle?: boolean;
@@ -256,6 +257,7 @@ export interface MountFilesPageOptions extends FileTreeMutationCallbacks {
   readonly container: HTMLElement;
   readonly doc?: Document;
   readonly controller: WorkspaceFileTreeController;
+  readonly workspaceControl?: HTMLElement;
   readonly showHiddenToggle?: boolean;
   readonly activeRelativePath?: string | null;
   readonly pinnedPaths?: ReadonlySet<string>;
@@ -3058,9 +3060,18 @@ export function mountFileNavigator(
     tree.openRootContextMenu(treeHost);
   });
 
+  const workspaceBar = options.workspaceControl
+    ? doc.createElement("div")
+    : null;
+  if (workspaceBar && options.workspaceControl) {
+    workspaceBar.className = "aui-file-nav__workspace";
+    workspaceBar.appendChild(options.workspaceControl);
+  }
+
   const bodyEl = doc.createElement("div");
   bodyEl.className = "aui-file-nav__body";
   bodyEl.append(
+    ...(workspaceBar ? [workspaceBar] : []),
     searchBar,
     scopeBar,
     statusBar,
@@ -3547,6 +3558,12 @@ export function mountFileNavigator(
     destroy() {
       bag.destroy();
       ruleRowCache.clear();
+      if (
+        workspaceBar &&
+        options.workspaceControl?.parentElement === workspaceBar
+      ) {
+        options.workspaceControl.remove();
+      }
       root.remove();
     },
   };
@@ -3570,6 +3587,13 @@ export function mountFilesPage(
 
   const pathLabel = createPathLabel(doc, controller.getState().workspaceCwd);
   pathLabel.classList.add("aui-files-page__path");
+  const workspaceHost = options.workspaceControl
+    ? doc.createElement("div")
+    : null;
+  if (workspaceHost && options.workspaceControl) {
+    workspaceHost.className = "aui-files-page__workspace";
+    workspaceHost.appendChild(options.workspaceControl);
+  }
 
   const headerActions = doc.createElement("div");
   headerActions.className = "aui-files-page__actions";
@@ -3593,7 +3617,7 @@ export function mountFilesPage(
   setButtonIcon(reloadBtn, "retry", labels?.reload ?? "Reload files");
 
   headerActions.append(searchToggleBtn, reloadBtn);
-  headerEl.append(pathLabel, headerActions);
+  headerEl.append(workspaceHost ?? pathLabel, headerActions);
 
   const bodyEl = doc.createElement("div");
   bodyEl.className = "aui-files-page__body";
@@ -3674,6 +3698,12 @@ export function mountFilesPage(
     },
     destroy() {
       bag.destroy();
+      if (
+        workspaceHost &&
+        options.workspaceControl?.parentElement === workspaceHost
+      ) {
+        options.workspaceControl.remove();
+      }
       root.remove();
     },
   };

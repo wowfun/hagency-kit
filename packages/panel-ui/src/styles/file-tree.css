@@ -55,6 +55,27 @@
     min-inline-size: 0;
   }
 
+  .aui-files-page__workspace {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    display: flex;
+    align-items: center;
+  }
+
+  .aui-file-nav__workspace {
+    flex: none;
+    display: flex;
+    align-items: center;
+    min-inline-size: 0;
+    padding: var(--aui-space-1-5) var(--aui-space-2) 0;
+  }
+
+  .aui-file-nav__workspace > * {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+
   .aui-files-page__actions {
     flex: none;
     display: inline-flex;

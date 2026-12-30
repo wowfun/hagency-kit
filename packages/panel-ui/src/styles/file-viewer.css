@@ -398,6 +398,10 @@
     overflow-wrap: break-word;
   }
 
+  .aui-file-viewer__editor:read-only {
+    cursor: text;
+  }
+
   .aui-file-viewer__editor-wrap[data-wrap="false"] .aui-file-viewer__editor {
     white-space: pre;
     overflow-wrap: normal;

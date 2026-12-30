@@ -124,6 +124,34 @@ dialog::backdrop {
   block-size: 100%;
 }
 
+.aui-files-page__workspace > .aui-workspace-picker {
+  max-inline-size: 100%;
+}
+
+.aui-file-nav__workspace > .aui-workspace-picker {
+  display: flex;
+  inline-size: 100%;
+  max-inline-size: 100%;
+}
+
+.aui-file-nav__workspace .aui-workspace-picker__trigger {
+  flex: 1 1 auto;
+  inline-size: 100%;
+  justify-content: flex-start;
+  min-block-size: var(--aui-space-control-sm);
+  padding-inline: var(--aui-space-2);
+  border: var(--aui-border-hairline) solid var(--aui-border-l2);
+  border-radius: var(--aui-radius-sm);
+  background: var(--aui-surface-layer-1);
+}
+
+.aui-file-nav__workspace
+  .aui-workspace-picker__trigger
+  > .aui-composer__select-label {
+  flex: 1 1 auto;
+  text-align: start;
+}
+
 .panel-main .aui-session__topbar {
   flex-wrap: nowrap;
   gap: var(--aui-space-1-5);

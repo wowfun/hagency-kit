@@ -9,9 +9,12 @@ __pycache__/
 
 /.agents/skills/
 
-# tools/harness-plugins build & staged artifacts
-tools/harness-plugins/**/node_modules/
-tools/harness-plugins/**/dist/
-tools/harness-plugins/**/*.tsbuildinfo
-tools/harness-plugins/packages/host-mcp/src/generated/
+# Workspace TypeScript & plugin build/staged artifacts
+node_modules/
+packages/**/dist/
+packages/host-dsh/dist-client/
+*.tsbuildinfo
+packages/host-mcp/src/generated/
 tools/harness-plugins/plugins/*/scripts/
+tools/harness-plugins/plugins/*/.scripts-staging-*/
+tools/harness-plugins/plugins/*/.scripts-prev-*/

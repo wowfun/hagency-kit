@@ -12,6 +12,9 @@ export default function setup(): () => void {
     'XDG_RUNTIME_DIR',
     'LOCALAPPDATA',
     'PLUGIN_DATA',
+    'CODEX_HOME',
+    'PLUGIN_ROOT',
+    'CODEX_THREAD_ID',
     'TMPDIR',
     'TMP',
     'TEMP',
@@ -32,7 +35,13 @@ export default function setup(): () => void {
   const isolatedXdgDataHome = join(isolatedHome, '.local', 'share');
   const isolatedRuntimeDir = join(isolatedRoot, 'run');
   const isolatedLocalAppData = join(isolatedHome, 'AppData', 'Local');
-  const isolatedPluginData = join(isolatedHome, '.gemini', 'antigravity', 'plugin_data', 'agy-extra-harness');
+  const isolatedPluginData = join(
+    isolatedHome,
+    '.gemini',
+    'antigravity',
+    'plugin_data',
+    'agy-extra-harness',
+  );
 
   for (const dir of [
     isolatedHome,
@@ -55,6 +64,9 @@ export default function setup(): () => void {
   process.env.XDG_RUNTIME_DIR = isolatedRuntimeDir;
   process.env.LOCALAPPDATA = isolatedLocalAppData;
   process.env.PLUGIN_DATA = isolatedPluginData;
+  process.env.CODEX_HOME = join(isolatedHome, '.codex');
+  delete process.env.PLUGIN_ROOT;
+  delete process.env.CODEX_THREAD_ID;
   process.env.TMPDIR = isolatedTmp;
   process.env.TMP = isolatedTmp;
   process.env.TEMP = isolatedTmp;

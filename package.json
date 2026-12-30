@@ -1,0 +1,46 @@
+{
+  "name": "@hagency/workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local harness execution SDK (@hagency/harness-core, @hagency/driver-acp, @hagency/driver-codex) and cross-harness plugins for Antigravity, Codex, and DeepSeek Harness.",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
+  "scripts": {
+    "ui:check": "pnpm --filter @hagency/extra-panel-ui run ui:check",
+    "build:public": "tsc -b tsconfig.public.json",
+    "build:extra-core": "tsc -b packages/extra-core/tsconfig.json",
+    "build:ui": "node ./packages/panel-ui/scripts/build-ui.mjs",
+    "build:core-and-ui": "pnpm run build:public && pnpm run build:extra-core && pnpm run build:ui",
+    "build:hosts": "tsc -b tsconfig.json",
+    "build:dsh-client": "node ./packages/host-dsh/scripts/build-client.mjs",
+    "compile": "pnpm run build:core-and-ui && pnpm run build:hosts && pnpm run build:dsh-client",
+    "build": "pnpm run compile && node tools/harness-plugins/scripts/stage-plugins.mjs",
+    "stage:agy": "pnpm run compile && node tools/harness-plugins/scripts/stage-plugins.mjs --only agy-extra-harness",
+    "stage:codex": "pnpm run compile && node tools/harness-plugins/scripts/stage-plugins.mjs --only codex-extra-harness",
+    "stage:dsh": "pnpm run compile && node tools/harness-plugins/scripts/stage-plugins.mjs --only dsh-extra-harness",
+    "validate": "node tools/harness-plugins/scripts/validate-plugins.mjs",
+    "validate:agy": "node tools/harness-plugins/scripts/validate-plugins.mjs --only agy-extra-harness",
+    "validate:codex": "node tools/harness-plugins/scripts/validate-plugins.mjs --only codex-extra-harness",
+    "validate:dsh": "node tools/harness-plugins/scripts/validate-plugins.mjs --only dsh-extra-harness",
+    "typecheck": "pnpm run build:core-and-ui && tsc -p packages/panel-ui/tsconfig.json --pretty && tsc -p packages/host-dsh/tsconfig.client.json --pretty && tsc -b tsconfig.json --pretty",
+    "test": "pnpm run compile && vitest run",
+    "test:panel-browser": "pnpm run build:core-and-ui && pnpm run build:hosts && node --test packages/panel-ui/tests/panel-browser.mjs",
+    "pack:packages": "node scripts/pack-packages.mjs",
+    "check:packages": "pnpm run build:public && node scripts/pack-packages.mjs && node scripts/check-package.mjs",
+    "clean": "tsc -b tsconfig.json --clean && node -e \"const fs=require('node:fs'),path=require('node:path');for(const d of fs.readdirSync('packages'))fs.rmSync(path.join('packages',d,'dist'),{recursive:true,force:true});for(const p of ['packages/host-dsh/dist-client','packages/host-mcp/src/generated','.local/package'])fs.rmSync(p,{recursive:true,force:true});\" && node tools/harness-plugins/scripts/stage-plugins.mjs --clean"
+  },
+  "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.2",
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
+    "jsdom": "27.4.0",
+    "playwright-core": "1.62.1",
+    "publint": "^0.3.24",
+    "typescript": "~5.8.3",
+    "vitest": "^3.2.0",
+    "zod": "^4.3.6"
+  }
+}

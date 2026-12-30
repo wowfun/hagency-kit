@@ -1,0 +1,11 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/harness-core" },
+    { "path": "./packages/driver-acp" },
+    { "path": "./packages/driver-codex" },
+    { "path": "./packages/extra-core" },
+    { "path": "./packages/host-mcp" },
+    { "path": "./packages/host-dsh" }
+  ]
+}

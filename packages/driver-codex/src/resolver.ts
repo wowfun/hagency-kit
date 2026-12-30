@@ -10,20 +10,20 @@ import {
   getEnvCaseInsensitive,
   isExecutableFileAsync,
   isWindowsPathMountInWsl,
-  loadSubagentConfig,
   normalizeConfiguredExecutablePath,
   parseComparableVersion,
   probeExecutableVersionAsync,
   resolveCallerHomeDir,
   resolveWindowsUserDirsAsync,
   selectCandidateByPreference,
+  HarnessRuntimeCache,
+  type CodexInteractiveDriverInput,
   type ComparableVersion,
   type HostEnvironment,
   type ResolvedRuntime,
   type RuntimePreference,
-  type SubagentGlobalConfig,
   type TargetDescriptor,
-} from '@hagency/subagent-core';
+} from '@hagency/harness-core';
 
 export interface DiscoveredCodexCandidate {
   readonly id: string;
@@ -36,14 +36,15 @@ export interface DiscoveredCodexCandidate {
   readonly version?: string;
 }
 
-const DISCOVERY_CACHE_TTL_MS = 120_000;
-const MAX_CACHE_ENTRIES = 64;
-const discoveryCache = new Map<
-  string,
-  { readonly expiresAt: number; readonly candidates: readonly DiscoveredCodexCandidate[] }
->();
-const inFlightDiscoveries = new Map<string, Promise<readonly DiscoveredCodexCandidate[]>>();
+export const DEFAULT_CODEX_DRIVER_INPUT: CodexInteractiveDriverInput = {
+  runtime: 'auto',
+  commands: {},
+  windowsSandbox: 'auto',
+  suppressNotify: true,
+  env: {},
+};
 
+const DISCOVERY_CACHE_TTL_MS = 120_000;
 const FALLBACK_ZERO_VERSION: ComparableVersion = { core: [0], prerelease: [] };
 
 function isMatchingExtensionArchDir(archDir: string, targetRuntime: 'windows' | 'posix'): boolean {
@@ -156,13 +157,6 @@ async function findWingetCodexAsync(localAppDataDir: string): Promise<string[]> 
   return hits;
 }
 
-/**
- * Determines whether a caller-supplied `CODEX_HOME` override can reach a Windows `codex.exe`
- * subprocess launched from WSL:
- * - Preserves explicit `config.codex.env.CODEX_HOME`, native Windows paths (`C:\...`, `\\...`),
- *   and WSL-mounted Windows paths (`/mnt/c/Users/.../.codex`).
- * - Ignores unmounted Linux-local paths (`/home/alice/.codex`) during automatic WSL -> Windows fallback.
- */
 export function resolveUsableWindowsCodexHomeInWsl(
   overridePath: string | undefined,
   explicitConfigCodexHome: string | undefined,
@@ -186,29 +180,23 @@ export function resolveUsableWindowsCodexHomeInWsl(
 }
 
 export interface DiscoverCodexOptions {
-  readonly cwd?: string;
-  readonly pluginDataDir?: string;
   readonly callerEnv?: Readonly<Record<string, string>>;
   readonly hostEnv?: HostEnvironment;
   readonly envPath?: string;
   readonly codexHomeOverride?: string;
   readonly homeDir?: string;
-  readonly config?: SubagentGlobalConfig;
+  readonly codexConfig?: CodexInteractiveDriverInput;
   readonly runtimeHint?: RuntimePreference;
   readonly versionRankBudgetMs?: number;
+  readonly cache?: HarnessRuntimeCache;
 }
 
 export async function discoverCodexCandidatesAsync(
   options: DiscoverCodexOptions = {},
 ): Promise<DiscoveredCodexCandidate[]> {
   const hostEnv = options.hostEnv ?? detectHostEnvironment();
-  const config =
-    options.config ??
-    loadSubagentConfig({
-      cwd: options.cwd,
-      pluginDataDir: options.pluginDataDir,
-      ...(options.callerEnv ? { env: options.callerEnv } : {}),
-    });
+  const codexConfig = options.codexConfig ?? DEFAULT_CODEX_DRIVER_INPUT;
+  const cache = options.cache ?? new HarnessRuntimeCache();
   const envPath =
     options.envPath ??
     (options.callerEnv
@@ -221,19 +209,25 @@ export async function discoverCodexCandidatesAsync(
     (options.callerEnv
       ? getEnvCaseInsensitive(options.callerEnv, 'CODEX_HOME')
       : process.env.CODEX_HOME);
-  const explicitConfigCodexHome = getEnvCaseInsensitive(config.codex.env, 'CODEX_HOME');
-  const configuredPosixCmd = config.codex.commands.posix;
-  const configuredWinCmd = config.codex.commands.windows;
+  const explicitConfigCodexHome = getEnvCaseInsensitive(codexConfig.env, 'CODEX_HOME');
+  const configuredPosixCmd = codexConfig.commands.posix;
+  const configuredWinCmd = codexConfig.commands.windows;
   const disableImplicitDirs =
-    getEnvCaseInsensitive(options.callerEnv ?? process.env, 'HAGENCY_DISABLE_IMPLICIT_SEARCH_DIRS') ===
-    '1';
-  const findOpts =
-    options.versionRankBudgetMs !== undefined
+    getEnvCaseInsensitive(
+      options.callerEnv ?? process.env,
+      'HAGENCY_DISABLE_IMPLICIT_SEARCH_DIRS',
+    ) === '1';
+  const findOpts = {
+    ...(options.versionRankBudgetMs !== undefined
       ? { versionRankBudgetMs: options.versionRankBudgetMs }
-      : undefined;
+      : {}),
+    cache,
+  };
 
-  const useDefaultCache = options.versionRankBudgetMs === undefined;
+  const useDefaultCache =
+    options.versionRankBudgetMs === undefined && options.cache !== undefined;
   const cacheKey = [
+    'codex-discovery',
     hostEnv.platform,
     hostEnv.isWsl ? '1' : '0',
     hostEnv.windowsMountRoot,
@@ -247,242 +241,230 @@ export async function discoverCodexCandidatesAsync(
     envPath,
   ].join('|');
 
-  const now = Date.now();
   if (useDefaultCache) {
-    const cached = discoveryCache.get(cacheKey);
-    if (cached && cached.expiresAt > now) {
-      return [...cached.candidates];
+    const cached = cache.getCustom<readonly DiscoveredCodexCandidate[]>(cacheKey);
+    if (cached) {
+      return [...cached];
     }
   }
 
-  let inFlight = useDefaultCache ? inFlightDiscoveries.get(cacheKey) : undefined;
-  if (!inFlight) {
-    inFlight = (async () => {
-      const candidates: DiscoveredCodexCandidate[] = [];
-      const seenPaths = new Set<string>();
+  const runSearch = async (): Promise<readonly DiscoveredCodexCandidate[]> => {
+    const candidates: DiscoveredCodexCandidate[] = [];
+    const seenPaths = new Set<string>();
 
-      const addVerifiedCandidate = async (
-        binPath: string,
-        runtime: ResolvedRuntime,
-        codexHome: string,
-        source: string,
-      ): Promise<boolean> => {
-        const dedupeKey = hostEnv.platform === 'win32' ? binPath.toLowerCase() : binPath;
-        if (seenPaths.has(dedupeKey)) return true;
-        if (!(await isExecutableFileAsync(binPath))) return false;
-        seenPaths.add(dedupeKey);
+    const addVerifiedCandidate = async (
+      binPath: string,
+      runtime: ResolvedRuntime,
+      codexHome: string,
+      source: string,
+    ): Promise<boolean> => {
+      const dedupeKey = hostEnv.platform === 'win32' ? binPath.toLowerCase() : binPath;
+      if (seenPaths.has(dedupeKey)) return true;
+      if (!(await isExecutableFileAsync(binPath))) return false;
+      seenPaths.add(dedupeKey);
 
-        const siblingCodexPath = join(dirname(binPath), 'codex-path');
-        const prependPathDirs = (await dirExistsAsync(siblingCodexPath)) ? [siblingCodexPath] : [];
-        const cachedVersion = getCachedExecutableVersion(binPath);
+      const siblingCodexPath = join(dirname(binPath), 'codex-path');
+      const prependPathDirs = (await dirExistsAsync(siblingCodexPath)) ? [siblingCodexPath] : [];
+      const cachedVersion = getCachedExecutableVersion(binPath, cache);
 
-        candidates.push({
-          id: `codex-${runtime}`,
-          label:
-            runtime === 'windows'
-              ? 'OpenAI Codex (Windows)'
-              : `OpenAI Codex (${runtime.toUpperCase()})`,
-          command: binPath,
-          runtime,
-          codexHome,
-          prependPathDirs,
-          source,
-          ...(cachedVersion ? { version: cachedVersion } : {}),
-        });
-        return true;
-      };
+      candidates.push({
+        id: `codex-${runtime}`,
+        label:
+          runtime === 'windows'
+            ? 'OpenAI Codex (Windows)'
+            : `OpenAI Codex (${runtime.toUpperCase()})`,
+        command: binPath,
+        runtime,
+        codexHome,
+        prependPathDirs,
+        source,
+        ...(cachedVersion ? { version: cachedVersion } : {}),
+      });
+      return true;
+    };
 
-      const finish = (): readonly DiscoveredCodexCandidate[] => {
-        if (useDefaultCache) {
-          if (discoveryCache.size >= MAX_CACHE_ENTRIES && !discoveryCache.has(cacheKey)) {
-            const first = discoveryCache.keys().next().value;
-            if (first !== undefined) discoveryCache.delete(first);
-          }
-          discoveryCache.set(cacheKey, {
-            expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
-            candidates,
-          });
-        }
-        return candidates;
-      };
+    const finish = (): readonly DiscoveredCodexCandidate[] => {
+      if (useDefaultCache && cache) {
+        cache.setCustom(cacheKey, candidates, DISCOVERY_CACHE_TTL_MS);
+      }
+      return candidates;
+    };
 
-      if (hostEnv.platform !== 'win32') {
-        const posixCodexHome = effectiveCodexHomeOverride || join(home, '.codex');
+    if (hostEnv.platform !== 'win32') {
+      const posixCodexHome = effectiveCodexHomeOverride || join(home, '.codex');
 
-        if (configuredPosixCmd && options.runtimeHint !== 'windows') {
-          const cfgHits = await findBinaryCandidatesAsync(
-            configuredPosixCmd,
-            hostEnv,
-            envPath,
-            'wsl',
-            home,
-            findOpts,
+      if (configuredPosixCmd && options.runtimeHint !== 'windows') {
+        const cfgHits = await findBinaryCandidatesAsync(
+          configuredPosixCmd,
+          hostEnv,
+          envPath,
+          'wsl',
+          home,
+          findOpts,
+        );
+        for (const hit of cfgHits) {
+          await addVerifiedCandidate(
+            hit.path,
+            hit.runtime,
+            posixCodexHome,
+            'config.codex.commands.posix',
           );
-          for (const hit of cfgHits) {
-            await addVerifiedCandidate(
-              hit.path,
-              hit.runtime,
-              posixCodexHome,
-              'config.codex.commands.posix',
-            );
-          }
-          if (
-            candidates.length > 0 &&
-            (options.runtimeHint === 'native' ||
-              options.runtimeHint === 'wsl' ||
-              options.runtimeHint === 'auto')
-          ) {
-            return finish();
-          }
         }
-
-        if (options.runtimeHint !== 'windows') {
-          const [pathHits, extBins] = await Promise.all([
-            findBinaryCandidatesAsync('codex', hostEnv, envPath, 'wsl', home, findOpts),
-            disableImplicitDirs ? Promise.resolve([]) : findExtensionBundledCodexAsync(home, 'posix'),
-          ]);
-          for (const hit of pathHits) {
-            await addVerifiedCandidate(hit.path, hit.runtime, posixCodexHome, 'PATH / user bin');
-          }
-          for (const extBin of extBins) {
-            await addVerifiedCandidate(
-              extBin,
-              classifyExecutableRuntime(extBin, hostEnv),
-              posixCodexHome,
-              'IDE extension (POSIX)',
-            );
-          }
-          if (
-            candidates.length > 0 &&
-            (options.runtimeHint === 'native' ||
-              options.runtimeHint === 'wsl' ||
-              options.runtimeHint === 'auto')
-          ) {
-            return finish();
-          }
+        if (
+          candidates.length > 0 &&
+          (options.runtimeHint === 'native' ||
+            options.runtimeHint === 'wsl' ||
+            options.runtimeHint === 'auto')
+        ) {
+          return finish();
         }
+      }
 
-        if (hostEnv.isWsl && options.runtimeHint !== 'wsl' && options.runtimeHint !== 'native') {
-          const winUserDirs = disableImplicitDirs ? [] : await resolveWindowsUserDirsAsync(hostEnv);
-          const defaultWinHome = resolveUsableWindowsCodexHomeInWsl(
-            effectiveCodexHomeOverride,
-            explicitConfigCodexHome,
-            winUserDirs[0],
-            hostEnv,
-          );
-
-          if (configuredWinCmd) {
-            const mappedWinCmd = normalizeConfiguredExecutablePath(configuredWinCmd, hostEnv);
-            if (
-              (await addVerifiedCandidate(
-                mappedWinCmd,
-                'windows',
-                defaultWinHome,
-                'config.codex.commands.windows',
-              )) &&
-              options.runtimeHint === 'windows'
-            ) {
-              return finish();
-            }
-          }
-
-          const [winPathHits, perUserExtBins, perUserWingetBins] = await Promise.all([
-            findBinaryCandidatesAsync('codex', hostEnv, envPath, 'windows', home, findOpts),
-            Promise.all(
-              winUserDirs.map(async (u) => ({
-                userDir: u,
-                bins: await findExtensionBundledCodexAsync(u, 'windows'),
-              })),
-            ),
-            Promise.all(
-              winUserDirs.map(async (u) => ({
-                userDir: u,
-                bins: await findWingetCodexAsync(join(u, 'AppData', 'Local')),
-              })),
-            ),
-          ]);
-
-          for (const hit of winPathHits) {
-            if (hit.runtime === 'windows') {
-              await addVerifiedCandidate(
-                hit.path,
-                'windows',
-                defaultWinHome,
-                'Windows PATH / shims',
-              );
-            }
-          }
-          for (const { userDir, bins } of perUserWingetBins) {
-            const winCodexHome = resolveUsableWindowsCodexHomeInWsl(
-              effectiveCodexHomeOverride,
-              explicitConfigCodexHome,
-              userDir,
-              hostEnv,
-            );
-            for (const wBin of bins) {
-              await addVerifiedCandidate(wBin, 'windows', winCodexHome, 'Windows WinGet package');
-            }
-          }
-          for (const { userDir, bins } of perUserExtBins) {
-            const winCodexHome = resolveUsableWindowsCodexHomeInWsl(
-              effectiveCodexHomeOverride,
-              explicitConfigCodexHome,
-              userDir,
-              hostEnv,
-            );
-            for (const extBin of bins) {
-              await addVerifiedCandidate(extBin, 'windows', winCodexHome, 'Windows IDE extension');
-            }
-          }
-        }
-      } else if (options.runtimeHint !== 'wsl') {
-        const winCodexHome =
-          explicitConfigCodexHome || effectiveCodexHomeOverride || join(home, '.codex');
-        if (configuredWinCmd) {
-          if (
-            (await addVerifiedCandidate(
-              configuredWinCmd,
-              'windows',
-              winCodexHome,
-              'config.codex.commands.windows',
-            )) &&
-            options.runtimeHint !== undefined
-          ) {
-            return finish();
-          }
-        }
-
-        const localAppData =
-          getEnvCaseInsensitive(options.callerEnv ?? process.env, 'LOCALAPPDATA') ??
-          join(home, 'AppData', 'Local');
-        const [winPathHits, wingetBins, extBins] = await Promise.all([
-          findBinaryCandidatesAsync('codex', hostEnv, envPath, 'windows', home, findOpts),
-          disableImplicitDirs ? Promise.resolve([]) : findWingetCodexAsync(localAppData),
-          disableImplicitDirs ? Promise.resolve([]) : findExtensionBundledCodexAsync(home, 'windows'),
+      if (options.runtimeHint !== 'windows') {
+        const [pathHits, extBins] = await Promise.all([
+          findBinaryCandidatesAsync('codex', hostEnv, envPath, 'wsl', home, findOpts),
+          disableImplicitDirs ? Promise.resolve([]) : findExtensionBundledCodexAsync(home, 'posix'),
         ]);
-        for (const hit of winPathHits) {
-          await addVerifiedCandidate(hit.path, 'windows', winCodexHome, 'Windows PATH');
-        }
-        for (const wBin of wingetBins) {
-          await addVerifiedCandidate(wBin, 'windows', winCodexHome, 'Windows WinGet package');
+        for (const hit of pathHits) {
+          await addVerifiedCandidate(hit.path, hit.runtime, posixCodexHome, 'PATH / user bin');
         }
         for (const extBin of extBins) {
-          await addVerifiedCandidate(extBin, 'windows', winCodexHome, 'Windows IDE extension');
+          await addVerifiedCandidate(
+            extBin,
+            classifyExecutableRuntime(extBin, hostEnv),
+            posixCodexHome,
+            'IDE extension (POSIX)',
+          );
+        }
+        if (
+          candidates.length > 0 &&
+          (options.runtimeHint === 'native' ||
+            options.runtimeHint === 'wsl' ||
+            options.runtimeHint === 'auto')
+        ) {
+          return finish();
         }
       }
 
-      return finish();
-    })().finally(() => {
-      if (useDefaultCache) {
-        inFlightDiscoveries.delete(cacheKey);
-      }
-    });
-    if (useDefaultCache) {
-      inFlightDiscoveries.set(cacheKey, inFlight);
-    }
-  }
+      if (hostEnv.isWsl && options.runtimeHint !== 'wsl' && options.runtimeHint !== 'native') {
+        const winUserDirs = disableImplicitDirs
+          ? []
+          : await resolveWindowsUserDirsAsync(hostEnv, cache);
+        const defaultWinHome = resolveUsableWindowsCodexHomeInWsl(
+          effectiveCodexHomeOverride,
+          explicitConfigCodexHome,
+          winUserDirs[0],
+          hostEnv,
+        );
 
-  return [...(await inFlight)];
+        if (configuredWinCmd) {
+          const mappedWinCmd = normalizeConfiguredExecutablePath(configuredWinCmd, hostEnv);
+          if (
+            (await addVerifiedCandidate(
+              mappedWinCmd,
+              'windows',
+              defaultWinHome,
+              'config.codex.commands.windows',
+            )) &&
+            options.runtimeHint === 'windows'
+          ) {
+            return finish();
+          }
+        }
+
+        const [winPathHits, perUserExtBins, perUserWingetBins] = await Promise.all([
+          findBinaryCandidatesAsync('codex', hostEnv, envPath, 'windows', home, findOpts),
+          Promise.all(
+            winUserDirs.map(async (u) => ({
+              userDir: u,
+              bins: await findExtensionBundledCodexAsync(u, 'windows'),
+            })),
+          ),
+          Promise.all(
+            winUserDirs.map(async (u) => ({
+              userDir: u,
+              bins: await findWingetCodexAsync(join(u, 'AppData', 'Local')),
+            })),
+          ),
+        ]);
+
+        for (const hit of winPathHits) {
+          if (hit.runtime === 'windows') {
+            await addVerifiedCandidate(
+              hit.path,
+              'windows',
+              defaultWinHome,
+              'Windows PATH / shims',
+            );
+          }
+        }
+        for (const { userDir, bins } of perUserWingetBins) {
+          const winCodexHome = resolveUsableWindowsCodexHomeInWsl(
+            effectiveCodexHomeOverride,
+            explicitConfigCodexHome,
+            userDir,
+            hostEnv,
+          );
+          for (const wBin of bins) {
+            await addVerifiedCandidate(wBin, 'windows', winCodexHome, 'Windows WinGet package');
+          }
+        }
+        for (const { userDir, bins } of perUserExtBins) {
+          const winCodexHome = resolveUsableWindowsCodexHomeInWsl(
+            effectiveCodexHomeOverride,
+            explicitConfigCodexHome,
+            userDir,
+            hostEnv,
+          );
+          for (const extBin of bins) {
+            await addVerifiedCandidate(extBin, 'windows', winCodexHome, 'Windows IDE extension');
+          }
+        }
+      }
+    } else if (options.runtimeHint !== 'wsl') {
+      const winCodexHome =
+        explicitConfigCodexHome || effectiveCodexHomeOverride || join(home, '.codex');
+      if (configuredWinCmd) {
+        if (
+          (await addVerifiedCandidate(
+            configuredWinCmd,
+            'windows',
+            winCodexHome,
+            'config.codex.commands.windows',
+          )) &&
+          options.runtimeHint !== undefined
+        ) {
+          return finish();
+        }
+      }
+
+      const localAppData =
+        getEnvCaseInsensitive(options.callerEnv ?? process.env, 'LOCALAPPDATA') ??
+        join(home, 'AppData', 'Local');
+      const [winPathHits, wingetBins, extBins] = await Promise.all([
+        findBinaryCandidatesAsync('codex', hostEnv, envPath, 'windows', home, findOpts),
+        disableImplicitDirs ? Promise.resolve([]) : findWingetCodexAsync(localAppData),
+        disableImplicitDirs ? Promise.resolve([]) : findExtensionBundledCodexAsync(home, 'windows'),
+      ]);
+      for (const hit of winPathHits) {
+        await addVerifiedCandidate(hit.path, 'windows', winCodexHome, 'Windows PATH');
+      }
+      for (const wBin of wingetBins) {
+        await addVerifiedCandidate(wBin, 'windows', winCodexHome, 'Windows WinGet package');
+      }
+      for (const extBin of extBins) {
+        await addVerifiedCandidate(extBin, 'windows', winCodexHome, 'Windows IDE extension');
+      }
+    }
+
+    return finish();
+  };
+
+  const settled =
+    useDefaultCache && cache
+      ? await cache.getOrRunCustom(cacheKey, runSearch)
+      : await runSearch();
+  return [...settled];
 }
 
 export function selectCodexCandidate(
@@ -531,14 +513,9 @@ export async function listCodexTargets(
   options: DiscoverCodexOptions = {},
 ): Promise<TargetDescriptor[]> {
   const hostEnv = options.hostEnv ?? detectHostEnvironment();
-  const config =
-    options.config ??
-    loadSubagentConfig({
-      cwd: options.cwd,
-      pluginDataDir: options.pluginDataDir,
-      ...(options.callerEnv ? { env: options.callerEnv } : {}),
-    });
-  const candidates = await discoverCodexCandidatesAsync({ ...options, config });
+  const codexConfig = options.codexConfig ?? DEFAULT_CODEX_DRIVER_INPUT;
+  const cache = options.cache ?? new HarnessRuntimeCache();
+  const candidates = await discoverCodexCandidatesAsync({ ...options, codexConfig, cache });
 
   if (candidates.length === 0) {
     return [
@@ -559,15 +536,17 @@ export async function listCodexTargets(
   let selected: DiscoveredCodexCandidate | undefined;
   let selectionIncompatibleReason: string | undefined;
   try {
-    selected = selectCodexCandidate(candidates, config.codex.runtime, hostEnv);
+    selected = selectCodexCandidate(candidates, codexConfig.runtime, hostEnv);
   } catch (err: unknown) {
     selected = undefined;
     selectionIncompatibleReason = err instanceof Error ? err.message : String(err);
   }
 
   const selectedVersion = selected
-    ? getCachedExecutableVersion(selected.command) ??
-      (await probeExecutableVersionAsync(selected.command, selected.runtime, hostEnv))
+    ? getCachedExecutableVersion(selected.command, cache) ??
+      (await probeExecutableVersionAsync(selected.command, selected.runtime, hostEnv, {
+        cache,
+      }))
     : undefined;
 
   const seenIdCounts = new Map<string, number>();
@@ -579,8 +558,8 @@ export async function listCodexTargets(
     const id = count === 1 ? baseId : `${baseId}#${count}`;
     const ver =
       selected?.command === c.command
-        ? selectedVersion ?? c.version ?? getCachedExecutableVersion(c.command)
-        : c.version ?? getCachedExecutableVersion(c.command);
+        ? selectedVersion ?? c.version ?? getCachedExecutableVersion(c.command, cache)
+        : c.version ?? getCachedExecutableVersion(c.command, cache);
 
     return {
       id,
@@ -594,7 +573,7 @@ export async function listCodexTargets(
       isDefault: selected?.command === c.command,
       notes: selectionIncompatibleReason
         ? `Source: ${c.source} (not usable as default: ${selectionIncompatibleReason})`
-        : `Source: ${c.source} (policy=${config.codex.runtime})`,
+        : `Source: ${c.source} (policy=${codexConfig.runtime})`,
     };
   });
 }

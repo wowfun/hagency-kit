@@ -1,49 +1,53 @@
-import { execFile } from 'node:child_process';
-import { homedir, release as osRelease } from 'node:os';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import {
   appendCappedSurrogateSafe,
   awaitCancelSettleOrDispose,
-  buildChildEnvironment,
+  buildEnvironmentFromPolicy,
   compareComparableVersionsDesc,
   detectHostEnvironment,
-  ensureDaemonStateDir,
+  detectTargetWindowsBuildAsync,
   getCachedExecutableVersion,
   getEnvCaseInsensitive,
+  HarnessExecutionError,
+  HarnessRuntimeCache,
+  isHarnessExecutionError,
   isWindowsPathMountInWsl,
-  loadSubagentConfig,
   parseComparableVersion,
   raceStartupHandshake,
-  resolveDaemonPaths,
   resolveWindowsUserDirsAsync,
   spawnSupervisedProcess,
-  TIER_RANK,
   translatePathForTargetAsync,
   translatePathFromTarget,
   translatePathFromTargetChecked,
+  type CodexInteractiveDriverInput,
   type CodexWindowsSandboxMode,
   type ComparableVersion,
+  type DriverListTargetsOptions,
   type DriverOpenSpec,
+  type DriverProbeCatalogOptions,
   type DriverSessionHandle,
   type DriverSessionSink,
   type DriverTurnOptions,
   type DriverTurnResult,
   type EffortOptionDescriptor,
   type HostEnvironment,
+  type InteractiveAccessProfile,
   type MessageSegmentPhase,
   type MessageSegmentRole,
   type ModelOptionDescriptor,
   type ObservedAgentSkill,
+  type ObservedRpcError,
   type PendingActionOption,
   type PendingActionQuestion,
-  type PermissionTier,
-  type RuntimePreference,
   type SubagentDriver,
-  type SubagentGlobalConfig,
   type TargetDescriptor,
   type TargetModelCatalog,
+  type TokenUsage,
   type ToolCallPresentation,
-} from '@hagency/subagent-core';
+} from '@hagency/harness-core';
 import {
+  DEFAULT_CODEX_DRIVER_INPUT,
   discoverCodexCandidatesAsync,
   listCodexTargets,
   selectCodexCandidate,
@@ -54,8 +58,8 @@ import {
   classifyCodexTurnTerminal,
   CodexJsonRpcPeer,
   isCodexRpcTimeoutError,
-  mapPermissionTierToThreadStartParams,
-  mapPermissionTierToTurnStartParams,
+  mapAccessProfileToThreadStartParams,
+  mapAccessProfileToTurnStartParams,
   sanitizeUnicodeText,
   SERVER_REQUEST_ALREADY_RESOLVED,
 } from './wire.js';
@@ -170,8 +174,6 @@ const KNOWN_PERMISSIONS_APPROVAL_KEYS = new Set([
   'environmentId',
 ]);
 
-let cachedWslWindowsBuildPromise: Promise<number | undefined> | undefined;
-
 function sleepMs(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -181,52 +183,66 @@ function isVersionAtLeast(ver: ComparableVersion | undefined, minVer: Comparable
   return compareComparableVersionsDesc(ver, minVer) <= 0;
 }
 
-async function detectTargetWindowsBuildAsync(hostEnv: HostEnvironment): Promise<number | undefined> {
-  if (hostEnv.platform === 'win32') {
-    const parts = osRelease().split('.');
-    const build = Number(parts[2] ?? '');
-    return Number.isFinite(build) && build > 0 ? build : undefined;
-  }
-  if (!hostEnv.isWsl) return undefined;
-  if (!cachedWslWindowsBuildPromise) {
-    cachedWslWindowsBuildPromise = new Promise<number | undefined>((resolve) => {
-      const cmdExe = `${hostEnv.windowsMountRoot.replace(/\/+$/, '')}/c/Windows/System32/cmd.exe`;
-      execFile(
-        cmdExe,
-        ['/d', '/s', '/c', 'ver'],
-        { timeout: 1_500, windowsHide: true },
-        (err, stdout) => {
-          if (err || !stdout) {
-            resolve(undefined);
-            return;
-          }
-          const match = /\b10\.0\.(\d{4,6})\b/.exec(stdout);
-          const build = match?.[1] ? Number(match[1]) : NaN;
-          resolve(Number.isFinite(build) && build > 0 ? build : undefined);
-        },
-      ).stdin?.end();
-    });
-  }
-  return cachedWslWindowsBuildPromise;
+interface CumulativeUsageSnapshot {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  thoughtTokens?: number;
+  cachedReadTokens?: number;
 }
+
+function isNonNegativeInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0;
+}
+
+function parseCumulativeTokenTotal(rawTotal: unknown): CumulativeUsageSnapshot | undefined {
+  if (!rawTotal || typeof rawTotal !== 'object' || Array.isArray(rawTotal)) return undefined;
+  const obj = rawTotal as JsonObject;
+  const inputTokens = obj.inputTokens ?? obj.input_tokens;
+  const outputTokens = obj.outputTokens ?? obj.output_tokens;
+  const totalTokens = obj.totalTokens ?? obj.total_tokens;
+  if (
+    !isNonNegativeInt(inputTokens) ||
+    !isNonNegativeInt(outputTokens) ||
+    !isNonNegativeInt(totalTokens)
+  ) {
+    return undefined;
+  }
+  const rawThought =
+    obj.reasoningOutputTokens ?? obj.reasoning_output_tokens ?? obj.thoughtTokens;
+  const rawCachedRead =
+    obj.cachedInputTokens ?? obj.cached_input_tokens ?? obj.cachedReadTokens;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    ...(isNonNegativeInt(rawThought) ? { thoughtTokens: rawThought } : {}),
+    ...(isNonNegativeInt(rawCachedRead) ? { cachedReadTokens: rawCachedRead } : {}),
+  };
+}
+
+const DISABLE_EXTRA_HARNESS = 'plugins.codex-extra-harness@hagency-kit.enabled=false';
 
 export function buildCodexAppServerLaunchArgs(params: {
   readonly chosen: DiscoveredCodexCandidate;
-  readonly config: SubagentGlobalConfig;
-  readonly effectiveTier: PermissionTier;
+  readonly codexConfig: CodexInteractiveDriverInput;
+  readonly accessProfile: InteractiveAccessProfile;
   readonly windowsSandboxToApply?: 'mxc' | 'unelevated' | 'elevated';
   readonly parsedVersion?: ComparableVersion;
 }): string[] {
-  const args = ['app-server', '--stdio'];
-  if (params.config.codex.suppressNotify !== false) {
+  const args = ['app-server', '--stdio', '-c', DISABLE_EXTRA_HARNESS];
+  if (params.codexConfig.suppressNotify !== false) {
     args.push('-c', 'notify=[]');
   }
   if (isVersionAtLeast(params.parsedVersion, VERSION_0_154_0)) {
     args.push('-c', 'thread_unload_delay_secs=0');
   }
+  const isFullAccess =
+    params.accessProfile.codexSandboxMode === 'danger-full-access' ||
+    params.accessProfile.autoApproveSingleAllowOnce === true;
   if (
     params.chosen.runtime === 'windows' &&
-    params.effectiveTier !== 'full-access' &&
+    !isFullAccess &&
     params.windowsSandboxToApply
   ) {
     args.push('-c', `windows.sandbox="${params.windowsSandboxToApply}"`);
@@ -637,29 +653,31 @@ function buildSanitizedCallerBaseEnvForCodex(
 
 export interface CodexDriverOptions {
   readonly hostEnv?: HostEnvironment;
+  readonly ledgerDir?: string;
   readonly customStateDir?: string;
+  readonly cache?: HarnessRuntimeCache;
 }
 
 export class CodexSubagentDriver implements SubagentDriver {
   readonly driverId = 'codex';
   private readonly hostEnv: HostEnvironment;
+  private readonly cache: HarnessRuntimeCache;
+  private readonly defaultLedgerDir: string | undefined;
 
   constructor(private readonly options: CodexDriverOptions = {}) {
     this.hostEnv = options.hostEnv ?? detectHostEnvironment();
+    this.cache = options.cache ?? new HarnessRuntimeCache();
+    this.defaultLedgerDir =
+      options.ledgerDir ??
+      (options.customStateDir ? join(options.customStateDir, 'pids-v2') : undefined);
   }
 
-  async listTargets(
-    cwd?: string,
-    pluginDataDir?: string,
-    callerEnv?: Readonly<Record<string, string>>,
-    config?: SubagentGlobalConfig,
-  ): Promise<readonly TargetDescriptor[]> {
+  async listTargets(options?: DriverListTargetsOptions): Promise<readonly TargetDescriptor[]> {
     return listCodexTargets({
-      cwd,
-      pluginDataDir,
-      ...(callerEnv ? { callerEnv } : {}),
-      ...(config ? { config } : {}),
+      ...(options?.callerEnv ? { callerEnv: options.callerEnv } : {}),
+      ...(options?.driverConfig?.codex ? { codexConfig: options.driverConfig.codex } : {}),
       hostEnv: this.hostEnv,
+      cache: this.cache,
     });
   }
 
@@ -667,13 +685,7 @@ export class CodexSubagentDriver implements SubagentDriver {
    * Zero-ghost-session Codex model & reasoning-effort catalog probe:
    * calls `initialize` -> `model/list` (paginated) and closes in `finally` WITHOUT `thread/start`.
    */
-  async probeCatalog(options: {
-    readonly targetId?: string;
-    readonly cwd?: string;
-    readonly pluginDataDir?: string;
-    readonly callerEnv?: Readonly<Record<string, string>>;
-    readonly force?: boolean;
-  }): Promise<TargetModelCatalog> {
+  async probeCatalog(options: DriverProbeCatalogOptions): Promise<TargetModelCatalog> {
     if (options.force === false) {
       return {
         driver: 'codex',
@@ -684,21 +696,16 @@ export class CodexSubagentDriver implements SubagentDriver {
         models: [],
       };
     }
-    const config = loadSubagentConfig({
-      cwd: options.cwd,
-      pluginDataDir: options.pluginDataDir,
-      ...(options.callerEnv ? { env: options.callerEnv } : {}),
-    });
+    const codexConfig = options.driverConfig?.codex ?? DEFAULT_CODEX_DRIVER_INPUT;
     const candidates = await discoverCodexCandidatesAsync({
-      cwd: options.cwd,
-      pluginDataDir: options.pluginDataDir,
       ...(options.callerEnv ? { callerEnv: options.callerEnv } : {}),
       hostEnv: this.hostEnv,
-      config,
-      runtimeHint: config.codex.runtime,
+      codexConfig,
+      runtimeHint: codexConfig.runtime,
+      cache: this.cache,
     });
-    const chosen = selectCodexCandidate(candidates, config.codex.runtime, this.hostEnv);
-    const explicitConfigCodexHome = getEnvCaseInsensitive(config.codex.env, 'CODEX_HOME');
+    const chosen = selectCodexCandidate(candidates, codexConfig.runtime, this.hostEnv);
+    const explicitConfigCodexHome = getEnvCaseInsensitive(codexConfig.env, 'CODEX_HOME');
     const sanitizedCallerEnv = buildSanitizedCallerBaseEnvForCodex(
       options.callerEnv,
       chosen.runtime,
@@ -706,17 +713,20 @@ export class CodexSubagentDriver implements SubagentDriver {
       this.hostEnv,
     );
 
-    const childEnv = buildChildEnvironment({
-      baseEnv: sanitizedCallerEnv,
-      explicitEnv: {
-        ...(chosen.codexHome ? { CODEX_HOME: chosen.codexHome } : {}),
-        ...config.codex.env,
+    const builtEnv = buildEnvironmentFromPolicy(
+      {
+        mode: 'inherit-sanitized',
+        baseEnv: sanitizedCallerEnv ?? process.env,
+        explicitEnv: {
+          ...(chosen.codexHome ? { CODEX_HOME: chosen.codexHome } : {}),
+          ...codexConfig.env,
+        },
+        pathTypedKeys: ['CODEX_HOME'],
+        prependPathDirs: chosen.prependPathDirs,
       },
-      pathTypedKeys: ['CODEX_HOME'],
-      prependPathDirs: chosen.prependPathDirs,
-      targetRuntime: chosen.runtime,
-      hostEnv: this.hostEnv,
-    });
+      chosen.runtime,
+      this.hostEnv,
+    );
 
     let spawnCwd = options.cwd ?? process.cwd();
     if (
@@ -724,13 +734,12 @@ export class CodexSubagentDriver implements SubagentDriver {
       chosen.runtime === 'windows' &&
       !isWindowsPathMountInWsl(spawnCwd, this.hostEnv.windowsMountRoot)
     ) {
-      const winUserDirs = await resolveWindowsUserDirsAsync(this.hostEnv);
+      const winUserDirs = await resolveWindowsUserDirsAsync(this.hostEnv, this.cache);
       spawnCwd = winUserDirs[0] ?? homedir();
     }
 
-    const daemonPaths = ensureDaemonStateDir(resolveDaemonPaths(this.options.customStateDir));
     const args = ['app-server', '--stdio', '-c', 'approval_policy="never"', '-c', 'features.plugins=false'];
-    if (config.codex.suppressNotify !== false) {
+    if (codexConfig.suppressNotify !== false) {
       args.push('-c', 'notify=[]');
     }
 
@@ -738,10 +747,11 @@ export class CodexSubagentDriver implements SubagentDriver {
       command: chosen.command,
       args,
       cwd: spawnCwd,
-      env: childEnv,
+      env: builtEnv.env,
       targetRuntime: chosen.runtime,
-      ledgerDir: daemonPaths.ledgerDir,
+      ...(this.defaultLedgerDir ? { ledgerDir: this.defaultLedgerDir } : {}),
       hostEnv: this.hostEnv,
+      cache: this.cache,
     });
 
     const peer = new CodexJsonRpcPeer(proc.stdout, proc.stdin, {
@@ -815,36 +825,30 @@ export class CodexSubagentDriver implements SubagentDriver {
     startupSignal?: AbortSignal,
   ): Promise<DriverSessionHandle> {
     if (startupSignal?.aborted) {
-      throw new Error('Session startup aborted before launching Codex app-server');
+      throw startupSignal.reason;
     }
 
     const startupTimeoutMs = spec.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     const deadlineAt = Date.now() + startupTimeoutMs;
 
-    const config =
-      spec.config ??
-      loadSubagentConfig({
-        cwd: spec.cwd,
-        pluginDataDir: spec.pluginDataDir,
-        ...(spec.callerEnv ? { env: spec.callerEnv } : {}),
-      });
+    const codexConfig = spec.driverConfig?.codex ?? DEFAULT_CODEX_DRIVER_INPUT;
     const callerPath = getEnvCaseInsensitive(spec.callerEnv, 'PATH');
     const callerCodexHome = getEnvCaseInsensitive(spec.callerEnv, 'CODEX_HOME');
-    const explicitConfigCodexHome = getEnvCaseInsensitive(config.codex.env, 'CODEX_HOME');
+    const explicitConfigCodexHome = getEnvCaseInsensitive(codexConfig.env, 'CODEX_HOME');
 
     const candidates = await discoverCodexCandidatesAsync({
-      cwd: spec.cwd,
-      pluginDataDir: spec.pluginDataDir,
       ...(spec.callerEnv ? { callerEnv: spec.callerEnv } : {}),
       hostEnv: this.hostEnv,
       ...(callerPath !== undefined ? { envPath: callerPath } : {}),
       ...(callerCodexHome !== undefined ? { codexHomeOverride: callerCodexHome } : {}),
-      config,
+      codexConfig,
       runtimeHint: spec.runtimePreference,
+      cache: this.cache,
     });
     const chosen = selectCodexCandidate(candidates, spec.runtimePreference, this.hostEnv);
 
-    const rawVersionString = chosen.version ?? getCachedExecutableVersion(chosen.command);
+    const rawVersionString =
+      chosen.version ?? getCachedExecutableVersion(chosen.command, this.cache);
     const parsedVersion = rawVersionString
       ? parseComparableVersion(rawVersionString)
       : undefined;
@@ -858,19 +862,22 @@ export class CodexSubagentDriver implements SubagentDriver {
 
     const explicitEnv: Record<string, string> = {
       ...(chosen.codexHome ? { CODEX_HOME: chosen.codexHome } : {}),
-      ...config.codex.env,
+      ...codexConfig.env,
     };
 
-    const childEnv = buildChildEnvironment({
-      baseEnv: sanitizedCallerEnv,
-      explicitEnv,
-      pathTypedKeys: ['CODEX_HOME'],
-      prependPathDirs: chosen.prependPathDirs,
-      targetRuntime: chosen.runtime,
-      hostEnv: this.hostEnv,
-    });
+    const builtEnv = buildEnvironmentFromPolicy(
+      {
+        mode: 'inherit-sanitized',
+        baseEnv: sanitizedCallerEnv ?? process.env,
+        explicitEnv,
+        pathTypedKeys: ['CODEX_HOME'],
+        prependPathDirs: chosen.prependPathDirs,
+      },
+      chosen.runtime,
+      this.hostEnv,
+    );
 
-    const daemonPaths = ensureDaemonStateDir(resolveDaemonPaths(this.options.customStateDir));
+    const effectiveLedgerDir = spec.ledgerDir ?? this.defaultLedgerDir;
     const targetCwd = await translatePathForTargetAsync(spec.cwd, chosen.runtime, this.hostEnv);
     const targetExtraRoots = await Promise.all(
       spec.additionalDirectories.map((d) =>
@@ -884,15 +891,18 @@ export class CodexSubagentDriver implements SubagentDriver {
       chosen.runtime === 'windows' &&
       !isWindowsPathMountInWsl(spec.cwd, this.hostEnv.windowsMountRoot)
     ) {
-      const winUserDirs = await resolveWindowsUserDirsAsync(this.hostEnv);
+      const winUserDirs = await resolveWindowsUserDirsAsync(this.hostEnv, this.cache);
       spawnCwd = winUserDirs[0] ?? homedir();
     }
 
-    const configuredSandboxMode: CodexWindowsSandboxMode = config.codex.windowsSandbox ?? 'auto';
+    const configuredSandboxMode: CodexWindowsSandboxMode = codexConfig.windowsSandbox ?? 'auto';
+    const isInitialFullAccess =
+      spec.accessProfile.codexSandboxMode === 'danger-full-access' ||
+      spec.accessProfile.autoApproveSingleAllowOnce === true;
     let windowsSandboxToApply: 'mxc' | 'unelevated' | 'elevated' | undefined;
     let windowsBuild: number | undefined;
-    if (chosen.runtime === 'windows' && spec.permissionTier !== 'full-access') {
-      windowsBuild = await detectTargetWindowsBuildAsync(this.hostEnv);
+    if (chosen.runtime === 'windows' && !isInitialFullAccess) {
+      windowsBuild = await detectTargetWindowsBuildAsync(this.hostEnv, this.cache);
       if (configuredSandboxMode === 'auto') {
         const supportsMxc =
           (windowsBuild === undefined || windowsBuild >= 22000) &&
@@ -912,13 +922,13 @@ export class CodexSubagentDriver implements SubagentDriver {
         return await retryCodexStartupOnSqliteContention(
           async (remainingStartupMs) => {
             if (startupSignal?.aborted) {
-              throw new Error('Codex session startup aborted by caller');
+              throw startupSignal.reason;
             }
 
             const launchArgs = buildCodexAppServerLaunchArgs({
               chosen,
-              config,
-              effectiveTier: spec.permissionTier,
+              codexConfig,
+              accessProfile: spec.accessProfile,
               windowsSandboxToApply: sandboxOverride,
               parsedVersion,
             });
@@ -927,17 +937,18 @@ export class CodexSubagentDriver implements SubagentDriver {
               command: chosen.command,
               args: launchArgs,
               cwd: spawnCwd,
-              env: childEnv,
+              env: builtEnv.env,
               targetRuntime: chosen.runtime,
-              ledgerDir: daemonPaths.ledgerDir,
+              ...(effectiveLedgerDir ? { ledgerDir: effectiveLedgerDir } : {}),
               hostEnv: this.hostEnv,
+              cache: this.cache,
             });
 
             let threadId: string | undefined;
             let activeTurnId: string | undefined;
             let awaitingTurnStartAck = false;
             let turnEpoch = 0;
-            let currentTier: PermissionTier = spec.permissionTier;
+            let currentProfile: InteractiveAccessProfile = spec.accessProfile;
             let currentModel: string | undefined = spec.model;
             let currentEffort: string | undefined = spec.effort;
             let hasAgentSidePersistentGrant = false;
@@ -963,6 +974,86 @@ export class CodexSubagentDriver implements SubagentDriver {
             let turnDoneRejecter: ((err: Error) => void) | undefined;
 
             const retiredTurnIds = new Set<string>();
+            const threadTotalHighWaterMark: CumulativeUsageSnapshot = {
+              inputTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+            };
+            const turnUsageLedger = new Map<
+              string,
+              {
+                readonly baselineTotal: CumulativeUsageSnapshot;
+                latestTurnTotal?: CumulativeUsageSnapshot;
+              }
+            >();
+            const ensureTurnUsageLedgerEntry = (tid: string) => {
+              let entry = turnUsageLedger.get(tid);
+              if (!entry) {
+                if (turnUsageLedger.size >= MAX_RETIRED_TURN_IDS) {
+                  const oldest = turnUsageLedger.keys().next().value;
+                  if (oldest !== undefined) turnUsageLedger.delete(oldest);
+                }
+                entry = {
+                  baselineTotal: { ...threadTotalHighWaterMark },
+                };
+                turnUsageLedger.set(tid, entry);
+              }
+              return entry;
+            };
+            const advanceThreadUsageHighWaterMark = (snap: CumulativeUsageSnapshot): void => {
+              threadTotalHighWaterMark.inputTokens = Math.max(
+                threadTotalHighWaterMark.inputTokens,
+                snap.inputTokens,
+              );
+              threadTotalHighWaterMark.outputTokens = Math.max(
+                threadTotalHighWaterMark.outputTokens,
+                snap.outputTokens,
+              );
+              threadTotalHighWaterMark.totalTokens = Math.max(
+                threadTotalHighWaterMark.totalTokens,
+                snap.totalTokens,
+              );
+              if (snap.thoughtTokens !== undefined) {
+                threadTotalHighWaterMark.thoughtTokens = Math.max(
+                  threadTotalHighWaterMark.thoughtTokens ?? 0,
+                  snap.thoughtTokens,
+                );
+              }
+              if (snap.cachedReadTokens !== undefined) {
+                threadTotalHighWaterMark.cachedReadTokens = Math.max(
+                  threadTotalHighWaterMark.cachedReadTokens ?? 0,
+                  snap.cachedReadTokens,
+                );
+              }
+            };
+            const computeTurnTokenUsageDelta = (tid: string | undefined): TokenUsage | undefined => {
+              if (!tid) return undefined;
+              const entry = turnUsageLedger.get(tid);
+              const latest = entry?.latestTurnTotal;
+              if (!entry || !latest) return undefined;
+              const base = entry.baselineTotal;
+              return {
+                inputTokens: Math.max(0, latest.inputTokens - base.inputTokens),
+                outputTokens: Math.max(0, latest.outputTokens - base.outputTokens),
+                totalTokens: Math.max(0, latest.totalTokens - base.totalTokens),
+                ...(latest.thoughtTokens !== undefined
+                  ? {
+                      thoughtTokens: Math.max(
+                        0,
+                        latest.thoughtTokens - (base.thoughtTokens ?? 0),
+                      ),
+                    }
+                  : {}),
+                ...(latest.cachedReadTokens !== undefined
+                  ? {
+                      cachedReadTokens: Math.max(
+                        0,
+                        latest.cachedReadTokens - (base.cachedReadTokens ?? 0),
+                      ),
+                    }
+                  : {}),
+              };
+            };
             const activeTurnProcessIds = new Set<string>();
             const activeCommandMeta = new Map<
               string,
@@ -1011,6 +1102,7 @@ export class CodexSubagentDriver implements SubagentDriver {
             let preAckTurnFailed = false;
             const adoptActiveTurnId = (tid: string): void => {
               if (retiredTurnIds.has(tid) || preAckTurnFailed) return;
+              ensureTurnUsageLedgerEntry(tid);
               activeTurnId = tid;
               awaitingTurnStartAck = false;
               const hadOverflow = preAckOverflowed;
@@ -1491,6 +1583,30 @@ export class CodexSubagentDriver implements SubagentDriver {
                 return;
               }
 
+              if (method === 'thread/tokenUsage/updated') {
+                const rawUsageObj =
+                  params.tokenUsage && typeof params.tokenUsage === 'object'
+                    ? (params.tokenUsage as JsonObject)
+                    : params.token_usage && typeof params.token_usage === 'object'
+                      ? (params.token_usage as JsonObject)
+                      : undefined;
+                const parsedTotal = parseCumulativeTokenTotal(rawUsageObj?.total);
+                if (parsedTotal) {
+                  const notifTurnId =
+                    typeof params.turnId === 'string' && params.turnId
+                      ? params.turnId
+                      : typeof params.turn_id === 'string' && params.turn_id
+                        ? params.turn_id
+                        : activeTurnId;
+                  if (notifTurnId) {
+                    const entry = ensureTurnUsageLedgerEntry(notifTurnId);
+                    entry.latestTurnTotal = parsedTotal;
+                  }
+                  advanceThreadUsageHighWaterMark(parsedTotal);
+                }
+                return;
+              }
+
               if (method === 'turn/started') {
                 const turn =
                   params.turn && typeof params.turn === 'object'
@@ -1612,12 +1728,14 @@ export class CodexSubagentDriver implements SubagentDriver {
                     Array.isArray(params.proposedNetworkPolicyAmendments) &&
                     params.proposedNetworkPolicyAmendments.length > 0;
 
-                  // Managed `configRequirements` overrides are authoritative across all tiers;
+                  // Managed `configRequirements` overrides are authoritative across all profiles;
                   // network escalations/amendments also block automatic `full-access` grants.
+                  const isFullProfile =
+                    currentProfile.codexSandboxMode === 'danger-full-access' ||
+                    currentProfile.autoApproveSingleAllowOnce === true;
                   const blockAutoAccept =
                     hasManagedPolicyOverride ||
-                    (currentTier === 'full-access' &&
-                      (hasNetworkEscalation || hasNetworkAmendments));
+                    (isFullProfile && (hasNetworkEscalation || hasNetworkAmendments));
 
                   const access = blockAutoAccept
                     ? 'escalate'
@@ -1702,10 +1820,16 @@ export class CodexSubagentDriver implements SubagentDriver {
                 }
 
                 case 'item/permissions/requestApproval': {
-                  if (currentTier === 'read-only') {
+                  const isReadOnlyProfile =
+                    currentProfile.codexSandboxMode === 'read-only' ||
+                    currentProfile.requiresReadOnlyMode === true;
+                  const isFullProfile =
+                    currentProfile.codexSandboxMode === 'danger-full-access' ||
+                    currentProfile.autoApproveSingleAllowOnce === true;
+                  if (isReadOnlyProfile) {
                     return { permissions: {}, scope: 'turn' };
                   }
-                  if (currentTier === 'full-access' && !hasManagedPolicyOverride) {
+                  if (isFullProfile && !hasManagedPolicyOverride) {
                     return {
                       permissions: params.permissions ?? {},
                       scope: 'turn',
@@ -1981,11 +2105,12 @@ export class CodexSubagentDriver implements SubagentDriver {
                       ? reqs.allowedSandboxModes.filter((x): x is string => typeof x === 'string')
                       : undefined;
                     const desiredSandbox =
-                      spec.permissionTier === 'read-only'
+                      spec.accessProfile.codexSandboxMode ??
+                      (spec.accessProfile.requiresReadOnlyMode
                         ? 'read-only'
-                        : spec.permissionTier === 'full-access'
+                        : spec.accessProfile.autoApproveSingleAllowOnce
                           ? 'danger-full-access'
-                          : 'workspace-write';
+                          : 'workspace-write');
                     if (
                       allowedSandboxes &&
                       allowedSandboxes.length > 0 &&
@@ -2030,7 +2155,7 @@ export class CodexSubagentDriver implements SubagentDriver {
                   cwd: targetCwd,
                   ephemeral: true,
                   ...(spec.model ? { model: spec.model } : {}),
-                  ...mapPermissionTierToThreadStartParams(spec.permissionTier, targetExtraRoots),
+                  ...mapAccessProfileToThreadStartParams(spec.accessProfile, targetExtraRoots),
                 })) as JsonObject;
 
                 const threadObj =
@@ -2205,8 +2330,8 @@ export class CodexSubagentDriver implements SubagentDriver {
               nativeSessionId: threadId!,
               resolvedRuntime: chosen.runtime,
               targetId: 'codex',
-              get effectivePermissionTier() {
-                return currentTier;
+              get effectiveAccessProfileId() {
+                return currentProfile.profileId;
               },
               get currentModel() {
                 return currentModel;
@@ -2218,24 +2343,30 @@ export class CodexSubagentDriver implements SubagentDriver {
                 steer: true,
                 resume: true,
               },
-              validateTierChange: (nextTier: PermissionTier) => {
-                if (hasAgentSidePersistentGrant && TIER_RANK[nextTier] < TIER_RANK[currentTier]) {
+              validateAccessProfileChange: (nextProfile: InteractiveAccessProfile) => {
+                if (
+                  hasAgentSidePersistentGrant &&
+                  nextProfile.privilegeRank < currentProfile.privilegeRank
+                ) {
                   throw new Error(
-                    `Codex session granted persistent agent-side session permissions at "${currentTier}" and cannot safely downgrade to "${nextTier}" in-place; close and start a new session instead.`,
+                    `Codex session granted persistent agent-side session permissions at "${currentProfile.profileId}" and cannot safely downgrade to "${nextProfile.profileId}" in-place; close and start a new session instead.`,
                   );
                 }
               },
               applySessionDefaults: async (patch) => {
-                if (patch.permissionTier !== undefined && patch.permissionTier !== currentTier) {
+                if (
+                  patch.accessProfile !== undefined &&
+                  patch.accessProfile.profileId !== currentProfile.profileId
+                ) {
                   if (
                     hasAgentSidePersistentGrant &&
-                    TIER_RANK[patch.permissionTier] < TIER_RANK[currentTier]
+                    patch.accessProfile.privilegeRank < currentProfile.privilegeRank
                   ) {
                     throw new Error(
-                      `Codex session granted persistent agent-side session permissions at "${currentTier}" and cannot safely downgrade to "${patch.permissionTier}" in-place.`,
+                      `Codex session granted persistent agent-side session permissions at "${currentProfile.profileId}" and cannot safely downgrade to "${patch.accessProfile.profileId}" in-place.`,
                     );
                   }
-                  currentTier = patch.permissionTier;
+                  currentProfile = patch.accessProfile;
                 }
                 if (patch.model !== undefined) {
                   currentModel = patch.model === null ? undefined : patch.model;
@@ -2246,7 +2377,7 @@ export class CodexSubagentDriver implements SubagentDriver {
               },
               startTurn: async (
                 prompt: string,
-                permissionTier: PermissionTier,
+                accessProfile: InteractiveAccessProfile,
                 signal: AbortSignal,
                 turnOptions?: DriverTurnOptions,
               ): Promise<DriverTurnResult> => {
@@ -2255,7 +2386,7 @@ export class CodexSubagentDriver implements SubagentDriver {
                 let interruptSent = false;
                 let rejectAbortRace: ((err: Error) => void) | undefined;
 
-                currentTier = permissionTier;
+                currentProfile = accessProfile;
                 if (turnOptions?.model) currentModel = turnOptions.model;
                 if (turnOptions?.effort) currentEffort = turnOptions.effort;
 
@@ -2367,8 +2498,8 @@ export class CodexSubagentDriver implements SubagentDriver {
                           input: turnInput,
                           ...(turnModel ? { model: turnModel } : {}),
                           ...(turnEffort ? { effort: turnEffort } : {}),
-                          ...mapPermissionTierToTurnStartParams(
-                            permissionTier,
+                          ...mapAccessProfileToTurnStartParams(
+                            accessProfile,
                             targetCwd,
                             targetExtraRoots,
                           ),
@@ -2407,16 +2538,13 @@ export class CodexSubagentDriver implements SubagentDriver {
                     await Promise.race([rawTurnStart, abortSignalPromise, midTurnExit]);
                   } catch (startErr: unknown) {
                     const timedOut = turnStartTimedOut || isCodexRpcTimeoutError(startErr);
-                    if (
+                    const explicitRpcRejection =
                       !timedOut &&
                       startErr &&
                       typeof startErr === 'object' &&
                       typeof (startErr as { code?: unknown }).code === 'number' &&
                       !isClosingHandle &&
-                      thisTurnId === undefined
-                    ) {
-                      (startErr as { promptDispatched?: boolean }).promptDispatched = false;
-                    }
+                      thisTurnId === undefined;
                     if (timedOut && !signal.aborted) {
                       const knownTurnId =
                         thisTurnId ?? (turnEpoch === myEpoch ? activeTurnId : undefined);
@@ -2431,6 +2559,37 @@ export class CodexSubagentDriver implements SubagentDriver {
                       peer.close();
                       await proc.dispose({ fast: true }).catch(() => {});
                     }
+                    if (!signal.aborted && !isHarnessExecutionError(startErr)) {
+                      const errObj =
+                        startErr && typeof startErr === 'object'
+                          ? (startErr as Record<string, unknown>)
+                          : undefined;
+                      const rpcError: ObservedRpcError | undefined =
+                        typeof errObj?.code === 'number'
+                          ? {
+                              code: errObj.code,
+                              message:
+                                typeof errObj?.message === 'string'
+                                  ? errObj.message
+                                  : String(startErr),
+                              ...(errObj?.data !== undefined ? { data: errObj.data } : {}),
+                            }
+                          : undefined;
+                      throw new HarnessExecutionError({
+                        message:
+                          startErr instanceof Error ? startErr.message : String(startErr),
+                        stage: 'prompt',
+                        dispatchState: explicitRpcRejection
+                          ? 'rejected_by_peer'
+                          : 'dispatched_uncertain',
+                        handleState: isClosingHandle ? 'closed' : 'usable',
+                        timedOut,
+                        ...(rpcError ? { rpcError } : {}),
+                        stderrTail: proc.getStderrTail(),
+                        redactionSecrets: builtEnv.redactionSecrets,
+                        cause: startErr,
+                      });
+                    }
                     throw startErr;
                   }
 
@@ -2439,6 +2598,12 @@ export class CodexSubagentDriver implements SubagentDriver {
                     abortSignalPromise,
                     midTurnExit,
                   ]);
+                  await sleepMs(0);
+                  const settledTurnId =
+                    (typeof completedTurn?.id === 'string' && completedTurn.id) ||
+                    thisTurnId ||
+                    undefined;
+                  const turnTokenUsage = computeTurnTokenUsageDelta(settledTurnId);
 
                   const joinedSegments = [...streamedAssistantBySegId.values()]
                     .filter((s) => s.length > 0)
@@ -2469,6 +2634,7 @@ export class CodexSubagentDriver implements SubagentDriver {
                     stopReason: signal.aborted ? 'cancelled' : terminal.stopReason,
                     finalText,
                     ...(diagParts.length > 0 ? { diagnostic: diagParts.join(' ') } : {}),
+                    ...(turnTokenUsage ? { tokenUsage: turnTokenUsage } : {}),
                   };
                 } catch (err) {
                   if (signal.aborted) {
@@ -2485,20 +2651,35 @@ export class CodexSubagentDriver implements SubagentDriver {
                     const abortedText = [...streamedAssistantBySegId.values()]
                       .filter((s) => s.length > 0)
                       .join('\n\n');
-                    retireTurnId(thisTurnId ?? activeTurnId);
+                    const cancelledTurnId = thisTurnId ?? activeTurnId;
+                    const cancelledTokenUsage = computeTurnTokenUsageDelta(cancelledTurnId);
+                    retireTurnId(cancelledTurnId);
                     if (!settledCleanly) {
                       return {
                         stopReason: 'cancelled',
                         finalText: abortedText,
                         handleClosed: true,
+                        ...(cancelledTokenUsage ? { tokenUsage: cancelledTokenUsage } : {}),
                       };
                     }
                     return {
                       stopReason: 'cancelled',
                       finalText: abortedText,
+                      ...(cancelledTokenUsage ? { tokenUsage: cancelledTokenUsage } : {}),
                     };
                   }
-                  throw err;
+                  if (isHarnessExecutionError(err)) {
+                    throw err;
+                  }
+                  throw new HarnessExecutionError({
+                    message: err instanceof Error ? err.message : String(err),
+                    stage: 'prompt',
+                    dispatchState: thisTurnId === undefined ? 'not_sent' : 'dispatched_uncertain',
+                    handleState: isClosingHandle ? 'closed' : 'usable',
+                    stderrTail: proc.getStderrTail(),
+                    redactionSecrets: builtEnv.redactionSecrets,
+                    cause: err,
+                  });
                 } finally {
                   awaitingTurnStartAck = false;
                   preAckBuffer = [];

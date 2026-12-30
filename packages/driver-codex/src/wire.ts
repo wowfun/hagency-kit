@@ -1,10 +1,10 @@
 import type { Readable, Writable } from 'node:stream';
 import {
-  assertPermissionTier,
+  isAutoReviewAccessProfile,
   NdjsonLineFramer,
-  type PermissionTier,
+  type InteractiveAccessProfile,
   type StopReason,
-} from '@hagency/subagent-core';
+} from '@hagency/harness-core';
 
 type JsonObject = Record<string, unknown>;
 
@@ -34,104 +34,90 @@ const FULL_ACCESS_GRANULAR_APPROVAL_POLICY = {
   },
 } as const;
 
-export function mapPermissionTierToThreadStartParams(
-  rawTier: PermissionTier,
+export function mapAccessProfileToThreadStartParams(
+  profile: InteractiveAccessProfile,
   targetExtraRoots: readonly string[],
 ): JsonObject {
-  const tier = assertPermissionTier(rawTier, 'permissionTier');
+  const sandbox =
+    profile.codexSandboxMode ??
+    (profile.requiresReadOnlyMode
+      ? 'read-only'
+      : profile.autoApproveSingleAllowOnce
+        ? 'danger-full-access'
+        : 'workspace-write');
   const extraCfg =
-    targetExtraRoots.length > 0
+    sandbox !== 'danger-full-access' && targetExtraRoots.length > 0
       ? { config: { 'sandbox_workspace_write.writable_roots': [...targetExtraRoots] } }
       : {};
 
-  switch (tier) {
-    case 'read-only':
-      return {
-        sandbox: 'read-only',
-        approvalPolicy: 'on-request',
-        approvalsReviewer: 'user',
-        ...extraCfg,
-      };
-    case 'workspace-write':
-      return {
-        sandbox: 'workspace-write',
-        approvalPolicy: 'on-request',
-        approvalsReviewer: 'user',
-        ...extraCfg,
-      };
-    case 'auto-review':
-      return {
-        sandbox: 'workspace-write',
-        approvalPolicy: 'on-request',
-        approvalsReviewer: 'auto_review',
-        ...extraCfg,
-      };
-    case 'full-access':
-      // Omit `approvalsReviewer` under `full-access` (`Orca` MDM rule) and keep MCP elicitations enabled (`T3Code` rule).
-      return {
-        sandbox: 'danger-full-access',
-        approvalPolicy: FULL_ACCESS_GRANULAR_APPROVAL_POLICY,
-      };
-    default: {
-      const _exhaustive: never = tier;
-      throw new Error(`Unhandled permissionTier: ${String(_exhaustive)}`);
-    }
+  if (sandbox === 'danger-full-access') {
+    return {
+      sandbox: 'danger-full-access',
+      approvalPolicy: profile.codexApprovalPolicy ?? FULL_ACCESS_GRANULAR_APPROVAL_POLICY,
+    };
   }
+
+  const approvalPolicy = profile.codexApprovalPolicy ?? 'on-request';
+  const approvalsReviewer =
+    profile.codexApprovalsReviewer ?? (isAutoReviewAccessProfile(profile) ? 'auto_review' : 'user');
+
+  return {
+    sandbox,
+    approvalPolicy,
+    approvalsReviewer,
+    ...extraCfg,
+  };
 }
 
-export function mapPermissionTierToTurnStartParams(
-  rawTier: PermissionTier,
+export function mapAccessProfileToTurnStartParams(
+  profile: InteractiveAccessProfile,
   targetCwd: string,
   targetExtraRoots: readonly string[],
 ): JsonObject {
-  const tier = assertPermissionTier(rawTier, 'permissionTier');
+  const sandbox =
+    profile.codexSandboxMode ??
+    (profile.requiresReadOnlyMode
+      ? 'read-only'
+      : profile.autoApproveSingleAllowOnce
+        ? 'danger-full-access'
+        : 'workspace-write');
   const writableRoots = [targetCwd, ...targetExtraRoots];
-  switch (tier) {
-    case 'read-only':
-      return {
-        approvalPolicy: 'on-request',
-        approvalsReviewer: 'user',
-        sandboxPolicy: {
-          type: 'readOnly',
-          networkAccess: false,
-        },
-      };
-    case 'workspace-write':
-      return {
-        approvalPolicy: 'on-request',
-        approvalsReviewer: 'user',
-        sandboxPolicy: {
-          type: 'workspaceWrite',
-          writableRoots,
-          networkAccess: false,
-          excludeTmpdirEnvVar: false,
-          excludeSlashTmp: false,
-        },
-      };
-    case 'auto-review':
-      return {
-        approvalPolicy: 'on-request',
-        approvalsReviewer: 'auto_review',
-        sandboxPolicy: {
-          type: 'workspaceWrite',
-          writableRoots,
-          networkAccess: false,
-          excludeTmpdirEnvVar: false,
-          excludeSlashTmp: false,
-        },
-      };
-    case 'full-access':
-      return {
-        approvalPolicy: FULL_ACCESS_GRANULAR_APPROVAL_POLICY,
-        sandboxPolicy: {
-          type: 'dangerFullAccess',
-        },
-      };
-    default: {
-      const _exhaustive: never = tier;
-      throw new Error(`Unhandled permissionTier: ${String(_exhaustive)}`);
-    }
+
+  if (sandbox === 'danger-full-access') {
+    return {
+      approvalPolicy: profile.codexApprovalPolicy ?? FULL_ACCESS_GRANULAR_APPROVAL_POLICY,
+      sandboxPolicy: {
+        type: 'dangerFullAccess',
+      },
+    };
   }
+
+  const approvalPolicy = profile.codexApprovalPolicy ?? 'on-request';
+  const approvalsReviewer =
+    profile.codexApprovalsReviewer ?? (isAutoReviewAccessProfile(profile) ? 'auto_review' : 'user');
+
+  if (sandbox === 'read-only') {
+    return {
+      approvalPolicy,
+      approvalsReviewer,
+      sandboxPolicy: {
+        type: 'readOnly',
+        networkAccess: false,
+      },
+    };
+  }
+
+  return {
+    approvalPolicy,
+    approvalsReviewer,
+    sandboxPolicy: {
+      type: 'workspaceWrite',
+      writableRoots,
+      networkAccess: false,
+      excludeTmpdirEnvVar: false,
+      excludeSlashTmp: false,
+    },
+  };
 }
 
 export interface CodexRpcCallbacks {
@@ -288,10 +274,17 @@ export class CodexJsonRpcPeer {
 
       if ('error' in msg && msg.error && typeof msg.error === 'object') {
         const errObj = msg.error as JsonObject;
-        const code = errObj.code !== undefined ? ` (code=${String(errObj.code)})` : '';
-        pending.reject(
-          new Error(`${String(errObj.message ?? 'Codex app-server JSON-RPC error')}${code}`),
-        );
+        const codeSuffix = errObj.code !== undefined ? ` (code=${String(errObj.code)})` : '';
+        const err = new Error(
+          `${String(errObj.message ?? 'Codex app-server JSON-RPC error')}${codeSuffix}`,
+        ) as Error & { code?: number; data?: unknown };
+        if (typeof errObj.code === 'number') {
+          err.code = errObj.code;
+        }
+        if ('data' in errObj && errObj.data !== undefined) {
+          err.data = errObj.data;
+        }
+        pending.reject(err);
       } else {
         pending.resolve(msg.result);
       }

@@ -4,11 +4,12 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  buildInteractiveAccessProfile,
   detectHostEnvironment,
   mintCallerPrincipal,
   parseComparableVersion,
   SessionPool,
-} from '@hagency/subagent-core';
+} from '../../extra-core/src/index.js';
 import {
   buildCodexAppServerLaunchArgs,
   CodexJsonRpcPeer,
@@ -16,7 +17,7 @@ import {
   discoverCodexCandidatesAsync,
   isCodexSqliteContentionError,
   listCodexTargets,
-  mapPermissionTierToTurnStartParams,
+  mapAccessProfileToTurnStartParams,
   selectCodexCandidate,
   type DiscoveredCodexCandidate,
 } from '../src/index.js';
@@ -100,7 +101,11 @@ describe('Codex WSL + Windows dual-runtime selection priority & wire validation'
 
     // P0 regression: invalid tier MUST throw instead of returning undefined and stripping sandboxPolicy!
     expect(() =>
-      mapPermissionTierToTurnStartParams('read_only' as never, '/tmp/ws', []),
+      mapAccessProfileToTurnStartParams(
+        buildInteractiveAccessProfile('read_only' as never, 'codex'),
+        '/tmp/ws',
+        [],
+      ),
     ).toThrow(/Invalid permissionTier/);
 
     // Only genuine SQLite lock contention is retried; permanent `sqlite_corrupt` (even behind generic wrapper prefix) is NOT retried!
@@ -137,20 +142,12 @@ describe('Codex WSL + Windows dual-runtime selection priority & wire validation'
         hostEnv: customWslHost,
         runtimeHint: 'windows',
         envPath: '',
-        config: {
-          defaultPermissionTier: 'workspace-write',
-          retainTranscripts: true,
-          sessionIdleTtlMs: 60_000,
-          daemonIdleTtlMs: 60_000,
-          maxActiveSessions: 4,
-          acp: { runtime: 'auto', targets: {}, targetDefaults: {} },
-          codex: {
-            runtime: 'windows',
-            commands: { windows: 'C:\\Tools\\codex.exe' },
-            windowsSandbox: 'auto',
-            suppressNotify: true,
-            env: {},
-          },
+        codexConfig: {
+          runtime: 'windows',
+          commands: { windows: 'C:\\Tools\\codex.exe' },
+          windowsSandbox: 'auto',
+          suppressNotify: true,
+          env: {},
         },
       });
       expect(found).toHaveLength(1);
@@ -222,7 +219,7 @@ describe('Codex WSL + Windows dual-runtime selection priority & wire validation'
       homeDir: emptyHome,
       envPath: [dirOld, dirNew].join(sep),
       runtimeHint: 'native',
-      config: baseCfg,
+      codexConfig: baseCfg.codex,
     });
     expect(targets.length).toBeGreaterThanOrEqual(2);
     expect(targets[0]!.binaryPath).toBe(binNew);
@@ -238,7 +235,7 @@ describe('Codex WSL + Windows dual-runtime selection priority & wire validation'
       homeDir: emptyHome,
       envPath: [dirOld, dirSlow].join(sep),
       runtimeHint: 'native',
-      config: baseCfg,
+      codexConfig: baseCfg.codex,
       versionRankBudgetMs: 180,
     });
     expect(selectCodexCandidate(timedOutCands, 'native', nativeHost).command).toBe(binOld);
@@ -383,20 +380,38 @@ process.exit(1);
       expect(readFileSync(corruptCounter, 'utf8')).toBe('1');
 
       // P1 #10: `listTargets` scopes `CODEX_HOME` & `HOME` strictly to `callerEnv` without inheriting daemon `process.env.CODEX_HOME`!
+      const scopedDriverConfig = {
+        acp: { runtime: 'auto' as const, targets: {} },
+        codex: {
+          runtime: 'native' as const,
+          commands: { posix: mockCodexBin, windows: mockCodexBin },
+          windowsSandbox: 'auto' as const,
+          suppressNotify: true,
+          env: {},
+        },
+      };
       const prevDaemonCodexHome = process.env.CODEX_HOME;
       process.env.CODEX_HOME = '/poisoned-daemon-codex-home';
       try {
-        const targetsCustom = await driver.listTargets(workspaceDir, pluginDataDir, {
-          CODEX_HOME: join(dir, 'caller-a-codex'),
-          PATH: '',
+        const targetsCustom = await driver.listTargets({
+          cwd: workspaceDir,
+          driverConfig: scopedDriverConfig,
+          callerEnv: {
+            CODEX_HOME: join(dir, 'caller-a-codex'),
+            PATH: '',
+          },
         });
         expect(targetsCustom[0]?.homeDir).toBe(join(dir, 'caller-a-codex'));
 
         const fakeCallerHomeB = join(dir, 'caller-b-home');
-        const targetsDefaultHome = await driver.listTargets(workspaceDir, pluginDataDir, {
-          HOME: fakeCallerHomeB,
-          USERPROFILE: fakeCallerHomeB,
-          PATH: '',
+        const targetsDefaultHome = await driver.listTargets({
+          cwd: workspaceDir,
+          driverConfig: scopedDriverConfig,
+          callerEnv: {
+            HOME: fakeCallerHomeB,
+            USERPROFILE: fakeCallerHomeB,
+            PATH: '',
+          },
         });
         expect(targetsDefaultHome[0]?.homeDir).toBe(join(fakeCallerHomeB, '.codex'));
       } finally {
@@ -933,14 +948,16 @@ describe('Milestone 1-4 Codex Hardening & Catalog Probing', () => {
 
     const argsModern = buildCodexAppServerLaunchArgs({
       chosen: winCandidate,
-      config: cfg,
-      effectiveTier: 'workspace-write',
+      codexConfig: cfg.codex,
+      accessProfile: buildInteractiveAccessProfile('workspace-write', 'codex'),
       windowsSandboxToApply: 'mxc',
       parsedVersion: parseComparableVersion('0.173.0-alpha.4.1'),
     });
     expect(argsModern).toEqual([
       'app-server',
       '--stdio',
+      '-c',
+      'plugins.codex-extra-harness@hagency-kit.enabled=false',
       '-c',
       'notify=[]',
       '-c',
@@ -951,11 +968,11 @@ describe('Milestone 1-4 Codex Hardening & Catalog Probing', () => {
 
     const argsOldInherit = buildCodexAppServerLaunchArgs({
       chosen: winCandidate,
-      config: { ...cfg, codex: { ...cfg.codex, suppressNotify: false, windowsSandbox: 'inherit' } },
-      effectiveTier: 'full-access',
+      codexConfig: { ...cfg.codex, suppressNotify: false, windowsSandbox: 'inherit' },
+      accessProfile: buildInteractiveAccessProfile('full-access', 'codex'),
       parsedVersion: parseComparableVersion('0.116.0'),
     });
-    expect(argsOldInherit).toEqual(['app-server', '--stdio']);
+    expect(argsOldInherit).toEqual(['app-server', '--stdio', '-c', 'plugins.codex-extra-harness@hagency-kit.enabled=false']);
 
     // WSL -> Windows CODEX_HOME guard: unmounted `/home/alice/.codex` is ignored on Windows fallback,
     // whereas mounted `/mnt/c/Users/alice/.codex` is preserved!
@@ -983,10 +1000,7 @@ describe('Milestone 1-4 Codex Hardening & Catalog Probing', () => {
         runtimeHint: 'windows',
         envPath: '',
         callerEnv: { CODEX_HOME: '/home/alice/.codex' },
-        config: {
-          ...cfg,
-          codex: { ...cfg.codex, commands: { windows: 'C:\\Tools\\codex.exe' } },
-        },
+        codexConfig: { ...cfg.codex, commands: { windows: 'C:\\Tools\\codex.exe' } },
       });
       expect(unmountedCaller[0]!.codexHome).toBe(join(winUser, '.codex'));
 
@@ -997,10 +1011,7 @@ describe('Milestone 1-4 Codex Hardening & Catalog Probing', () => {
         runtimeHint: 'windows',
         envPath: '',
         callerEnv: { CODEX_HOME: mountedCustom },
-        config: {
-          ...cfg,
-          codex: { ...cfg.codex, commands: { windows: 'C:\\Tools\\codex.exe' } },
-        },
+        codexConfig: { ...cfg.codex, commands: { windows: 'C:\\Tools\\codex.exe' } },
       });
       expect(mountedCaller[0]!.codexHome).toBe(mountedCustom);
     }
@@ -1387,7 +1398,19 @@ rl.on('line', (line) => {
     const driver = new CodexSubagentDriver({ customStateDir: stateDir });
 
     // 1. `probeCatalog` paginates `model/list` (`page-1` + `page-2`) with ZERO `thread/start` calls!
-    const catalog = await driver.probeCatalog({ cwd: workspaceDir, pluginDataDir });
+    const catalog = await driver.probeCatalog({
+      cwd: workspaceDir,
+      driverConfig: {
+        acp: { runtime: 'auto', targets: {} },
+        codex: {
+          runtime: 'native',
+          commands: { posix: mockCodexBin, windows: mockCodexBin },
+          windowsSandbox: 'auto',
+          suppressNotify: true,
+          env: {},
+        },
+      },
+    });
     expect(catalog.models.map((m) => m.id)).toEqual(['gpt-5.4', 'gpt-5.4-mini']);
     expect(catalog.defaultModel).toBe('gpt-5.4');
     const { readFileSync } = await import('node:fs');

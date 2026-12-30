@@ -1,12 +1,12 @@
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
-      reject(new Error('Codex session startup aborted by caller'));
+      reject(signal.reason ?? new Error('Codex session startup aborted by caller'));
       return;
     }
     const onAbort = (): void => {
       clearTimeout(timer);
-      reject(new Error('Codex session startup aborted by caller'));
+      reject(signal?.reason ?? new Error('Codex session startup aborted by caller'));
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
@@ -54,7 +54,7 @@ export async function retryCodexStartupOnSqliteContention<T>(
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (options.signal?.aborted) {
-      throw new Error('Codex session startup aborted by caller');
+      throw options.signal.reason;
     }
     const remainingMs = Math.max(1, options.deadlineAt - Date.now());
     try {

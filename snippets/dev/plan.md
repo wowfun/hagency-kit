@@ -2,7 +2,7 @@ Read `<path>`. Validate substantive gaps. Develop a gap-closure plan. Grill me.
 
 ---
 
-Conduct a comprehensive, in-depth, and adversarial review of `<file>`.
+Conduct a high-level, architecture-focused, and critical review of `<file>`. Save it beside.
 
 ---
 

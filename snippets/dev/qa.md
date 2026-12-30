@@ -24,10 +24,6 @@ Save as .local/review/new.md (delete it first if it exists).
 
 ---
 
-Conduct a high-level, architecture-focused, and critical review of `<file>`. Save it beside.
-
----
-
 Conduct a comprehensive, in-depth, and adversarial audit of the codebase, and provide prioritized MUST and SHOULD recommendations, covering areas including, but not limited to:
 ...
 
@@ -40,7 +36,7 @@ Conduct a comprehensive, in-depth, and adversarial simplification audit of the c
 
 ---
 
-Read `.local/review/new.md`. Verify and fix substantive issues; selectively adopt improvement suggestions based on their expected benefit.
+Read .local/review/new.md. Verify and fix substantive issues; selectively adopt improvement suggestions based on their expected benefit.
 
 ---
 

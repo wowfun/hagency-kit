@@ -1,0 +1,34 @@
+@import "../../panel-ui/src/panel.css";
+
+:host,
+.dsh-extra-harness-host {
+  --font-sans: var(--dsw-font-family, ui-sans-serif, system-ui, sans-serif);
+  --color-background-primary: var(--dsw-alias-bg-base);
+  --color-background-secondary: var(--dsw-alias-bg-layer-1);
+  --color-background-tertiary: var(--dsw-alias-bg-layer-2);
+  --color-text-primary: var(--dsw-alias-label-primary);
+  --color-text-secondary: var(--dsw-alias-label-secondary);
+  --color-text-tertiary: var(--dsw-alias-label-tertiary);
+  --color-border-primary: var(--dsw-alias-border-l3);
+  --color-border-secondary: var(--dsw-alias-border-l2);
+  --color-border-info: var(--dsw-alias-state-business-primary);
+  --color-border-success: var(--dsw-alias-state-success-primary);
+  --color-border-warning: var(--dsw-alias-state-warn-primary);
+  --color-border-danger: var(--dsw-alias-state-error-primary);
+  --color-text-info: var(--dsw-alias-state-business-primary);
+  --color-text-success: var(--dsw-alias-state-success-primary);
+  --color-text-warning: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary));
+  --color-text-danger: var(--dsw-alias-state-error-primary);
+  --color-background-info: color-mix(in oklab, var(--dsw-alias-state-business-primary) 12%, var(--dsw-alias-bg-base));
+  --color-background-success: var(--dsw-alias-state-success-tertiary, color-mix(in oklab, var(--dsw-alias-state-success-primary) 12%, var(--dsw-alias-bg-base)));
+  --color-background-warning: var(--dsw-alias-state-warn-tertiary, color-mix(in oklab, var(--dsw-alias-state-warn-primary) 12%, var(--dsw-alias-bg-base)));
+  --color-background-danger: color-mix(in oklab, var(--dsw-alias-state-error-primary) 12%, var(--dsw-alias-bg-base));
+  --color-ring-primary: var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+}
+
+.dsh-extra-harness-host.panel-shell {
+  block-size: 100%;
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 0;
+}

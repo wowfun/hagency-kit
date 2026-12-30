@@ -1,0 +1,22 @@
+{
+  "name": "@hagency/extra-host-dsh",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DeepSeek Harness host adapter for the shared Extra Harness runtime.",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@hagency/extra-core": "workspace:*",
+    "@hagency/extra-host-mcp": "workspace:*"
+  }
+}

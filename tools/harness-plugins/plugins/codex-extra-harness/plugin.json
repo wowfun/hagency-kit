@@ -1,0 +1,26 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "codex-extra-harness",
+  "version": "0.1.0",
+  "description": "Delegate tasks to Codex and ACP agents or open a private Extra Harness workbench.",
+  "author": { "name": "Hagency Kit", "url": "https://github.com/wowfun/hagency-kit" },
+  "homepage": "https://github.com/wowfun/hagency-kit",
+  "license": "MIT",
+  "extensions": {
+    "com.openai": {
+      "hooks": "./hooks/hooks.json",
+      "interface": {
+        "displayName": "Extra Harness",
+        "shortDescription": "Delegate to coding agents and open a private workbench.",
+        "longDescription": "Run coding and read-only review tasks with Codex or ACP targets. On MCP Apps hosts, open Extra Harness for conversations, files and live subagent transcripts.",
+        "category": "Developer Tools",
+        "logo": "./assets/logo.svg",
+        "defaultPrompt": [
+          "List the extra agents available for this workspace.",
+          "Delegate a read-only review of my changes to an extra agent.",
+          "Open the Extra Harness workbench."
+        ]
+      }
+    }
+  }
+}

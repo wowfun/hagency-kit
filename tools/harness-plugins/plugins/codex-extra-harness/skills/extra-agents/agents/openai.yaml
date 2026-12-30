@@ -1,0 +1,4 @@
+interface:
+  display_name: "Extra Agents"
+  short_description: "Open the workbench or delegate to extra agents"
+  default_prompt: "Use $extra-agents to open the Extra Harness workbench in this workspace."

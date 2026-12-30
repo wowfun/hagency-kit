@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Extra Harness">
+  <rect width="64" height="64" rx="16" fill="#111827"/>
+  <path d="M32 8.5 36.6 24.1 51.5 28.5 36.6 32.9 32 48.5 27.4 32.9 12.5 28.5 27.4 24.1Z" fill="#F8FAFC"/>
+  <path d="M45.6 41.2v10.2M40.5 46.3h10.2" stroke="#38BDF8" stroke-width="3.2" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Extra Harness",
+    "description": "把编码、调研和只读审查任务委派给在 DSH 之外运行的额外 Agent，并在会话旁打开 Extra Harness 工作台或 Extra Side Chat。额外 Agent 使用当前 DSH 会话的工作区，权限受该会话设置约束；用户需要在 Extra Harness 界面中回答额外 Agent 的审批请求。额外 Agent 不受 DSH 沙箱约束。Extra Harness 的会话、设置和后台服务与其它 Extra Harness 宿主共享。"
+  }
+}

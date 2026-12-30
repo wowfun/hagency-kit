@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Extra Harness",
+    "description": "Delegate coding, research, and read-only review tasks to extra agents running outside DSH, and open the Extra Harness workbench or Extra Side Chat beside a conversation. Extra agents use the calling DSH session's workspace and are capped by its permission settings; the user answers their approval prompts in the Extra Harness interface. Extra agents run outside the DSH sandbox. Extra Harness sessions, settings, and the daemon are shared with the other Extra Harness hosts."
+  }
+}

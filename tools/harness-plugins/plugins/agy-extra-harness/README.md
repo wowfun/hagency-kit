@@ -2,6 +2,8 @@
 
 Unified Antigravity plugin integrating Codex (`codex app-server`) and Agent Client Protocol (ACP) coding harnesses (`dsh --profile acp`, `agy acp --stdio`, `opencode acp`, `codex-acp`, `gemini`, and custom profiles) through one shared detached daemon (`agy-extra-harness_ext`).
 
+The [Codex plugin](../codex-extra-harness/README.md) shares this daemon, global preferences and user-visible history. Each host authorizes model calls separately.
+
 ## Two Modes of Collaboration
 
 - **Subagent Delegation (`extra-agents` skill)**: Main agent delegates coding, research, and read-only review tasks via `run`, `send`, `steer`, `wait`, `respond`, `inspect`, and `cancel`. Inline status cards and `.extra-agent` transcript viewers lock Workspace, Agent, Mode/Permissions, and Model/Effort controls to the main agent while allowing the user to `Steer`, `Stop`, and answer approvals/questions.

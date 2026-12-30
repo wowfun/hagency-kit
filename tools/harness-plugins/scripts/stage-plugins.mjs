@@ -16,21 +16,21 @@ import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { harnessPluginsRoot, repoRoot, selectPlugins } from './plugins.mjs';
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const workspaceRoot = resolve(__dirname, '..');
-const defaultPluginsRoot = join(workspaceRoot, 'plugins');
+const defaultPluginsRoot = join(harnessPluginsRoot, 'plugins');
 const sharedEntrypointsDir = join(__dirname, 'plugin-entrypoints');
 
-const dependencyWorkspacePackages = new Map([
-  ['@hagency/subagent-core', 'core'],
-  ['@hagency/subagent-driver-acp', 'driver-acp'],
-  ['@hagency/subagent-driver-codex', 'driver-codex'],
+const workspacePackages = new Map([
+  ['@hagency/harness-core', 'harness-core'],
+  ['@hagency/driver-acp', 'driver-acp'],
+  ['@hagency/driver-codex', 'driver-codex'],
+  ['@hagency/extra-core', 'extra-core'],
+  ['@hagency/extra-host-mcp', 'host-mcp'],
+  ['@hagency/extra-host-dsh', 'host-dsh'],
 ]);
-const allInternalNames = new Set([
-  ...dependencyWorkspacePackages.keys(),
-  '@hagency/subagent-host-mcp',
-]);
-const allPlugins = ['agy-extra-harness'];
+
 
 function isCompileTimeArtifact(fileName) {
   return (
@@ -142,7 +142,7 @@ function resolveInstalledPackageDir(fromPkgJsonPath, depName) {
         return dirname(realPkgJson);
       }
     }
-    if (searchDir === workspaceRoot) break;
+    if (searchDir === repoRoot) break;
     const parent = dirname(searchDir);
     if (parent === searchDir) break;
     searchDir = parent;
@@ -176,19 +176,23 @@ function sanitizeManifestForRuntime(rawManifest) {
  * Builds the complete locked dependency & compiled `dist/` copy plan ONCE in memory (`P3 #30`)
  * without writing or walking an intermediate `/tmp` tree.
  */
-export function buildRuntimePlan() {
+export function buildRuntimePlan(rootPackageName = '@hagency/extra-host-mcp') {
   const plan = {
     dirs: new Set(['']),
     writeFiles: [], // Array<[relPath, content]>
     copyFiles: [], // Array<[absSrc, relPath]>
   };
 
-  const hostMcpRoot = join(workspaceRoot, 'packages', 'host-mcp');
-  const hostMcpManifest = sanitizeManifestForRuntime(
-    JSON.parse(readFileSync(join(hostMcpRoot, 'package.json'), 'utf8')),
+  const rootWorkspaceDir = workspacePackages.get(rootPackageName);
+  if (!rootWorkspaceDir) {
+    throw new Error(`Unknown runtime root package "${rootPackageName}".`);
+  }
+  const rootPackageDir = join(repoRoot, 'packages', rootWorkspaceDir);
+  const rootManifest = sanitizeManifestForRuntime(
+    JSON.parse(readFileSync(join(rootPackageDir, 'package.json'), 'utf8')),
   );
-  plan.writeFiles.push(['package.json', JSON.stringify(hostMcpManifest, null, 2)]);
-  collectCleanRelativeCopyPlan(join(hostMcpRoot, 'dist'), 'dist', plan);
+  plan.writeFiles.push(['package.json', JSON.stringify(rootManifest, null, 2)]);
+  collectCleanRelativeCopyPlan(join(rootPackageDir, 'dist'), 'dist', plan);
 
   const hoistedRealDirs = new Map();
   const visitedEdges = new Set();
@@ -209,7 +213,28 @@ export function buildRuntimePlan() {
     }
 
     for (const depName of depNames) {
-      if (allInternalNames.has(depName)) continue;
+      if (depName === rootPackageName) continue;
+
+      const internalWorkspaceDir = workspacePackages.get(depName);
+      if (internalWorkspaceDir) {
+        const internalDir = join(repoRoot, 'packages', internalWorkspaceDir);
+        const internalPkgJsonPath = join(internalDir, 'package.json');
+        const relPkgDir = join('node_modules', ...depName.split('/'));
+        const edgeKey = `${internalDir}::${relPkgDir}`;
+        if (visitedEdges.has(edgeKey)) continue;
+        visitedEdges.add(edgeKey);
+        if (!populatedRelDirs.has(relPkgDir)) {
+          populatedRelDirs.add(relPkgDir);
+          plan.dirs.add(relPkgDir);
+          const manifest = sanitizeManifestForRuntime(
+            JSON.parse(readFileSync(internalPkgJsonPath, 'utf8')),
+          );
+          plan.writeFiles.push([join(relPkgDir, 'package.json'), JSON.stringify(manifest, null, 2)]);
+          collectCleanRelativeCopyPlan(join(internalDir, 'dist'), join(relPkgDir, 'dist'), plan);
+        }
+        visitDepsOf(internalPkgJsonPath, relPkgDir);
+        continue;
+      }
 
       const realPkgDir = resolveInstalledPackageDir(pkgJsonPath, depName);
       const depPkgJsonPath = join(realPkgDir, 'package.json');
@@ -239,30 +264,7 @@ export function buildRuntimePlan() {
     }
   }
 
-  const rootManifests = [
-    join(hostMcpRoot, 'package.json'),
-    ...[...dependencyWorkspacePackages.values()].map((dir) =>
-      join(workspaceRoot, 'packages', dir, 'package.json'),
-    ),
-  ];
-  for (const rootPkgJson of rootManifests) {
-    visitDepsOf(rootPkgJson, '');
-  }
-
-  for (const [pkgName, dir] of dependencyWorkspacePackages.entries()) {
-    const pkgRoot = join(workspaceRoot, 'packages', dir);
-    const relPkgDir = join('node_modules', ...pkgName.split('/'));
-    plan.dirs.add(relPkgDir);
-
-    const manifest = sanitizeManifestForRuntime(
-      JSON.parse(readFileSync(join(pkgRoot, 'package.json'), 'utf8')),
-    );
-    plan.writeFiles.push([
-      join(relPkgDir, 'package.json'),
-      JSON.stringify(manifest, null, 2),
-    ]);
-    collectCleanRelativeCopyPlan(join(pkgRoot, 'dist'), join(relPkgDir, 'dist'), plan);
-  }
+  visitDepsOf(join(rootPackageDir, 'package.json'), '');
 
   return plan;
 }
@@ -293,34 +295,35 @@ async function materializeRuntimePlan(plan, destRuntimeRoot, concurrency = 64) {
   await Promise.all(workers);
 }
 
-function syncLaunchersIntoScriptsDir(scriptsDir) {
+async function stageScripts(scriptsDir, runtimePlan, plugin) {
   mkdirSync(scriptsDir, { recursive: true });
-  const canonicalLaunchers = new Set(readdirSync(sharedEntrypointsDir));
-  const isStaleLauncherFile = (name) =>
-    /\.(mjs|sh|cmd|bat)$/i.test(name) ||
-    name === 'agx' ||
-    name === 'side-extra' ||
-    name === 'side-external';
-  for (const existing of readdirSync(scriptsDir)) {
-    if (
-      existing !== 'runtime' &&
-      !existing.startsWith('.runtime-') &&
-      !canonicalLaunchers.has(existing) &&
-      isStaleLauncherFile(existing)
-    ) {
-      rmSync(join(scriptsDir, existing), { force: true });
+  if (plugin.kind === 'dsh') {
+    writeFileSync(
+      join(scriptsDir, 'host.mjs'),
+      "export { apply, inject, name } from './runtime/dist/index.js';\nexport const host = 'dsh';\n",
+    );
+    const clientSource = join(repoRoot, plugin.clientBundle);
+    if (!existsSync(clientSource)) {
+      throw new Error(
+        `Missing DSH client bundle at ${clientSource}. Run "pnpm run build:dsh-client" before staging.`,
+      );
+    }
+    cpSync(clientSource, join(scriptsDir, 'client.js'));
+    cpSync(join(sharedEntrypointsDir, 'side-entry.mjs'), join(scriptsDir, 'side-entry.mjs'));
+    if (process.platform !== 'win32') {
+      chmodSync(join(scriptsDir, 'side-entry.mjs'), 0o755);
+    }
+    await materializeRuntimePlan(runtimePlan, join(scriptsDir, 'runtime'));
+    return;
+  }
+  writeFileSync(join(scriptsDir, 'host.mjs'), `export const host = ${JSON.stringify(plugin.host)};\n`);
+  for (const entry of readdirSync(sharedEntrypointsDir)) {
+    cpSync(join(sharedEntrypointsDir, entry), join(scriptsDir, entry));
+    if (process.platform !== 'win32' && !entry.endsWith('.cmd') && !entry.endsWith('.md')) {
+      chmodSync(join(scriptsDir, entry), 0o755);
     }
   }
-  for (const launcher of canonicalLaunchers) {
-    cpSync(join(sharedEntrypointsDir, launcher), join(scriptsDir, launcher));
-  }
-  if (process.platform !== 'win32') {
-    for (const entry of canonicalLaunchers) {
-      if (!entry.endsWith('.cmd')) {
-        chmodSync(join(scriptsDir, entry), 0o755);
-      }
-    }
-  }
+  await materializeRuntimePlan(runtimePlan, join(scriptsDir, 'runtime'));
 }
 
 /**
@@ -359,50 +362,45 @@ export function swapDirectoryNonDestructive(stagingDir, publishedDir, backupDir,
   }
 }
 
-export async function runStageAgyPlugins(argv = process.argv.slice(2)) {
+export async function runStagePlugins(argv = process.argv.slice(2)) {
   const outDirFlagIdx = argv.indexOf('--out-dir');
   const outPluginsRoot =
     outDirFlagIdx >= 0 && argv[outDirFlagIdx + 1]
       ? resolve(argv[outDirFlagIdx + 1])
       : defaultPluginsRoot;
 
-  const onlyFlagIdx = argv.indexOf('--only');
-  const onlyPlugin = onlyFlagIdx >= 0 ? argv[onlyFlagIdx + 1] : undefined;
-  if (onlyFlagIdx >= 0 && !onlyPlugin) {
-    throw new Error('Missing plugin name after --only');
-  }
-
-  const plugins = onlyPlugin ? allPlugins.filter((p) => p === onlyPlugin) : allPlugins;
-  if (plugins.length === 0) {
-    throw new Error(
-      `Unknown plugin name for --only: "${onlyPlugin}". Expected one of: ${allPlugins.join(', ')}`,
-    );
+  const plugins = selectPlugins(argv);
+  if (argv.includes('--clean')) {
+    for (const { name } of plugins) {
+      rmSync(join(outPluginsRoot, name, 'scripts'), { recursive: true, force: true });
+    }
+    return;
   }
 
   mkdirSync(outPluginsRoot, { recursive: true });
   const inPlace = isSamePhysicalDirectory(outPluginsRoot, defaultPluginsRoot);
-  const runtimePlan = buildRuntimePlan();
+  const runtimePlans = new Map();
 
-  for (const pluginName of plugins) {
+  for (const plugin of plugins) {
+    const { name: pluginName } = plugin;
     const srcPluginDir = join(defaultPluginsRoot, pluginName);
     const destPluginDir = join(outPluginsRoot, pluginName);
     const token = `${process.pid}-${Date.now()}`;
+    const rootPackageName = plugin.rootPackage;
+    if (!runtimePlans.has(rootPackageName)) {
+      runtimePlans.set(rootPackageName, buildRuntimePlan(rootPackageName));
+    }
+    const runtimePlan = runtimePlans.get(rootPackageName);
 
     if (inPlace) {
       const scriptsDir = join(srcPluginDir, 'scripts');
-      const targetRuntimeDir = join(scriptsDir, 'runtime');
-      const stagingRuntimeDir = join(scriptsDir, `.runtime-staging-${token}`);
-      const backupRuntimeDir = join(scriptsDir, `.runtime-prev-${token}`);
-
-      mkdirSync(scriptsDir, { recursive: true });
-      rmSync(stagingRuntimeDir, { recursive: true, force: true });
+      const pending = join(srcPluginDir, `.scripts-staging-${token}`);
+      const previous = join(srcPluginDir, `.scripts-prev-${token}`);
       try {
-        await materializeRuntimePlan(runtimePlan, stagingRuntimeDir);
-        syncLaunchersIntoScriptsDir(scriptsDir);
-        swapDirectoryNonDestructive(stagingRuntimeDir, targetRuntimeDir, backupRuntimeDir);
-      } catch (err) {
-        rmSync(stagingRuntimeDir, { recursive: true, force: true });
-        throw err;
+        await stageScripts(pending, runtimePlan, plugin);
+        swapDirectoryNonDestructive(pending, scriptsDir, previous);
+      } finally {
+        rmSync(pending, { recursive: true, force: true });
       }
     } else {
       // External `--out-dir`: build the ENTIRE replacement plugin inside `stagingPluginDir`
@@ -419,14 +417,13 @@ export async function runStageAgyPlugins(argv = process.argv.slice(2)) {
       try {
         mkdirSync(stagingPluginDir, { recursive: true });
         for (const entry of readdirSync(srcPluginDir, { withFileTypes: true })) {
-          if (entry.name === 'scripts') continue;
+          if (entry.name === 'scripts' || entry.name.startsWith('.scripts-')) continue;
           cpSync(join(srcPluginDir, entry.name), join(stagingPluginDir, entry.name), {
             recursive: true,
           });
         }
         const stagingScriptsDir = join(stagingPluginDir, 'scripts');
-        syncLaunchersIntoScriptsDir(stagingScriptsDir);
-        await materializeRuntimePlan(runtimePlan, join(stagingScriptsDir, 'runtime'));
+        await stageScripts(stagingScriptsDir, runtimePlan, plugin);
         swapDirectoryNonDestructive(stagingPluginDir, destPluginDir, backupPluginDir);
       } catch (err) {
         rmSync(stagingPluginDir, { recursive: true, force: true });
@@ -435,7 +432,7 @@ export async function runStageAgyPlugins(argv = process.argv.slice(2)) {
     }
 
     console.log(
-      `[stage-agy] Atomically staged locked tsc runtime into ${join(destPluginDir, 'scripts', 'runtime')}`,
+      `[stage] Atomically staged locked tsc runtime into ${join(destPluginDir, 'scripts', 'runtime')}`,
     );
   }
 }
@@ -444,8 +441,8 @@ const isDirectMain =
   typeof process.argv[1] === 'string' &&
   process.argv[1].length > 0 &&
   isSamePhysicalDirectory(dirname(resolve(process.argv[1])), __dirname) &&
-  resolve(process.argv[1]).endsWith('stage-agy-plugins.mjs');
+  resolve(process.argv[1]).endsWith('stage-plugins.mjs');
 
 if (isDirectMain) {
-  await runStageAgyPlugins();
+  await runStagePlugins();
 }

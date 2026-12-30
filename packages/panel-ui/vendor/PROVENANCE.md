@@ -4,14 +4,14 @@ The `pretty-aui`, `@pretty-aui/core` and `@pretty-aui/session` archives at `0.3.
 
 | Source | Git object |
 | --- | --- |
-| Upstream base commit | `2d7e246a0f1816b2c38dc4dc437879b8dba72913` |
-| Full source tree, including uncommitted tracked changes | `8a7eca82c1f3252529e4f1cc4ab28ebbbce0bdb4` |
+| Upstream base commit | `862691b5ce60122f95bd9250aed788c4e3bcb720` |
+| Full source tree, including uncommitted tracked changes | `781ed65575c66176442a8918723b9e1b3d979ad3` |
 
 | Archive | SHA-256 | Scope vs base commit |
 | --- | --- | --- |
-| `pretty-aui-0.3.0-rc.1-r2.tgz` | `b0c658b7c18cc40e911462cd6a4ad3d21e82dfeb30a6885cfabc5125b2ef00f6` | Inline file navigator search-bar reload button, expanded-tree refresh pruning, ShadowRoot overlay resolution, and folder text-search updates |
-| `pretty-aui-core-0.3.0-rc.1-r2.tgz` | `266633115095485cf5c7a8ca657a648717bee29ddee7d56dd1f46b8b6ae1cdfb` | ShadowRoot-aware overlay, focus, and portal theme helpers |
-| `pretty-aui-session-0.3.0-rc.1-r2.tgz` | `37547dff532059b3b6ff65544b51a274b5e0a941af00af1e0819293ec77638db` | Lockstep repack matching the snapshot tree |
+| `pretty-aui-0.3.0-rc.1-r4.tgz` | `81d9a4e94bc3ec1a6b2ffcd1dab2e8b8b1d8fce5ecf89a41fb53e4134a740b3a` | Per-document `initialMode: "raw"` default for external read-only text/Markdown files with `Raw` ⇄ `Preview`/`View` switching, FileNavigator/FilesPage `workspaceControl` slot, inline navigator search-bar reload button, expanded-tree refresh pruning, ShadowRoot overlay resolution, and folder text-search updates |
+| `pretty-aui-core-0.3.0-rc.1-r4.tgz` | `266633115095485cf5c7a8ca657a648717bee29ddee7d56dd1f46b8b6ae1cdfb` | ShadowRoot-aware overlay, focus, and portal theme helpers |
+| `pretty-aui-session-0.3.0-rc.1-r4.tgz` | `37547dff532059b3b6ff65544b51a274b5e0a941af00af1e0819293ec77638db` | Lockstep repack matching the snapshot tree |
 
 When replacing any archive, bump its version or filename suffix so pnpm's path+version virtual store never reuses cached bytes, and update both this table and `pnpm-lock.yaml`.
 

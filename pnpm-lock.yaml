@@ -5,9 +5,9 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  '@pretty-aui/core': file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1-r2.tgz
-  '@pretty-aui/session': file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1-r2.tgz
-  pretty-aui: file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1-r2.tgz
+  '@pretty-aui/core': file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1-r4.tgz
+  '@pretty-aui/session': file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1-r4.tgz
+  pretty-aui: file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1-r4.tgz
 
 importers:
 
@@ -107,14 +107,14 @@ importers:
         specifier: workspace:*
         version: link:../extra-core
       '@pretty-aui/core':
-        specifier: file:vendor/pretty-aui-core-0.3.0-rc.1-r2.tgz
-        version: file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1-r2.tgz
+        specifier: file:vendor/pretty-aui-core-0.3.0-rc.1-r4.tgz
+        version: file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1-r4.tgz
       '@pretty-aui/session':
-        specifier: file:vendor/pretty-aui-session-0.3.0-rc.1-r2.tgz
-        version: file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1-r2.tgz
+        specifier: file:vendor/pretty-aui-session-0.3.0-rc.1-r4.tgz
+        version: file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1-r4.tgz
       pretty-aui:
-        specifier: file:vendor/pretty-aui-0.3.0-rc.1-r2.tgz
-        version: file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1-r2.tgz
+        specifier: file:vendor/pretty-aui-0.3.0-rc.1-r4.tgz
+        version: file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1-r4.tgz
 
 packages:
 
@@ -408,12 +408,12 @@ packages:
     resolution: {integrity: sha512-gLyJlPHPZYdAk1JENA9LeHejZe1Ti77/pTeFm/nMXmQH/HFZlcS/O2XJB+L8fkbrNSqhdtlvjBVjxwUYanNH5Q==}
     engines: {node: '>=8.0.0'}
 
-  '@pretty-aui/core@file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1-r2.tgz':
-    resolution: {integrity: sha512-pjGY2jjSuGbMn6CyzGEPza/tFBcddhRhMnLlEE38y/Y7jJbOrtlO3bWYxPemwxW5DgVS1MENw9jMV1s7U1ysdA==, tarball: file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1-r2.tgz}
+  '@pretty-aui/core@file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1-r4.tgz':
+    resolution: {integrity: sha512-pjGY2jjSuGbMn6CyzGEPza/tFBcddhRhMnLlEE38y/Y7jJbOrtlO3bWYxPemwxW5DgVS1MENw9jMV1s7U1ysdA==, tarball: file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1-r4.tgz}
     version: 0.3.0-rc.1
 
-  '@pretty-aui/session@file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1-r2.tgz':
-    resolution: {integrity: sha512-IVHlCYfV7EI5Rj2+hkswhXY9m9V+kGdWHLCqXUL5vO9hHtBTLqS4uqJh8ZHwwEBdrTcgxABdlgmsDHQ7IMVQCw==, tarball: file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1-r2.tgz}
+  '@pretty-aui/session@file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1-r4.tgz':
+    resolution: {integrity: sha512-IVHlCYfV7EI5Rj2+hkswhXY9m9V+kGdWHLCqXUL5vO9hHtBTLqS4uqJh8ZHwwEBdrTcgxABdlgmsDHQ7IMVQCw==, tarball: file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1-r4.tgz}
     version: 0.3.0-rc.1
 
   '@publint/pack@0.1.7':
@@ -1154,8 +1154,8 @@ packages:
     resolution: {integrity: sha512-BcO2AITrmcLMT9E6ePMePF2b8zIO3bDQrwcojnCZFncJ0V5cdITS09TOST7mj1wm/lCCMPmwkYUX3kY5zdLifA==}
     engines: {node: ^10 || ^12 || >=14}
 
-  pretty-aui@file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1-r2.tgz:
-    resolution: {integrity: sha512-rebSzJH6Kdo6oM9Jnm3fA/PCd1hWQf3++yHLYS4otO8sP5LFRdXbn2vm/3r/Hhl6qANPV96sB2VhpnVFTlVo/w==, tarball: file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1-r2.tgz}
+  pretty-aui@file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1-r4.tgz:
+    resolution: {integrity: sha512-YDJEWZ/7adC731mWqxs75mD+Sih/epSqvAl/CFwtKVLg76n5TQVXLMoCx1GZ4ekyiU5+CfKAl+gZwd4hS7GmfQ==, tarball: file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1-r4.tgz}
     version: 0.3.0-rc.1
     hasBin: true
 
@@ -1742,11 +1742,11 @@ snapshots:
 
   '@opentelemetry/api@1.9.1': {}
 
-  '@pretty-aui/core@file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1-r2.tgz': {}
+  '@pretty-aui/core@file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1-r4.tgz': {}
 
-  '@pretty-aui/session@file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1-r2.tgz':
+  '@pretty-aui/session@file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1-r4.tgz':
     dependencies:
-      '@pretty-aui/core': file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1-r2.tgz
+      '@pretty-aui/core': file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1-r4.tgz
 
   '@publint/pack@0.1.7':
     dependencies:
@@ -2442,7 +2442,7 @@ snapshots:
       picocolors: 1.1.1
       source-map-js: 1.3.0
 
-  pretty-aui@file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1-r2.tgz: {}
+  pretty-aui@file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1-r4.tgz: {}
 
   proxy-addr@2.0.8:
     dependencies:

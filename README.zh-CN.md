@@ -13,8 +13,9 @@
 | [`snippets/`](snippets/) 与 [`agents/`](agents/) | 可复用的提示词片段（`dev`、`content`、`skill`）与专用 Agent 定义。 |
 | [`.agents/config/hagency/config.toml`](.agents/config/hagency/config.toml) | 工作区默认检出参数、共享工具声明（`playwright`、`ffmpeg`、`gh`、`rg`、`markitdown`）及外部 Git 技能源注册表。 |
 | [`.agents/config/hagency/cleanup.toml`](.agents/config/hagency/cleanup.toml) | 仓库级清理规则策略（`clean.project_default`），供 `hgc file clean` 调用。 |
+| [`packages/`](packages/) | `@hagency/*` TypeScript 工作区（公开的 `@hagency/harness-core`、`@hagency/driver-acp`、`@hagency/driver-codex` 以及内部 `@hagency/extra-*` 包）。 |
 | [`tools/hagency-cli/`](tools/hagency-cli/README.zh-CN.md) | `hgc` 命令行工具，覆盖工作区管理、在线/离线文件同步、产物与 Agent 清理及本地模型代理。 |
-| [`tools/harness-plugins/`](tools/harness-plugins/README.zh-CN.md) | 跨 Harness 协作 TypeScript 运行时、`pretty-aui` MCP Apps 工作台与统一 Antigravity 插件 `agy-extra-harness`（同时支持子任务委派、Extra Harness 全屏工作台、默认预填可移除上下文胶囊的 Extra Side Chat 侧边栏与零共享上下文 `agx` 终端对话，覆盖 Linux、macOS、Windows 与 WSL）。 |
+| [`tools/harness-plugins/`](tools/harness-plugins/README.zh-CN.md) | 基于 `./packages/*` 的 Antigravity、Codex 与 DeepSeek Harness 插件、`pretty-aui` 工作台与独立终端。 |
 
 ## 快速开始（`hgc`）
 
@@ -65,21 +66,22 @@ hgc config apply -P dev --dir /path/to/project --with-tools
 
 ## Harness 子智能体与额外协作插件（`tools/harness-plugins/`）
 
-要求 Node.js 22.12+（或 20.19+）与 `pnpm`。在 `tools/harness-plugins` 目录下构建、校验并安装统一的 `agy-extra-harness` 插件：
+安装 Codex 插件请按照 [Codex 安装说明](tools/harness-plugins/plugins/codex-extra-harness/README.md) 操作。DeepSeek Harness 0.3.0-rc.4 请先运行 `pnpm run stage:dsh` 构建原生 bundle，再在 DSH 的 **Plugins** 页面添加 [`plugins/dsh-extra-harness`](tools/harness-plugins/plugins/dsh-extra-harness/README.md)。安装 Antigravity 插件需要 Node.js 22.12+（或 20.19.x）和 `pnpm`，从仓库根目录运行以下命令。
 
 ```sh
-cd tools/harness-plugins
 pnpm install
 pnpm run build
 pnpm run validate:agy
 
-agy plugin install ./plugins/agy-extra-harness
+agy plugin install ./tools/harness-plugins/plugins/agy-extra-harness
 node ~/.gemini/config/plugins/agy-extra-harness/scripts/side-entry.mjs --install-bin
 ```
 
 | 插件 | 目标 Harness | 核心能力 |
 | --- | --- | --- |
+| [`codex-extra-harness`](tools/harness-plugins/plugins/codex-extra-harness/README.md) | Codex 和 ACP 目标 | CLI 委派与独立终端。支持 MCP Apps 的宿主还可打开内联卡片、工作台、文件和会话查看器。 |
 | [`agy-extra-harness`](tools/harness-plugins/plugins/agy-extra-harness/README.md) | OpenAI Codex（`codex app-server --stdio`）与原生 ACP Harness（`dsh`、`agy`、`opencode`、`codex-acp`、`gemini` 及自定义 `acp.targets`） | 7 个主 Agent 委派 MCP 工具（`run`、`send`、`steer`、`wait`、`respond`、`inspect`、`cancel`）、**Extra Harness** 全屏工作台（新草稿默认空白；从活跃左栏展开伴随分栏时预填可移除的 **Left chat context** 胶囊）、**Extra Side Chat** 伴随侧边栏（`open_side_chat`，默认将近期主会话消息预填为可移除的 **Main chat context** 胶囊，发送首条消息前点 `×` 关闭即零共享上下文）、默认零主会话上下文的 `agx`/`side-extra` 终端 REPL（加 `--new` 新建空会话）、代际隔离 `SessionPool` 与跨 Agent 上下文交接、运行中 `turn/steer` / `_session/steering`、双向审批/表单桥接、内联会话卡片及 `extra-agents` 技能。 |
+| [`dsh-extra-harness`](tools/harness-plugins/plugins/dsh-extra-harness/README.md) | DeepSeek Harness 0.3.0-rc.4 | DSH 原生工具（`extra_run`、`extra_send`、`extra_steer`、`extra_wait`、`extra_inspect`、`extra_cancel`）与 `extra-agents` 技能；DSH 左侧栏的 **Extra Harness** 工作台页面；DSH 右侧栏“开始”页的 **Extra Side Chat** 与 **Extra Files** 卡片（Extra Side Chat 带可移除的当前 DSH 会话上下文）。审批只由用户处理，调用它的 DSH 会话决定权限上限和工作区。 |
 
 - **WSL 与 Windows 跨环境优先级**：默认 `runtime="auto"` 下优先调用同环境二进制（WSL 内优先使用 WSL 版），缺失时自动回退至当前 Windows 用户的安装版本（`codex.exe`、`.cmd` 包装脚本与 `%USERPROFILE%\.codex`），并可通过 `~/.config/hagency/harness-plugins.json` 显式指定。
 - **完整参考手册**：见 [Harness Plugins 中文指南](tools/harness-plugins/README.zh-CN.md#文档导航) 与 [架构设计（英文）](tools/harness-plugins/docs/architecture.md)。

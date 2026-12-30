@@ -13,8 +13,9 @@ Reusable Agent skills, workflow profiles, prompt snippets, cross-harness subagen
 | [`snippets/`](snippets/) & [`agents/`](agents/) | Reusable prompt fragments (`dev`, `content`, `skill`) and specialized agent specs. |
 | [`.agents/config/hagency/config.toml`](.agents/config/hagency/config.toml) | Workspace checkout defaults, shared tool declarations (`playwright`, `ffmpeg`, `gh`, `rg`, `markitdown`), and external Git skill sources. |
 | [`.agents/config/hagency/cleanup.toml`](.agents/config/hagency/cleanup.toml) | Repository cleanup policy (`clean.project_default`) for `hgc file clean`. |
+| [`packages/`](packages/) | Shared `@hagency/*` TypeScript workspace (`@hagency/harness-core`, `@hagency/driver-acp`, `@hagency/driver-codex`, and internal `@hagency/extra-*` packages). |
 | [`tools/hagency-cli/`](tools/hagency-cli/README.md) | Python CLI (`hgc`) for workspace management, file sync, artifact cleanup, and local model proxying. |
-| [`tools/harness-plugins/`](tools/harness-plugins/README.md) | TypeScript runtime, `pretty-aui` MCP Apps workbench, and unified Antigravity plugin (`agy-extra-harness`) for invoking extra coding harnesses as stateful subagents and user-driven side chats (isolated from main-chat history, with removable context pills in Extra Side Chat / workbench splits and a zero-context terminal REPL) across Linux, macOS, Windows, and WSL. |
+| [`tools/harness-plugins/`](tools/harness-plugins/README.md) | Antigravity, Codex and DeepSeek Harness plugins consuming `./packages/*`, with a `pretty-aui` workbench and independent terminal. |
 
 ## Quick start (`hgc`)
 
@@ -65,21 +66,22 @@ Sync a profile's external sources first (`hgc source sync --profile <name>`), th
 
 ## Harness plugins (`tools/harness-plugins/`)
 
-Requires Node.js 22.12+ (or 20.19+) and `pnpm`. Build, validate, and install the unified `agy-extra-harness` Antigravity plugin from `tools/harness-plugins`:
+For Codex, follow the [Codex installation instructions](tools/harness-plugins/plugins/codex-extra-harness/README.md). For DeepSeek Harness 0.3.0-rc.4, build the native bundle with `pnpm run stage:dsh` and add [`plugins/dsh-extra-harness`](tools/harness-plugins/plugins/dsh-extra-harness/README.md) in DSH's **Plugins** page. To install the Antigravity plugin, use Node.js 22.12+ or 20.19.x with `pnpm` and run these commands from the repository root.
 
 ```sh
-cd tools/harness-plugins
 pnpm install
 pnpm run build
 pnpm run validate:agy
 
-agy plugin install ./plugins/agy-extra-harness
+agy plugin install ./tools/harness-plugins/plugins/agy-extra-harness
 node ~/.gemini/config/plugins/agy-extra-harness/scripts/side-entry.mjs --install-bin
 ```
 
 | Plugin | Target harnesses | Capabilities |
 | --- | --- | --- |
+| [`codex-extra-harness`](tools/harness-plugins/plugins/codex-extra-harness/README.md) | Codex and ACP targets | CLI delegation and independent chat. MCP Apps hosts also offer inline cards, a workbench, files and a transcript viewer. |
 | [`agy-extra-harness`](tools/harness-plugins/plugins/agy-extra-harness/README.md) | OpenAI Codex (`codex app-server --stdio`) and ACP-compatible harnesses (`dsh`, `agy`, `opencode`, `codex-acp`, `gemini`, custom `acp.targets`) | 7 MCP subagent delegation tools (`run`, `send`, `steer`, `wait`, `respond`, `inspect`, `cancel`), full-page **Extra Harness** workbench (fresh drafts open empty; opening a companion split from an active left session seeds a removable **Left chat context** pill), **Extra Side Chat** companion pane (`open_side_chat`, seeded by default with recent main-chat messages as a removable **Main chat context** pill — dismiss `×` before sending for zero shared context), standalone zero-context `agx`/`side-extra` terminal REPL (`--new` for a fresh session), generation-fenced `SessionPool` with Portable Context Handoff, live `turn/steer` & `_session/steering`, approval/elicitation bridging, inline cards, and `extra-agents` skill. |
+| [`dsh-extra-harness`](tools/harness-plugins/plugins/dsh-extra-harness/README.md) | DeepSeek Harness 0.3.0-rc.4 | Native DSH delegation tools (`extra_run`, `extra_send`, `extra_steer`, `extra_wait`, `extra_inspect`, `extra_cancel`) and `extra-agents` skill, the **Extra Harness** workbench as a DSH sidebar page, and **Extra Side Chat** plus **Extra Files** cards on the DSH right-sidebar Start guide. Extra Side Chat is seeded with a removable DSH chat context. Approval prompts stay user-only, and the calling DSH session caps permissions and workspace. |
 
 - **WSL & Windows cross-environment priority**: Under `runtime="auto"`, WSL prefers same-environment WSL binaries and falls back automatically to current-user Windows installations (`codex.exe`, `.cmd` shims, `%USERPROFILE%\.codex`) with explicit overrides via `~/.config/hagency/harness-plugins.json`.
 - **Full plugin reference**: See the [Harness Plugins guide](tools/harness-plugins/README.md#documentation) and [Architecture](tools/harness-plugins/docs/architecture.md).

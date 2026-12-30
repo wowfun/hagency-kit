@@ -2,9 +2,11 @@
 
 [Plugin guide](../README.md) | [Architecture](architecture.md) | [Configuration](configuration.md) | [MCP tools](mcp-tools.md) | [Development](development.md)
 
-`tools/harness-plugins/` drives [Agent Client Protocol (ACP)](https://agentclientprotocol.com) targets natively through `@hagency/subagent-driver-acp` and drives OpenAI Codex directly over `codex app-server --stdio` through `@hagency/subagent-driver-codex`. Target discovery is cached per environment (`5 s` UI discovery cache invalidated on preference writes) and emits an environment-aware `catalogKey` (`agentId | binaryPath | runtime | homeDir`).
+`tools/harness-plugins/` drives [Agent Client Protocol (ACP)](https://agentclientprotocol.com) targets natively through `@hagency/driver-acp` and drives OpenAI Codex directly over `codex app-server --stdio` through `@hagency/driver-codex`. Target discovery is cached per `HarnessRuntimeCache` instance and environment (`5 s` UI discovery cache invalidated on preference writes) and emits an environment-aware `catalogKey` (`agentId | binaryPath | runtime | homeDir | configScopeDigest`).
 
-## ACP driver (`@hagency/subagent-driver-acp`)
+Codex target processes disable `codex-extra-harness@hagency-kit` for the child invocation to prevent recursive loading. Other plugins keep their configured state for delegated turns. Catalog probes disable plugins to avoid starting unrelated integrations during discovery.
+
+## ACP driver (`@hagency/driver-acp`)
 
 ### Built-in target presets
 
@@ -25,7 +27,7 @@ Custom targets defined under `acp.targets.<id>` (excluding the reserved ID `"cod
 - **Chooser Guard & `onApprovalRequest="deny"`**: Multi-option `allow_once` or `choice` permission requests enforce `requiresExplicitSelection: true`. Under `respond(decision="denied")` or `onApprovalRequest="deny"`, `reject_once` is selected when offered (never `reject_always`; falls back to `"cancelled"`), and elicitations resolve with `action: "cancel"`.
 - **Native session discovery & `session/load` hydration**: Passive `configOptions` observations populate the daemon's in-memory `CatalogCache` under `catalogKey`; active `session/new` -> `close` probes run only on explicit `app_probe_catalog`. `session/list` runs only on explicit `inspect(action="native_sessions")` / `app_list_native_sessions` and is filtered against live sessions, `session.json` headers, and durable `NativePrivacyTombstones` before returning.
 
-## Codex driver (`@hagency/subagent-driver-codex`, agent ID `"codex"`)
+## Codex driver (`@hagency/driver-codex`, agent ID `"codex"`)
 
 `driver-codex` drives `codex app-server --stdio` directly over bidirectional JSON-RPC 2.0 (`CodexJsonRpcPeer`).
 

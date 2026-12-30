@@ -6,7 +6,7 @@
   },
   "include": ["./src/**/*.ts"],
   "references": [
-    { "path": "../core" },
+    { "path": "../extra-core" },
     { "path": "../driver-acp" },
     { "path": "../driver-codex" }
   ]

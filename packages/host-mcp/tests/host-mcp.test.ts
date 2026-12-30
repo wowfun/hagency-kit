@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createServer as createHttpServer } from 'node:http';
 import {
   chmodSync,
@@ -14,11 +14,17 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { WebSocketServer } from 'ws';
+import { resolvePluginData } from '../src/hosts.js';
+import { readDesktopWorkspace } from '../src/codex-workspace.js';
+import { codexSavedWorkspace } from '../src/context-seed.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { DaemonClient } from '@hagency/subagent-core';
+import { parseDistributions, SidebarEnvironments } from '../src/sidebar-environments.js';
+import type { McpCallToolResult } from '../src/mcp-server.js';
+import { DaemonClient } from '@hagency/extra-core';
 import {
   appendRollingLog,
   buildToolDefinitions,
@@ -33,7 +39,6 @@ import {
   runStopHook,
   runWaitCli,
   SERVER_NAME,
-  UI_GATED_TOOL_NAMES,
   UiLeaseRegistry,
   VIEW_AUTH_ARG_KEY,
   VIEWER_RESOURCE_URI,
@@ -42,6 +47,7 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const workspaceRoot = resolve(__dirname, '../../..');
+const harnessPluginsRoot = join(workspaceRoot, 'tools', 'harness-plugins');
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
@@ -289,7 +295,7 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
         execFileSync(
           process.execPath,
           [
-            join(workspaceRoot, 'scripts', 'stage-agy-plugins.mjs'),
+            join(harnessPluginsRoot, 'scripts', 'stage-plugins.mjs'),
             '--out-dir',
             stagedPluginsOut,
             '--only',
@@ -301,10 +307,19 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
 
       execFileSync(
         process.execPath,
-        [join(workspaceRoot, 'scripts', 'stage-agy-plugins.mjs'), '--out-dir', stagedPluginsOut],
+        [join(harnessPluginsRoot, 'scripts', 'stage-plugins.mjs'), '--out-dir', stagedPluginsOut],
         { cwd: workspaceRoot, stdio: 'pipe' },
       );
 
+      const dshClient = join(stagedPluginsOut, 'dsh-extra-harness', 'scripts', 'client.js');
+      expect(existsSync(dshClient)).toBe(true);
+      const help = execFileSync(process.execPath, [join(dirname(dshClient), 'side-entry.mjs'), '--help'], { encoding: 'utf8' });
+      expect(help).toContain('--data-dir');
+      execFileSync(process.execPath, [
+        join(harnessPluginsRoot, 'scripts', 'stage-plugins.mjs'), '--out-dir', stagedPluginsOut,
+        '--clean', '--only', 'dsh-extra-harness',
+      ]);
+      expect(existsSync(dshClient)).toBe(false);
       const stagedPluginDir = join(stagedPluginsOut, 'agy-extra-harness');
       const stagedMcpEntry = join(stagedPluginDir, 'scripts', 'mcp-entry.mjs');
       const stagedHookStop = join(stagedPluginDir, 'scripts', 'hook-stop.mjs');
@@ -550,11 +565,11 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
       const tuiTools = tuiDefs.map((t) => t.name);
       const guiTools = guiDefs.map((t) => t.name);
       expect(tuiTools).toEqual(expectedModelTools);
-      expect(tuiTools.some((n) => UI_GATED_TOOL_NAMES.has(n))).toBe(false);
       expect(guiTools).toContain('open_side_chat');
       expect(guiTools).toContain('open_files');
       expect(guiTools).toContain('view_transcript');
       expect(guiTools).toContain('app_search_workspace_files');
+      expect(guiTools).toContain('app_search_workspace_text');
       expect(guiTools).toContain('app_list_workspace_directory');
       expect(guiTools).toContain('app_read_workspace_file');
       expect(guiTools).toContain('app_write_workspace_file');
@@ -565,14 +580,7 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
       expect(guiTools).toContain('app_delete_workspace_entry');
       expect(guiTools).toContain('app_update_pinned_file');
       expect(guiTools).toContain('app_list_slash_items');
-      expect(guiDefs.length).toBe(42);
-      for (const name of guiTools) {
-        if (!expectedModelTools.includes(name)) {
-          expect(UI_GATED_TOOL_NAMES.has(name), `Missing "${name}" in UI_GATED_TOOL_NAMES`).toBe(
-            true,
-          );
-        }
-      }
+      expect(new Set(guiTools).size).toBe(guiTools.length);
       for (const def of guiDefs) {
         const qualified = `mcp_${SERVER_NAME}_ext_${def.name}`;
         expect(qualified.length, qualified).toBeLessThanOrEqual(64);
@@ -1050,8 +1058,7 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
           [
             '--session',
             bigSc.sessionId,
-            '--wait-token',
-            waitToken,
+            `--wait-token=${waitToken}`,
             '--data-dir',
             dataDir,
             '--state-dir',
@@ -1459,9 +1466,16 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
         // preview updated 3-message seed via app_preview_context_seed, then send Turn 1 with contextSeed: { mode: 'none' }!
         const altWsDir = join(dir, 'hook-workspace');
         mkdirSync(altWsDir, { recursive: true });
+        const stagedHookPluginsDir = join(dir, 'staged-hook-plugins');
+        execFileSync(process.execPath, [
+          join(harnessPluginsRoot, 'scripts', 'stage-plugins.mjs'),
+          '--out-dir',
+          stagedHookPluginsDir,
+          '--only',
+          'agy-extra-harness',
+        ]);
         const hookStopScript = join(
-          workspaceRoot,
-          'plugins',
+          stagedHookPluginsDir,
           'agy-extra-harness',
           'scripts',
           'hook-stop.mjs',
@@ -1583,9 +1597,10 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
     };
 
     const rootsToScan = [
-      join(workspaceRoot, 'plugins', 'agy-extra-harness'),
-      join(workspaceRoot, 'docs'),
-      join(workspaceRoot, 'packages', 'core', 'src'),
+      join(harnessPluginsRoot, 'plugins', 'agy-extra-harness'),
+      join(harnessPluginsRoot, 'docs'),
+      join(workspaceRoot, 'packages', 'harness-core', 'src'),
+      join(workspaceRoot, 'packages', 'extra-core', 'src'),
       join(workspaceRoot, 'packages', 'driver-acp', 'src'),
       join(workspaceRoot, 'packages', 'driver-codex', 'src'),
       join(workspaceRoot, 'packages', 'host-mcp', 'src'),
@@ -1892,8 +1907,7 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
       [
         '--session',
         'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-        '--wait-token',
-        'tok-1234567890',
+        '--wait-token=-tok-1234567890',
         '--data-dir',
         waitPersistBase,
         '--max-inline-bytes',
@@ -2192,6 +2206,17 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
             arguments: { cwd: wsAuth, relativePath, ...extra, [VIEW_AUTH_ARG_KEY]: { leaseToken } },
           },
         });
+      const found = await linkedCall(104, 'app_search_workspace_text', 'src', { query: 'CONST' });
+      expect(found.result).toMatchObject({
+        structuredContent: {
+          matches: [{ relativePath: 'src/hello.ts', hit: { line: 1, preview: 'export const x = 1;' } }],
+          truncated: false,
+        },
+      });
+      const invalid = await linkedCall(106, 'app_search_workspace_text', 'src', { query: 'line\nbreak' });
+      expect(invalid.result).toMatchObject({ isError: true });
+      const denied = await linkedCall(105, 'app_search_workspace_text', 'library', { query: 'secret' });
+      expect(denied.result).toMatchObject({ isError: true });
       const linkedRead = await linkedCall(101, 'app_read_workspace_file', 'library/secret.txt');
       expect(linkedRead.result).toMatchObject({
         structuredContent: { relativePath: 'library/secret.txt', content: 'secret\n', editable: false, readOnly: true },
@@ -3124,4 +3149,424 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
       daemonAdmin.disconnect();
     }
   }, 30_000);
+});
+
+describe('Codex host integration', () => {
+  // 2025-01-01 00:00 UTC, saved on the previous local calendar day.
+  const threadId = '01941f29-7c00-7000-8000-000000000001';
+  const otherId = '22222222-2222-4222-8222-222222222222';
+  const ownerId = `codex-${threadId}`;
+  const model = { threadId, sessionId: threadId, callId: 'test-model-call' };
+  const app = { threadId, progressToken: 'desktop-ui' };
+  const event = (payload: unknown) => ({ type: 'event_msg', payload });
+  const lines = (...records: unknown[]) => records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+
+  function makeRollout(dir: string) {
+    const cwd = join(dir, 'workspace');
+    const profile = join(dir, 'custom-profile');
+    const dataDir = join(profile, 'plugins', 'data', 'agent-plugins', 'b'.repeat(64));
+    const path = join(profile, 'sessions', '2024', '12', '31', `rollout-test-${threadId}.jsonl`);
+    for (const d of [cwd, dataDir, dirname(path)]) mkdirSync(d, { recursive: true });
+    const item = event({
+      type: 'item_completed', thread_id: threadId,
+      item: { type: 'AgentMessage', id: 'reply', content: [{ type: 'Text', text: 'Expected answer' }] },
+    });
+    const text = lines(
+      { type: 'session_meta', payload: { id: threadId, cwd } },
+      { type: 'response_item', payload: { role: 'user', content: 'hidden system instructions' } },
+      event({ type: 'user_message', message: 'Expected question' }),
+      event({ type: 'agent_reasoning', text: 'hidden reasoning' }),
+      event({ type: 'item_completed', thread_id: otherId,
+        item: { type: 'UserMessage', id: 'foreign', content: [{ type: 'text', text: 'hidden text' }] } }),
+      item, item,
+    );
+    writeFileSync(path, text);
+    return { path, text, dataDir, cwd, profile };
+  }
+
+  it.skipIf(process.platform === 'win32')('reads a loaded Desktop thread without resuming or requesting turns', async () => {
+    const home = makeTempDir('codex-app-');
+    const dir = join(home, 'app-server-control');
+    mkdirSync(dir);
+    const http = createHttpServer();
+    const server = new WebSocketServer({ server: http });
+    const calls: { method: string; params?: unknown }[] = [];
+    let returnedId = threadId;
+    server.on('connection', socket => {
+      socket.on('message', bytes => {
+        const { method, params, id } = JSON.parse(bytes.toString());
+        calls.push({ method, params });
+        if (method === 'initialize') socket.send(JSON.stringify({ id, result: {} }));
+        if (method === 'thread/read') {
+          socket.send(JSON.stringify({ id, result: { thread: { id: returnedId, cwd: home } } }));
+        }
+      });
+    });
+    await new Promise<void>(ok => http.listen(join(dir, 'app-server-control.sock'), ok));
+    try {
+      expect(await readDesktopWorkspace(home, ownerId)).toBe(home);
+      expect(calls.map(c => c.method)).toEqual(['initialize', 'initialized', 'thread/read']);
+      expect(calls[2]?.params).toEqual({ threadId, includeTurns: false });
+      returnedId = otherId;
+      expect(await readDesktopWorkspace(home, ownerId)).toBeUndefined();
+      expect(await readDesktopWorkspace(home, ownerId)).toBeUndefined();
+      expect(await readDesktopWorkspace(home, ownerId, AbortSignal.abort())).toBeUndefined();
+      expect(calls).toHaveLength(6);
+    } finally {
+      server.close();
+      http.close();
+    }
+  });
+
+  it('resolves mixed-case plugin data without crossing host defaults', () => {
+    const dir = makeTempDir('profile-');
+    expect(resolvePluginData('codex', undefined, { Plugin_Data: dir }, () => '')).toBe(dir);
+    const env = { DSH_HOME: dir, PLUGIN_DATA: join(dir, 'foreign') };
+    expect(resolvePluginData('dsh', undefined, env, () => dir)).toBe(join(dir, 'extra-harness'));
+    expect(resolvePluginData('dsh', dir, env, () => '')).toBe(dir);
+  });
+
+  it('accepts only the matching offline thread header across local date boundaries', () => {
+    const { profile, path, cwd } = makeRollout(makeTempDir('codex-saved-'));
+    const read = () => codexSavedWorkspace(profile, ownerId);
+    expect(read()).toBe(cwd);
+    for (const payload of [{ id: otherId, cwd }, { id: threadId, cwd: '.' }, { id: threadId, cwd, parent_thread_id: otherId }]) {
+      writeFileSync(path, lines({ type: 'session_meta', payload }));
+      expect(read()).toBeUndefined();
+    }
+  });
+
+  it('uses only verifiable rollout messages and replays an exact, bounded prefix', () => {
+    const dir = makeTempDir('codex-seed-');
+    const { path, text, dataDir, cwd } = makeRollout(dir);
+    const read = (draftCwd = cwd, maxByteOffset?: number, recordedTranscriptPath = path) =>
+      extractMainConversationSnapshot({
+        codex: { cwd, draftCwd, pluginDataDir: dataDir }, ownerId, brainRoots: [],
+        recordedTranscriptPath, maxByteOffset,
+      });
+    const snapshot = read()!;
+    expect(snapshot.text).toBe('[User]:\nExpected question\n\n[Assistant]:\nExpected answer');
+    expect(snapshot.preview.messageCount).toBe(2);
+    expect(read(dir)).toBeUndefined();
+    expect(read(cwd, snapshot.throughByteOffset - 1)).toBeUndefined();
+    writeFileSync(path, text + lines(event({ type: 'agent_message', message: 'Later message' })));
+    expect(read(cwd, snapshot.throughByteOffset)?.digest).toBe(snapshot.digest);
+    expect(read()?.digest).not.toBe(snapshot.digest);
+    const foreign = join(dir, 'rollout-elsewhere.jsonl');
+    writeFileSync(foreign, text);
+    expect(read(cwd, undefined, foreign)).toBeUndefined();
+    writeFileSync(path, text.replace(threadId, otherId));
+    expect(read()).toBeUndefined();
+    const moved = join(dirname(path), 'rollout-moved.jsonl');
+    writeFileSync(moved, text);
+    expect(read(cwd, undefined, moved)?.digest).not.toBe(snapshot.digest);
+    writeFileSync(path, text + lines(event({ type: 'thread_rolled_back' })));
+    expect(read()).toBeUndefined();
+    expect(read(cwd, snapshot.throughByteOffset)).toBeUndefined();
+  });
+
+  it('advertises the app-only sidebar during Desktop catalog discovery before UI negotiation', () => {
+    const catalog = buildToolDefinitions(false, 'codex');
+    expect(catalog.map((tool) => tool.name)).toEqual([
+      ...buildToolDefinitions(false, 'agy').map((tool) => tool.name), 'open_workbench', 'open_side_chat', 'open_files',
+    ]);
+    for (const negotiated of [false, true]) {
+      const tools = buildToolDefinitions(negotiated, 'codex');
+      for (const [name, title] of [['open_side_chat', 'Extra Side Chat'], ['open_files', 'Extra Files']]) {
+        expect(tools.find(t => t.name === name)).toMatchObject({
+          title, _meta: { ui: { visibility: ['app'] }, 'openai/ui': { entrypoints: [{ type: 'thread' }] } },
+        });
+      }
+    }
+    expect(catalog.filter((tool) => tool.name === 'open_workbench')).toMatchObject([{
+      title: 'Extra Harness',
+      _meta: {
+        ui: { resourceUri: WORKBENCH_RESOURCE_URI, visibility: ['app'] },
+        'openai/ui': { entrypoints: [{ type: 'global' }] },
+      },
+    }]);
+  });
+
+  it('discovers installed sidebar distributions and never silently falls back from a missing choice', async () => {
+    const bytes = Buffer.from('\ufeffUbuntu-26.04\r\nUbuntu-26.04\r\ndocker-desktop\r\n-invalid\r\nDebian\r\n', 'utf16le');
+    expect(parseDistributions(bytes)).toEqual(['Ubuntu-26.04', 'Debian']);
+    expect(parseDistributions(Buffer.from('Debian\n'))).toEqual(['Debian']);
+    const dir = makeTempDir('codex-sidebar-');
+    const targets = new SidebarEnvironments(dir, async () => []);
+    expect(targets.open(await targets.choices(undefined))).toBeUndefined();
+    for (const invalid of ['{', 'null', '{}', '{"environment":42}', '{"environment":"bogus"}']) {
+      writeFileSync(join(dir, 'sidebar-environment.json'), invalid);
+      expect((await targets.choices(undefined)).current).toBe('local');
+    }
+    await expect(targets.choices(42)).rejects.toThrow(/Invalid/);
+    targets.remember('wsl:Ubuntu-26.04');
+    const saved = await targets.choices(undefined);
+    expect(saved.current).toBe('wsl:Ubuntu-26.04');
+    expect(() => targets.open(saved)).toThrow(/unavailable/);
+    expect(targets.open(await targets.choices('local'))).toBeUndefined();
+    expect((await targets.choices(undefined)).current).toBe(saved.current);
+  });
+
+  it('routes only authenticated sidebar leases to the selected child and releases them independently', async () => {
+    const dir = makeTempDir('codex-sidebar-');
+    const { dataDir, cwd } = makeRollout(dir);
+    const stateDir = join(dir, 'native');
+    const childState = join(dir, 'linux');
+    const distro = 'wsl:Ubuntu-26.04';
+    const servers = join(workspaceRoot, 'packages', 'host-mcp', 'dist');
+    const url = pathToFileURL(join(servers, 'mcp-server.js')).href;
+    const cli = 'import {runMcpCli} from ' + JSON.stringify(url) + '; await runMcpCli(process.argv.slice(1), "codex")';
+    const launches: string[] = [];
+    const targets = new SidebarEnvironments(dataDir, async () => ['Ubuntu-26.04'], (name) => {
+      launches.push(name);
+      return spawn(process.execPath, ['--input-type=module', '-e', cli, '--',
+        '--shared', '--state-dir', childState, '--data-dir', dataDir], { stdio: 'pipe' });
+    });
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const next = createLineReader(stdout);
+    const server = await createAndStartMcpServer({
+      host: 'codex', pluginDataDir: dataDir, customStateDir: stateDir, sidebarEnvironments: targets, stdin, stdout,
+    });
+    let id = 0;
+    const rpc = async (method: string, params: Record<string, unknown>) => {
+      stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) + '\n');
+      const msg = await next();
+      expect(msg.error).toBeUndefined();
+      return msg.result as McpCallToolResult;
+    };
+    const call = (name: string, args: Record<string, unknown>, meta: Record<string, string> = app) =>
+      rpc('tools/call', { name, arguments: args, _meta: meta });
+    try {
+      await rpc('initialize', {
+        protocolVersion: '2025-06-18', clientInfo: { name: 'Desktop', version: '1' },
+        capabilities: { extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } } },
+      });
+      stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+      const resource = await rpc('resources/read', { uri: WORKBENCH_RESOURCE_URI }) as unknown as { contents: { text: string }[] };
+      const bootNonce = /name="extra-view-boot" content="([^"]+)"/.exec(resource.contents[0]!.text)![1];
+      const ticket = async (meta: Record<string, string>, args = {}) => {
+        const res = await call('open_workbench', args, meta);
+        return (res._meta?.['extra.hagency/bootstrap'] as { launchTicket: string }).launchTicket;
+      };
+      const activate = (launchTicket: string, environment?: string) => call('app_activate_view', {
+        [VIEW_AUTH_ARG_KEY]: { bootNonce, launchTicket, hostSurfaceCaps: { message: true },
+          ...(environment ? { environment, rememberEnvironment: true } : {}) },
+      });
+      const project = await ticket(model);
+      expect((await activate(project, distro)).isError).toBe(true);
+      expect(launches).toEqual([]);
+      const sidebar = await ticket(app);
+      const linux = await activate(sidebar, distro);
+      expect(linux.structuredContent, JSON.stringify(linux.content)).toMatchObject({
+        entrypoint: 'global', environments: { current: distro }, snapshot: { scopeMode: 'workbench' },
+      });
+      expect(launches).toEqual(['Ubuntu-26.04']);
+      expect((await targets.choices(undefined)).current).toBe(distro);
+      for (const action of ['open_side_chat', 'open_files']) {
+        // Desktop supplies only a thread ID. A saved workspace does not authorize a context seed.
+        const start = await call(action, {}, app);
+        const launch = start._meta?.['extra.hagency/bootstrap'] as { launchTicket: string };
+        const view = await activate(launch.launchTicket);
+        expect(view.structuredContent).toMatchObject({
+          entrypoint: 'aux_pane', snapshot: { defaultWorkspaceCwd: cwd, conversationWorkspaceCwd: cwd },
+        });
+        expect(view.structuredContent?.snapshot).not.toHaveProperty('mainContextPreview');
+        expect(view.structuredContent).not.toHaveProperty('environments');
+      }
+      const auth = { [VIEW_AUTH_ARG_KEY]: { leaseToken: linux.structuredContent!.leaseToken } };
+      for (const other of [model, { threadId: otherId }]) {
+        expect((await call('app_list_directory', { ...auth, path: cwd }, other)).isError).toBe(true);
+      }
+      expect((await call('app_list_directory', { ...auth, path: cwd })).structuredContent).toMatchObject({ path: cwd });
+      expect((await activate(project)).structuredContent).not.toHaveProperty('environments');
+      expect((await call('open_workbench', { entrypoint: 'global' }, model)).isError).toBe(true);
+      expect((await call('open_workbench', { entrypoint: 'global', cwd })).isError).toBe(true);
+      expect((await call('open_workbench', { entrypoint: 'unknown' })).isError).toBe(true);
+      const renewed = await activate(await ticket(app, { entrypoint: 'thread' }));
+      expect(renewed.structuredContent).toMatchObject({ entrypoint: 'aux_pane' });
+      expect(renewed.structuredContent).not.toHaveProperty('environments');
+      const local = await activate(await ticket(app, { entrypoint: 'global' }), 'local');
+      expect(local.structuredContent).toMatchObject({ environments: { current: 'local' } });
+      expect((await call('app_release_view', auth)).isError).not.toBe(true);
+      expect((await call('app_get_workbench_state', auth)).isError).toBe(true);
+      const localAuth = { [VIEW_AUTH_ARG_KEY]: { leaseToken: local.structuredContent!.leaseToken } };
+      expect((await call('app_get_workbench_state', localAuth)).isError).not.toBe(true);
+      expect(launches).toHaveLength(1);
+    } finally {
+      server.close();
+      for (const customStateDir of [childState, stateDir]) {
+        await new DaemonClient({ customStateDir, daemonEntryScript: join(servers, 'daemon-main.js'), autoStart: false })
+          .shutdownDaemon(true).catch(() => {});
+      }
+    }
+  }, 40_000);
+
+  it('stages both hosts, shares history and rejects foreign identities, launch tickets, leases and stale seeds', async () => {
+    const dir = makeTempDir('codex-host-');
+    const out = join(dir, 'plugins');
+    execFileSync(process.execPath, [join(harnessPluginsRoot, 'scripts', 'stage-plugins.mjs'), '--out-dir', out]);
+    const staged = (host: string, file: string) => join(out, host + '-extra-harness', 'scripts', file);
+    const { path, cwd, dataDir } = makeRollout(dir);
+    const { mockCodex } = createFakeCodexAndAcpBinaries(dir);
+    const stateDir = join(dir, 'state');
+    const env = { ...process.env, PLUGIN_DATA: dataDir };
+    writeFileSync(join(dataDir, 'config.json'), JSON.stringify({
+      codex: { runtime: 'native', commands: { native: mockCodex, windows: mockCodex } },
+    }));
+    const hook = (event: string, overrides = {}) => execFileSync(process.execPath, [
+      staged('codex', 'hook-stop.mjs'), '--state-dir', stateDir,
+    ], {
+      env, input: JSON.stringify({
+        session_id: threadId, hook_event_name: event, cwd, transcript_path: path, ...overrides,
+      }),
+    });
+    hook('SessionStart');
+    hook('PreToolUse', { agent_id: 'child', cwd: dir });
+    const clients: Client[] = [];
+    const daemon = new DaemonClient({
+      daemonEntryScript: staged('codex', 'runtime/dist/daemon-main.js'),
+      customStateDir: stateDir, autoStart: false,
+    });
+    async function connect(host: 'agy' | 'codex') {
+      const client = new Client({ name: 'TestHost', version: '1' }, {
+        capabilities: {
+          extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } },
+        },
+      });
+      clients.push(client);
+      await client.connect(new StdioClientTransport({
+        command: process.execPath, env: env as Record<string, string>,
+        args: [staged(host, 'mcp-entry.mjs'), '--shared', '--state-dir', stateDir, '--data-dir', dataDir],
+      }));
+      return client;
+    }
+    try {
+      const codex = await connect('codex');
+      const agy = await connect('agy');
+      expect(codex.getServerVersion()?.name).toBe('codex-extra-harness');
+      const { tools } = await codex.listTools();
+      const visible = tools.filter((tool) => (tool._meta?.ui as { visibility?: string[] } | undefined)?.visibility?.includes('model') ?? true).map((tool) => tool.name);
+      expect(visible).toEqual([...buildToolDefinitions(false).map((tool) => tool.name), 'open_workbench', 'view_transcript']);
+      const sidebar = tools.filter((tool) => {
+        const ui = tool._meta?.['openai/ui'] as { entrypoints?: Array<{ type: string }> } | undefined;
+        return ui?.entrypoints?.some((entry) => entry.type === 'global');
+      });
+      expect(sidebar.map((tool) => tool.name)).toEqual(['open_workbench']);
+      expect(sidebar[0]?._meta?.ui).toMatchObject({ resourceUri: WORKBENCH_RESOURCE_URI });
+      for (const tool of tools.filter((tool) => tool.name.startsWith('app_'))) {
+        expect(tool._meta?.ui).toMatchObject({ visibility: ['app'] });
+      }
+      const call = (name: string, args: Record<string, unknown>, meta: Record<string, string> = model, client = codex) =>
+        client.callTool({ name, arguments: args, _meta: meta });
+      const boot = (result: Awaited<ReturnType<typeof call>>) => {
+        expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+        expect(result.structuredContent).toBeUndefined();
+        expect(JSON.stringify(result.content)).not.toMatch(/launchTicket|waitToken|\.extra-agent/);
+        const data = (result._meta as Record<string, unknown>)['extra.hagency/bootstrap'] as {
+          launchTicket: string; sessionId: string;
+        };
+        expect(data.launchTicket).toBeTruthy();
+        return data;
+      };
+      await expect(codex.readResource({ uri: WORKBENCH_RESOURCE_URI, _meta: model })).rejects.toThrow(/AUTH_DENIED/);
+      const nonce = async (uri: string) => {
+        const resource = (await codex.readResource({ uri, _meta: { progressToken: 1 } })).contents[0]!;
+        const html = String(resource.text);
+        expect(html).toContain('data-host="codex"');
+        return /name="extra-view-boot" content="([^"]+)"/.exec(html)![1]!;
+      };
+      const activate = (bootNonce: string, launchTicket: string, meta: Record<string, string> = app) =>
+        call('app_activate_view', { [VIEW_AUTH_ARG_KEY]: { bootNonce, launchTicket, hostSurfaceCaps: {} } }, meta);
+      expect((await call('inspect', { action: 'agents' }, { conversationId: threadId })).isError).toBe(true);
+      expect((await call('open_workbench', {}, { ...model, threadId: otherId })).isError).toBe(true);
+      const run = boot(await call('run', { agent: 'codex', cwd, prompt: 'private task', keepOpen: true, waitMs: 5000 }));
+      const { sessionId } = run;
+      expect(sessionId).toBeTruthy();
+      for (const [client, meta] of [
+        [codex, { threadId: otherId }], [codex, { ...model, threadId: otherId }],
+        [agy, { conversationId: threadId }], [agy, { conversationId: ownerId }],
+      ] as const) {
+        const foreign = await call('wait', { sessionId, waitMs: 0 }, meta, client);
+        expect(foreign.isError).toBe(true);
+        expect(JSON.stringify(foreign)).not.toContain('private task');
+      }
+      const card = await activate(await nonce(CARD_RESOURCE_URI), run.launchTicket);
+      expect(card.structuredContent).toMatchObject({ leaseScope: 'card_scoped', boundSessionId: sessionId });
+      const viewer = boot(await call('view_transcript', { sessionId }));
+      const viewerNonce = await nonce(VIEWER_RESOURCE_URI);
+      expect((await activate(viewerNonce, viewer.launchTicket)).structuredContent).toMatchObject({ leaseScope: 'session_scoped' });
+      const foreignViewer = boot(await call('view_transcript', { sessionId }, { threadId: otherId }));
+      expect((await activate(viewerNonce, foreignViewer.launchTicket, { threadId: otherId })).isError).toBe(true);
+
+      const wbNonce = await nonce(WORKBENCH_RESOURCE_URI);
+      // A sidebar launch has no arguments and runs in its own desktop thread.
+      const sidebarThread = { threadId: otherId, progressToken: 'desktop-sidebar' };
+      const sidebarBoot = boot(await call('open_workbench', {}, sidebarThread));
+      const sidebarView = await activate(wbNonce, sidebarBoot.launchTicket, sidebarThread);
+      expect(sidebarView.structuredContent).toMatchObject({ leaseScope: 'workbench' });
+      const sidebarAuth = { [VIEW_AUTH_ARG_KEY]: { leaseToken: sidebarView.structuredContent?.leaseToken } };
+      expect((await call('app_get_workbench_state', sidebarAuth, sidebarThread)).isError).not.toBe(true);
+      expect(sidebarView.structuredContent?.snapshot).not.toHaveProperty('mainContextPreview');
+      expect((await activate(wbNonce, sidebarBoot.launchTicket, app)).isError).toBe(true);
+      for (const [name, title] of [['open_side_chat', 'Extra Side Chat'], ['open_files', 'Extra Files']] as const) {
+        const ui = tools.find(t => t.name === name)!._meta!.ui as { resourceUri: string };
+        expect((await call(name, {}, model)).isError).toBe(true);
+        expect((await call(name, { cwd: dir }, app)).isError).toBe(true);
+        const start = boot(await call(name, {}, app));
+        expect(start).not.toHaveProperty('sidebar');
+        if (name === 'open_files') expect(start).toHaveProperty('initialView', 'files');
+        else expect(start).not.toHaveProperty('initialView');
+        const resource = (await codex.readResource({ uri: ui.resourceUri, _meta: app })).contents[0]!;
+        expect(String(resource.text).includes('<title>' + title + '</title>')).toBe(true);
+        expect(String(resource.text).includes('data-thread-panel="true"')).toBe(true);
+        const panelNonce = await nonce(ui.resourceUri);
+        expect((await activate(panelNonce, start.launchTicket, sidebarThread)).isError).toBe(true);
+        const tab = await activate(panelNonce, start.launchTicket);
+        expect(tab.structuredContent).toMatchObject({
+          entrypoint: 'aux_pane', snapshot: { defaultWorkspaceCwd: cwd, mainContextPreview: { ownerConversationId: ownerId } },
+        });
+        expect(tab.structuredContent).not.toHaveProperty('environments');
+      }
+      const alternate = boot(await call('open_workbench', { cwd: dir }));
+      const altView = await activate(wbNonce, alternate.launchTicket);
+      expect(altView.structuredContent).toMatchObject({ snapshot: { defaultWorkspaceCwd: dir } });
+      expect(altView.structuredContent?.snapshot).not.toHaveProperty('mainContextPreview');
+      const wb = boot(await call('open_workbench', { initialView: 'files' }));
+      expect(wb).toMatchObject({ initialView: 'files' });
+      expect((await activate(wbNonce, wb.launchTicket, model)).isError).toBe(true);
+      expect((await activate(wbNonce, wb.launchTicket, { threadId: otherId })).isError).toBe(true);
+      const activated = await activate(wbNonce, wb.launchTicket);
+      expect(activated.structuredContent).toMatchObject({
+        leaseScope: 'workbench', entrypoint: 'aux_pane',
+        snapshot: { defaultWorkspaceCwd: cwd, mainContextPreview: { ownerConversationId: ownerId, messageCount: 2 } },
+      });
+      expect(JSON.stringify(activated)).not.toContain('Expected question');
+      const { leaseToken, snapshot } = activated.structuredContent as {
+        leaseToken: string; snapshot: { mainContextPreview: Record<string, unknown> };
+      };
+      const auth = { [VIEW_AUTH_ARG_KEY]: { leaseToken } };
+      expect((await call('app_get_workbench_state', auth, { threadId: otherId })).isError).toBe(true);
+      hook('PreToolUse', { transcript_path: null });
+      const stale = await call('app_send_session_message', {
+        ...auth, cwd, role: 'side_chat', message: 'stale seed', mode: 'send',
+        contextSeed: { ...snapshot.mainContextPreview, mode: 'main_chat' },
+      }, app);
+      expect(stale.structuredContent).toMatchObject({ errorCode: 'STALE_CONTEXT_SEED' });
+      const shared = await daemon.getWorkbenchState({ entrypoint: 'global' }, {
+        principal: { kind: 'mcp_app', appScope: 'workbench', verifiedOwnerConversationId: threadId },
+      });
+      expect(JSON.stringify(shared.workspaceGroups)).toContain(sessionId);
+
+      const slow = boot(await call('run', { cwd, agent: 'codex', prompt: 'SLOW_WORK', waitMs: 0 }));
+      hook('Stop');
+      const wait = () => call('wait', { sessionId: slow.sessionId, waitMs: 100 });
+      expect(JSON.stringify((await wait()).content)).toContain('status: running');
+      hook('Interrupt');
+      expect(JSON.stringify((await wait()).content)).toContain('status: settled');
+    } finally {
+      await Promise.all(clients.map((client) => client.close()));
+      await daemon.shutdownDaemon(true).catch(() => {});
+    }
+  }, 45_000);
 });

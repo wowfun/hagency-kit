@@ -9,7 +9,7 @@ import {
   type SessionSummary,
   type TargetDescriptor,
   type WaitSnapshot,
-} from '@hagency/subagent-core';
+} from '@hagency/extra-core';
 
 export function resolveBundledDaemonEntryScript(callerDir: string): string {
   const sibling = join(callerDir, 'daemon-main.js');
@@ -95,7 +95,7 @@ export function renderPendingRequestBlock(req: PendingActionRequest): string[] {
 
 export function formatSnapshotText(
   snapshot: WaitSnapshot,
-  options?: { readonly compactRunning?: boolean; readonly omitOutputBody?: boolean },
+  options?: { readonly compactRunning?: boolean; readonly omitOutputBody?: boolean; readonly omitAgyRouting?: boolean },
 ): string {
   const runtimeLabel = snapshot.session.resolvedRuntime ?? 'pending';
   const agentId = snapshot.session.agentId ?? snapshot.session.targetId;
@@ -103,14 +103,14 @@ export function formatSnapshotText(
     return [
       `status: running`,
       `sessionId: ${snapshot.session.sessionId}`,
-      ...(snapshot.waitToken ? [`waitToken: ${snapshot.waitToken}`] : []),
+      ...(!options?.omitAgyRouting && snapshot.waitToken ? [`waitToken: ${snapshot.waitToken}`] : []),
       `${snapshot.turnId ? `turnId: ${snapshot.turnId} ` : ''}(agent: ${agentId}, runtime: ${runtimeLabel}, cursor: ${snapshot.cursor})`,
     ].join('\n');
   }
   const lines: string[] = [
     `status: ${snapshot.status}`,
     `sessionId: ${snapshot.session.sessionId}`,
-    ...(snapshot.status === 'running' && snapshot.waitToken
+    ...(!options?.omitAgyRouting && snapshot.status === 'running' && snapshot.waitToken
       ? [`waitToken: ${snapshot.waitToken}`]
       : []),
     ...(snapshot.session.name ? [`name: ${snapshot.session.name}`] : []),
@@ -121,7 +121,7 @@ export function formatSnapshotText(
       : []),
     ...(snapshot.session.label ? [`label: ${snapshot.session.label}`] : []),
     ...(snapshot.session.title ? [`title: ${snapshot.session.title}`] : []),
-    ...(snapshot.session.transcriptFileUri
+    ...(!options?.omitAgyRouting && snapshot.session.transcriptFileUri
       ? [`transcriptFileUri: ${snapshot.session.transcriptFileUri}`]
       : []),
     `agent: ${agentId} (driver: ${snapshot.session.driver}, runtime: ${runtimeLabel}, permissionTier: ${snapshot.session.permissionTier}${

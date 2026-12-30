@@ -29,7 +29,7 @@ import {
   tightenWindowsPrivateDirAcl,
   type CallerPrincipalPayload,
   type WaitSnapshot,
-} from '@hagency/subagent-core';
+} from '@hagency/extra-core';
 import { formatSnapshotText, resolveBundledDaemonEntryScript } from './format.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -322,14 +322,14 @@ export async function runWaitCli(
 
   if (!sessionId) {
     throw new Error(
-      'Usage: wait-entry.mjs --session <sessionUUID> --wait-token <token> [--turn <turnId>] [--output-file <absPath>] [--timeout-ms <ms>]',
+      'Usage: wait-entry.mjs --session <sessionUUID> --wait-token=<token> [--turn <turnId>] [--output-file <absPath>] [--timeout-ms <ms>]',
     );
   }
   if (!isExactUuid(sessionId)) {
     throw new Error(`wait-entry.mjs requires an exact session UUID (received "${sessionId}").`);
   }
   if (!waitToken) {
-    throw new Error('wait-entry.mjs requires --wait-token <token> minted by run or send.');
+    throw new Error('wait-entry.mjs requires --wait-token=<token> minted by run or send.');
   }
 
   const customStateDir =

@@ -28,6 +28,7 @@ import {
   assertRuntimePreference,
   assertSessionAliasName,
   assertTurnIntent,
+  assertWorkspaceTextQuery,
   AuthorizationError,
   CANCEL_SCOPES,
   canonicalizeAllowedRoots,
@@ -41,6 +42,7 @@ import {
   MAX_EXCLUSION_RULES,
   MAX_HOST_WAIT_MS,
   MAX_IPC_LINE_BYTES,
+  MAX_TEXT_SEARCH_QUERY,
   NdjsonLineFramer,
   ON_APPROVAL_REQUEST_MODES,
   parseActionResolutionInput,
@@ -48,6 +50,7 @@ import {
   parseSessionIdFromStubOrUri,
   PERMISSION_TIERS,
   resolveCallerHomeDir,
+  resolveCanonicalWslWorkspaceCase,
   resolveDaemonPaths,
   resolveDefaultAgyPluginDataDir,
   RUNTIME_PREFERENCES,
@@ -65,7 +68,7 @@ import {
   type SessionRole,
   type UpdateSessionMetadataPatch,
   type WaitSnapshot,
-} from '@hagency/subagent-core';
+} from '@hagency/extra-core';
 import {
   formatAgentsText,
   formatNativeSessionsText,
@@ -75,11 +78,31 @@ import {
   renderPendingRequestBlock,
   resolveBundledDaemonEntryScript,
 } from './format.js';
+import {
+  codexProfileHome,
+  codexSavedWorkspace,
+  extractMainConversationSnapshot,
+  resolveTranscriptFilePath,
+  type MainConversationSnapshot,
+} from './context-seed.js';
+import { readDesktopWorkspace } from './codex-workspace.js';
+import {
+  agyIdentity,
+  codexIdentity,
+  isSafeConversationId,
+  resolveDshPluginDataDir,
+  pickFirstNonEmptyString,
+  resolvePluginData,
+  type Host,
+  type ResolvedCallIdentity,
+} from './hosts.js';
+import { SidebarEnvironments, type SidebarWorker } from './sidebar-environments.js';
 import { CARD_HTML, VIEWER_HTML, WORKBENCH_HTML } from './generated/ui-assets.js';
 import {
   consumeViewAuthEnvelope,
   injectBootNonceIntoHtml,
   isModelToolCallMeta,
+  META_BOOTSTRAP_KEY,
   UiLeaseError,
   UiLeaseRegistry,
   VIEW_AUTH_ARG_KEY,
@@ -87,8 +110,12 @@ import {
 } from './ui-lease-registry.js';
 import { DEFAULT_WAIT_CLI_MAX_INLINE_BYTES, runWaitCli } from './wait-cli.js';
 
+export type { Host, ResolvedCallIdentity } from './hosts.js';
+export type { MainConversationSnapshot } from './context-seed.js';
+
 export {
   DEFAULT_WAIT_CLI_MAX_INLINE_BYTES,
+  extractMainConversationSnapshot,
   formatAgentsText,
   formatNativeSessionsText,
   formatPeekText,
@@ -104,11 +131,6 @@ const MAX_MCP_TURN_ATTACHMENTS = 12;
 const MAX_MCP_SINGLE_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_MCP_SINGLE_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_MCP_TOTAL_ATTACHMENT_BYTES = 20 * 1024 * 1024;
-const MAX_MAIN_CONTEXT_MESSAGES = 24;
-const MAX_MAIN_CONTEXT_MESSAGE_BYTES = 2_400;
-const MAX_MAIN_CONTEXT_TOTAL_BYTES = 20_000;
-const TRANSCRIPT_SCAN_CHUNK_BYTES = 512 * 1024;
-const TRANSCRIPT_MAX_BACKWARD_SCAN_BYTES = 2 * 1024 * 1024;
 const SUPPORTED_MCP_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
 const DEFAULT_MCP_VERSION = '2025-03-26';
 const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
@@ -117,9 +139,16 @@ const MCP_UI_EXTENSION_ID = 'io.modelcontextprotocol/ui';
 export const SERVER_NAME = 'agy-extra-harness';
 export const CARD_RESOURCE_URI = 'ui://extra/card.html';
 export const WORKBENCH_RESOURCE_URI = 'ui://extra/workbench.html';
+const THREAD_PANELS = [
+  { name: 'open_side_chat', title: 'Extra Side Chat', uri: 'ui://extra/side-chat.html' },
+  { name: 'open_files', title: 'Extra Files', uri: 'ui://extra/files.html' },
+] as const;
 export const VIEWER_RESOURCE_URI = 'ui://extra/viewer.html';
 
 export interface McpHostOptions {
+  readonly host?: Host;
+  /** `engine` owns no stdio transport and returns in-process tool entry points instead. */
+  readonly mode?: 'stdio' | 'engine';
   readonly pluginDataDir?: string;
   readonly customStateDir?: string;
   readonly trustedPromptDirs?: readonly string[];
@@ -130,8 +159,28 @@ export interface McpHostOptions {
   readonly conversationServiceBaseUrl?: string;
   readonly conversationServiceCsrfToken?: string;
   readonly daemonClient?: DaemonClient;
+  readonly sidebarEnvironments?: SidebarEnvironments;
   readonly stdin?: Readable;
   readonly stdout?: Writable;
+  readonly hostHooks?: ExtraHarnessHostHooks;
+}
+
+export interface ExtraHarnessHostHooks {
+  readonly mainContextSnapshot?: (params: {
+    readonly ownerId: string;
+    readonly draftCwd?: string;
+    readonly maxByteOffset?: number;
+  }) => MainConversationSnapshot | undefined | Promise<MainConversationSnapshot | undefined>;
+}
+
+export interface ExtraHarnessEngineCallOptions {
+  readonly signal?: AbortSignal;
+}
+
+export interface ExtraHarnessUiCallOptions extends ExtraHarnessEngineCallOptions {
+  /** True for a pane attached to a host conversation (for example an Extra Side Chat tab). */
+  readonly hasConversationSurface?: boolean;
+  readonly defaultWorkspaceCwd?: string;
 }
 
 export interface McpToolDefinition {
@@ -148,9 +197,23 @@ export interface McpToolDefinition {
 
 export interface RunningMcpStdioServer {
   close(): void;
+  callTool?(
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+    identity: ResolvedCallIdentity,
+    options?: ExtraHarnessEngineCallOptions,
+  ): Promise<McpCallToolResult>;
+  callUiTool?(
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+    identity: ResolvedCallIdentity,
+    options?: ExtraHarnessUiCallOptions,
+  ): Promise<McpCallToolResult>;
+  interruptOwner?(ownerConversationId: string): Promise<{ readonly interruptedCount: number }>;
 }
 
-interface McpCallToolResult {
+export interface McpCallToolResult {
+  readonly _meta?: Record<string, unknown>;
   readonly content: ReadonlyArray<{ readonly type: 'text'; readonly text: string }>;
   readonly structuredContent?: Record<string, unknown>;
   readonly isError?: boolean;
@@ -167,44 +230,6 @@ const SUBAGENT_TOOL_NAMES = new Set([
   'respond',
   'inspect',
   'cancel',
-]);
-
-export const UI_GATED_TOOL_NAMES = new Set([
-  'open_side_chat',
-  'open_files',
-  'view_transcript',
-  'app_activate_view',
-  'app_get_workbench_state',
-  'app_query_workbench_sessions',
-  'app_preview_context_seed',
-  'app_list_directory',
-  'app_create_directory',
-  'app_register_workspace',
-  'app_remove_workspace',
-  'app_set_global_preferences',
-  'app_probe_catalog',
-  'app_list_native_sessions',
-  'app_import_native_session',
-  'app_read_transcript',
-  'app_read_turn_output',
-  'app_focus_transcript',
-  'app_search_workspace_files',
-  'app_list_workspace_directory',
-  'app_read_workspace_file',
-  'app_write_workspace_file',
-  'app_create_workspace_file',
-  'app_create_workspace_directory',
-  'app_rename_workspace_entry',
-  'app_reveal_in_file_manager',
-  'app_delete_workspace_entry',
-  'app_update_pinned_file',
-  'app_list_slash_items',
-  'app_send_session_message',
-  'app_set_session_choices',
-  'app_respond_session',
-  'app_session_action',
-  'app_update_session_metadata',
-  'app_delete_session',
 ]);
 
 function redirectConsoleToStderr(): void {
@@ -301,17 +326,6 @@ function buildCardStructuredBootstrap(
   };
 }
 
-function isSafeBrainSubdirId(id: string | undefined): id is string {
-  return Boolean(
-    id &&
-      id.length <= 128 &&
-      !id.includes('\0') &&
-      id !== '.' &&
-      id !== '..' &&
-      !/[/\\]/.test(id),
-  );
-}
-
 function discoverBrainRootDirs(pluginDataDir?: string): string[] {
   const roots = new Set<string>();
   if (pluginDataDir && isAbsolute(pluginDataDir)) {
@@ -349,7 +363,7 @@ function normalizeCandidateDirectory(rawPathOrUri: unknown): string | undefined 
   if (isLikelyPluginRootDir(resolved)) return undefined;
   try {
     if (existsSync(resolved) && statSync(resolved).isDirectory()) {
-      return resolved;
+      return resolveCanonicalWslWorkspaceCase(resolved);
     }
   } catch {}
   return undefined;
@@ -477,7 +491,7 @@ function extractProjectIdFromMetadata(
     meta.projectId,
     meta.project_id,
   ]) {
-    if (typeof candidate === 'string' && isSafeBrainSubdirId(candidate.trim())) {
+    if (typeof candidate === 'string' && isSafeConversationId(candidate.trim())) {
       return candidate.trim();
     }
   }
@@ -486,7 +500,7 @@ function extractProjectIdFromMetadata(
     if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
       const rec = nested as Record<string, unknown>;
       for (const candidate of [rec.projectId, rec.project_id, nestedKey === 'project' ? rec.id : undefined]) {
-        if (typeof candidate === 'string' && isSafeBrainSubdirId(candidate.trim())) {
+        if (typeof candidate === 'string' && isSafeConversationId(candidate.trim())) {
           return candidate.trim();
         }
       }
@@ -578,7 +592,7 @@ function inferWorkspaceFromConversationTranscript(
   ownerId: string,
   brainRoots: readonly string[],
 ): string | undefined {
-  if (!isSafeBrainSubdirId(ownerId)) return undefined;
+  if (!isSafeConversationId(ownerId)) return undefined;
   const candidateNames = ['transcript.jsonl', 'transcript_full.jsonl'] as const;
   for (const brainRoot of brainRoots) {
     for (const fileName of candidateNames) {
@@ -600,265 +614,7 @@ function inferWorkspaceFromConversationTranscript(
   return undefined;
 }
 
-function cleanUserTranscriptContent(raw: string): string {
-  const reqOpen = raw.lastIndexOf('<USER_REQUEST>');
-  if (reqOpen >= 0) {
-    const afterOpen = raw.slice(reqOpen + '<USER_REQUEST>'.length);
-    const reqClose = afterOpen.indexOf('</USER_REQUEST>');
-    const inner = reqClose >= 0 ? afterOpen.slice(0, reqClose) : afterOpen;
-    return inner
-      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
-      .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
-      .trim();
-  }
-  return raw
-    .replace(/<CONTEXT_SUMMARY>[\s\S]*?<\/CONTEXT_SUMMARY>/g, '')
-    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
-    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
-    .trim();
-}
-
-interface MainConversationSnapshot {
-  readonly ownerConversationId: string;
-  readonly throughByteOffset: number;
-  readonly digest: string;
-  readonly messageCount: number;
-  readonly byteLength: number;
-  readonly text: string;
-  readonly preview: ContextSeedPreview;
-}
-
-const MAX_BACKWARD_CARRY_LINE_BYTES = 512 * 1024;
 const HOOK_WORKSPACE_RECORD_TTL_MS = 7 * 24 * 60 * 60_000;
-
-function resolveTranscriptFilePath(
-  ownerId: string | undefined,
-  brainRoots: readonly string[],
-  recordedTranscriptPath?: string,
-): string | undefined {
-  if (!isSafeBrainSubdirId(ownerId)) return undefined;
-  if (
-    recordedTranscriptPath &&
-    isAbsolute(recordedTranscriptPath) &&
-    !recordedTranscriptPath.includes('\0') &&
-    existsSync(recordedTranscriptPath)
-  ) {
-    return recordedTranscriptPath;
-  }
-  for (const root of brainRoots) {
-    const candidate = join(root, ownerId, '.system_generated', 'logs', 'transcript.jsonl');
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return undefined;
-}
-
-export function extractMainConversationSnapshot(params: {
-  readonly ownerId: string | undefined;
-  readonly brainRoots: readonly string[];
-  readonly recordedTranscriptPath?: string;
-  readonly maxByteOffset?: number;
-}): MainConversationSnapshot | undefined {
-  if (!isSafeBrainSubdirId(params.ownerId)) return undefined;
-  const transcriptPath = resolveTranscriptFilePath(
-    params.ownerId,
-    params.brainRoots,
-    params.recordedTranscriptPath,
-  );
-  if (!transcriptPath) return undefined;
-
-  let fd: number;
-  try {
-    fd = openSync(transcriptPath, 'r');
-  } catch {
-    return undefined;
-  }
-
-  const collectedReversed: Array<{ readonly role: 'User' | 'Assistant'; readonly text: string }> =
-    [];
-  let collectedBytes = 0;
-  let throughByteOffset = 0;
-
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.size <= 0) return undefined;
-
-    if (params.maxByteOffset !== undefined) {
-      const requestedEnd = Math.floor(params.maxByteOffset);
-      if (!Number.isFinite(requestedEnd) || requestedEnd <= 0 || requestedEnd > st.size) {
-        return undefined;
-      }
-      if (requestedEnd < st.size) {
-        const boundaryBuf = Buffer.allocUnsafe(1);
-        const n = readSync(fd, boundaryBuf, 0, 1, requestedEnd - 1);
-        if (n !== 1 || boundaryBuf[0] !== 0x0a) {
-          return undefined;
-        }
-      }
-      throughByteOffset = requestedEnd;
-    } else {
-      throughByteOffset = st.size;
-    }
-
-    let cursorEnd = throughByteOffset;
-    let scannedBytes = 0;
-    let carryBuf: Uint8Array = Buffer.alloc(0);
-    let droppingOversizedLine = false;
-
-    while (
-      cursorEnd > 0 &&
-      scannedBytes < TRANSCRIPT_MAX_BACKWARD_SCAN_BYTES &&
-      collectedReversed.length < MAX_MAIN_CONTEXT_MESSAGES &&
-      collectedBytes < MAX_MAIN_CONTEXT_TOTAL_BYTES
-    ) {
-      const chunkLen = Math.min(
-        TRANSCRIPT_SCAN_CHUNK_BYTES,
-        cursorEnd,
-        TRANSCRIPT_MAX_BACKWARD_SCAN_BYTES - scannedBytes,
-      );
-      const start = cursorEnd - chunkLen;
-      const buf = Buffer.allocUnsafe(chunkLen);
-      let readOff = 0;
-      while (readOff < chunkLen) {
-        const n = readSync(fd, buf, readOff, chunkLen - readOff, start + readOff);
-        if (n <= 0) break;
-        readOff += n;
-      }
-      cursorEnd = start;
-      scannedBytes += readOff;
-
-      const sliceBuf = buf.subarray(0, readOff);
-      let decodeBuf: Buffer;
-
-      if (droppingOversizedLine) {
-        const lastNl = sliceBuf.lastIndexOf(0x0a);
-        if (lastNl === -1) {
-          if (cursorEnd === 0) break;
-          continue;
-        }
-        droppingOversizedLine = false;
-        carryBuf = Buffer.alloc(0);
-        if (cursorEnd > 0) {
-          const firstNl = sliceBuf.indexOf(0x0a);
-          carryBuf = Buffer.from(sliceBuf.subarray(0, firstNl));
-          if (firstNl >= lastNl) continue;
-          decodeBuf = sliceBuf.subarray(firstNl + 1, lastNl);
-        } else {
-          decodeBuf = sliceBuf.subarray(0, lastNl);
-        }
-      } else {
-        const combinedBuf =
-          carryBuf.byteLength > 0 ? Buffer.concat([sliceBuf, carryBuf]) : sliceBuf;
-        if (cursorEnd > 0) {
-          const firstNl = combinedBuf.indexOf(0x0a);
-          if (firstNl === -1) {
-            if (combinedBuf.byteLength > MAX_BACKWARD_CARRY_LINE_BYTES) {
-              carryBuf = Buffer.alloc(0);
-              droppingOversizedLine = true;
-            } else {
-              carryBuf = Buffer.from(combinedBuf);
-            }
-            continue;
-          }
-          if (firstNl > MAX_BACKWARD_CARRY_LINE_BYTES) {
-            carryBuf = Buffer.alloc(0);
-            droppingOversizedLine = true;
-          } else {
-            carryBuf = Buffer.from(combinedBuf.subarray(0, firstNl));
-          }
-          decodeBuf = combinedBuf.subarray(firstNl + 1);
-        } else {
-          carryBuf = Buffer.alloc(0);
-          decodeBuf = combinedBuf;
-        }
-      }
-
-      if (decodeBuf.byteLength === 0) continue;
-      const lines = decodeBuf.toString('utf8').split('\n');
-
-      for (let i = lines.length - 1; i >= 0; i--) {
-        const trimmed = lines[i]?.trim();
-        if (!trimmed) continue;
-        let obj: Record<string, unknown>;
-        try {
-          obj = JSON.parse(trimmed) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        const source = obj.source;
-        const type = obj.type;
-        if (source === 'USER_EXPLICIT' && type === 'USER_INPUT') {
-          const rawText =
-            typeof obj.content === 'string' ? cleanUserTranscriptContent(obj.content) : '';
-          const hasMedia = Array.isArray(obj.media) && obj.media.length > 0;
-          const display = rawText || (hasMedia ? '[User attached image]' : '');
-          if (!display) continue;
-          const bounded = truncateUtf8Safe(display, MAX_MAIN_CONTEXT_MESSAGE_BYTES);
-          const entryText = bounded.truncated ? `${bounded.slice}…` : bounded.slice;
-          const entryBytes = Buffer.byteLength(entryText, 'utf8') + 12;
-          if (
-            collectedReversed.length > 0 &&
-            collectedBytes + entryBytes > MAX_MAIN_CONTEXT_TOTAL_BYTES
-          ) {
-            cursorEnd = 0;
-            break;
-          }
-          collectedReversed.push({ role: 'User', text: entryText });
-          collectedBytes += entryBytes;
-        } else if (source === 'MODEL' && type === 'PLANNER_RESPONSE') {
-          const rawReply = typeof obj.content === 'string' ? obj.content.trim() : '';
-          if (!rawReply) continue;
-          const bounded = truncateUtf8Safe(rawReply, MAX_MAIN_CONTEXT_MESSAGE_BYTES);
-          const entryText = bounded.truncated ? `${bounded.slice}…` : bounded.slice;
-          const entryBytes = Buffer.byteLength(entryText, 'utf8') + 16;
-          if (
-            collectedReversed.length > 0 &&
-            collectedBytes + entryBytes > MAX_MAIN_CONTEXT_TOTAL_BYTES
-          ) {
-            cursorEnd = 0;
-            break;
-          }
-          collectedReversed.push({ role: 'Assistant', text: entryText });
-          collectedBytes += entryBytes;
-        }
-        if (collectedReversed.length >= MAX_MAIN_CONTEXT_MESSAGES) {
-          cursorEnd = 0;
-          break;
-        }
-      }
-    }
-  } catch {
-    return undefined;
-  } finally {
-    try {
-      closeSync(fd);
-    } catch {}
-  }
-
-  if (collectedReversed.length === 0) return undefined;
-  const chronological = collectedReversed.reverse();
-  const formatted = chronological.map((m) => `[${m.role}]:\n${m.text}`).join('\n\n');
-  const byteLength = Buffer.byteLength(formatted, 'utf8');
-  const digest = createHash('sha256').update(formatted, 'utf8').digest('hex');
-  const preview: ContextSeedPreview = {
-    source: 'main_chat',
-    ownerConversationId: params.ownerId,
-    throughByteOffset,
-    digest,
-    messageCount: chronological.length,
-    byteLength,
-  };
-  return {
-    ownerConversationId: params.ownerId,
-    throughByteOffset,
-    digest,
-    messageCount: chronological.length,
-    byteLength,
-    text: formatted,
-    preview,
-  };
-}
 
 function parseClientContextSeedCommit(raw: unknown): ContextSeedCommit | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -909,12 +665,6 @@ function parseClientContextSeedCommit(raw: unknown): ContextSeedCommit | undefin
   throw new Error(`Invalid contextSeed.mode: "${String(obj.mode)}".`);
 }
 
-interface ResolvedCallIdentity {
-  readonly ownerId?: string;
-  readonly workerId?: string;
-  readonly fromMeta: boolean;
-}
-
 function buildConversationPromptDirs(params: {
   readonly explicitTrustedDirs?: readonly string[];
   readonly brainRoots: readonly string[];
@@ -929,18 +679,18 @@ function buildConversationPromptDirs(params: {
   }
   const scopedIds: string[] = [];
   if (params.identity.fromMeta) {
-    if (isSafeBrainSubdirId(params.identity.ownerId)) scopedIds.push(params.identity.ownerId);
+    if (isSafeConversationId(params.identity.ownerId)) scopedIds.push(params.identity.ownerId);
     if (
-      isSafeBrainSubdirId(params.identity.workerId) &&
+      isSafeConversationId(params.identity.workerId) &&
       params.identity.workerId !== params.identity.ownerId
     ) {
       scopedIds.push(params.identity.workerId);
     }
-  } else if (isSafeBrainSubdirId(params.explicitFixedOwner)) {
+  } else if (isSafeConversationId(params.explicitFixedOwner)) {
     scopedIds.push(params.explicitFixedOwner);
   }
   for (const brainRoot of params.brainRoots) {
-    if (params.identity.fromMeta || isSafeBrainSubdirId(params.explicitFixedOwner)) {
+    if (params.identity.fromMeta || isSafeConversationId(params.explicitFixedOwner)) {
       for (const sid of scopedIds) {
         candidates.add(resolve(brainRoot, sid));
       }
@@ -1107,72 +857,18 @@ function parseOptionalWorkspaceCwd(rawCwd: unknown): string | undefined {
   return trimmed;
 }
 
-function pickFirstNonEmptyString(candidates: readonly unknown[]): string | undefined {
-  for (const c of candidates) {
-    if (typeof c === 'string' && c.trim().length > 0) {
-      return c.trim();
-    }
-  }
-  return undefined;
-}
+const CACHED_TOOL_DEFINITIONS = new Map<string, readonly McpToolDefinition[]>();
 
-function resolveCallConversationIdentity(
-  callParams: Record<string, unknown>,
-  dedicatedFallbackOwnerId: string,
-  isSharedMultiplexedTransport: boolean,
-  allowUnscoped: boolean,
-): ResolvedCallIdentity {
-  const meta =
-    callParams._meta && typeof callParams._meta === 'object' && !Array.isArray(callParams._meta)
-      ? (callParams._meta as Record<string, unknown>)
-      : undefined;
-
-  if (meta) {
-    const rootId = pickFirstNonEmptyString([
-      meta['antigravity.google/root_conversation_id'],
-      meta.rootConversationId,
-    ]);
-    const activeId = pickFirstNonEmptyString([
-      meta['antigravity.google/conversation_id'],
-      meta.conversationId,
-    ]);
-    const ownerId = rootId ?? activeId;
-    if (ownerId) {
-      const workerId = activeId && rootId && activeId !== rootId ? activeId : undefined;
-      return {
-        ownerId,
-        ...(workerId ? { workerId } : {}),
-        fromMeta: true,
-      };
-    }
-  }
-
-  if (isSharedMultiplexedTransport) {
-    if (allowUnscoped) {
-      return {
-        ownerId: undefined,
-        fromMeta: false,
-      };
-    }
-    throw new Error(
-      'Missing conversation identity in MCP _meta on a shared multiplexed transport; pass _meta["antigravity.google/root_conversation_id"] or _meta["antigravity.google/conversation_id"].',
-    );
-  }
-
-  return {
-    ownerId: dedicatedFallbackOwnerId,
-    fromMeta: false,
-  };
-}
-
-const CACHED_TOOL_DEFINITIONS = new Map<boolean, readonly McpToolDefinition[]>();
-
-export function buildToolDefinitions(uiNegotiated = false): McpToolDefinition[] {
-  const cached = CACHED_TOOL_DEFINITIONS.get(uiNegotiated);
+export function buildToolDefinitions(uiNegotiated = false, host: Host = 'agy'): McpToolDefinition[] {
+  const key = `${host}:${uiNegotiated}`;
+  const cached = CACHED_TOOL_DEFINITIONS.get(key);
   if (cached) {
     return [...cached];
   }
-  const inlineCardMeta = uiNegotiated ? { ui: { resourceUri: CARD_RESOURCE_URI } } : undefined;
+  const inlineCardMeta = uiNegotiated ? {
+    ui: { resourceUri: CARD_RESOURCE_URI },
+    ...(host === 'codex' ? { 'openai/ui': { preferredModelDisplayMode: 'inline' } } : {}),
+  } : undefined;
   const appOnlyMeta = { ui: { visibility: ['app'] } };
 
   const delegationTools: McpToolDefinition[] = [
@@ -1195,7 +891,9 @@ export function buildToolDefinitions(uiNegotiated = false): McpToolDefinition[] 
           promptFile: {
             type: 'string',
             description:
-              'Optional UTF-8 file path (<= 512 KiB inside cwd, additionalDirectories, or Antigravity brain/) sent as or appended to prompt.',
+              host === 'codex'
+                ? 'Optional UTF-8 prompt file (<= 512 KiB inside cwd or additionalDirectories).'
+                : 'Optional UTF-8 file path (<= 512 KiB inside cwd, additionalDirectories, or Antigravity brain/) sent as or appended to prompt.',
           },
           cwd: {
             type: 'string',
@@ -1476,8 +1174,39 @@ export function buildToolDefinitions(uiNegotiated = false): McpToolDefinition[] 
     },
   ];
 
+  const fullscreen = (resourceUri: string) => ({
+    ui: { resourceUri, visibility: uiNegotiated ? ['model', 'app'] : ['app'] },
+    'openai/ui': {
+      preferredModelDisplayMode: 'fullscreen',
+      ...(resourceUri === WORKBENCH_RESOURCE_URI ? { entrypoints: [{ type: 'global' }] } : {}),
+    },
+  });
+  const workbench: McpToolDefinition = {
+    name: 'open_workbench',
+    title: 'Extra Harness',
+    description: 'Open Extra Harness for private side chat or workspace files when requested by the user.',
+    inputSchema: { type: 'object', properties: {
+      cwd: { type: 'string' },
+      initialView: { type: 'string', enum: ['chat', 'files'] },
+      entrypoint: { type: 'string', enum: ['global', 'thread'], description: 'For app renewals only. Omit for model calls.' },
+    } },
+    _meta: fullscreen(WORKBENCH_RESOURCE_URI),
+  };
+
+  const threadTools: McpToolDefinition[] = THREAD_PANELS.map(({ name, title, uri }) => ({
+    name, title,
+    description: 'Open ' + title + ' in the current conversation side panel.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    _meta: {
+      ui: { resourceUri: uri, visibility: ['app'] },
+      'openai/ui': { entrypoints: [{ type: 'thread' }] },
+    },
+  }));
+
   if (!uiNegotiated) {
-    return delegationTools;
+    // Desktop discovers sidebar apps on a separate, non-UI catalog connection.
+    // Only the negotiated connection can invoke the workbench or read its HTML.
+    return host === 'codex' ? [...delegationTools, workbench, ...threadTools] : delegationTools;
   }
 
   const uiTools: McpToolDefinition[] = [
@@ -1558,6 +1287,10 @@ export function buildToolDefinitions(uiNegotiated = false): McpToolDefinition[] 
               bootNonce: { type: 'string' },
               launchTicket: { type: 'string' },
               hostSurfaceCaps: { type: 'object' },
+              ...(host === 'codex' ? {
+                environment: { type: 'string' },
+                rememberEnvironment: { type: 'boolean' },
+              } : {}),
             },
           },
         },
@@ -1761,6 +1494,23 @@ export function buildToolDefinitions(uiNegotiated = false): McpToolDefinition[] 
             items: { type: 'string' },
           },
         },
+      },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'app_search_workspace_text',
+      description: 'Find literal text in saved files under an authorized workspace folder.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          cwd: { type: 'string' },
+          relativePath: { type: 'string' },
+          query: { type: 'string', minLength: 1, maxLength: MAX_TEXT_SEARCH_QUERY },
+          includeHidden: { type: 'boolean' },
+          respectGitignore: { type: 'boolean' },
+          excludeRules: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['cwd', 'relativePath', 'query'],
       },
       _meta: appOnlyMeta,
     },
@@ -2064,7 +1814,27 @@ export function buildToolDefinitions(uiNegotiated = false): McpToolDefinition[] 
     },
   ];
 
-  const decoratedUiTools: McpToolDefinition[] = uiTools.map((tool) => {
+  const codexEntrypoints: McpToolDefinition[] = [
+    workbench,
+    ...threadTools,
+    {
+      name: 'app_release_view',
+      description: 'Release this workbench connection without closing background sessions.',
+      inputSchema: { type: 'object', properties: {} },
+      _meta: appOnlyMeta,
+    },
+    {
+      name: 'view_transcript',
+      title: 'Extra Subagent Transcript',
+      description: 'Open the live transcript of a subagent delegated by this thread.',
+      inputSchema: { type: 'object', properties: { sessionId: { type: 'string' } }, required: ['sessionId'] },
+      _meta: fullscreen(VIEWER_RESOURCE_URI),
+    },
+  ];
+  const selectedUiTools = host === 'codex'
+    ? [...codexEntrypoints, ...uiTools.filter((tool) => tool.name.startsWith('app_'))]
+    : uiTools;
+  const decoratedUiTools: McpToolDefinition[] = selectedUiTools.map((tool) => {
     if (!tool.name.startsWith('app_') || tool.name === 'app_activate_view') {
       return tool;
     }
@@ -2086,24 +1856,36 @@ export function buildToolDefinitions(uiNegotiated = false): McpToolDefinition[] 
   });
 
   const built = [...delegationTools, ...decoratedUiTools];
-  CACHED_TOOL_DEFINITIONS.set(uiNegotiated, built);
+  CACHED_TOOL_DEFINITIONS.set(key, built);
   return [...built];
+}
+
+function uiToolNames(host: Host): Set<string> {
+  return new Set(buildToolDefinitions(true, host)
+    .map((tool) => tool.name)
+    .filter((name) => !SUBAGENT_TOOL_NAMES.has(name)));
 }
 
 export async function createAndStartMcpServer(
   options: McpHostOptions = {},
 ): Promise<RunningMcpStdioServer> {
-  redirectConsoleToStderr();
+  if (options.mode !== 'engine') redirectConsoleToStderr();
+  const host = options.host ?? 'agy';
+  const codex = host === 'codex';
+  const serverName = codex ? 'codex-extra-harness' : SERVER_NAME;
+  const uiNames = uiToolNames(host);
+  const bootstrap = (data: Record<string, unknown>) =>
+    codex ? { _meta: { [META_BOOTSTRAP_KEY]: data } } : { structuredContent: data };
 
   const explicitFixedOwner =
     options.callerOwnerId ??
-    (!options.sharedTransport &&
+    (host === 'agy' && !options.sharedTransport &&
     typeof process.env.ANTIGRAVITY_CONVERSATION_ID === 'string' &&
     process.env.ANTIGRAVITY_CONVERSATION_ID.trim().length > 0
       ? process.env.ANTIGRAVITY_CONVERSATION_ID.trim()
       : undefined);
   const isSharedMultiplexedTransport =
-    Boolean(options.sharedTransport) && options.callerOwnerId === undefined;
+    codex || (Boolean(options.sharedTransport) && options.callerOwnerId === undefined);
   const dedicatedConnectionOwnerId = explicitFixedOwner ?? `mcp-conn-${randomUUID()}`;
 
   const daemonEntryScript = resolveBundledDaemonEntryScript(__dirname);
@@ -2116,14 +1898,28 @@ export async function createAndStartMcpServer(
     });
 
   const daemonPaths = resolveDaemonPaths(options.customStateDir);
+  const environments = codex ? options.sidebarEnvironments ?? (
+    process.platform === 'win32' && options.pluginDataDir ? new SidebarEnvironments(options.pluginDataDir) : undefined
+  ) : undefined;
+  const workers = new Map<string, SidebarWorker>();
   const leaseRegistry = new UiLeaseRegistry({
-    bootSecretKeyPath: join(daemonPaths.persistDir, 'ui-boot-secret.key'),
+    bootSecretKeyPath: options.mode === 'engine' ? undefined : join(daemonPaths.persistDir, codex ? 'codex-ui-boot-secret.key' : 'ui-boot-secret.key'),
     ...options.leaseOptions,
+    host,
+    onRelease(id) {
+      workers.get(id)?.close();
+      workers.delete(id);
+      options.leaseOptions?.onRelease?.(id);
+    },
   });
-  const effectivePluginDataDir = (): string =>
-    options.pluginDataDir ?? resolveDefaultAgyPluginDataDir(process.env);
+  const effectivePluginDataDir = (): string => {
+    if (options.pluginDataDir) return options.pluginDataDir;
+    if (codex) throw new Error('Missing Codex PLUGIN_DATA.');
+    if (host === 'dsh') return resolveDshPluginDataDir(process.env);
+    return resolveDefaultAgyPluginDataDir(process.env);
+  };
 
-  const discoveredBrainRoots = discoverBrainRootDirs(options.pluginDataDir);
+  const discoveredBrainRoots = host === 'agy' ? discoverBrainRootDirs(options.pluginDataDir) : [];
   const getPromptDirsForCall = (identity: ResolvedCallIdentity): string[] =>
     buildConversationPromptDirs({
       explicitTrustedDirs: options.trustedPromptDirs,
@@ -2131,10 +1927,11 @@ export async function createAndStartMcpServer(
       identity,
       explicitFixedOwner,
     });
-  const cardBootstrap = (snap: WaitSnapshot, mintTicket = false): Record<string, unknown> => {
+  const cardBootstrap = (snap: WaitSnapshot, mintTicket = false, owner?: string): Record<string, unknown> => {
     const launchTicket = mintTicket
       ? leaseRegistry.mintLaunchTicket({
           ticketClass: 'card',
+          owner,
           boundSessionId: snap.session.sessionId,
           ...(snap.turnId ? { turnId: snap.turnId } : {}),
         })
@@ -2146,12 +1943,18 @@ export async function createAndStartMcpServer(
     (snap.stopReason === 'error' || snap.session.state === 'failed');
   const formatSnapshotReply = (
     snap: WaitSnapshot,
-    opts?: { readonly includeCard?: boolean; readonly compactRunning?: boolean },
+    opts?: { readonly includeCard?: boolean; readonly owner?: string; readonly compactRunning?: boolean },
   ): McpCallToolResult => ({
     content: [
-      { type: 'text', text: formatSnapshotText(snap, { compactRunning: opts?.compactRunning }) },
+      {
+        type: 'text',
+        text: formatSnapshotText(snap, {
+          compactRunning: opts?.compactRunning,
+          omitAgyRouting: host !== 'agy',
+        }),
+      },
     ],
-    ...(opts?.includeCard ? { structuredContent: cardBootstrap(snap, true) } : {}),
+    ...(opts?.includeCard ? bootstrap(cardBootstrap(snap, true, opts.owner)) : {}),
     ...(isSnapshotError(snap) ? { isError: true } : {}),
   });
 
@@ -2209,6 +2012,7 @@ export async function createAndStartMcpServer(
     if (options.pluginDataDir && isAbsolute(options.pluginDataDir)) {
       dataDirs.push(options.pluginDataDir);
     }
+    if (host !== 'agy') return dataDirs;
     const defaultDataDir = resolveDefaultAgyPluginDataDir(process.env);
     if (defaultDataDir && isAbsolute(defaultDataDir) && !dataDirs.includes(defaultDataDir)) {
       dataDirs.push(defaultDataDir);
@@ -2231,14 +2035,14 @@ export async function createAndStartMcpServer(
   const readRecordedHookWorkspaceRecord = (
     ownerId: string | undefined,
   ): { readonly cwd?: string; readonly transcriptPath?: string; readonly projectId?: string } | undefined => {
-    if (!isSafeBrainSubdirId(ownerId)) return undefined;
+    if (!isSafeConversationId(ownerId)) return undefined;
     const now = Date.now();
     for (const dir of listCandidatePluginDataDirs()) {
       const recordPath = join(dir, 'workspaces', `${ownerId}.json`);
-      const cachedFast = hookWorkspaceRecordCache.get(recordPath);
-      if (cachedFast && now - cachedFast.checkedAt < 2_000) {
-        if (now - cachedFast.mtimeMs >= HOOK_WORKSPACE_RECORD_TTL_MS) continue;
-        if (cachedFast.value) return cachedFast.value;
+      const cached = !codex && hookWorkspaceRecordCache.get(recordPath);
+      if (cached && now - cached.checkedAt < 2_000) {
+        if (now - cached.mtimeMs >= HOOK_WORKSPACE_RECORD_TTL_MS) continue;
+        if (cached.value) return cached.value;
         continue;
       }
       let st: ReturnType<typeof statSync>;
@@ -2248,8 +2052,7 @@ export async function createAndStartMcpServer(
         hookWorkspaceRecordCache.delete(recordPath);
         continue;
       }
-      if (!st.isFile()) continue;
-      const cached = hookWorkspaceRecordCache.get(recordPath);
+      if (!st.isFile() || st.size > 64 * 1024) continue;
       if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
         if (now - st.mtimeMs >= HOOK_WORKSPACE_RECORD_TTL_MS) continue;
         hookWorkspaceRecordCache.set(recordPath, { ...cached, checkedAt: now });
@@ -2287,7 +2090,7 @@ export async function createAndStartMcpServer(
             ? parsed.transcriptPath.trim()
             : undefined;
         const projectId =
-          typeof parsed.projectId === 'string' && isSafeBrainSubdirId(parsed.projectId.trim())
+          typeof parsed.projectId === 'string' && isSafeConversationId(parsed.projectId.trim())
             ? parsed.projectId.trim()
             : undefined;
         const value =
@@ -2298,6 +2101,8 @@ export async function createAndStartMcpServer(
                 ...(projectId ? { projectId } : {}),
               }
             : undefined;
+        // Codex hook events can replace a seed immediately, even at the same size and mtime.
+        if (codex) return value;
         if (hookWorkspaceRecordCache.size >= 128 && !hookWorkspaceRecordCache.has(recordPath)) {
           const oldest = hookWorkspaceRecordCache.keys().next().value;
           if (oldest) hookWorkspaceRecordCache.delete(oldest);
@@ -2318,14 +2123,14 @@ export async function createAndStartMcpServer(
     readRecordedHookWorkspaceRecord(ownerId)?.cwd;
 
   const readRecordedProjectWorkspaceCwd = (projectId: string | undefined): string | undefined => {
-    if (!isSafeBrainSubdirId(projectId)) return undefined;
+    if (!isSafeConversationId(projectId)) return undefined;
     const now = Date.now();
     for (const dir of listCandidatePluginDataDirs()) {
       const recordPath = join(dir, 'projects', `${projectId}.json`);
-      const cachedFast = projectWorkspaceRecordCache.get(recordPath);
-      if (cachedFast && now - cachedFast.checkedAt < 2_000) {
-        if (now - cachedFast.mtimeMs >= HOOK_WORKSPACE_RECORD_TTL_MS) continue;
-        if (cachedFast.cwd) return cachedFast.cwd;
+      const cached = projectWorkspaceRecordCache.get(recordPath);
+      if (cached && now - cached.checkedAt < 2_000) {
+        if (now - cached.mtimeMs >= HOOK_WORKSPACE_RECORD_TTL_MS) continue;
+        if (cached.cwd) return cached.cwd;
         continue;
       }
       let st: ReturnType<typeof statSync>;
@@ -2336,7 +2141,6 @@ export async function createAndStartMcpServer(
         continue;
       }
       if (!st.isFile()) continue;
-      const cached = projectWorkspaceRecordCache.get(recordPath);
       if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
         if (now - st.mtimeMs >= HOOK_WORKSPACE_RECORD_TTL_MS) continue;
         projectWorkspaceRecordCache.set(recordPath, { ...cached, checkedAt: now });
@@ -2377,7 +2181,7 @@ export async function createAndStartMcpServer(
   };
 
   const resolveTranscriptWorkspaceCwd = (ownerId: string | undefined): string | undefined => {
-    if (!isSafeBrainSubdirId(ownerId)) return undefined;
+    if (!isSafeConversationId(ownerId)) return undefined;
     const now = Date.now();
     const cachedInferred = inferredTranscriptWorkspaceCache.get(ownerId);
     // Avoid re-stat/re-reading 256 KiB transcript tails on every tool call within a short TTL window.
@@ -2533,7 +2337,7 @@ export async function createAndStartMcpServer(
     const flight = (async (): Promise<string | undefined> => {
       let hadTransientError = false;
       let projectId = metaProjectId;
-      if (!projectId && ownerId && isSafeBrainSubdirId(ownerId)) {
+      if (!projectId && ownerId && isSafeConversationId(ownerId)) {
         const convRes = await postConversationServiceJson('GetConversation', {
           conversationId: ownerId,
         });
@@ -2545,7 +2349,7 @@ export async function createAndStartMcpServer(
             : undefined;
         if (
           typeof convMeta?.projectId === 'string' &&
-          isSafeBrainSubdirId(convMeta.projectId.trim())
+          isSafeConversationId(convMeta.projectId.trim())
         ) {
           projectId = convMeta.projectId.trim();
         }
@@ -2574,7 +2378,7 @@ export async function createAndStartMcpServer(
               typeof (item as { id?: unknown }).id === 'string'
                 ? (item as { id: string }).id.trim()
                 : '';
-            if (!siblingId || !isSafeBrainSubdirId(siblingId)) continue;
+            if (!siblingId || !isSafeConversationId(siblingId)) continue;
             const siblingCwd =
               readRecordedHookWorkspaceCwd(siblingId) ?? resolveTranscriptWorkspaceCwd(siblingId);
             if (!siblingCwd) continue;
@@ -2647,8 +2451,22 @@ export async function createAndStartMcpServer(
     callMeta?: Record<string, unknown>,
   ): ResolvedWorkspaceResult => {
     const explicit = parseOptionalWorkspaceCwd(rawCwd);
-    if (explicit) return { cwd: explicit, confidence: 'explicit' };
+    if (explicit) {
+      return {
+        cwd: codex ? resolveCanonicalWslWorkspaceCase(explicit) : explicit,
+        confidence: 'explicit',
+      };
+    }
 
+    if (host === 'dsh') {
+      const cwd = identity.workspaceCwd?.trim();
+      return cwd ? { cwd, confidence: 'conversation' } : { confidence: 'none' };
+    }
+
+    if (codex) {
+      const cwd = readRecordedHookWorkspaceCwd(identity.workerId ?? identity.ownerId);
+      return cwd ? { cwd, confidence: 'conversation' } : { confidence: 'none' };
+    }
     const fromMeta = extractWorkspaceFromMetadata(callMeta);
     if (fromMeta) {
       rememberEphemeralMetaWorkspace(identity.ownerId, fromMeta);
@@ -2721,16 +2539,25 @@ export async function createAndStartMcpServer(
     identity: ResolvedCallIdentity,
     callMeta: Record<string, unknown> | undefined,
     signal?: AbortSignal,
-    opts?: { readonly refreshRoots?: boolean },
+    opts?: { readonly refreshRoots?: boolean; readonly threadPanel?: boolean },
   ): Promise<ResolvedWorkspaceResult> => {
+    if (codex && opts?.threadPanel && !rawCwd && identity.ownerId && !identity.workerId) {
+      const home = codexProfileHome(options.pluginDataDir);
+      const owner = identity.ownerId;
+      const cwd = extractWorkspaceFromMetadata(callMeta)
+        ?? normalizeCandidateDirectory(await readDesktopWorkspace(home, owner, signal).catch(() => undefined))
+        ?? readRecordedHookWorkspaceCwd(owner)
+        ?? normalizeCandidateDirectory(codexSavedWorkspace(home, owner));
+      signal?.throwIfAborted();
+      if (cwd) return { cwd, confidence: 'conversation' };
+    }
     const perConv = resolvePerConversationWorkspaceSync(rawCwd, identity, callMeta);
     if (perConv.cwd) return perConv;
 
-    const fromConvService = await resolveWorkspaceViaConversationService(
-      identity.ownerId,
-      callMeta,
-      signal,
-    );
+    const fromConvService =
+      host === 'agy'
+        ? await resolveWorkspaceViaConversationService(identity.ownerId, callMeta, signal)
+        : undefined;
     if (fromConvService) {
       return { cwd: fromConvService, confidence: 'conversation' };
     }
@@ -2851,15 +2678,29 @@ export async function createAndStartMcpServer(
     };
   };
 
-  const previewMainConversationSeed = (
+  const mainSnapshot = async (
     ownerId: string | undefined,
-  ): ContextSeedPreview | undefined => {
+    draftCwd?: string,
+    maxByteOffset?: number,
+  ) => {
     if (!ownerId) return undefined;
+    if (host === 'dsh') {
+      return await options.hostHooks?.mainContextSnapshot?.({
+        ownerId,
+        ...(draftCwd !== undefined ? { draftCwd } : {}),
+        ...(maxByteOffset !== undefined ? { maxByteOffset } : {}),
+      });
+    }
+    const record = readRecordedHookWorkspaceRecord(ownerId);
+    const cwd = record?.cwd;
+    if (codex && !cwd) return undefined;
     return extractMainConversationSnapshot({
       ownerId,
       brainRoots: discoveredBrainRoots,
-      recordedTranscriptPath: readRecordedHookWorkspaceRecord(ownerId)?.transcriptPath,
-    })?.preview;
+      recordedTranscriptPath: record?.transcriptPath,
+      ...(codex && cwd ? { codex: { cwd, draftCwd, pluginDataDir: options.pluginDataDir } } : {}),
+      maxByteOffset,
+    });
   };
 
   const parseOptionalTrimmedString = (raw: unknown): string | undefined =>
@@ -3004,6 +2845,7 @@ export async function createAndStartMcpServer(
 
           return formatSnapshotReply(snapshot, {
             includeCard: uiNegotiated,
+            owner: codex ? identity.workerId ?? identity.ownerId : undefined,
             compactRunning: uiNegotiated,
           });
         }
@@ -3107,6 +2949,7 @@ export async function createAndStartMcpServer(
           );
           return formatSnapshotReply(snapshot, {
             includeCard: uiNegotiated,
+            owner: codex ? identity.workerId ?? identity.ownerId : undefined,
             compactRunning: uiNegotiated,
           });
         }
@@ -3284,7 +3127,7 @@ export async function createAndStartMcpServer(
               {
                 type: 'text',
                 text: `Cancelled session ${summary.sessionId} (state=${summary.state}${
-                  summary.transcriptFileUri
+                  !codex && summary.transcriptFileUri
                     ? `, transcriptFileUri=${summary.transcriptFileUri}`
                     : ''
                 }).`,
@@ -3294,15 +3137,37 @@ export async function createAndStartMcpServer(
         }
 
         // --- UI-gated MCP App entrypoints & two-legged lease tools ---
+        case 'open_workbench':
         case 'open_side_chat':
         case 'open_files': {
-          const isFilesEntrypoint = toolName === 'open_files';
+          if (codex && toolName !== 'open_workbench' &&
+              (isModelToolCallMeta(callMeta, host) || Object.keys(args).length !== 0)) {
+            throw new AuthorizationError('AUTH_DENIED', 'Thread panels require a Desktop launch without arguments.');
+          }
+          if (codex && args.initialView !== undefined && args.initialView !== 'files' && args.initialView !== 'chat') {
+            throw new Error('Invalid workbench initialView.');
+          }
+          // Desktop's initial sidebar invocation has no arguments. Renewals name their surface.
+          let sidebar = false;
+          if (codex && toolName === 'open_workbench') {
+            const modelCall = isModelToolCallMeta(callMeta, host);
+            const canOpenSidebar = !modelCall && callMeta?.sessionId === undefined;
+            if (args.entrypoint === undefined) {
+              sidebar = canOpenSidebar && Object.keys(args).length === 0;
+            } else if (args.entrypoint === 'global' && canOpenSidebar &&
+                       args.cwd === undefined && args.initialView === undefined) {
+              sidebar = true;
+            } else if (args.entrypoint !== 'thread' || modelCall) {
+              throw new AuthorizationError('AUTH_DENIED', 'Invalid Desktop workbench entrypoint.');
+            }
+          }
+          const isFilesEntrypoint = toolName === 'open_files' || (codex && args.initialView === 'files');
           const resolvedWs = await resolveConversationWorkspaceCwdAsync(
             args.cwd,
             identity,
             callMeta,
             callSignal,
-            { refreshRoots: true },
+            { refreshRoots: true, threadPanel: toolName !== 'open_workbench' },
           );
           const ticketWorkspaceCwd =
             resolvedWs.confidence === 'explicit' || resolvedWs.confidence === 'conversation'
@@ -3311,24 +3176,41 @@ export async function createAndStartMcpServer(
           const launchTicket = leaseRegistry.mintLaunchTicket(
             {
               ticketClass: 'workbench',
+              sidebar,
+              owner: codex ? identity.ownerId : undefined,
               ...(ticketWorkspaceCwd ? { defaultWorkspaceCwd: ticketWorkspaceCwd } : {}),
             },
-            callMeta,
+            codex ? undefined : callMeta,
           );
           return {
             content: [
               { type: 'text', text: isFilesEntrypoint ? 'Opened Extra Files.' : 'Opened Extra Harness.' },
             ],
-            structuredContent: {
+            ...bootstrap({
               mode: 'boot',
               protocolVersion: 2,
               launchTicket,
+              ...(sidebar ? { sidebar: true } : {}),
               ...(isFilesEntrypoint ? { initialView: 'files' } : {}),
-            },
+            }),
           };
         }
 
         case 'view_transcript': {
+          if (codex) {
+            const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
+            if (!isExactUuid(sessionId) || args.uri !== undefined || args.viewToken !== undefined) {
+              throw new Error('Codex transcript entry requires only a session UUID.');
+            }
+            // The viewer activation checks the actual delegation owner before projecting any data.
+            const launchTicket = leaseRegistry.mintLaunchTicket({
+              ticketClass: 'viewer', boundSessionId: sessionId, owner: identity.ownerId,
+            });
+            return {
+              content: [{ type: 'text', text: 'Opened Extra Subagent Transcript viewer.' }],
+              ...bootstrap({ mode: 'transcript_boot', protocolVersion: 2, sessionId, launchTicket }),
+            };
+          }
           if (isModelToolCallMeta(callMeta)) {
             throw new AuthorizationError(
               'AUTH_DENIED',
@@ -3476,49 +3358,83 @@ export async function createAndStartMcpServer(
 
           if (activated.viewClass === 'workbench') {
             const wbEntrypoint = activated.entrypoint === 'aux_pane' ? 'aux_pane' : 'global';
-            const liveResolved = await resolveConversationWorkspaceCwdAsync(
-              undefined,
-              identity,
-              callMeta,
-              callSignal,
-              { refreshRoots: true },
-            );
-            const defaultWorkspaceCwd =
-              liveResolved.confidence === 'conversation'
-                ? liveResolved.cwd
-                : (activated.defaultWorkspaceCwd ?? liveResolved.cwd);
-            const conversationWorkspaceCwd =
-              liveResolved.confidence === 'conversation'
-                ? liveResolved.cwd
-                : activated.defaultWorkspaceCwd
-                  ? activated.defaultWorkspaceCwd
-                  : liveResolved.confidence === 'roots'
-                    ? liveResolved.cwd
-                    : undefined;
-            const mainContextPreview =
-              wbEntrypoint === 'aux_pane'
-                ? previewMainConversationSeed(identity.ownerId)
-                : undefined;
-            const snapshot = await daemonClient.getWorkbenchState(
-              {
-                entrypoint: wbEntrypoint,
-                ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
-                ...(conversationWorkspaceCwd ? { conversationWorkspaceCwd } : {}),
-                ...(mainContextPreview ? { mainContextPreview } : {}),
-                ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
-              },
-              { principal: activated.principal, signal: callSignal },
-            );
-            return {
-              content: [{ type: 'text', text: 'Activated Extra Harness workbench.' }],
-              structuredContent: {
-                viewClass: 'workbench',
-                leaseScope: activated.leaseScope,
-                entrypoint: wbEntrypoint,
-                leaseToken: activated.leaseToken,
-                snapshot,
-              },
+            const localSnapshot = async () => {
+              const liveResolved = await resolveConversationWorkspaceCwdAsync(
+                codex ? activated.defaultWorkspaceCwd : undefined,
+                identity,
+                callMeta,
+                callSignal,
+                { refreshRoots: true },
+              );
+              const defaultWorkspaceCwd =
+                liveResolved.confidence === 'conversation'
+                  ? liveResolved.cwd
+                  : (activated.defaultWorkspaceCwd ?? liveResolved.cwd);
+              const conversationWorkspaceCwd =
+                liveResolved.confidence === 'conversation'
+                  ? liveResolved.cwd
+                  : activated.defaultWorkspaceCwd
+                    ? activated.defaultWorkspaceCwd
+                    : liveResolved.confidence === 'roots'
+                      ? liveResolved.cwd
+                      : undefined;
+              const mainContextPreview =
+                wbEntrypoint === 'aux_pane'
+                  ? (await mainSnapshot(identity.ownerId, defaultWorkspaceCwd))?.preview
+                  : undefined;
+              return daemonClient.getWorkbenchState(
+                {
+                  entrypoint: wbEntrypoint,
+                  ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+                  ...(conversationWorkspaceCwd ? { conversationWorkspaceCwd } : {}),
+                  ...(mainContextPreview ? { mainContextPreview } : {}),
+                  ...(options.pluginDataDir ? { pluginDataDir: options.pluginDataDir } : {}),
+                },
+                { principal: activated.principal, signal: callSignal },
+              );
             };
+
+            let selection: { current: string; available: string[] } | undefined;
+            let worker: SidebarWorker | undefined;
+            try {
+              if (activated.sidebar && environments) {
+                selection = await environments.choices(viewAuth?.environment);
+                worker = environments.open(selection);
+              } else if (viewAuth?.environment !== undefined) {
+                throw new AuthorizationError('AUTH_DENIED', 'Only the Desktop sidebar can select an environment.');
+              }
+              const snapshot = worker ? await worker.activate(callSignal) : await localSnapshot();
+              callSignal.throwIfAborted();
+              // A slow startup can outlive an evicted lease. Never persist or attach it then.
+              if (selection) {
+                leaseRegistry.authenticateAppCall('app_get_workbench_state', {}, callMeta, identity.ownerId,
+                  { leaseToken: activated.leaseToken });
+              }
+              if (selection && viewAuth?.rememberEnvironment === true && viewAuth.environment !== undefined) {
+                environments!.remember(selection.current);
+              }
+              if (worker) workers.set(activated.leaseId, worker);
+              return {
+                content: [{ type: 'text', text: 'Activated Extra Harness workbench.' }],
+                structuredContent: {
+                  viewClass: 'workbench',
+                  leaseScope: activated.leaseScope,
+                  entrypoint: wbEntrypoint,
+                  leaseToken: activated.leaseToken,
+                  ...(selection ? { environments: selection } : {}),
+                  snapshot,
+                },
+              };
+            } catch (error) {
+              worker?.close();
+              leaseRegistry.releaseToken(activated.leaseToken);
+              if (!selection) throw error;
+              return {
+                isError: true,
+                content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
+                structuredContent: { environments: selection },
+              };
+            }
           }
 
           if (activated.viewClass === 'viewer') {
@@ -3567,14 +3483,19 @@ export async function createAndStartMcpServer(
           };
         }
 
+      }
+
+      // Authenticate the outer lease before any host-specific path handling or forwarding.
+      const auth = leaseRegistry.authenticateAppCall(toolName, args, callMeta, identity.ownerId, viewAuth);
+      if (toolName === 'app_release_view') {
+        if (typeof viewAuth?.leaseToken === 'string') leaseRegistry.releaseToken(viewAuth.leaseToken);
+        return { content: [] };
+      }
+      const worker = workers.get(auth.leaseId);
+      if (worker) return await worker.call(toolName, args, callSignal);
+
+      switch (toolName) {
         case 'app_get_workbench_state': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const wbEntrypoint = auth.entrypoint === 'aux_pane' ? 'aux_pane' : 'global';
           const resolvedWs = await resolveConversationWorkspaceCwdAsync(
             args.cwd,
@@ -3592,7 +3513,7 @@ export async function createAndStartMcpServer(
           const focusSessionId = parseOptionalTrimmedString(args.focusSessionId);
           const mainContextPreview =
             wbEntrypoint === 'aux_pane'
-              ? previewMainConversationSeed(identity.ownerId)
+              ? (await mainSnapshot(identity.ownerId, defaultWorkspaceCwd))?.preview
               : undefined;
           const snap = await daemonClient.getWorkbenchState(
             {
@@ -3616,13 +3537,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_query_workbench_sessions': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const cwd = parseOptionalWorkspaceCwd(args.cwd);
           const cursor = parseOptionalTrimmedString(args.cursor);
           const focusSessionId = parseOptionalTrimmedString(args.focusSessionId);
@@ -3675,13 +3589,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_preview_context_seed': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const source = requireNonEmptyString(args.source, 'source').trim();
           if (source === 'main_chat') {
             if (!auth.hasConversationSurface || !identity.ownerId) {
@@ -3690,7 +3597,8 @@ export async function createAndStartMcpServer(
                 structuredContent: { preview: null },
               };
             }
-            const preview = previewMainConversationSeed(identity.ownerId) ?? null;
+            const preview =
+              (await mainSnapshot(identity.ownerId, auth.defaultWorkspaceCwd))?.preview ?? null;
             return {
               content: [{ type: 'text', text: 'Previewed main chat context seed.' }],
               structuredContent: { preview } as unknown as Record<string, unknown>,
@@ -3714,13 +3622,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_list_directory': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const path = parseOptionalTrimmedString(args.path);
           const listing = await daemonClient.listDirectory(
             {
@@ -3736,13 +3637,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_create_directory': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const parentPath = requireValidatedWorkspaceCwd(args.parentPath);
           const name = requireNonEmptyString(args.name, 'name');
           const created = await daemonClient.createDirectory(
@@ -3756,13 +3650,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_register_workspace': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const path = requireValidatedWorkspaceCwd(args.path);
           const registered = await daemonClient.registerWorkspace(
             { path, pluginDataDir: effectivePluginDataDir() },
@@ -3775,13 +3662,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_remove_workspace': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const path = requireValidatedWorkspaceCwd(args.path);
           const hidden = await daemonClient.hideWorkspace(
             { path, pluginDataDir: effectivePluginDataDir() },
@@ -3794,13 +3674,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_set_global_preferences': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           if (!args.patch || typeof args.patch !== 'object' || Array.isArray(args.patch)) {
             throw new Error('patch must be a plain object.');
           }
@@ -3809,7 +3682,7 @@ export async function createAndStartMcpServer(
           const wbEntrypoint = auth.entrypoint === 'aux_pane' ? 'aux_pane' : 'global';
           const mainContextPreview =
             wbEntrypoint === 'aux_pane'
-              ? previewMainConversationSeed(identity.ownerId)
+              ? (await mainSnapshot(identity.ownerId, cwd))?.preview
               : undefined;
           const snap = await daemonClient.setGlobalPreferences(
             args.patch as GlobalPreferencesPatch,
@@ -3833,13 +3706,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_probe_catalog': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const agentId = parseOptionalTrimmedString(args.agentId) ?? 'codex';
           const cwd = resolveConversationWorkspaceCwd(args.cwd, identity, callMeta);
           const catalog = await daemonClient.probeCatalog(agentId, {
@@ -3863,13 +3729,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_list_native_sessions': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const cwd = resolveConversationWorkspaceCwd(args.cwd, identity, callMeta);
           const agent = parseOptionalTrimmedString(args.agent);
           const cursor = parseOptionalTrimmedString(args.cursor);
@@ -3894,13 +3753,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_import_native_session': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           if (args.role !== undefined && args.role !== 'side_chat') {
             throw new AuthorizationError(
               'AUTH_ROLE_MISMATCH',
@@ -3933,13 +3785,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_set_session_choices': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const expectedRevision =
             typeof args.expectedRevision === 'number' && Number.isFinite(args.expectedRevision)
@@ -3988,13 +3833,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_update_session_metadata': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           if (!args.patch || typeof args.patch !== 'object' || Array.isArray(args.patch)) {
             throw new Error('patch must be a plain object.');
@@ -4011,13 +3849,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_delete_session': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const deleted = await daemonClient.deleteSession(sessionId, {
             principal: auth.principal,
@@ -4030,13 +3861,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_focus_transcript': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const focused = await daemonClient.focusTranscriptSession(sessionId, {
             principal: auth.principal,
@@ -4049,13 +3873,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_read_transcript': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const afterSeq =
             typeof args.afterSeq === 'number' && Number.isFinite(args.afterSeq)
@@ -4126,14 +3943,8 @@ export async function createAndStartMcpServer(
           };
         }
 
+        case 'app_search_workspace_text':
         case 'app_search_workspace_files': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const sessionId =
             auth.leaseScope === 'session_scoped'
               ? auth.boundSessionId
@@ -4143,6 +3954,14 @@ export async function createAndStartMcpServer(
               ? undefined
               : parseOptionalTrimmedString(args.cwd);
           const query = typeof args.query === 'string' ? args.query : '';
+          let folder: { cwd: string; relativePath: string } | undefined;
+          if (toolName === 'app_search_workspace_text') {
+            if (!cwd || typeof args.relativePath !== 'string') {
+              throw new Error('app_search_workspace_text requires cwd and relativePath.');
+            }
+            assertWorkspaceTextQuery(query);
+            folder = { cwd, relativePath: args.relativePath };
+          }
           const includeHidden =
             typeof args.includeHidden === 'boolean' ? args.includeHidden : undefined;
           const respectGitignore =
@@ -4163,20 +3982,28 @@ export async function createAndStartMcpServer(
             callSignal,
           );
           const pluginDataDir = effectivePluginDataDir();
-          const found = await daemonClient.searchWorkspaceFiles(
-            {
-              ...(sessionId ? { sessionId } : {}),
-              ...(cwd ? { cwd } : {}),
-              query,
-              ...(limit !== undefined ? { limit } : {}),
-              ...(includeHidden !== undefined ? { includeHidden } : {}),
-              ...(respectGitignore !== undefined ? { respectGitignore } : {}),
-              ...(excludeRules !== undefined ? { excludeRules } : {}),
-              ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
-              ...(pluginDataDir ? { pluginDataDir } : {}),
-            },
-            { principal: auth.principal, signal: callSignal },
-          );
+          const options = {
+            query,
+            ...(includeHidden !== undefined ? { includeHidden } : {}),
+            ...(respectGitignore !== undefined ? { respectGitignore } : {}),
+            ...(excludeRules !== undefined ? { excludeRules } : {}),
+            ...(defaultWorkspaceCwd ? { defaultWorkspaceCwd } : {}),
+            ...(pluginDataDir ? { pluginDataDir } : {}),
+          };
+          const callOptions = { principal: auth.principal, signal: callSignal };
+          if (folder) {
+            const found = await daemonClient.searchWorkspaceText({ ...options, ...folder }, callOptions);
+            return {
+              content: [{ type: 'text', text: `Found ${found.matches.length} matching lines.` }],
+              structuredContent: found as unknown as Record<string, unknown>,
+            };
+          }
+          const found = await daemonClient.searchWorkspaceFiles({
+            ...options,
+            ...(sessionId ? { sessionId } : {}),
+            ...(cwd ? { cwd } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          }, callOptions);
           return {
             content: [{ type: 'text', text: `Found ${found.items.length} workspace entries.` }],
             structuredContent: found as unknown as Record<string, unknown>,
@@ -4184,13 +4011,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_list_workspace_directory': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const cwd = parseOptionalTrimmedString(args.cwd);
           if (!cwd) {
             throw new Error('app_list_workspace_directory requires cwd.');
@@ -4225,13 +4045,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_read_workspace_file': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const cwd = parseOptionalTrimmedString(args.cwd);
           const relativePath = parseOptionalTrimmedString(args.relativePath);
           if (!cwd || !relativePath) {
@@ -4293,13 +4106,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_write_workspace_file': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const cwd = parseOptionalTrimmedString(args.cwd);
           const relativePath = parseOptionalTrimmedString(args.relativePath);
           if (!cwd || !relativePath || typeof args.content !== 'string') {
@@ -4338,13 +4144,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_create_workspace_file': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const cwd = parseOptionalTrimmedString(args.cwd);
           const relativePath = parseOptionalTrimmedString(args.relativePath);
           if (!cwd || !relativePath) {
@@ -4378,13 +4177,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_create_workspace_directory': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const cwd = parseOptionalTrimmedString(args.cwd);
           const relativePath = parseOptionalTrimmedString(args.relativePath);
           if (!cwd || !relativePath) {
@@ -4413,13 +4205,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_rename_workspace_entry': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const cwd = parseOptionalTrimmedString(args.cwd);
           const oldRelativePath = parseOptionalTrimmedString(args.oldRelativePath);
           const newRelativePath = parseOptionalTrimmedString(args.newRelativePath);
@@ -4457,13 +4242,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_reveal_in_file_manager': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const cwd = parseOptionalTrimmedString(args.cwd);
           if (!cwd) {
             throw new Error('app_reveal_in_file_manager requires cwd.');
@@ -4493,13 +4271,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_delete_workspace_entry': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const cwd = parseOptionalTrimmedString(args.cwd);
           const relativePath = parseOptionalTrimmedString(args.relativePath);
           if (
@@ -4542,13 +4313,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_update_pinned_file': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const workspaceCwd = parseOptionalTrimmedString(args.workspaceCwd);
           const relativePath = parseOptionalTrimmedString(args.relativePath);
           if (!workspaceCwd || !relativePath || typeof args.pinned !== 'boolean') {
@@ -4588,13 +4352,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_list_slash_items': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const sessionId =
             auth.leaseScope === 'session_scoped'
               ? auth.boundSessionId
@@ -4635,13 +4392,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_read_turn_output': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const turnId = requireNonEmptyString(args.turnId, 'turnId').trim();
           const byteOffset =
@@ -4663,13 +4413,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_send_session_message': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const sessionId = parseOptionalTrimmedString(args.sessionId);
           const afterSeq =
             typeof args.afterSeq === 'number' && Number.isFinite(args.afterSeq)
@@ -4758,13 +4501,11 @@ export async function createAndStartMcpServer(
                 'Main chat context ownerConversationId does not match active conversation.',
               );
             }
-            const verified = extractMainConversationSnapshot({
-              ownerId: identity.ownerId,
-              brainRoots: discoveredBrainRoots,
-              recordedTranscriptPath: readRecordedHookWorkspaceRecord(identity.ownerId)
-                ?.transcriptPath,
-              maxByteOffset: contextSeed.throughByteOffset,
-            });
+            const verified = await mainSnapshot(
+              identity.ownerId,
+              parseOptionalWorkspaceCwd(args.cwd) ?? auth.defaultWorkspaceCwd,
+              contextSeed.throughByteOffset,
+            );
             if (
               !verified ||
               verified.throughByteOffset !== contextSeed.throughByteOffset ||
@@ -4836,13 +4577,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_respond_session': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const idTargets = parseRequestIdTargets(args);
           const resolution = parseActionResolutionInput(args.resolution, 'outcome');
@@ -4872,13 +4606,6 @@ export async function createAndStartMcpServer(
         }
 
         case 'app_session_action': {
-          const auth = leaseRegistry.authenticateAppCall(
-            toolName,
-            args,
-            callMeta,
-            identity.ownerId,
-            viewAuth,
-          );
           const sessionId = requireNonEmptyString(args.sessionId, 'sessionId').trim();
           const action = String(args.action ?? '');
           if (action === 'interrupt') {
@@ -5152,7 +4879,7 @@ export async function createAndStartMcpServer(
                     },
                   }
                 : { tools: {} },
-              serverInfo: { name: SERVER_NAME, version: '0.1.0' },
+              serverInfo: { name: serverName, version: '0.1.0' },
             },
           });
           return;
@@ -5166,7 +4893,7 @@ export async function createAndStartMcpServer(
           writeRpc({
             jsonrpc: '2.0',
             id,
-            result: { tools: buildToolDefinitions(uiNegotiated) },
+            result: { tools: buildToolDefinitions(uiNegotiated, host) },
           });
           return;
 
@@ -5189,21 +4916,24 @@ export async function createAndStartMcpServer(
               resources: [
                 {
                   uri: CARD_RESOURCE_URI,
-                  name: `${SERVER_NAME}-card`,
+                  name: `${serverName}-card`,
                   description: 'Inline Extra Subagent Status Card',
                   mimeType: MCP_APP_MIME_TYPE,
                   _meta: { ui: { prefersBorder: false } },
                 },
                 {
                   uri: WORKBENCH_RESOURCE_URI,
-                  name: `${SERVER_NAME}-workbench`,
+                  name: `${serverName}-workbench`,
                   description: 'Extra Harness & Extra Side Chat Workbench',
                   mimeType: MCP_APP_MIME_TYPE,
                   _meta: { ui: { prefersBorder: false } },
                 },
+                ...(codex ? THREAD_PANELS.map(({ uri, title }) => ({
+                  uri, name: title, mimeType: MCP_APP_MIME_TYPE, _meta: { ui: { prefersBorder: false } },
+                })) : []),
                 {
                   uri: VIEWER_RESOURCE_URI,
-                  name: `${SERVER_NAME}-viewer`,
+                  name: `${serverName}-viewer`,
                   description: 'Extra Subagent Transcript Viewer',
                   mimeType: MCP_APP_MIME_TYPE,
                   _meta: { ui: { prefersBorder: false } },
@@ -5238,12 +4968,14 @@ export async function createAndStartMcpServer(
               readMeta.conversationId,
             ]);
             const readWs = extractWorkspaceFromMetadata(readMeta);
-            if (readOwnerId && isSafeBrainSubdirId(readOwnerId) && readWs) {
+            if (readOwnerId && isSafeConversationId(readOwnerId) && readWs) {
               rememberEphemeralMetaWorkspace(readOwnerId, readWs);
             }
           }
           const uri = typeof params.uri === 'string' ? params.uri : '';
+          const threadPanel = codex && THREAD_PANELS.find(panel => panel.uri === uri);
           if (
+            threadPanel ||
             uri === CARD_RESOURCE_URI ||
             uri === WORKBENCH_RESOURCE_URI ||
             uri === VIEWER_RESOURCE_URI
@@ -5273,7 +5005,10 @@ export async function createAndStartMcpServer(
                 ? CARD_HTML
                 : uri === VIEWER_RESOURCE_URI
                   ? VIEWER_HTML
-                  : WORKBENCH_HTML;
+                  : threadPanel
+                    ? WORKBENCH_HTML.replace('<html ', '<html data-thread-panel="true" ')
+                        .replace(/<title>[^<]*<\/title>/, '<title>' + threadPanel.title + '</title>')
+                    : WORKBENCH_HTML;
             writeRpc({
               jsonrpc: '2.0',
               id,
@@ -5282,8 +5017,13 @@ export async function createAndStartMcpServer(
                   {
                     uri,
                     mimeType: MCP_APP_MIME_TYPE,
-                    text: injectBootNonceIntoHtml(baseHtml, bootNonce),
-                    _meta: { ui: { prefersBorder: false } },
+                    text: injectBootNonceIntoHtml(
+                      codex ? baseHtml.replace('<html ', '<html data-host="codex" ') : baseHtml, bootNonce,
+                    ),
+                    _meta: {
+                      ui: { prefersBorder: false },
+                      ...(codex ? { 'openai/ui': { availableDisplayModes: ['inline', 'fullscreen'] } } : {}),
+                    },
                   },
                 ],
               },
@@ -5300,7 +5040,7 @@ export async function createAndStartMcpServer(
 
         case 'tools/call': {
           const name = typeof params.name === 'string' ? params.name : '';
-          if (!SUBAGENT_TOOL_NAMES.has(name) && !UI_GATED_TOOL_NAMES.has(name)) {
+          if (!SUBAGENT_TOOL_NAMES.has(name) && !uiNames.has(name)) {
             writeRpc({
               jsonrpc: '2.0',
               id,
@@ -5311,7 +5051,7 @@ export async function createAndStartMcpServer(
             });
             return;
           }
-          if (UI_GATED_TOOL_NAMES.has(name) && !uiNegotiated) {
+          if (uiNames.has(name) && !uiNegotiated) {
             writeRpc({
               jsonrpc: '2.0',
               id,
@@ -5330,14 +5070,23 @@ export async function createAndStartMcpServer(
               ? (params.arguments as Record<string, unknown>)
               : {};
 
+          const rawMeta =
+            params._meta && typeof params._meta === 'object' && !Array.isArray(params._meta)
+              ? (params._meta as Record<string, unknown>)
+              : undefined;
           let identity: ResolvedCallIdentity;
           try {
-            identity = resolveCallConversationIdentity(
-              params,
+            identity = codex ? codexIdentity(rawMeta) : agyIdentity(
+              rawMeta,
               dedicatedConnectionOwnerId,
               isSharedMultiplexedTransport,
-              UI_GATED_TOOL_NAMES.has(name),
+              uiNames.has(name),
             );
+            if (codex && uiNames.has(name)) {
+              if (identity.workerId || (name.startsWith('app_') && rawMeta?.callId !== undefined)) {
+                throw new AuthorizationError('AUTH_DENIED', 'This call cannot access the private view.');
+              }
+            }
           } catch (err: unknown) {
             writeRpc({
               jsonrpc: '2.0',
@@ -5361,10 +5110,6 @@ export async function createAndStartMcpServer(
             inFlightToolCalls.set(reqKey, callAbort);
           }
 
-          const rawMeta =
-            params._meta && typeof params._meta === 'object' && !Array.isArray(params._meta)
-              ? (params._meta as Record<string, unknown>)
-              : undefined;
           const progressToken =
             typeof rawMeta?.progressToken === 'string' || typeof rawMeta?.progressToken === 'number'
               ? rawMeta.progressToken
@@ -5511,17 +5256,91 @@ export async function createAndStartMcpServer(
     pendingServerRpcs.clear();
     input.off('data', onData);
     input.off('end', onEnd);
+    for (const worker of workers.values()) worker.close();
+    workers.clear();
     daemonClient.disconnect();
   };
 
-  input.on('data', onData);
-  input.once('end', onEnd);
-  input.resume?.();
+  let engineCallSeq = 0;
+  const runEngineCall = async (
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+    identity: ResolvedCallIdentity,
+    callSignal: AbortSignal | undefined,
+    viewLease: { readonly hasConversationSurface?: boolean; readonly defaultWorkspaceCwd?: string } | undefined,
+  ): Promise<McpCallToolResult> => {
+    const controller = new AbortController();
+    const callKey = `engine:${++engineCallSeq}`;
+    inFlightToolCalls.set(callKey, controller);
+    const onAbort = () => controller.abort(callSignal?.reason);
+    if (callSignal?.aborted) controller.abort(callSignal.reason);
+    else callSignal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      if (viewLease) {
+        const lease = leaseRegistry.mintHostLease({
+          ...(viewLease.hasConversationSurface !== undefined
+            ? { hasConversationSurface: viewLease.hasConversationSurface }
+            : {}),
+          ...(identity.ownerId ? { owner: identity.ownerId } : {}),
+          ...(viewLease.defaultWorkspaceCwd
+            ? { defaultWorkspaceCwd: viewLease.defaultWorkspaceCwd }
+            : {}),
+        });
+        try {
+          return await handleCallTool(
+            toolName,
+            { ...rawArgs, [VIEW_AUTH_ARG_KEY]: { leaseToken: lease.leaseToken } },
+            identity,
+            controller.signal,
+            undefined,
+          );
+        } finally {
+          leaseRegistry.releaseToken(lease.leaseToken);
+        }
+      }
+      return await handleCallTool(toolName, rawArgs, identity, controller.signal, undefined);
+    } finally {
+      callSignal?.removeEventListener('abort', onAbort);
+      inFlightToolCalls.delete(callKey);
+    }
+  };
 
-  return { close };
+  const callTool = (
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+    identity: ResolvedCallIdentity,
+    callOptions?: ExtraHarnessEngineCallOptions,
+  ): Promise<McpCallToolResult> =>
+    runEngineCall(toolName, rawArgs, identity, callOptions?.signal, undefined);
+
+  const callUiTool = (
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+    identity: ResolvedCallIdentity,
+    callOptions?: ExtraHarnessUiCallOptions,
+  ): Promise<McpCallToolResult> =>
+    runEngineCall(toolName, rawArgs, identity, callOptions?.signal, {
+      ...(callOptions?.hasConversationSurface !== undefined
+        ? { hasConversationSurface: callOptions.hasConversationSurface }
+        : {}),
+      ...(callOptions?.defaultWorkspaceCwd
+        ? { defaultWorkspaceCwd: callOptions.defaultWorkspaceCwd }
+        : {}),
+    });
+
+  const interruptOwner = (ownerConversationId: string) =>
+    daemonClient.interruptByOwner(ownerConversationId, true);
+
+  if (options.mode !== 'engine') {
+    input.on('data', onData);
+    input.once('end', onEnd);
+    input.resume?.();
+  }
+
+  return { close, callTool, callUiTool, interruptOwner };
 }
 
-export async function runMcpCli(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+export async function runMcpCli(argv: readonly string[] = process.argv.slice(2), host: Host = 'agy'): Promise<void> {
   const { values } = parseArgs({
     args: [...argv],
     options: {
@@ -5532,21 +5351,19 @@ export async function runMcpCli(argv: readonly string[] = process.argv.slice(2))
     strict: false,
   });
 
-  const discoveredDefaultDataDir = resolveDefaultAgyPluginDataDir(process.env);
-  const pluginDataDir =
-    typeof values['data-dir'] === 'string' && values['data-dir'].trim()
-      ? values['data-dir'].trim()
-      : typeof process.env.PLUGIN_DATA === 'string' && process.env.PLUGIN_DATA.trim()
-        ? process.env.PLUGIN_DATA.trim()
-        : existsSync(discoveredDefaultDataDir)
-          ? discoveredDefaultDataDir
-          : undefined;
+  const pluginDataDir = resolvePluginData(
+    host,
+    typeof values['data-dir'] === 'string' ? values['data-dir'] : undefined,
+    process.env,
+    resolveDefaultAgyPluginDataDir,
+  );
   const customStateDir =
     typeof values['state-dir'] === 'string' && values['state-dir'].trim()
       ? values['state-dir'].trim()
       : undefined;
 
   await createAndStartMcpServer({
+    host,
     ...(pluginDataDir ? { pluginDataDir } : {}),
     ...(customStateDir ? { customStateDir } : {}),
     ...(values.shared === true ? { sharedTransport: true } : {}),

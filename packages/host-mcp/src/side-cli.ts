@@ -1,3 +1,4 @@
+import { resolvePluginData, type Host } from './hosts.js';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -35,7 +36,7 @@ import {
   type RuntimePreference,
   type SessionSummary,
   type WaitSnapshot,
-} from '@hagency/subagent-core';
+} from '@hagency/extra-core';
 import {
   formatAgentsText,
   formatSessionsText,
@@ -44,7 +45,7 @@ import {
 } from './format.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const MANAGED_BIN_MARKER = 'Managed by agy-extra-harness (side-cli --install-bin)';
+const MANAGED_BIN_MARKER = 'Managed by hagency-extra-harness (side-cli --install-bin)';
 const CLI_LAUNCHER_NAMES = ['agx', 'side-extra'] as const;
 const DEFAULT_SIDE_TURN_TIMEOUT_MS = 30 * 60_000;
 const MAX_SIDE_TURN_TIMEOUT_MS = 2 * 60 * 60_000;
@@ -207,6 +208,7 @@ export function deriveLocalCliOwnerId(canonicalCwd: string): string {
 }
 
 export interface RunSideCliIo {
+  readonly host?: Host;
   readonly daemonClient?: DaemonClient;
   readonly input?: Readable;
   readonly output?: Writable;
@@ -335,15 +337,7 @@ export async function runSideCli(
     allowUiPrivateAccess,
   };
 
-  const discoveredPluginData = resolveDefaultAgyPluginDataDir(env);
-  const pluginDataDir =
-    typeof values['data-dir'] === 'string' && values['data-dir'].trim()
-      ? resolve(values['data-dir'].trim())
-      : typeof env.PLUGIN_DATA === 'string' && env.PLUGIN_DATA.trim()
-        ? resolve(env.PLUGIN_DATA.trim())
-        : existsSync(discoveredPluginData)
-          ? discoveredPluginData
-          : undefined;
+  const pluginDataDir = resolvePluginData(io.host ?? 'agy', values['data-dir'], env, resolveDefaultAgyPluginDataDir);
   const customStateDir =
     typeof values['state-dir'] === 'string' && values['state-dir'].trim()
       ? resolve(values['state-dir'].trim())

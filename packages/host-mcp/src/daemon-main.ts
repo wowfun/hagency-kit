@@ -8,12 +8,13 @@ import {
   resolveDaemonPaths,
   startDaemonServer,
   type DriverOpenSpec,
+  type DriverProbeCatalogOptions,
   type DriverSessionHandle,
   type DriverSessionSink,
   type SubagentDriver,
   type TargetDescriptor,
   type TargetModelCatalog,
-} from '@hagency/subagent-core';
+} from '@hagency/extra-core';
 
 const MAX_LOG_BYTES = 64 * 1024;
 const KEEP_LOG_TAIL_BYTES = 32 * 1024;
@@ -171,13 +172,7 @@ function createLazyDriver(
     ): Promise<readonly TargetDescriptor[]> {
       return (await getDriver()).listTargets(...args);
     },
-    async probeCatalog(options: {
-      readonly targetId?: string;
-      readonly cwd?: string;
-      readonly pluginDataDir?: string;
-      readonly callerEnv?: Readonly<Record<string, string>>;
-      readonly force?: boolean;
-    }): Promise<TargetModelCatalog> {
+    async probeCatalog(options: DriverProbeCatalogOptions): Promise<TargetModelCatalog> {
       return (await getDriver()).probeCatalog(options);
     },
     ...(driverId === 'acp'
@@ -252,12 +247,12 @@ export async function runDaemonMain(argv: readonly string[] = process.argv.slice
     ...(startupConfigPath ? { startupConfigPath } : {}),
     drivers: [
       createLazyDriver('acp', async () => {
-        const { AcpSubagentDriver } = await import('@hagency/subagent-driver-acp');
-        return new AcpSubagentDriver({ customStateDir });
+        const { AcpSubagentDriver } = await import('@hagency/driver-acp');
+        return new AcpSubagentDriver({ ledgerDir: paths.ledgerDir });
       }),
       createLazyDriver('codex', async () => {
-        const { CodexSubagentDriver } = await import('@hagency/subagent-driver-codex');
-        return new CodexSubagentDriver({ customStateDir });
+        const { CodexSubagentDriver } = await import('@hagency/driver-codex');
+        return new CodexSubagentDriver({ ledgerDir: paths.ledgerDir });
       }),
     ],
   });

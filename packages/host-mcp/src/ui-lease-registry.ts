@@ -14,7 +14,8 @@ import {
   tokensMatchConstantTime,
   type CallerPrincipalPayload,
   type WorkbenchEntrypoint,
-} from '@hagency/subagent-core';
+} from '@hagency/extra-core';
+import type { Host } from './hosts.js';
 
 export type ViewClass = 'workbench' | 'viewer' | 'card';
 export type ViewLeaseScope = 'workbench' | 'session_scoped' | 'readonly_viewer' | 'card_scoped';
@@ -42,6 +43,8 @@ export interface HostSurfaceCapabilities {
 }
 
 interface VerifiedLaunchTicket {
+  readonly sidebar?: boolean;
+  readonly owner?: string;
   readonly ticketClass: ViewClass;
   readonly boundSessionId?: string;
   readonly viewToken?: string;
@@ -51,6 +54,7 @@ interface VerifiedLaunchTicket {
 }
 
 interface ActiveLeaseRecord {
+  readonly owner?: string;
   readonly leaseId: string;
   readonly tokenHash: string;
   readonly viewClass: ViewClass;
@@ -66,6 +70,8 @@ interface ActiveLeaseRecord {
 }
 
 export interface MintLaunchTicketInput {
+  readonly sidebar?: boolean;
+  readonly owner?: string;
   readonly ticketClass: ViewClass;
   readonly boundSessionId?: string;
   readonly viewToken?: string;
@@ -92,6 +98,7 @@ export interface ActivateViewInput {
 }
 
 export interface ActivatedViewLease {
+  readonly sidebar?: boolean;
   readonly leaseId: string;
   readonly leaseToken: string;
   readonly viewClass: ViewClass;
@@ -103,6 +110,13 @@ export interface ActivatedViewLease {
   readonly defaultWorkspaceCwd?: string;
   readonly rawUri?: string;
   readonly principal: CallerPrincipalPayload;
+}
+
+export interface HostViewLeaseInput {
+  /** A host that owns an in-process UI surface may mint a workbench lease without a browser boot handshake. */
+  readonly hasConversationSurface?: boolean;
+  readonly owner?: string;
+  readonly defaultWorkspaceCwd?: string;
 }
 
 export interface AuthenticatedAppCall {
@@ -117,6 +131,8 @@ export interface AuthenticatedAppCall {
 }
 
 export interface UiLeaseRegistryOptions {
+  readonly host?: Host;
+  readonly onRelease?: (leaseId: string) => void;
   readonly bootSecretKeyPath?: string;
   readonly bootNonceMaxTtlMs?: number;
   readonly launchTicketTtlMs?: number;
@@ -135,6 +151,7 @@ const DEFAULT_MAX_ACTIVE_LEASES = 128;
 export const VIEW_AUTH_ARG_KEY = '__viewAuth';
 export const META_ACTIVATE_KEY = 'extra.hagency/activate';
 export const META_LEASE_TOKEN_KEY = 'extra.hagency/leaseToken';
+export const META_BOOTSTRAP_KEY = 'extra.hagency/bootstrap';
 
 const FORBIDDEN_ARG_TOKEN_KEYS = ['leaseToken', 'bootNonce', 'launchTicket'] as const;
 
@@ -235,7 +252,9 @@ export function consumeViewAuthEnvelope(
   return { cleanArgs, viewAuth };
 }
 
-export function isModelToolCallMeta(meta: Record<string, unknown> | undefined): boolean {
+export function isModelToolCallMeta(meta: Record<string, unknown> | undefined, host: Host = 'agy'): boolean {
+  // Codex Desktop attaches a progress token to resource reads and app calls too.
+  if (host === 'codex') return meta?.callId !== undefined;
   if (!meta) return false;
   if (meta.progressToken !== undefined) {
     return true;
@@ -289,6 +308,7 @@ export function injectBootNonceIntoHtml(html: string, bootNonce: string): string
 }
 
 export class UiLeaseRegistry {
+  private readonly host: Host;
   private readonly bootSecretKey: Buffer;
   private readonly bootMaxTtlMs: number;
   private readonly ticketTtlMs: number;
@@ -299,7 +319,11 @@ export class UiLeaseRegistry {
 
   private readonly activeLeases = new Map<string, ActiveLeaseRecord>();
 
+  private readonly onRelease?: (leaseId: string) => void;
+
   constructor(options: UiLeaseRegistryOptions = {}) {
+    this.onRelease = options.onRelease;
+    this.host = options.host ?? 'agy';
     this.bootSecretKey = loadOrCreateBootSecretKey(options.bootSecretKeyPath);
     this.bootMaxTtlMs = options.bootNonceMaxTtlMs ?? DEFAULT_BOOT_NONCE_MAX_TTL_MS;
     this.ticketTtlMs = options.launchTicketTtlMs ?? DEFAULT_LAUNCH_TICKET_TTL_MS;
@@ -310,7 +334,7 @@ export class UiLeaseRegistry {
   }
 
   mintBootNonce(viewClass: ViewClass, readResourceMeta?: Record<string, unknown>): string {
-    if (isModelToolCallMeta(readResourceMeta)) {
+    if (isModelToolCallMeta(readResourceMeta, this.host)) {
       throw new AuthorizationError(
         'AUTH_DENIED',
         'Model tool calls cannot read MCP App UI resources.',
@@ -358,7 +382,7 @@ export class UiLeaseRegistry {
     input: MintLaunchTicketInput,
     entrypointCallMeta?: Record<string, unknown>,
   ): string {
-    if (isModelToolCallMeta(entrypointCallMeta)) {
+    if (isModelToolCallMeta(entrypointCallMeta, this.host)) {
       throw new AuthorizationError(
         'AUTH_DENIED',
         'Model tool calls cannot invoke UI entrypoint tools.',
@@ -367,6 +391,8 @@ export class UiLeaseRegistry {
     const ts = this.now();
     const wireObj = {
       c: input.ticketClass,
+      ...(input.sidebar ? { sidebar: true } : {}),
+      ...(input.owner ? { o: input.owner } : {}),
       i: Math.max(1, Math.floor(ts)),
       ...(input.boundSessionId ? { s: input.boundSessionId } : {}),
       ...(input.viewToken ? { v: input.viewToken } : {}),
@@ -420,6 +446,8 @@ export class UiLeaseRegistry {
     }
     return {
       ticketClass,
+      sidebar: parsed.sidebar === true,
+      ...(typeof parsed.o === 'string' ? { owner: parsed.o } : {}),
       ...(typeof parsed.s === 'string' && parsed.s ? { boundSessionId: parsed.s } : {}),
       ...(typeof parsed.v === 'string' && parsed.v ? { viewToken: parsed.v } : {}),
       ...(typeof parsed.u === 'string' && parsed.u ? { turnId: parsed.u } : {}),
@@ -429,7 +457,7 @@ export class UiLeaseRegistry {
   }
 
   async activateView(input: ActivateViewInput): Promise<ActivatedViewLease> {
-    if (isModelToolCallMeta(input.callMeta)) {
+    if (isModelToolCallMeta(input.callMeta, this.host)) {
       throw new AuthorizationError(
         'AUTH_DENIED',
         'Model tool calls cannot activate MCP App views.',
@@ -460,6 +488,9 @@ export class UiLeaseRegistry {
     const bootViewClass = this.verifyBootNonce(rawBootNonce, ts);
     const ticket = this.verifyLaunchTicket(rawLaunchTicket, ts);
 
+    if (ticket.owner && ticket.owner !== input.currentCallOwnerId) {
+      throw new AuthorizationError('AUTH_OWNER_MISMATCH', 'View ticket belongs to another thread.');
+    }
     if (bootViewClass !== ticket.ticketClass) {
       throw new AuthorizationError(
         'AUTH_ROLE_MISMATCH',
@@ -479,7 +510,7 @@ export class UiLeaseRegistry {
       openLink: Boolean(rawCaps?.openLink),
     };
     const hasConversationSurface = Boolean(
-      (hostCaps.message || hostCaps.updateModelContext) && input.currentCallOwnerId,
+      !ticket.sidebar && (ticket.owner || hostCaps.message || hostCaps.updateModelContext) && input.currentCallOwnerId,
     );
 
     let leaseScope: ViewLeaseScope;
@@ -529,7 +560,7 @@ export class UiLeaseRegistry {
         }
       }
       if (!lruKey) break;
-      this.activeLeases.delete(lruKey);
+      this.release(lruKey);
     }
 
     const leaseId = `lease_${randomBytes(9).toString('base64url')}`;
@@ -537,6 +568,7 @@ export class UiLeaseRegistry {
     const tokenHash = sha256Hex(leaseToken);
 
     const record: ActiveLeaseRecord = {
+      owner: ticket.owner,
       leaseId,
       tokenHash,
       viewClass: bootViewClass,
@@ -554,6 +586,7 @@ export class UiLeaseRegistry {
 
     return {
       leaseId,
+      sidebar: ticket.sidebar,
       leaseToken,
       viewClass: bootViewClass,
       leaseScope,
@@ -567,6 +600,50 @@ export class UiLeaseRegistry {
     };
   }
 
+  /**
+   * Mint a workbench lease for a host-owned surface (DSH or another in-process
+   * client) that has already authenticated its own user. The caller owns the
+   * returned token and must release it with `releaseToken` when the call ends.
+   */
+  mintHostLease(input: HostViewLeaseInput = {}): {
+    readonly leaseId: string;
+    readonly leaseToken: string;
+  } {
+    const ts = this.now();
+    this.pruneExpiredLeases(ts);
+    while (this.activeLeases.size >= this.maxActiveLeases) {
+      let lruKey: string | undefined;
+      let lruTime = Infinity;
+      for (const [k, rec] of this.activeLeases.entries()) {
+        if (rec.lastUsedAt < lruTime) {
+          lruTime = rec.lastUsedAt;
+          lruKey = k;
+        }
+      }
+      if (!lruKey) break;
+      this.release(lruKey);
+    }
+
+    const leaseId = `lease_${randomBytes(9).toString('base64url')}`;
+    const leaseToken = `ls_${randomBytes(24).toString('base64url')}`;
+    const tokenHash = sha256Hex(leaseToken);
+    const owner = input.owner?.trim() || undefined;
+    this.activeLeases.set(tokenHash, {
+      ...(owner ? { owner } : {}),
+      leaseId,
+      tokenHash,
+      viewClass: 'workbench',
+      leaseScope: 'workbench',
+      hasConversationSurface: Boolean(input.hasConversationSurface && owner),
+      ...(input.defaultWorkspaceCwd ? { defaultWorkspaceCwd: input.defaultWorkspaceCwd } : {}),
+      issuedAt: ts,
+      lastUsedAt: ts,
+      idleExpiresAt: ts + this.leaseIdleTtlMs,
+      maxExpiresAt: ts + this.leaseMaxTtlMs,
+    });
+    return { leaseId, leaseToken };
+  }
+
   authenticateAppCall(
     toolName: string,
     toolArgs: Record<string, unknown>,
@@ -574,7 +651,7 @@ export class UiLeaseRegistry {
     currentCallOwnerId: string | undefined,
     viewAuth?: Record<string, unknown>,
   ): AuthenticatedAppCall {
-    if (isModelToolCallMeta(callMeta)) {
+    if (isModelToolCallMeta(callMeta, this.host)) {
       throw new AuthorizationError(
         'AUTH_DENIED',
         `Model tool calls cannot invoke MCP App tool "${toolName}".`,
@@ -606,13 +683,16 @@ export class UiLeaseRegistry {
       );
     }
     if (ts > lease.idleExpiresAt || ts > lease.maxExpiresAt) {
-      this.activeLeases.delete(lookupHash);
+      this.release(lookupHash);
       throw new UiLeaseError(
         'UI_LEASE_EXPIRED',
         'View lease expired; re-activate view lease.',
       );
     }
 
+    if (lease.owner && lease.owner !== currentCallOwnerId) {
+      throw new AuthorizationError('AUTH_OWNER_MISMATCH', 'View lease belongs to another thread.');
+    }
     this.assertToolAllowedForLeaseScope(lease, toolName, toolArgs);
 
     lease.lastUsedAt = ts;
@@ -713,10 +793,19 @@ export class UiLeaseRegistry {
     };
   }
 
+  releaseToken(token: string): void {
+    this.release(sha256Hex(token));
+  }
+
+  private release(hash: string): void {
+    const lease = this.activeLeases.get(hash);
+    if (lease && this.activeLeases.delete(hash)) this.onRelease?.(lease.leaseId);
+  }
+
   private pruneExpiredLeases(ts: number): void {
     for (const [k, rec] of this.activeLeases.entries()) {
       if (ts > rec.idleExpiresAt || ts > rec.maxExpiresAt) {
-        this.activeLeases.delete(k);
+        this.release(k);
       }
     }
   }

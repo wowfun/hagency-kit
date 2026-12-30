@@ -1,3 +1,4 @@
+import { codexOwner, isReservedOwner, isSafeConversationId, pluginDataFromEnv, type Host } from './hosts.js';
 import {
   existsSync,
   mkdirSync,
@@ -36,21 +37,10 @@ async function readStdinText(maxBytes = MAX_HOOK_STDIN_BYTES): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-function isSafeConversationId(id: unknown): id is string {
-  return (
-    typeof id === 'string' &&
-    id.length > 0 &&
-    id.length <= 128 &&
-    !id.includes('\0') &&
-    id !== '.' &&
-    id !== '..' &&
-    !/[/\\]/.test(id)
-  );
-}
-
-function resolveHookPluginDataDir(): string {
-  const fromEnv = process.env.PLUGIN_DATA?.trim();
-  if (fromEnv && isAbsolute(fromEnv)) return fromEnv;
+function resolveHookPluginDataDir(host: Host): string {
+  const fromEnv = pluginDataFromEnv(process.env);
+  if (fromEnv) return fromEnv;
+  if (host === 'codex') throw new Error('Codex hook missing PLUGIN_DATA');
   return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-extra-harness');
 }
 
@@ -85,6 +75,7 @@ function pruneRecordedWorkspaces(workspacesDir: string, now = Date.now()): void 
 
 function recordConversationWorkspace(
   payload: Record<string, unknown>,
+  host: Host,
   skipDirectoryPrune = false,
 ): void {
   const conversationId = payload.conversationId ?? payload.conversation_id;
@@ -107,13 +98,13 @@ function recordConversationWorkspace(
     typeof rawTranscript === 'string' && isAbsolute(rawTranscript.trim())
       ? rawTranscript.trim()
       : undefined;
-  const rawProjectId =
+  const rawProjectId = host === 'codex' ? undefined :
     payload.projectId ?? payload.project_id ?? process.env.ANTIGRAVITY_PROJECT_ID;
   const projectId = isSafeConversationId(rawProjectId) ? rawProjectId : undefined;
   if (!rawCwd && !transcriptPath) return;
 
   const now = Date.now();
-  const pluginDataDir = resolveHookPluginDataDir();
+  const pluginDataDir = resolveHookPluginDataDir(host);
   const workspacesDir = join(pluginDataDir, 'workspaces');
   const targetFile = join(workspacesDir, `${conversationId}.json`);
   let existedBefore = false;
@@ -129,10 +120,11 @@ function recordConversationWorkspace(
         projectId?: string;
         updatedAt?: number;
       };
-      if (!preservedTranscriptPath && typeof existing.transcriptPath === 'string') {
+      // A Codex event without a rollout must revoke the previous context source immediately.
+      if (host === 'agy' && !preservedTranscriptPath && typeof existing.transcriptPath === 'string') {
         preservedTranscriptPath = existing.transcriptPath;
       }
-      if (!preservedProjectId && isSafeConversationId(existing.projectId)) {
+      if (host === 'agy' && !preservedProjectId && isSafeConversationId(existing.projectId)) {
         preservedProjectId = existing.projectId;
       }
       const isFresh =
@@ -212,34 +204,39 @@ function recordConversationWorkspace(
   }
 }
 
-/**
- * Zero-import fast-path lifecycle hook (`SessionStart`, `Stop`):
- * - Best-effort records `{ cwd, transcriptPath, updatedAt }` per `conversationId` under
- *   `<PLUGIN_DATA>/workspaces/<conversationId>.json` so out-of-band Side Chat sessions inherit the
- *   main conversation's exact workspace even when opened from UI entrypoints with `{}` args.
- * - On `Stop` with `USER_CANCELED`, lazily loads `DaemonClient` and invokes `interruptByOwner`
- *   independently of workspace cache I/O so unwritable cache paths never block cancellation.
- */
-export async function runStopHook(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+// Do not import the daemon or drivers on the common workspace-only path.
+export async function runStopHook(
+  argv: readonly string[] = process.argv.slice(2),
+  host: Host = 'agy',
+): Promise<void> {
   try {
     const raw = await readStdinText();
-    if (raw.includes('conversationId') || raw.includes('conversation_id')) {
-      const payload = JSON.parse(raw) as Record<string, unknown>;
-      const terminationReason = payload.terminationReason ?? payload.termination_reason;
-      const conversationId = payload.conversationId ?? payload.conversation_id;
-      const isUserCanceled = terminationReason === 'USER_CANCELED';
-
-      try {
-        recordConversationWorkspace(payload, isUserCanceled);
-      } catch {
-        // Best-effort workspace hint; never prevent USER_CANCELED from interrupting active subagents!
+    if (raw) {
+      const input = JSON.parse(raw) as Record<string, unknown>;
+      const event = input.hook_event_name;
+      const isCodex = host === 'codex';
+      const conversationId = isCodex
+        ? codexOwner(input.session_id)
+        : input.conversationId ?? input.conversation_id;
+      if (!isSafeConversationId(conversationId) || (!isCodex && isReservedOwner(conversationId))) {
+        return;
       }
-
-      if (
-        isUserCanceled &&
-        typeof conversationId === 'string' &&
-        conversationId.length > 0
-      ) {
+      const isUserCanceled = isCodex
+        ? event === 'Interrupt'
+        : (input.terminationReason ?? input.termination_reason) === 'USER_CANCELED';
+      if (isCodex && (input.agent_id || (!isUserCanceled && event !== 'SessionStart' && event !== 'PreToolUse'))) {
+        return;
+      }
+      try {
+        if (!isCodex || !isUserCanceled) {
+          recordConversationWorkspace(isCodex ? {
+            conversationId, cwd: input.cwd, transcriptPath: input.transcript_path,
+          } : input, host, isUserCanceled);
+        }
+      } catch {
+        // A workspace hint failure must never block owner cancellation.
+      }
+      if (isUserCanceled) {
         const { values } = parseArgs({
           args: [...argv],
           options: {
@@ -251,7 +248,7 @@ export async function runStopHook(argv: readonly string[] = process.argv.slice(2
           typeof values['state-dir'] === 'string' ? values['state-dir'] : undefined;
 
         const [{ DaemonClient, resolveDaemonPaths }, { resolveBundledDaemonEntryScript }] =
-          await Promise.all([import('@hagency/subagent-core'), import('./format.js')]);
+          await Promise.all([import('@hagency/extra-core'), import('./format.js')]);
         const paths = resolveDaemonPaths(customStateDir);
         if (process.platform === 'win32' || existsSync(paths.socketPath)) {
           const daemonEntryScript = resolveBundledDaemonEntryScript(__dirname);
@@ -265,8 +262,8 @@ export async function runStopHook(argv: readonly string[] = process.argv.slice(2
       }
     }
   } catch {
-    // Hooks fail open per Antigravity contract; never block host lifecycle.
+    // Never block host lifecycle.
+  } finally {
+    process.stdout.write('{}\n');
   }
-
-  process.stdout.write('{}\n');
 }

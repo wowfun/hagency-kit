@@ -5,7 +5,12 @@ import { join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { detectHostEnvironment, mintCallerPrincipal, SessionPool } from '@hagency/subagent-core';
+import {
+  buildInteractiveAccessProfile,
+  detectHostEnvironment,
+  mintCallerPrincipal,
+  SessionPool,
+} from '../../extra-core/src/index.js';
 import {
   AcpSubagentDriver,
   buildAcpCatalogFromControls,
@@ -485,7 +490,7 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
           permissionTier: 'read-only',
           waitMs: 30_000,
         }),
-      ).rejects.toThrow(/does not advertise a runtime mode for permissionTier="read-only"/);
+      ).rejects.toThrow(/does not advertise a runtime mode for accessProfile="read-only"/);
       await pool.cancel(ownerAcp, agyNoModesWs.session.sessionId, 'session');
     } finally {
       await pool.disposeAll();
@@ -2101,7 +2106,7 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       const resolvedOcWin = await resolveAcpTargetSpecAsync({
         targetId: 'opencode',
         runtimePreference: 'windows',
-        permissionTier: 'workspace-write',
+        accessProfile: buildInteractiveAccessProfile('workspace-write', 'opencode'),
         hostEnv: fakeWslHost,
         envPath: `${fakeWinApps}:${fakeNpmDir}`,
         callerEnv: { XDG_CONFIG_HOME: join(dir, 'empty-xdg'), HOME: dir },
@@ -2114,7 +2119,7 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       const resolvedCustomWinShell = await resolveAcpTargetSpecAsync({
         targetId: 'opencode',
         runtimePreference: 'windows',
-        permissionTier: 'workspace-write',
+        accessProfile: buildInteractiveAccessProfile('workspace-write', 'opencode'),
         hostEnv: fakeWslHost,
         envPath: `${fakeWinApps}:${fakeNpmDir}`,
         callerEnv: {
@@ -2132,7 +2137,7 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       const resolvedRejectedCallerShells = await resolveAcpTargetSpecAsync({
         targetId: 'opencode',
         runtimePreference: 'windows',
-        permissionTier: 'workspace-write',
+        accessProfile: buildInteractiveAccessProfile('workspace-write', 'opencode'),
         hostEnv: fakeWslHost,
         envPath: `${fakeWinApps}:${fakeNpmDir}`,
         callerEnv: {

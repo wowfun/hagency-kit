@@ -1,4 +1,4 @@
-import { homedir } from 'node:os';
+import { join } from 'node:path';
 import {
   client as createAcpClientApp,
   methods,
@@ -8,49 +8,68 @@ import {
 import {
   appendCappedSurrogateSafe,
   awaitCancelSettleOrDispose,
-  buildChildEnvironment,
+  buildEnvironmentFromPolicy,
   detectHostEnvironment,
-  ensureDaemonStateDir,
   getEnvCaseInsensitive,
-  isWindowsPathMountInWsl,
+  HarnessExecutionError,
+  HarnessRuntimeCache,
+  isHarnessExecutionError,
   raceStartupHandshake,
-  resolveDaemonPaths,
-  resolveWindowsUserDirsAsync,
   spawnSupervisedProcess,
-  TIER_RANK,
   translatePathForTargetAsync,
   translatePathFromTarget,
   translatePathFromTargetChecked,
+  type DriverListNativeSessionsOptions,
+  type DriverListTargetsOptions,
   type DriverOpenSpec,
+  type DriverProbeCatalogOptions,
   type DriverSessionHandle,
   type DriverSessionSink,
   type DriverTurnOptions,
   type DriverTurnResult,
-  type EffortOptionDescriptor,
   type ElicitationAnswerValue,
   type HostEnvironment,
-  type HydratedNativeTurn,
-  type ModelOptionDescriptor,
+  type InteractiveAccessProfile,
   type NativeSessionSummary,
   type ObservedAgentSkill,
+  type ObservedRpcError,
   type PendingActionOption,
-  type PermissionTier,
   type ResolvedRuntime,
-  type RuntimePreference,
   type SessionCommandDescriptor,
   type SessionEventPayload,
   type StopReason,
   type SubagentDriver,
-  type SubagentGlobalConfig,
   type TargetDescriptor,
   type TargetModelCatalog,
   type ToolCallPresentation,
-} from '@hagency/subagent-core';
-import { createTolerantAcpStream } from './ndjson-stream.js';
+} from '@hagency/harness-core';
+import {
+  applyAndVerifyAcpSelections,
+  buildAcpCatalogFromControls,
+  detectLoadSessionSupport,
+  detectSessionCloseSupport,
+  detectSessionDeleteSupport,
+  inspectSessionControls,
+  resolveAdvertisedModelValue,
+  resolveSpawnWorkingDirs,
+  type DiscoveredSessionControls,
+} from './engine.js';
+import {
+  createTolerantAcpStream,
+  extractValidatedPromptTokenUsage,
+} from './ndjson-stream.js';
 import {
   listAvailableAcpTargetsAsync,
+  READ_ONLY_PROBE_PROFILE,
   resolveAcpTargetSpecAsync,
 } from './presets.js';
+
+export {
+  buildAcpCatalogFromControls,
+  inspectSessionControls,
+  resolveAdvertisedModelValue,
+  type DiscoveredSessionControls,
+};
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 30_000;
 const CANCEL_SETTLE_GRACE_MS = 1_500;
@@ -758,20 +777,6 @@ function detectPeerSteeringSupport(initRes: Record<string, unknown> | undefined)
   return checkMeta(agentCaps?._meta);
 }
 
-function detectSessionCloseSupport(initRes: Record<string, unknown> | undefined): boolean {
-  const agentCaps =
-    initRes?.agentCapabilities && typeof initRes.agentCapabilities === 'object'
-      ? (initRes.agentCapabilities as Record<string, unknown>)
-      : undefined;
-  if (!agentCaps) return false;
-  if (agentCaps.sessionClose === true) return true;
-  const sessionCaps =
-    agentCaps.sessionCapabilities && typeof agentCaps.sessionCapabilities === 'object'
-      ? (agentCaps.sessionCapabilities as Record<string, unknown>)
-      : undefined;
-  return Boolean(sessionCaps?.close);
-}
-
 function detectSessionResumeSupport(initRes: Record<string, unknown> | undefined): boolean {
   const agentCaps =
     initRes?.agentCapabilities && typeof initRes.agentCapabilities === 'object'
@@ -786,14 +791,6 @@ function detectSessionResumeSupport(initRes: Record<string, unknown> | undefined
     sessionCaps.resume !== null &&
     sessionCaps.resume !== false
   );
-}
-
-function detectLoadSessionSupport(initRes: Record<string, unknown> | undefined): boolean {
-  const agentCaps =
-    initRes?.agentCapabilities && typeof initRes.agentCapabilities === 'object'
-      ? (initRes.agentCapabilities as Record<string, unknown>)
-      : undefined;
-  return agentCaps?.loadSession === true;
 }
 
 function detectSessionListSupport(initRes: Record<string, unknown> | undefined): boolean {
@@ -989,356 +986,6 @@ interface CachedToolCallContext {
   readonly presentation?: ToolCallPresentation;
 }
 
-interface AdvertisedModelChoice {
-  readonly value: string;
-  readonly name: string;
-  readonly group?: string;
-  readonly groupLabel?: string;
-  readonly description?: string;
-}
-
-export interface DiscoveredSessionControls {
-  readonly modeConfigId?: string;
-  readonly currentModeId?: string;
-  readonly availableModeIds: ReadonlySet<string>;
-  readonly modelConfigId?: string;
-  readonly supportsLegacySetModel?: boolean;
-  readonly currentModelValue?: string;
-  readonly modelChoices: readonly AdvertisedModelChoice[];
-  readonly effortConfigId?: string;
-  readonly currentEffortValue?: string;
-  readonly effortChoices: readonly EffortOptionDescriptor[];
-}
-
-export function inspectSessionControls(
-  responseOrUpdate: Record<string, unknown>,
-  previous?: DiscoveredSessionControls,
-): DiscoveredSessionControls {
-  const hasModesField = responseOrUpdate.modes !== undefined;
-  const hasConfigOptions = Array.isArray(responseOrUpdate.configOptions);
-  const metaObj =
-    responseOrUpdate._meta && typeof responseOrUpdate._meta === 'object'
-      ? (responseOrUpdate._meta as Record<string, unknown>)
-      : undefined;
-  const rawModelsObj =
-    responseOrUpdate.models && typeof responseOrUpdate.models === 'object'
-      ? (responseOrUpdate.models as Record<string, unknown>)
-      : metaObj?.__acpRawModels && typeof metaObj.__acpRawModels === 'object'
-        ? (metaObj.__acpRawModels as Record<string, unknown>)
-        : undefined;
-
-  const modeIds = new Set<string>(
-    !hasModesField && !hasConfigOptions && previous ? previous.availableModeIds : [],
-  );
-  let modeConfigId = previous?.modeConfigId;
-  let currentModeId = previous?.currentModeId;
-  let modelConfigId = previous?.modelConfigId;
-  let supportsLegacySetModel = previous?.supportsLegacySetModel;
-  let currentModelValue = previous?.currentModelValue;
-  let modelChoices: AdvertisedModelChoice[] = previous ? [...previous.modelChoices] : [];
-  let effortConfigId = previous?.effortConfigId;
-  let currentEffortValue = previous?.currentEffortValue;
-  let effortChoices: EffortOptionDescriptor[] = previous ? [...previous.effortChoices] : [];
-
-  const modesObj =
-    responseOrUpdate.modes && typeof responseOrUpdate.modes === 'object'
-      ? (responseOrUpdate.modes as Record<string, unknown>)
-      : undefined;
-  if (modesObj) {
-    if (typeof modesObj.currentModeId === 'string') {
-      currentModeId = modesObj.currentModeId;
-    }
-    if (Array.isArray(modesObj.availableModes)) {
-      for (const m of modesObj.availableModes) {
-        if (m && typeof m === 'object' && typeof (m as { id?: unknown }).id === 'string') {
-          modeIds.add((m as { id: string }).id);
-        }
-      }
-    }
-  }
-
-  if (hasConfigOptions) {
-    const parsedModes = new Set<string>();
-    const parsedModels: AdvertisedModelChoice[] = [];
-    const parsedEfforts: EffortOptionDescriptor[] = [];
-    let sawModeOpt = false;
-    let sawModelOpt = false;
-    let sawEffortOpt = false;
-
-    for (const rawOpt of responseOrUpdate.configOptions as unknown[]) {
-      if (!rawOpt || typeof rawOpt !== 'object') continue;
-      const opt = rawOpt as Record<string, unknown>;
-      const id = typeof opt.id === 'string' ? opt.id : undefined;
-      const category = typeof opt.category === 'string' ? opt.category : undefined;
-      const curVal = typeof opt.currentValue === 'string' ? opt.currentValue : undefined;
-      if (!id) continue;
-
-      if (category === 'mode' || id === 'mode') {
-        sawModeOpt = true;
-        modeConfigId = id;
-        if (curVal) currentModeId = curVal;
-        if (Array.isArray(opt.options)) {
-          for (const choice of opt.options) {
-            if (!choice || typeof choice !== 'object') continue;
-            const c = choice as Record<string, unknown>;
-            if (typeof c.value === 'string') {
-              parsedModes.add(c.value);
-            } else if (Array.isArray(c.options)) {
-              for (const nested of c.options) {
-                if (
-                  nested &&
-                  typeof nested === 'object' &&
-                  typeof (nested as { value?: unknown }).value === 'string'
-                ) {
-                  parsedModes.add((nested as { value: string }).value);
-                }
-              }
-            }
-          }
-        }
-      } else if (category === 'model' || id === 'model') {
-        sawModelOpt = true;
-        modelConfigId = id;
-        if (curVal) currentModelValue = curVal;
-        if (Array.isArray(opt.options)) {
-          for (const choice of opt.options) {
-            if (!choice || typeof choice !== 'object') continue;
-            const c = choice as Record<string, unknown>;
-            if (typeof c.value === 'string') {
-              parsedModels.push({
-                value: c.value,
-                name: typeof c.name === 'string' ? c.name : c.value,
-                ...(typeof c.description === 'string' ? { description: c.description } : {}),
-              });
-            } else if (Array.isArray(c.options)) {
-              const groupId =
-                typeof c.group === 'string'
-                  ? c.group
-                  : typeof c.name === 'string'
-                    ? c.name
-                    : undefined;
-              const groupLabel =
-                typeof c.name === 'string' && c.name.trim() ? c.name.trim() : groupId;
-              for (const nested of c.options) {
-                if (!nested || typeof nested !== 'object') continue;
-                const n = nested as Record<string, unknown>;
-                if (typeof n.value === 'string') {
-                  parsedModels.push({
-                    value: n.value,
-                    name: typeof n.name === 'string' ? n.name : n.value,
-                    ...(groupId ? { group: groupId } : {}),
-                    ...(groupLabel ? { groupLabel } : {}),
-                    ...(typeof n.description === 'string' ? { description: n.description } : {}),
-                  });
-                }
-              }
-            }
-          }
-        }
-      } else if (
-        category === 'thought_level' ||
-        id === 'thought_level' ||
-        id === 'reasoning_effort' ||
-        id === 'effort'
-      ) {
-        sawEffortOpt = true;
-        effortConfigId = id;
-        if (curVal) currentEffortValue = curVal;
-        if (Array.isArray(opt.options)) {
-          for (const choice of opt.options) {
-            if (!choice || typeof choice !== 'object') continue;
-            const c = choice as Record<string, unknown>;
-            const visit = (item: Record<string, unknown>): void => {
-              if (typeof item.value !== 'string') return;
-              parsedEfforts.push({
-                id: item.value,
-                label: typeof item.name === 'string' ? item.name : item.value,
-                ...(typeof item.description === 'string'
-                  ? { description: item.description }
-                  : {}),
-                ...(curVal === item.value ? { isDefault: true } : {}),
-              });
-            };
-            if (typeof c.value === 'string') {
-              visit(c);
-            } else if (Array.isArray(c.options)) {
-              for (const nested of c.options) {
-                if (nested && typeof nested === 'object') {
-                  visit(nested as Record<string, unknown>);
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    if (sawModeOpt) {
-      for (const m of parsedModes) modeIds.add(m);
-    } else if (previous && !hasModesField) {
-      for (const m of previous.availableModeIds) modeIds.add(m);
-    }
-    if (sawModelOpt) {
-      modelChoices = parsedModels;
-    }
-    if (sawEffortOpt) {
-      effortChoices = parsedEfforts;
-    } else if (sawModelOpt && !sawEffortOpt) {
-      // If a model switch dropped `thought_level` completely from `configOptions`, clear stale efforts!
-      effortConfigId = undefined;
-      currentEffortValue = undefined;
-      effortChoices = [];
-    }
-  }
-
-  if (rawModelsObj && !modelConfigId) {
-    if (typeof rawModelsObj.currentModelId === 'string' && rawModelsObj.currentModelId) {
-      currentModelValue = rawModelsObj.currentModelId;
-    }
-    if (Array.isArray(rawModelsObj.availableModels)) {
-      const legacyChoices: AdvertisedModelChoice[] = [];
-      for (const rawM of rawModelsObj.availableModels) {
-        if (!rawM || typeof rawM !== 'object') continue;
-        const m = rawM as Record<string, unknown>;
-        const mId =
-          typeof m.modelId === 'string'
-            ? m.modelId
-            : typeof m.id === 'string'
-              ? m.id
-              : undefined;
-        if (!mId) continue;
-        legacyChoices.push({
-          value: mId,
-          name: typeof m.name === 'string' ? m.name : mId,
-          ...(typeof m.description === 'string' ? { description: m.description } : {}),
-        });
-      }
-      if (legacyChoices.length > 0) {
-        modelChoices = legacyChoices;
-        supportsLegacySetModel = true;
-      }
-    }
-  }
-
-  return {
-    ...(modeConfigId ? { modeConfigId } : {}),
-    ...(currentModeId ? { currentModeId } : {}),
-    availableModeIds: modeIds,
-    ...(modelConfigId ? { modelConfigId } : {}),
-    ...(supportsLegacySetModel ? { supportsLegacySetModel: true } : {}),
-    ...(currentModelValue ? { currentModelValue } : {}),
-    modelChoices,
-    ...(effortConfigId ? { effortConfigId } : {}),
-    ...(currentEffortValue ? { currentEffortValue } : {}),
-    effortChoices,
-  };
-}
-
-function parseJsonTuplePair(rawValue: string): [string, string] | undefined {
-  if (!rawValue.startsWith('[')) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(rawValue);
-    if (
-      Array.isArray(parsed) &&
-      parsed.length === 2 &&
-      typeof parsed[0] === 'string' &&
-      typeof parsed[1] === 'string'
-    ) {
-      return [parsed[0], parsed[1]];
-    }
-  } catch {}
-  return undefined;
-}
-
-function formatChoiceDisplay(c: AdvertisedModelChoice): string {
-  const tuple = parseJsonTuplePair(c.value);
-  if (tuple) return `${tuple[0]}/${tuple[1]}`;
-  return c.group ? `${c.group}/${c.name}` : c.name;
-}
-
-export function buildAcpCatalogFromControls(
-  targetId: string,
-  controls: DiscoveredSessionControls,
-  origin: 'live-session' | 'probed',
-): TargetModelCatalog {
-  const status = origin === 'live-session' ? 'active' : 'advertised';
-  const models: ModelOptionDescriptor[] = controls.modelChoices.map((c) => {
-    const tuple = parseJsonTuplePair(c.value);
-    const group = c.groupLabel ?? c.group ?? (tuple ? tuple[0] : undefined);
-    const trimmedName = c.name.trim();
-    const label =
-      trimmedName && trimmedName !== c.value ? trimmedName : tuple ? tuple[1] : c.name;
-    return {
-      id: c.value,
-      label,
-      ...(group ? { group } : {}),
-      ...(c.description ? { description: c.description } : {}),
-      ...(controls.currentModelValue === c.value ? { isDefault: true } : {}),
-      status,
-      ...(controls.currentEffortValue ? { defaultEffort: controls.currentEffortValue } : {}),
-      efforts: controls.effortChoices,
-    };
-  });
-
-  return {
-    driver: 'acp',
-    targetId,
-    origin,
-    fetchedAt: Date.now(),
-    ...(controls.currentModelValue ? { defaultModel: controls.currentModelValue } : {}),
-    ...(controls.currentEffortValue ? { defaultEffort: controls.currentEffortValue } : {}),
-    supportsModelSelection:
-      (Boolean(controls.modelConfigId) || Boolean(controls.supportsLegacySetModel)) &&
-      models.length > 0,
-    supportsEffortSelection:
-      Boolean(controls.effortConfigId) && controls.effortChoices.length > 0,
-    models,
-    ...(controls.effortChoices.length > 0 ? { standaloneEfforts: controls.effortChoices } : {}),
-  };
-}
-
-export function resolveAdvertisedModelValue(
-  requested: string,
-  controls: DiscoveredSessionControls,
-  targetId: string,
-): string {
-  const trimmed = requested.trim();
-  if (controls.modelChoices.length === 0) {
-    return trimmed;
-  }
-
-  const exactVal = controls.modelChoices.find((c) => c.value === trimmed);
-  if (exactVal) return exactVal.value;
-
-  const qualifiedMatches = controls.modelChoices.filter((c) => {
-    const tuple = parseJsonTuplePair(c.value);
-    if (tuple && `${tuple[0]}/${tuple[1]}` === trimmed) return true;
-    if (c.group && `${c.group}/${c.name}` === trimmed) return true;
-    return false;
-  });
-  const uniqueQualified = [...new Set(qualifiedMatches.map((m) => m.value))];
-  if (uniqueQualified.length === 1) return uniqueQualified[0]!;
-
-  const bareMatches = controls.modelChoices.filter((c) => {
-    if (c.name === trimmed) return true;
-    const tuple = parseJsonTuplePair(c.value);
-    return tuple !== undefined && tuple[1] === trimmed;
-  });
-  const uniqueBare = [...new Set(bareMatches.map((m) => m.value))];
-  if (uniqueBare.length === 1) return uniqueBare[0]!;
-  if (uniqueBare.length > 1) {
-    const disambiguated = bareMatches.map(formatChoiceDisplay).join(', ');
-    throw new Error(
-      `Model "${trimmed}" is ambiguous on ACP target "${targetId}" across multiple providers; pass one of: ${disambiguated}.`,
-    );
-  }
-
-  const availableLabels = controls.modelChoices.slice(0, 20).map(formatChoiceDisplay).join(', ');
-  throw new Error(
-    `Model "${trimmed}" is not advertised by ACP target "${targetId}". Available models: ${availableLabels}.`,
-  );
-}
-
 /**
  * Lossless OpenCode `qN` + `qN_custom` pairing (scoped strictly to `launch.id === 'opencode'`).
  */
@@ -1429,26 +1076,19 @@ function isDaemonBackgroundToolCall(titleOrName: string | undefined, rawInput: u
   return false;
 }
 
-const GENERIC_MODE_CANDIDATES: Readonly<Record<PermissionTier, readonly string[]>> = {
-  'read-only': ['read-only', 'plan', 'readonly', 'ask'],
-  'workspace-write': ['workspace-write', 'auto', 'build', 'code', 'default'],
-  'auto-review': ['agent', 'accept-edits', 'auto_edit', 'auto', 'build'],
-  'full-access': ['agent-full-access', 'danger-full-access', 'full-access', 'yolo'],
-};
-
 function selectMatchingModeId(
-  tier: PermissionTier,
   controls: DiscoveredSessionControls,
-  presetModes?: Readonly<Record<PermissionTier, readonly string[]>>,
+  candidateModes: readonly string[],
 ): string | undefined {
   if (controls.availableModeIds.size === 0) return undefined;
-  const candidates = [...(presetModes?.[tier] ?? []), ...GENERIC_MODE_CANDIDATES[tier]];
-  return candidates.find((id) => controls.availableModeIds.has(id));
+  return candidateModes.find((id) => controls.availableModeIds.has(id));
 }
 
 export interface AcpDriverOptions {
   readonly hostEnv?: HostEnvironment;
+  readonly ledgerDir?: string;
   readonly customStateDir?: string;
+  readonly cache?: HarnessRuntimeCache;
   readonly cancelSettleGraceMs?: number;
   readonly deferredFinalizeQuietMs?: number;
   readonly deferredFinalizeWakeTimeoutMs?: number;
@@ -1458,23 +1098,23 @@ export class AcpSubagentDriver implements SubagentDriver {
   readonly driverId = 'acp';
   readonly supportsColdResume = true;
   private readonly hostEnv: HostEnvironment;
+  private readonly cache: HarnessRuntimeCache;
+  private readonly defaultLedgerDir: string | undefined;
 
   constructor(private readonly options: AcpDriverOptions = {}) {
     this.hostEnv = options.hostEnv ?? detectHostEnvironment();
+    this.cache = options.cache ?? new HarnessRuntimeCache();
+    this.defaultLedgerDir =
+      options.ledgerDir ??
+      (options.customStateDir ? join(options.customStateDir, 'pids-v2') : undefined);
   }
 
-  async listTargets(
-    cwd?: string,
-    pluginDataDir?: string,
-    callerEnv?: Readonly<Record<string, string>>,
-    config?: SubagentGlobalConfig,
-  ): Promise<readonly TargetDescriptor[]> {
+  async listTargets(options?: DriverListTargetsOptions): Promise<readonly TargetDescriptor[]> {
     return listAvailableAcpTargetsAsync({
-      cwd,
-      pluginDataDir,
-      ...(callerEnv ? { callerEnv } : {}),
-      ...(config ? { config } : {}),
+      ...(options?.callerEnv ? { callerEnv: options.callerEnv } : {}),
+      ...(options?.driverConfig?.acp ? { acpConfig: options.driverConfig.acp } : {}),
       hostEnv: this.hostEnv,
+      cache: this.cache,
     });
   }
 
@@ -1484,13 +1124,7 @@ export class AcpSubagentDriver implements SubagentDriver {
    * - Explicit (`force === true`): launches a short-lived `read-only` session, captures `session/new`
    *   `configOptions`, and runs bounded `session/close` + `proc.dispose()` in `finally`.
    */
-  async probeCatalog(options: {
-    readonly targetId?: string;
-    readonly cwd?: string;
-    readonly pluginDataDir?: string;
-    readonly callerEnv?: Readonly<Record<string, string>>;
-    readonly force?: boolean;
-  }): Promise<TargetModelCatalog> {
+  async probeCatalog(options: DriverProbeCatalogOptions): Promise<TargetModelCatalog> {
     if (!options.force) {
       return {
         driver: 'acp',
@@ -1505,43 +1139,42 @@ export class AcpSubagentDriver implements SubagentDriver {
     const callerPath = getEnvCaseInsensitive(options.callerEnv, 'PATH');
     const launch = await resolveAcpTargetSpecAsync({
       targetId: options.targetId,
-      runtimePreference: 'auto',
-      permissionTier: 'read-only',
-      cwd: options.cwd,
-      pluginDataDir: options.pluginDataDir,
+      runtimePreference: options.driverConfig?.acp.runtime ?? 'auto',
+      accessProfile: READ_ONLY_PROBE_PROFILE,
       ...(options.callerEnv ? { callerEnv: options.callerEnv } : {}),
+      ...(options.driverConfig?.acp ? { acpConfig: options.driverConfig.acp } : {}),
       ...(callerPath !== undefined ? { envPath: callerPath } : {}),
       hostEnv: this.hostEnv,
+      cache: this.cache,
     });
 
-    const childEnv = buildChildEnvironment({
-      baseEnv: options.callerEnv,
-      explicitEnv: launch.env,
-      targetRuntime: launch.runtime,
-      hostEnv: this.hostEnv,
-    });
+    const builtEnv = buildEnvironmentFromPolicy(
+      {
+        mode: 'inherit-sanitized',
+        baseEnv: options.callerEnv ?? process.env,
+        explicitEnv: launch.env,
+      },
+      launch.runtime,
+      this.hostEnv,
+    );
 
     const effectiveCwd = options.cwd ?? process.cwd();
-    const targetCwd = await translatePathForTargetAsync(effectiveCwd, launch.runtime, this.hostEnv);
-    let spawnCwd = effectiveCwd;
-    if (
-      this.hostEnv.isWsl &&
-      launch.runtime === 'windows' &&
-      !isWindowsPathMountInWsl(effectiveCwd, this.hostEnv.windowsMountRoot)
-    ) {
-      const winUserDirs = await resolveWindowsUserDirsAsync(this.hostEnv);
-      spawnCwd = winUserDirs[0] ?? homedir();
-    }
+    const { spawnCwd, targetCwd } = await resolveSpawnWorkingDirs({
+      cwd: effectiveCwd,
+      targetRuntime: launch.runtime,
+      hostEnv: this.hostEnv,
+      cache: this.cache,
+    });
 
-    const daemonPaths = ensureDaemonStateDir(resolveDaemonPaths(this.options.customStateDir));
     const proc = spawnSupervisedProcess({
       command: launch.command,
       args: launch.args,
       cwd: spawnCwd,
-      env: childEnv,
+      env: builtEnv.env,
       targetRuntime: launch.runtime,
-      ledgerDir: daemonPaths.ledgerDir,
+      ...(this.defaultLedgerDir ? { ledgerDir: this.defaultLedgerDir } : {}),
       hostEnv: this.hostEnv,
+      cache: this.cache,
     });
 
     let controls = inspectSessionControls({});
@@ -1618,73 +1251,63 @@ export class AcpSubagentDriver implements SubagentDriver {
     }
   }
 
-  async listNativeSessions(options: {
-    readonly targetId?: string;
-    readonly cwd?: string;
-    readonly cursor?: string;
-    readonly pluginDataDir?: string;
-    readonly callerEnv?: Readonly<Record<string, string>>;
-    readonly config?: SubagentGlobalConfig;
-    readonly signal?: AbortSignal;
-  }): Promise<{
+  async listNativeSessions(options: DriverListNativeSessionsOptions): Promise<{
     readonly targetId: string;
     readonly cwd?: string;
     readonly sessions: readonly NativeSessionSummary[];
     readonly nextCursor?: string;
   }> {
     if (options.signal?.aborted) {
-      throw new Error('Native session listing aborted before launching ACP target');
+      throw options.signal.reason;
     }
 
     const callerPath = getEnvCaseInsensitive(options.callerEnv, 'PATH');
     const launch = await resolveAcpTargetSpecAsync({
       targetId: options.targetId,
-      runtimePreference: 'auto',
-      permissionTier: 'read-only',
-      cwd: options.cwd,
-      pluginDataDir: options.pluginDataDir,
+      runtimePreference: options.driverConfig?.acp.runtime ?? 'auto',
+      accessProfile: READ_ONLY_PROBE_PROFILE,
       ...(options.callerEnv ? { callerEnv: options.callerEnv } : {}),
-      ...(options.config ? { config: options.config } : {}),
+      ...(options.driverConfig?.acp ? { acpConfig: options.driverConfig.acp } : {}),
       ...(callerPath !== undefined ? { envPath: callerPath } : {}),
       hostEnv: this.hostEnv,
+      cache: this.cache,
     });
 
-    const childEnv = buildChildEnvironment({
-      baseEnv: options.callerEnv,
-      explicitEnv: launch.env,
-      targetRuntime: launch.runtime,
-      hostEnv: this.hostEnv,
-    });
+    const builtEnv = buildEnvironmentFromPolicy(
+      {
+        mode: 'inherit-sanitized',
+        baseEnv: options.callerEnv ?? process.env,
+        explicitEnv: launch.env,
+      },
+      launch.runtime,
+      this.hostEnv,
+    );
 
     const explicitCwd = options.cwd?.trim() ? options.cwd.trim() : undefined;
     const effectiveSpawnBase = explicitCwd ?? process.cwd();
+    const { spawnCwd } = await resolveSpawnWorkingDirs({
+      cwd: effectiveSpawnBase,
+      targetRuntime: launch.runtime,
+      hostEnv: this.hostEnv,
+      cache: this.cache,
+    });
     const targetCwd = explicitCwd
       ? await translatePathForTargetAsync(explicitCwd, launch.runtime, this.hostEnv)
       : undefined;
 
-    let spawnCwd = effectiveSpawnBase;
-    if (
-      this.hostEnv.isWsl &&
-      launch.runtime === 'windows' &&
-      !isWindowsPathMountInWsl(effectiveSpawnBase, this.hostEnv.windowsMountRoot)
-    ) {
-      const winUserDirs = await resolveWindowsUserDirsAsync(this.hostEnv);
-      spawnCwd = winUserDirs[0] ?? homedir();
-    }
-
     if (options.signal?.aborted) {
-      throw new Error('Native session listing aborted before launching ACP target');
+      throw options.signal.reason;
     }
 
-    const daemonPaths = ensureDaemonStateDir(resolveDaemonPaths(this.options.customStateDir));
     const proc = spawnSupervisedProcess({
       command: launch.command,
       args: launch.args,
       cwd: spawnCwd,
-      env: childEnv,
+      env: builtEnv.env,
       targetRuntime: launch.runtime,
-      ledgerDir: daemonPaths.ledgerDir,
+      ...(this.defaultLedgerDir ? { ledgerDir: this.defaultLedgerDir } : {}),
       hostEnv: this.hostEnv,
+      cache: this.cache,
     });
 
     const clientApp = createAcpClientApp({ name: 'hagency-subagent-acp-list' });
@@ -1803,6 +1426,13 @@ export class AcpSubagentDriver implements SubagentDriver {
         sessions,
         ...(nextCursor ? { nextCursor } : {}),
       };
+    } catch (err) {
+      if (options.signal?.aborted) {
+        connection.close();
+        await proc.dispose({ fast: true }).catch(() => {});
+        throw options.signal.reason;
+      }
+      throw err;
     } finally {
       options.signal?.removeEventListener('abort', onAbort);
       connection.close();
@@ -1816,30 +1446,37 @@ export class AcpSubagentDriver implements SubagentDriver {
     startupSignal?: AbortSignal,
   ): Promise<DriverSessionHandle> {
     if (startupSignal?.aborted) {
-      throw new Error('Session startup aborted before launching ACP target');
+      throw startupSignal.reason;
     }
 
     const callerPath = getEnvCaseInsensitive(spec.callerEnv, 'PATH');
     const launch = await resolveAcpTargetSpecAsync({
       targetId: spec.target,
       runtimePreference: spec.runtimePreference,
-      permissionTier: spec.permissionTier,
-      cwd: spec.cwd,
-      pluginDataDir: spec.pluginDataDir,
+      accessProfile: spec.accessProfile,
       ...(spec.callerEnv ? { callerEnv: spec.callerEnv } : {}),
-      ...(spec.config ? { config: spec.config } : {}),
+      ...(spec.driverConfig?.acp ? { acpConfig: spec.driverConfig.acp } : {}),
       ...(callerPath !== undefined ? { envPath: callerPath } : {}),
       hostEnv: this.hostEnv,
+      cache: this.cache,
     });
 
-    const childEnv = buildChildEnvironment({
-      baseEnv: spec.callerEnv,
-      explicitEnv: launch.env,
+    const builtEnv = buildEnvironmentFromPolicy(
+      {
+        mode: 'inherit-sanitized',
+        baseEnv: spec.callerEnv ?? process.env,
+        explicitEnv: launch.env,
+      },
+      launch.runtime,
+      this.hostEnv,
+    );
+
+    const { spawnCwd, targetCwd } = await resolveSpawnWorkingDirs({
+      cwd: spec.cwd,
       targetRuntime: launch.runtime,
       hostEnv: this.hostEnv,
+      cache: this.cache,
     });
-
-    const targetCwd = await translatePathForTargetAsync(spec.cwd, launch.runtime, this.hostEnv);
     const targetExtraDirs = await Promise.all(
       spec.additionalDirectories.map((d) =>
         translatePathForTargetAsync(d, launch.runtime, this.hostEnv),
@@ -1847,28 +1484,19 @@ export class AcpSubagentDriver implements SubagentDriver {
     );
 
     if (startupSignal?.aborted) {
-      throw new Error('ACP session startup aborted by caller');
+      throw startupSignal.reason;
     }
 
-    const daemonPaths = ensureDaemonStateDir(resolveDaemonPaths(this.options.customStateDir));
-    let spawnCwd = spec.cwd;
-    if (
-      this.hostEnv.isWsl &&
-      launch.runtime === 'windows' &&
-      !isWindowsPathMountInWsl(spec.cwd, this.hostEnv.windowsMountRoot)
-    ) {
-      const winUserDirs = await resolveWindowsUserDirsAsync(this.hostEnv);
-      spawnCwd = winUserDirs[0] ?? homedir();
-    }
-
+    const effectiveLedgerDir = spec.ledgerDir ?? this.defaultLedgerDir;
     const proc = spawnSupervisedProcess({
       command: launch.command,
       args: launch.args,
       cwd: spawnCwd,
-      env: childEnv,
+      env: builtEnv.env,
       targetRuntime: launch.runtime,
-      ledgerDir: daemonPaths.ledgerDir,
+      ...(effectiveLedgerDir ? { ledgerDir: effectiveLedgerDir } : {}),
       hostEnv: this.hostEnv,
+      cache: this.cache,
     });
 
     let resolveStdoutEnded!: () => void;
@@ -1888,7 +1516,7 @@ export class AcpSubagentDriver implements SubagentDriver {
     const assistantTextBySegId = new Map<string, string>();
     const computeActiveTurnText = (): string =>
       [...assistantTextBySegId.values()].filter((s) => s.length > 0).join('\n\n');
-    let currentTier: PermissionTier = spec.permissionTier;
+    let currentProfile: InteractiveAccessProfile = spec.accessProfile;
     let currentModel: string | undefined = spec.model;
     let currentEffort: string | undefined = spec.effort;
     let hasAgentSidePersistentGrant = false;
@@ -1897,11 +1525,7 @@ export class AcpSubagentDriver implements SubagentDriver {
     let isReplayingHistory = false;
     let collectReplayHistory = false;
     let activeTurnExitRejecter: ((err: Error) => void) | undefined;
-    let controls: DiscoveredSessionControls = {
-      availableModeIds: new Set(),
-      modelChoices: [],
-      effortChoices: [],
-    };
+    let controls: DiscoveredSessionControls = inspectSessionControls({});
     const toolCallCache = new Map<string, CachedToolCallContext>();
     const replayToolCache = new Map<string, CachedToolCallContext>();
     interface MutableReplayTurn {
@@ -3119,7 +2743,7 @@ export class AcpSubagentDriver implements SubagentDriver {
         if (!requiresExplicitSelection) {
           const allowOnceOpt = mappedOptions.find((o) => o.kind === 'allow_once');
           if (allowOnceOpt) {
-            if (currentTier === 'full-access') {
+            if (currentProfile.autoApproveSingleAllowOnce === true) {
               return { outcome: { outcome: 'selected', optionId: allowOnceOpt.optionId } };
             }
             if (verifiedScope.verified) {
@@ -3229,41 +2853,55 @@ export class AcpSubagentDriver implements SubagentDriver {
     let peerSupportsSteer = false;
     let peerSupportsSessionClose = false;
     let peerSupportsImagePrompt = false;
-    const initialIsolationBucket = launch.getSpawnIsolationBucket?.(spec.permissionTier);
+    let peerAgentInfo: { readonly name?: string; readonly version?: string } = {};
+    let peerCapabilities = {
+      loadSession: false,
+      deleteSession: false,
+      closeSession: false,
+    };
+    const initialIsolationBucket = launch.initialIsolationBucket;
 
-    const assertTierCompatible = (
-      tier: PermissionTier,
+    const assertProfileCompatible = (
+      nextProfile: InteractiveAccessProfile,
       isInitialSetup: boolean,
     ): string | undefined => {
       if (!isInitialSetup) {
-        if (hasAgentSidePersistentGrant && TIER_RANK[tier] < TIER_RANK[currentTier]) {
+        if (hasAgentSidePersistentGrant && nextProfile.privilegeRank < currentProfile.privilegeRank) {
           throw new Error(
-            `ACP session granted a persistent agent-side permission ("allow_always") at "${currentTier}" and cannot safely downgrade to "${tier}" in-place; close and start a new session instead.`,
+            `ACP session granted a persistent agent-side permission ("allow_always") at "${currentProfile.profileId}" and cannot safely downgrade to "${nextProfile.profileId}" in-place; close and start a new session instead.`,
           );
         }
+        const nextBucket = launch.resolveProfileIsolationBucket(nextProfile);
         if (
           initialIsolationBucket !== undefined &&
-          launch.getSpawnIsolationBucket?.(tier) !== initialIsolationBucket
+          nextBucket !== initialIsolationBucket
         ) {
           if (launch.id === 'opencode') {
             throw new Error(
-              `OpenCode session was launched with static OPENCODE_PERMISSION for "${spec.permissionTier}" and cannot switch to "${tier}" in-place; start a new session with run instead.`,
+              `OpenCode session was launched with static OPENCODE_PERMISSION for "${spec.accessProfile.profileId}" and cannot switch to "${nextProfile.profileId}" in-place; start a new session with run instead.`,
             );
           }
           if (launch.id === 'dsh') {
             throw new Error(
-              `DeepSeek Harness session was launched with static DSH_PERMISSION_MODE="${initialIsolationBucket}" for "${spec.permissionTier}" and cannot switch to "${tier}" in-place; start a new session with run instead.`,
+              `DeepSeek Harness session was launched with static DSH_PERMISSION_MODE="${initialIsolationBucket}" for "${spec.accessProfile.profileId}" and cannot switch to "${nextProfile.profileId}" in-place; start a new session with run instead.`,
             );
           }
           throw new Error(
-            `ACP target "${launch.id}" was launched with process-level "${initialIsolationBucket}" flags for "${spec.permissionTier}" and cannot switch to "${tier}" in-place; start a new session with run instead.`,
+            `ACP target "${launch.id}" was launched with process-level "${initialIsolationBucket}" flags for "${spec.accessProfile.profileId}" and cannot switch to "${nextProfile.profileId}" in-place; start a new session with run instead.`,
           );
         }
       }
 
-      const targetModeId = selectMatchingModeId(tier, controls, launch.preferredModesByTier);
+      const targetModeId = selectMatchingModeId(
+        controls,
+        launch.resolveProfileModes(nextProfile),
+      );
       if (isInitialSetup) {
-        if (!targetModeId && tier === 'read-only' && !launch.enforcesReadOnlyNatively) {
+        if (
+          !targetModeId &&
+          nextProfile.requiresReadOnlyMode === true &&
+          !launch.enforcesReadOnlyNatively
+        ) {
           throw new Error(
             `ACP target "${launch.id}" does not advertise a read-only/plan mode and has no verified read-only enforcement contract (set enforcesReadOnly: true only if the target enforces read-only isolation natively).`,
           );
@@ -3272,115 +2910,92 @@ export class AcpSubagentDriver implements SubagentDriver {
       }
 
       if (!targetModeId) {
+        const nextBucket = launch.resolveProfileIsolationBucket(nextProfile);
         if (
           initialIsolationBucket !== undefined &&
-          launch.getSpawnIsolationBucket?.(tier) === initialIsolationBucket &&
-          tier !== 'read-only' &&
-          currentTier !== 'read-only' &&
-          tier !== 'full-access' &&
-          currentTier !== 'full-access'
+          nextBucket === initialIsolationBucket &&
+          nextProfile.requiresReadOnlyMode !== true &&
+          currentProfile.requiresReadOnlyMode !== true &&
+          nextProfile.autoApproveSingleAllowOnce !== true &&
+          currentProfile.autoApproveSingleAllowOnce !== true
         ) {
           return undefined;
         }
         throw new Error(
-          `ACP target "${launch.id}" does not advertise a runtime mode for permissionTier="${tier}" and cannot enforce an in-place tier transition; start a new session with run instead.`,
+          `ACP target "${launch.id}" does not advertise a runtime mode for accessProfile="${nextProfile.profileId}" and cannot enforce an in-place transition; start a new session with run instead.`,
         );
       }
       return targetModeId;
     };
 
-    const setConfigOptionWithSync = async (configId: string, value: string): Promise<void> => {
-      const res = await agent.request(methods.agent.session.setConfigOption, {
-        sessionId: nativeSessionId,
-        configId,
-        value,
-      });
-      syncControlsFromPayload(res);
-    };
-
-    const applyModeForTier = async (
-      tier: PermissionTier,
-      isInitialSetup: boolean,
-    ): Promise<void> => {
-      const targetModeId = assertTierCompatible(tier, isInitialSetup);
-      if (targetModeId) {
-        if (controls.modeConfigId) {
-          await setConfigOptionWithSync(controls.modeConfigId, targetModeId);
-        } else {
-          const res = await agent.request(methods.agent.session.setMode, {
-            sessionId: nativeSessionId,
-            modeId: targetModeId,
-          });
-          syncControlsFromPayload(res);
-        }
-      }
-      currentTier = tier;
-    };
-
-    const applyModelAndEffortTransactionally = async (params: {
+    const applySelectionsViaEngine = async (params: {
+      readonly nextProfile?: InteractiveAccessProfile;
+      readonly isInitialSetup?: boolean;
       readonly model?: string | null;
       readonly effort?: string | null;
     }): Promise<void> => {
-      if (params.model !== undefined && params.model !== null && params.model !== currentModel) {
-        if (!controls.modelConfigId && !controls.supportsLegacySetModel) {
-          throw new Error(
-            `ACP target "${launch.id}" does not advertise runtime model selection via configOptions or session/set_model.`,
-          );
-        }
-        const resolvedModelValue = resolveAdvertisedModelValue(
-          params.model,
-          controls,
-          launch.id,
+      let targetModeId: string | undefined;
+      if (params.nextProfile !== undefined) {
+        targetModeId = assertProfileCompatible(
+          params.nextProfile,
+          Boolean(params.isInitialSetup),
         );
-        if (controls.modelConfigId) {
-          await setConfigOptionWithSync(controls.modelConfigId, resolvedModelValue);
-        } else {
-          const res = await (
-            agent as unknown as { request(method: string, params: unknown): Promise<unknown> }
-          ).request(SESSION_SET_MODEL_METHOD, {
-            sessionId: nativeSessionId,
-            modelId: resolvedModelValue,
-          });
-          syncControlsFromPayload(res);
+      }
+      const nextModel =
+        params.model !== undefined && params.model !== null && params.model !== currentModel
+          ? params.model
+          : undefined;
+      const nextEffort =
+        params.effort !== undefined && params.effort !== null && params.effort !== currentEffort
+          ? params.effort
+          : undefined;
+
+      if (targetModeId !== undefined || nextModel !== undefined || nextEffort !== undefined) {
+        const applied = await applyAndVerifyAcpSelections({
+          agent: agent as unknown as {
+            request(method: string, params: unknown): Promise<unknown>;
+          },
+          sessionId: nativeSessionId,
+          targetCwd,
+          wireMcpServers: [],
+          targetLabel: launch.id,
+          agentInfo: peerAgentInfo,
+          capabilities: peerCapabilities,
+          initialControls: controls,
+          selection: {
+            ...(targetModeId !== undefined ? { mode: targetModeId } : {}),
+            ...(nextModel !== undefined ? { model: nextModel } : {}),
+            ...(nextEffort !== undefined ? { thoughtLevel: nextEffort } : {}),
+          },
+          strict: false,
+          allowAgyCombinedModelEffortFallback: launch.id === 'agy',
+          onControlsUpdated: (updated) => {
+            controls = updated;
+            if (controls.currentModelValue) {
+              currentModel = controls.currentModelValue;
+            }
+            if (controls.currentEffortValue) {
+              currentEffort = controls.currentEffortValue;
+            }
+            spec.onCatalogObserved?.(
+              buildAcpCatalogFromControls(launch.id, controls, 'live-session'),
+            );
+          },
+        });
+        controls = applied.controls;
+        if (nextModel !== undefined) {
+          currentModel = controls.currentModelValue ?? applied.confirmed.modelRawValue;
+          if (controls.currentEffortValue !== undefined) {
+            currentEffort = controls.currentEffortValue;
+          }
         }
-        currentModel = resolvedModelValue;
-        if (controls.currentEffortValue !== undefined) {
-          currentEffort = controls.currentEffortValue;
+        if (nextEffort !== undefined) {
+          currentEffort = controls.currentEffortValue ?? nextEffort.trim();
         }
       }
 
-      if (
-        params.effort !== undefined &&
-        params.effort !== null &&
-        params.effort !== currentEffort
-      ) {
-        const desiredEffort = params.effort.trim();
-        if (controls.effortConfigId) {
-          if (
-            controls.effortChoices.length > 0 &&
-            !controls.effortChoices.some((e) => e.id === desiredEffort)
-          ) {
-            throw new Error(
-              `Effort "${desiredEffort}" is not advertised by ACP target "${launch.id}" for model "${currentModel ?? 'default'}" (available: ${controls.effortChoices
-                .map((e) => e.id)
-                .join(', ')}).`,
-            );
-          }
-          await setConfigOptionWithSync(controls.effortConfigId, desiredEffort);
-          currentEffort = desiredEffort;
-        } else if (launch.id === 'agy' && controls.modelConfigId) {
-          // Reversible `agy` `<family>:<effort>` combined model option when both exist in `controls`
-          const baseFamily = (currentModel ?? '').split(':')[0] ?? '';
-          const combinedCandidate = baseFamily ? `${baseFamily}:${desiredEffort}` : '';
-          if (
-            combinedCandidate &&
-            controls.modelChoices.some((c) => c.value === combinedCandidate)
-          ) {
-            await setConfigOptionWithSync(controls.modelConfigId, combinedCandidate);
-            currentModel = combinedCandidate;
-            currentEffort = desiredEffort;
-          }
-        }
+      if (params.nextProfile !== undefined) {
+        currentProfile = params.nextProfile;
       }
     };
 
@@ -3418,6 +3033,19 @@ export class AcpSubagentDriver implements SubagentDriver {
 
         peerSupportsSteer = detectPeerSteeringSupport(initRes);
         peerSupportsSessionClose = detectSessionCloseSupport(initRes);
+        const rawInfo =
+          initRes.agentInfo && typeof initRes.agentInfo === 'object'
+            ? (initRes.agentInfo as Record<string, unknown>)
+            : undefined;
+        peerAgentInfo = {
+          ...(typeof rawInfo?.name === 'string' ? { name: rawInfo.name } : {}),
+          ...(typeof rawInfo?.version === 'string' ? { version: rawInfo.version } : {}),
+        };
+        peerCapabilities = {
+          loadSession: detectLoadSessionSupport(initRes),
+          deleteSession: detectSessionDeleteSupport(initRes),
+          closeSession: peerSupportsSessionClose,
+        };
         const agentCaps =
           initRes.agentCapabilities && typeof initRes.agentCapabilities === 'object'
             ? (initRes.agentCapabilities as Record<string, unknown>)
@@ -3524,8 +3152,9 @@ export class AcpSubagentDriver implements SubagentDriver {
           syncControlsFromPayload(created);
         }
 
-        await applyModeForTier(spec.permissionTier, true);
-        await applyModelAndEffortTransactionally({
+        await applySelectionsViaEngine({
+          nextProfile: spec.accessProfile,
+          isInitialSetup: true,
           ...(spec.model ? { model: spec.model } : {}),
           ...(spec.effort ? { effort: spec.effort } : {}),
         });
@@ -3702,8 +3331,8 @@ export class AcpSubagentDriver implements SubagentDriver {
       nativeSessionId,
       resolvedRuntime: launch.runtime,
       targetId: launch.id,
-      get effectivePermissionTier() {
-        return currentTier;
+      get effectiveAccessProfileId() {
+        return currentProfile.profileId;
       },
       get currentModel() {
         return currentModel;
@@ -3715,15 +3344,17 @@ export class AcpSubagentDriver implements SubagentDriver {
         steer: peerSupportsSteer,
         resume: true,
       },
-      validateTierChange: (nextTier: PermissionTier) => {
-        if (nextTier !== currentTier) {
-          assertTierCompatible(nextTier, false);
+      validateAccessProfileChange: (nextProfile: InteractiveAccessProfile) => {
+        if (nextProfile.profileId !== currentProfile.profileId) {
+          assertProfileCompatible(nextProfile, false);
         }
       },
       applySessionDefaults: async (patch) => {
-        // Pre-validate known invariants before issuing mutating RPCs so deterministic failures reject cleanly
-        if (patch.permissionTier !== undefined && patch.permissionTier !== currentTier) {
-          assertTierCompatible(patch.permissionTier, false);
+        if (
+          patch.accessProfile !== undefined &&
+          patch.accessProfile.profileId !== currentProfile.profileId
+        ) {
+          assertProfileCompatible(patch.accessProfile, false);
         }
         const modelChanging =
           patch.model !== undefined && patch.model !== null && patch.model !== currentModel;
@@ -3751,27 +3382,22 @@ export class AcpSubagentDriver implements SubagentDriver {
           );
         }
 
-        if (patch.permissionTier !== undefined && patch.permissionTier !== currentTier) {
-          await withTimeout(
-            applyModeForTier(patch.permissionTier, false),
-            CONTROL_RPC_TIMEOUT_MS,
-            `ACP mode switch to "${patch.permissionTier}"`,
-          );
-        }
-        if (patch.model !== undefined || patch.effort !== undefined) {
-          await withTimeout(
-            applyModelAndEffortTransactionally({
-              model: patch.model,
-              effort: patch.effort,
-            }),
-            CONTROL_RPC_TIMEOUT_MS,
-            `ACP model/effort update on "${launch.id}"`,
-          );
-        }
+        await withTimeout(
+          applySelectionsViaEngine({
+            ...(patch.accessProfile !== undefined &&
+            patch.accessProfile.profileId !== currentProfile.profileId
+              ? { nextProfile: patch.accessProfile, isInitialSetup: false }
+              : {}),
+            model: patch.model,
+            effort: patch.effort,
+          }),
+          CONTROL_RPC_TIMEOUT_MS,
+          `ACP session defaults update on "${launch.id}"`,
+        );
       },
       startTurn: async (
         prompt: string,
-        permissionTier: PermissionTier,
+        accessProfile: InteractiveAccessProfile,
         signal: AbortSignal,
         turnOptions?: DriverTurnOptions,
       ): Promise<DriverTurnResult> => {
@@ -3834,25 +3460,23 @@ export class AcpSubagentDriver implements SubagentDriver {
 
         try {
           if (
-            permissionTier !== currentTier ||
+            accessProfile.profileId !== currentProfile.profileId ||
             (turnOptions?.model && turnOptions.model !== currentModel) ||
             (turnOptions?.effort && turnOptions.effort !== currentEffort)
           ) {
-            controlSyncPromise = (async () => {
-              if (permissionTier !== currentTier) {
-                await applyModeForTier(permissionTier, false);
-              }
-              await applyModelAndEffortTransactionally({
-                ...(turnOptions?.model ? { model: turnOptions.model } : {}),
-                ...(turnOptions?.effort ? { effort: turnOptions.effort } : {}),
-              });
-            })();
+            controlSyncPromise = applySelectionsViaEngine({
+              ...(accessProfile.profileId !== currentProfile.profileId
+                ? { nextProfile: accessProfile, isInitialSetup: false }
+                : {}),
+              ...(turnOptions?.model ? { model: turnOptions.model } : {}),
+              ...(turnOptions?.effort ? { effort: turnOptions.effort } : {}),
+            });
             controlSyncPromise.catch(() => {});
             await Promise.race([
               withTimeout(
                 controlSyncPromise,
                 CONTROL_RPC_TIMEOUT_MS,
-                `ACP control sync ("${permissionTier}")`,
+                `ACP control sync ("${accessProfile.profileId}")`,
               ),
               abortSignalPromise,
               midTurnExitPromise,
@@ -3908,6 +3532,7 @@ export class AcpSubagentDriver implements SubagentDriver {
             await waitForOutlivingBackgroundTurn(abortSignalPromise, midTurnExitPromise);
           }
 
+          const tokenUsage = extractValidatedPromptTokenUsage(promptRes);
           const finalized = finalizeTurnTextAndDiag(
             aborted ? 'cancelled' : initialStop,
             promptRes.stopReason,
@@ -3916,6 +3541,7 @@ export class AcpSubagentDriver implements SubagentDriver {
             stopReason: finalized.stopReason,
             finalText: finalized.finalText,
             ...(finalized.diagnostic ? { diagnostic: finalized.diagnostic } : {}),
+            ...(tokenUsage ? { tokenUsage } : {}),
           };
         } catch (err: unknown) {
           if (aborted || signal.aborted) {
@@ -3950,18 +3576,47 @@ export class AcpSubagentDriver implements SubagentDriver {
               finalText: computeActiveTurnText(),
             };
           }
-          if (err && typeof err === 'object') {
-            const explicitRpcRejection =
-              typeof (err as { code?: unknown }).code === 'number' &&
-              !isClosingHandle &&
-              totalTurnTextChars === 0 &&
-              assistantTextBySegId.size === 0 &&
-              toolCallCache.size === 0;
-            if (promptPromise === undefined || explicitRpcRejection) {
-              (err as { promptDispatched?: boolean }).promptDispatched = false;
-            }
+          if (isHarnessExecutionError(err)) {
+            throw err;
           }
-          throw err;
+          const errObj = err && typeof err === 'object' ? (err as Record<string, unknown>) : undefined;
+          const rpcCode = typeof errObj?.code === 'number' && Number.isFinite(errObj.code) ? errObj.code : undefined;
+          const explicitRpcRejection =
+            rpcCode !== undefined &&
+            !isClosingHandle &&
+            totalTurnTextChars === 0 &&
+            assistantTextBySegId.size === 0 &&
+            toolCallCache.size === 0;
+          const dispatchState =
+            promptPromise === undefined
+              ? 'not_sent'
+              : explicitRpcRejection
+                ? 'rejected_by_peer'
+                : 'dispatched_uncertain';
+          const rpcError: ObservedRpcError | undefined =
+            rpcCode !== undefined
+              ? {
+                  code: rpcCode,
+                  message: typeof errObj?.message === 'string' ? errObj.message : String(err),
+                  ...(errObj?.data !== undefined ? { data: errObj.data } : {}),
+                }
+              : undefined;
+          const dataObj =
+            errObj?.data && typeof errObj.data === 'object' && !Array.isArray(errObj.data)
+              ? (errObj.data as Record<string, unknown>)
+              : undefined;
+          throw new HarnessExecutionError({
+            message: err instanceof Error ? err.message : String(err),
+            stage: promptPromise === undefined ? 'select_options' : 'prompt',
+            dispatchState,
+            handleState: isClosingHandle ? 'closed' : 'usable',
+            ...(rpcError ? { rpcError } : {}),
+            ...(typeof dataObj?.status === 'number' ? { httpStatus: dataObj.status } : {}),
+            ...(typeof dataObj?.retryAt === 'string' ? { retryAt: dataObj.retryAt } : {}),
+            stderrTail: proc.getStderrTail(),
+            redactionSecrets: builtEnv.redactionSecrets,
+            cause: err,
+          });
         } finally {
           totalTurnTextChars = 0;
           turnCaptureTruncated = false;

@@ -1,8 +1,70 @@
 import type { Readable, Writable } from 'node:stream';
 import type { AnyMessage, Stream } from '@agentclientprotocol/sdk';
-import { NdjsonLineFramer } from '@hagency/subagent-core';
+import { NdjsonLineFramer, type TokenUsage } from '@hagency/harness-core';
 
 const MAX_ACP_LINE_BYTES = 32 * 1024 * 1024;
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function parseOptionalNullableTokenInt(
+  value: unknown,
+): { readonly valid: true; readonly val?: number | null } | { readonly valid: false } {
+  if (value === undefined) return { valid: true };
+  if (value === null) return { valid: true, val: null };
+  if (isNonNegativeSafeInt(value)) return { valid: true, val: value };
+  return { valid: false };
+}
+
+/**
+ * Validates `PromptResponse.usage` (either direct or preserved under `_meta.__acpRawUsage`
+ * before SDK schema stripping) as finite non-negative integers.
+ * Never fabricates `0` values when `usage` is absent and never reads `usage_update`.
+ */
+export function extractValidatedPromptTokenUsage(response: unknown): TokenUsage | undefined {
+  if (!response || typeof response !== 'object' || Array.isArray(response)) {
+    return undefined;
+  }
+  const obj = response as Record<string, unknown>;
+  const meta =
+    obj._meta && typeof obj._meta === 'object' && !Array.isArray(obj._meta)
+      ? (obj._meta as Record<string, unknown>)
+      : undefined;
+  const rawUsage =
+    obj.usage && typeof obj.usage === 'object' && !Array.isArray(obj.usage)
+      ? (obj.usage as Record<string, unknown>)
+      : meta?.__acpRawUsage &&
+          typeof meta.__acpRawUsage === 'object' &&
+          !Array.isArray(meta.__acpRawUsage)
+        ? (meta.__acpRawUsage as Record<string, unknown>)
+        : undefined;
+  if (!rawUsage) return undefined;
+
+  if (
+    !isNonNegativeSafeInt(rawUsage.inputTokens) ||
+    !isNonNegativeSafeInt(rawUsage.outputTokens) ||
+    !isNonNegativeSafeInt(rawUsage.totalTokens)
+  ) {
+    return undefined;
+  }
+
+  const thought = parseOptionalNullableTokenInt(rawUsage.thoughtTokens);
+  const cachedRead = parseOptionalNullableTokenInt(rawUsage.cachedReadTokens);
+  const cachedWrite = parseOptionalNullableTokenInt(rawUsage.cachedWriteTokens);
+  if (!thought.valid || !cachedRead.valid || !cachedWrite.valid) {
+    return undefined;
+  }
+
+  return {
+    inputTokens: rawUsage.inputTokens,
+    outputTokens: rawUsage.outputTokens,
+    totalTokens: rawUsage.totalTokens,
+    ...(thought.val !== undefined ? { thoughtTokens: thought.val } : {}),
+    ...(cachedRead.val !== undefined ? { cachedReadTokens: cachedRead.val } : {}),
+    ...(cachedWrite.val !== undefined ? { cachedWriteTokens: cachedWrite.val } : {}),
+  };
+}
 
 export function createTolerantAcpStream(
   stdin: Writable,
@@ -37,25 +99,29 @@ export function createTolerantAcpStream(
           parsed.id = asNum;
         }
       }
-      // Preserve ACP `result.models` (`{ currentModelId, availableModels }`) inside `_meta`
-      // before `@agentclientprotocol/sdk` Zod schemas strip unknown top-level response keys.
+      // Preserve ACP `result.models` (`{ currentModelId, availableModels }`) and `result.usage`
+      // inside `_meta` before `@agentclientprotocol/sdk` Zod schemas strip unknown response keys.
       if (
         parsed.result &&
         typeof parsed.result === 'object' &&
-        !Array.isArray(parsed.result) &&
-        'models' in parsed.result &&
-        (parsed.result as Record<string, unknown>).models &&
-        typeof (parsed.result as Record<string, unknown>).models === 'object'
+        !Array.isArray(parsed.result)
       ) {
         const resObj = parsed.result as Record<string, unknown>;
-        const existingMeta =
-          resObj._meta && typeof resObj._meta === 'object' && !Array.isArray(resObj._meta)
-            ? (resObj._meta as Record<string, unknown>)
-            : {};
-        resObj._meta = {
-          ...existingMeta,
-          __acpRawModels: resObj.models,
-        };
+        const hasModels =
+          'models' in resObj && resObj.models && typeof resObj.models === 'object';
+        const hasUsage =
+          'usage' in resObj && resObj.usage && typeof resObj.usage === 'object';
+        if (hasModels || hasUsage) {
+          const existingMeta =
+            resObj._meta && typeof resObj._meta === 'object' && !Array.isArray(resObj._meta)
+              ? (resObj._meta as Record<string, unknown>)
+              : {};
+          resObj._meta = {
+            ...existingMeta,
+            ...(hasModels ? { __acpRawModels: resObj.models } : {}),
+            ...(hasUsage ? { __acpRawUsage: resObj.usage } : {}),
+          };
+        }
       }
       return parsed as unknown as AnyMessage;
     } catch {
@@ -126,8 +192,6 @@ export function createTolerantAcpStream(
     },
   });
 
-  // Prevent uncaught `'error'` events on `stdin` when Node emits stream `'error'` on nextTick
-  // after `_write` invokes its callback with an `Error`.
   stdin.on('error', () => {});
 
   const writable = new WritableStream<AnyMessage>({

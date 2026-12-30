@@ -1,23 +1,26 @@
 import { statSync } from 'node:fs';
 import { dirname, join, win32 } from 'node:path';
 import {
+  deriveBuiltinAcpProfileDefaults,
   detectHostEnvironment,
   findBinaryCandidatesAsync,
   getCachedExecutableVersion,
   getEnvCaseInsensitive,
-  loadSubagentConfig,
+  isAutoReviewAccessProfile,
   resolveCallerHomeDir,
   selectCandidateByPreference,
   translatePathForTargetAsync,
-  type AcpTargetConfig,
+  type AcpCustomTargetSpec,
+  type AcpInteractiveDriverInput,
+  type BuiltinAcpProfileDefaults,
   type CandidateBinary,
+  type HarnessRuntimeCache,
   type HostEnvironment,
-  type PermissionTier,
+  type InteractiveAccessProfile,
   type ResolvedRuntime,
   type RuntimePreference,
-  type SubagentGlobalConfig,
   type TargetDescriptor,
-} from '@hagency/subagent-core';
+} from '@hagency/harness-core';
 
 export interface BuiltinAcpPreset {
   readonly id: string;
@@ -26,54 +29,23 @@ export interface BuiltinAcpPreset {
   readonly baseArgs: readonly string[];
   readonly description: string;
   readonly enforcesReadOnlyNatively: boolean;
-  readonly preferredModesByTier?: Readonly<Record<PermissionTier, readonly string[]>>;
-  getSpawnIsolationBucket?(tier: PermissionTier): string;
-  buildLaunchOverrides?(tier: PermissionTier): {
-    readonly extraArgs?: readonly string[];
-    readonly extraEnv?: Readonly<Record<string, string>>;
-  };
+  deriveProfileDefaults(profile: InteractiveAccessProfile): BuiltinAcpProfileDefaults;
 }
 
-const OPENCODE_READ_ONLY_PERMISSION = JSON.stringify({
-  '*': 'deny',
-  read: 'allow',
-  glob: 'allow',
-  grep: 'allow',
-  list: 'allow',
-  question: 'allow',
-  todoread: 'allow',
-});
+const DEFAULT_ACP_DRIVER_INPUT: AcpInteractiveDriverInput = {
+  runtime: 'auto',
+  targets: {},
+};
 
-const OPENCODE_ASK_MUTATIONS_PERMISSION = JSON.stringify({
-  '*': 'ask',
-  read: 'allow',
-  glob: 'allow',
-  grep: 'allow',
-  list: 'allow',
-  question: 'allow',
-  todoread: 'allow',
-  todowrite: 'allow',
-});
-
-const OPENCODE_FULL_ACCESS_PERMISSION = JSON.stringify({
-  '*': 'allow',
-  question: 'allow',
-});
-
-export function getOpenCodePermissionBucket(
-  tier: PermissionTier,
-): 'read-only' | 'ask' | 'full-access' {
-  if (tier === 'read-only') return 'read-only';
-  if (tier === 'full-access') return 'full-access';
-  return 'ask';
-}
-
-export function getDshPermissionMode(
-  tier: PermissionTier,
-): 'read-only' | 'workspace-write' | 'danger-full-access' {
-  if (tier === 'read-only') return 'read-only';
-  if (tier === 'full-access') return 'danger-full-access';
-  return 'workspace-write';
+function requirePresetDefaults(
+  presetId: string,
+  profile: InteractiveAccessProfile,
+): BuiltinAcpProfileDefaults {
+  return (
+    deriveBuiltinAcpProfileDefaults(presetId, profile) ?? {
+      preferredModes: [],
+    }
+  );
 }
 
 const BUILTIN_ACP_PRESETS: readonly BuiltinAcpPreset[] = [
@@ -84,24 +56,7 @@ const BUILTIN_ACP_PRESETS: readonly BuiltinAcpPreset[] = [
     baseArgs: ['acp', '--stdio'],
     description: 'Google Antigravity CLI native ACP server (`agy acp --stdio`).',
     enforcesReadOnlyNatively: false,
-    preferredModesByTier: {
-      'read-only': ['plan', 'read-only'],
-      'workspace-write': ['auto', 'default', 'workspace-write'],
-      'auto-review': ['accept-edits', 'auto'],
-      'full-access': ['accept-edits', 'auto'],
-    },
-    getSpawnIsolationBucket(tier) {
-      return tier === 'full-access' ? 'dangerously-skip-permissions' : 'sandbox';
-    },
-    buildLaunchOverrides(tier) {
-      const extraEnv = {
-        AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
-      };
-      if (tier === 'full-access') {
-        return { extraArgs: ['--dangerously-skip-permissions'], extraEnv };
-      }
-      return { extraArgs: ['--sandbox'], extraEnv };
-    },
+    deriveProfileDefaults: (profile) => requirePresetDefaults('agy', profile),
   },
   {
     id: 'dsh',
@@ -111,22 +66,7 @@ const BUILTIN_ACP_PRESETS: readonly BuiltinAcpPreset[] = [
     description:
       'DeepSeek Harness native ACP v1 profile (`dsh --profile acp`) with DSH_PERMISSION_MODE isolation.',
     enforcesReadOnlyNatively: true,
-    preferredModesByTier: {
-      'read-only': ['read-only', 'plan'],
-      'workspace-write': ['auto', 'workspace-write', 'default'],
-      'auto-review': ['auto', 'accept-edits'],
-      'full-access': ['danger-full-access', 'full-access', 'auto'],
-    },
-    getSpawnIsolationBucket(tier) {
-      return getDshPermissionMode(tier);
-    },
-    buildLaunchOverrides(tier) {
-      return {
-        extraEnv: {
-          DSH_PERMISSION_MODE: getDshPermissionMode(tier),
-        },
-      };
-    },
+    deriveProfileDefaults: (profile) => requirePresetDefaults('dsh', profile),
   },
   {
     id: 'opencode',
@@ -135,25 +75,7 @@ const BUILTIN_ACP_PRESETS: readonly BuiltinAcpPreset[] = [
     baseArgs: ['acp'],
     description: 'OpenCode CLI ACP server (`opencode acp`) with OPENCODE_PERMISSION enforcement.',
     enforcesReadOnlyNatively: true,
-    preferredModesByTier: {
-      'read-only': ['plan'],
-      'workspace-write': ['build'],
-      'auto-review': ['build'],
-      'full-access': ['build'],
-    },
-    getSpawnIsolationBucket(tier) {
-      return getOpenCodePermissionBucket(tier);
-    },
-    buildLaunchOverrides(tier) {
-      const bucket = getOpenCodePermissionBucket(tier);
-      if (bucket === 'read-only') {
-        return { extraEnv: { OPENCODE_PERMISSION: OPENCODE_READ_ONLY_PERMISSION } };
-      }
-      if (bucket === 'full-access') {
-        return { extraEnv: { OPENCODE_PERMISSION: OPENCODE_FULL_ACCESS_PERMISSION } };
-      }
-      return { extraEnv: { OPENCODE_PERMISSION: OPENCODE_ASK_MUTATIONS_PERMISSION } };
-    },
+    deriveProfileDefaults: (profile) => requirePresetDefaults('opencode', profile),
   },
   {
     id: 'codex-acp',
@@ -162,23 +84,7 @@ const BUILTIN_ACP_PRESETS: readonly BuiltinAcpPreset[] = [
     baseArgs: [],
     description: 'Extra @agentclientprotocol/codex-acp stdio server.',
     enforcesReadOnlyNatively: true,
-    preferredModesByTier: {
-      'read-only': ['read-only'],
-      'workspace-write': ['workspace-write'],
-      'auto-review': ['agent', 'workspace-write'],
-      'full-access': ['agent-full-access'],
-    },
-    buildLaunchOverrides(tier) {
-      const initialMode =
-        tier === 'read-only'
-          ? 'read-only'
-          : tier === 'workspace-write'
-            ? 'workspace-write'
-            : tier === 'auto-review'
-              ? 'agent'
-              : 'agent-full-access';
-      return { extraEnv: { INITIAL_AGENT_MODE: initialMode } };
-    },
+    deriveProfileDefaults: (profile) => requirePresetDefaults('codex-acp', profile),
   },
   {
     id: 'gemini',
@@ -187,14 +93,15 @@ const BUILTIN_ACP_PRESETS: readonly BuiltinAcpPreset[] = [
     baseArgs: ['--experimental-acp'],
     description: 'Gemini CLI experimental ACP server.',
     enforcesReadOnlyNatively: false,
-    preferredModesByTier: {
-      'read-only': ['plan', 'read-only'],
-      'workspace-write': ['default', 'auto', 'workspace-write'],
-      'auto-review': ['auto_edit', 'accept-edits', 'auto'],
-      'full-access': ['yolo', 'full-access'],
-    },
+    deriveProfileDefaults: (profile) => requirePresetDefaults('gemini', profile),
   },
 ];
+
+export const READ_ONLY_PROBE_PROFILE: InteractiveAccessProfile = {
+  profileId: 'read-only',
+  privilegeRank: 0,
+  requiresReadOnlyMode: true,
+};
 
 export interface ResolvedAcpLaunchSpec {
   readonly id: string;
@@ -204,16 +111,13 @@ export interface ResolvedAcpLaunchSpec {
   readonly runtime: ResolvedRuntime;
   readonly env: Readonly<Record<string, string>>;
   readonly enforcesReadOnlyNatively: boolean;
-  readonly preferredModesByTier?: Readonly<Record<PermissionTier, readonly string[]>>;
-  getSpawnIsolationBucket?(tier: PermissionTier): string;
+  readonly initialIsolationBucket?: string;
+  resolveProfileModes(profile: InteractiveAccessProfile): readonly string[];
+  resolveProfileIsolationBucket(profile: InteractiveAccessProfile): string | undefined;
 }
 
 const WINDOWS_APPS_PATH_RE = /[/\\]WindowsApps[/\\]/i;
 const GIT_BASH_CACHE_TTL_MS = 120_000;
-const gitBashDiscoveryCache = new Map<
-  string,
-  { readonly resolvedPath: string | undefined; readonly expiresAt: number }
->();
 
 function isRegularNonAliasFile(filePath: string): boolean {
   if (WINDOWS_APPS_PATH_RE.test(filePath)) return false;
@@ -228,21 +132,21 @@ export async function resolveWindowsGitBashPathAsync(options: {
   readonly hostEnv: HostEnvironment;
   readonly envPath: string;
   readonly homeDir: string;
+  readonly cache?: HarnessRuntimeCache;
 }): Promise<string | undefined> {
-  const { hostEnv, envPath, homeDir } = options;
+  const { hostEnv, envPath, homeDir, cache } = options;
   if (hostEnv.platform !== 'win32' && !hostEnv.isWsl) return undefined;
 
-  const cacheKey = `${hostEnv.platform}::${hostEnv.windowsMountRoot}::${envPath}::${homeDir}`;
-  const now = Date.now();
-  const cached = gitBashDiscoveryCache.get(cacheKey);
-  if (cached && now < cached.expiresAt) {
+  const cacheKey = `git-bash::${hostEnv.platform}::${hostEnv.windowsMountRoot}::${envPath}::${homeDir}`;
+  const cached = cache?.getCustom<{ readonly resolvedPath: string | undefined }>(cacheKey);
+  if (cached !== undefined) {
     return cached.resolvedPath;
   }
 
   const candidateHostPaths: string[] = [];
-  const gitBins = await findBinaryCandidatesAsync('git', hostEnv, envPath, 'windows', homeDir).catch(
-    () => [] as CandidateBinary[],
-  );
+  const gitBins = await findBinaryCandidatesAsync('git', hostEnv, envPath, 'windows', homeDir, {
+    ...(cache ? { cache } : {}),
+  }).catch(() => [] as CandidateBinary[]);
   for (const g of gitBins) {
     if (g.runtime !== 'windows') continue;
     const sepJoin = hostEnv.platform === 'win32' ? win32.join : join;
@@ -273,7 +177,9 @@ export async function resolveWindowsGitBashPathAsync(options: {
       );
     }
     for (const winUserDir of hostEnv.windowsUserDirs) {
-      candidateHostPaths.push(join(winUserDir, 'AppData', 'Local', 'Programs', 'Git', 'bin', 'bash.exe'));
+      candidateHostPaths.push(
+        join(winUserDir, 'AppData', 'Local', 'Programs', 'Git', 'bin', 'bash.exe'),
+      );
     }
   }
 
@@ -284,10 +190,7 @@ export async function resolveWindowsGitBashPathAsync(options: {
       break;
     }
   }
-  gitBashDiscoveryCache.set(cacheKey, {
-    resolvedPath,
-    expiresAt: now + GIT_BASH_CACHE_TTL_MS,
-  });
+  cache?.setCustom(cacheKey, { resolvedPath }, GIT_BASH_CACHE_TTL_MS);
   return resolvedPath;
 }
 
@@ -316,6 +219,7 @@ async function enrichOpenCodeWindowsLaunchSpecAsync(
   envPath: string,
   homeDir: string,
   callerEnv?: Readonly<Record<string, string>>,
+  cache?: HarnessRuntimeCache,
 ): Promise<ResolvedAcpLaunchSpec> {
   if (!looksLikeOpenCodeBinary(spec) || spec.runtime !== 'windows') return spec;
 
@@ -352,6 +256,7 @@ async function enrichOpenCodeWindowsLaunchSpecAsync(
         hostEnv,
         envPath,
         homeDir,
+        ...(cache ? { cache } : {}),
       })
     : undefined;
 
@@ -371,34 +276,60 @@ async function enrichOpenCodeWindowsLaunchSpecAsync(
   };
 }
 
+function genericFallbackModesForProfile(profile: InteractiveAccessProfile): readonly string[] {
+  if (profile.requiresReadOnlyMode) {
+    return ['read-only', 'plan', 'readonly', 'ask'];
+  }
+  if (profile.autoApproveSingleAllowOnce) {
+    return ['agent-full-access', 'danger-full-access', 'full-access', 'yolo'];
+  }
+  if (isAutoReviewAccessProfile(profile)) {
+    return ['agent', 'accept-edits', 'auto_edit', 'auto', 'build'];
+  }
+  return ['workspace-write', 'auto', 'build', 'code', 'default'];
+}
+
 function buildPresetLaunchSpec(
   preset: BuiltinAcpPreset,
   picked: CandidateBinary,
-  tier: PermissionTier,
+  accessProfile: InteractiveAccessProfile,
 ): ResolvedAcpLaunchSpec {
-  const overrides = preset.buildLaunchOverrides?.(tier);
+  const derived = preset.deriveProfileDefaults(accessProfile);
+  const extraArgs = accessProfile.launchOverrides?.extraArgs ?? derived.extraArgs ?? [];
+  const extraEnv = accessProfile.launchOverrides?.extraEnv ?? derived.extraEnv ?? {};
+  const initialBucket =
+    accessProfile.spawnIsolationBucket ?? derived.spawnIsolationBucket;
+
   return {
     id: preset.id,
     label: preset.label,
     command: picked.path,
-    args: [...preset.baseArgs, ...(overrides?.extraArgs ?? [])],
+    args: [...preset.baseArgs, ...extraArgs],
     runtime: picked.runtime,
-    env: overrides?.extraEnv ?? {},
+    env: extraEnv,
     enforcesReadOnlyNatively: preset.enforcesReadOnlyNatively,
-    ...(preset.preferredModesByTier ? { preferredModesByTier: preset.preferredModesByTier } : {}),
-    ...(preset.getSpawnIsolationBucket
-      ? { getSpawnIsolationBucket: (t: PermissionTier) => preset.getSpawnIsolationBucket!(t) }
-      : {}),
+    ...(initialBucket !== undefined ? { initialIsolationBucket: initialBucket } : {}),
+    resolveProfileModes(p: InteractiveAccessProfile): readonly string[] {
+      const pDerived = preset.deriveProfileDefaults(p);
+      return [
+        ...(p.preferredModes ?? pDerived.preferredModes),
+        ...genericFallbackModesForProfile(p),
+      ];
+    },
+    resolveProfileIsolationBucket(p: InteractiveAccessProfile): string | undefined {
+      return p.spawnIsolationBucket ?? preset.deriveProfileDefaults(p).spawnIsolationBucket;
+    },
   };
 }
 
 async function resolveConfiguredTargetAsync(
   id: string,
-  cfg: AcpTargetConfig,
+  cfg: AcpCustomTargetSpec,
   preference: RuntimePreference,
   hostEnv: HostEnvironment,
   envPath: string,
   homeDir: string,
+  cache?: HarnessRuntimeCache,
 ): Promise<ResolvedAcpLaunchSpec | undefined> {
   const candidates = await findBinaryCandidatesAsync(
     cfg.command,
@@ -406,6 +337,7 @@ async function resolveConfiguredTargetAsync(
     envPath,
     preference,
     homeDir,
+    cache ? { cache } : undefined,
   );
   const picked = selectCandidateByPreference(candidates, preference, hostEnv);
   if (!picked) return undefined;
@@ -417,16 +349,21 @@ async function resolveConfiguredTargetAsync(
     runtime: picked.runtime,
     env: cfg.env ?? {},
     enforcesReadOnlyNatively: cfg.enforcesReadOnly ?? false,
+    resolveProfileModes(p: InteractiveAccessProfile): readonly string[] {
+      return [...(p.preferredModes ?? []), ...genericFallbackModesForProfile(p)];
+    },
+    resolveProfileIsolationBucket(p: InteractiveAccessProfile): string | undefined {
+      return p.spawnIsolationBucket;
+    },
   };
 }
 
 export async function listAvailableAcpTargetsAsync(options: {
-  readonly cwd?: string;
-  readonly pluginDataDir?: string;
   readonly callerEnv?: Readonly<Record<string, string>>;
   readonly hostEnv?: HostEnvironment;
   readonly envPath?: string;
-  readonly config?: SubagentGlobalConfig;
+  readonly acpConfig?: AcpInteractiveDriverInput;
+  readonly cache?: HarnessRuntimeCache;
 }): Promise<TargetDescriptor[]> {
   const hostEnv = options.hostEnv ?? detectHostEnvironment();
   const envPath =
@@ -435,18 +372,13 @@ export async function listAvailableAcpTargetsAsync(options: {
       ? getEnvCaseInsensitive(options.callerEnv, 'PATH') ?? ''
       : process.env.PATH ?? process.env.Path ?? '');
   const homeDir = resolveCallerHomeDir(options.callerEnv);
-  const config =
-    options.config ??
-    loadSubagentConfig({
-      cwd: options.cwd,
-      pluginDataDir: options.pluginDataDir,
-      ...(options.callerEnv ? { env: options.callerEnv } : {}),
-    });
-  const pref = config.acp.runtime;
+  const acpConfig = options.acpConfig ?? DEFAULT_ACP_DRIVER_INPUT;
+  const pref = acpConfig.runtime;
+  const cache = options.cache;
 
-  const customEntries = Object.entries(config.acp.targets);
+  const customEntries = Object.entries(acpConfig.targets);
   const customIds = new Set(customEntries.map(([id]) => id));
-  const configuredDefaultId = config.acp.defaultTarget;
+  const configuredDefaultId = acpConfig.defaultTarget;
 
   const [customResults, presetResults] = await Promise.all([
     Promise.all(
@@ -458,6 +390,7 @@ export async function listAvailableAcpTargetsAsync(options: {
           hostEnv,
           envPath,
           homeDir,
+          cache,
         );
         const available = Boolean(resolved);
         const isConfiguredDefault = configuredDefaultId === id;
@@ -482,13 +415,20 @@ export async function listAvailableAcpTargetsAsync(options: {
         async (preset): Promise<TargetDescriptor> => {
           const nested = await Promise.all(
             preset.binaryNames.map((b) =>
-              findBinaryCandidatesAsync(b, hostEnv, envPath, pref, homeDir),
+              findBinaryCandidatesAsync(
+                b,
+                hostEnv,
+                envPath,
+                pref,
+                homeDir,
+                cache ? { cache } : undefined,
+              ),
             ),
           );
           const picked = selectCandidateByPreference(nested.flat(), pref, hostEnv);
           const available = Boolean(picked);
           const isConfiguredDefault = configuredDefaultId === preset.id;
-          const cachedVer = picked ? getCachedExecutableVersion(picked.path) : undefined;
+          const cachedVer = picked ? getCachedExecutableVersion(picked.path, cache) : undefined;
           return {
             id: preset.id,
             driver: 'acp',
@@ -537,13 +477,12 @@ export async function listAvailableAcpTargetsAsync(options: {
 export async function resolveAcpTargetSpecAsync(options: {
   readonly targetId?: string;
   readonly runtimePreference: RuntimePreference;
-  readonly permissionTier: PermissionTier;
-  readonly cwd?: string;
-  readonly pluginDataDir?: string;
+  readonly accessProfile: InteractiveAccessProfile;
   readonly callerEnv?: Readonly<Record<string, string>>;
   readonly envPath?: string;
   readonly hostEnv?: HostEnvironment;
-  readonly config?: SubagentGlobalConfig;
+  readonly acpConfig?: AcpInteractiveDriverInput;
+  readonly cache?: HarnessRuntimeCache;
 }): Promise<ResolvedAcpLaunchSpec> {
   const hostEnv = options.hostEnv ?? detectHostEnvironment();
   const envPath =
@@ -552,16 +491,11 @@ export async function resolveAcpTargetSpecAsync(options: {
       ? getEnvCaseInsensitive(options.callerEnv, 'PATH') ?? ''
       : process.env.PATH ?? process.env.Path ?? '');
   const homeDir = resolveCallerHomeDir(options.callerEnv);
-  const config =
-    options.config ??
-    loadSubagentConfig({
-      cwd: options.cwd,
-      pluginDataDir: options.pluginDataDir,
-      ...(options.callerEnv ? { env: options.callerEnv } : {}),
-    });
+  const acpConfig = options.acpConfig ?? DEFAULT_ACP_DRIVER_INPUT;
+  const cache = options.cache;
 
   const tryResolveById = async (id: string): Promise<ResolvedAcpLaunchSpec | undefined> => {
-    const customCfg = config.acp.targets[id];
+    const customCfg = acpConfig.targets[id];
     if (customCfg) {
       const resolvedCustom = await resolveConfiguredTargetAsync(
         id,
@@ -570,6 +504,7 @@ export async function resolveAcpTargetSpecAsync(options: {
         hostEnv,
         envPath,
         homeDir,
+        cache,
       );
       return resolvedCustom
         ? enrichOpenCodeWindowsLaunchSpecAsync(
@@ -578,6 +513,7 @@ export async function resolveAcpTargetSpecAsync(options: {
             envPath,
             homeDir,
             options.callerEnv,
+            cache,
           )
         : undefined;
     }
@@ -585,27 +521,35 @@ export async function resolveAcpTargetSpecAsync(options: {
     if (!preset) return undefined;
     const nested = await Promise.all(
       preset.binaryNames.map((b) =>
-        findBinaryCandidatesAsync(b, hostEnv, envPath, options.runtimePreference, homeDir),
+        findBinaryCandidatesAsync(
+          b,
+          hostEnv,
+          envPath,
+          options.runtimePreference,
+          homeDir,
+          cache ? { cache } : undefined,
+        ),
       ),
     );
     const picked = selectCandidateByPreference(nested.flat(), options.runtimePreference, hostEnv);
     if (!picked) return undefined;
     return enrichOpenCodeWindowsLaunchSpecAsync(
-      buildPresetLaunchSpec(preset, picked, options.permissionTier),
+      buildPresetLaunchSpec(preset, picked, options.accessProfile),
       hostEnv,
       envPath,
       homeDir,
       options.callerEnv,
+      cache,
     );
   };
 
-  const explicitTargetId = options.targetId ?? config.acp.defaultTarget;
+  const explicitTargetId = options.targetId ?? acpConfig.defaultTarget;
   if (explicitTargetId) {
-    const knownCustom = Boolean(config.acp.targets[explicitTargetId]);
+    const knownCustom = Boolean(acpConfig.targets[explicitTargetId]);
     const knownPreset = BUILTIN_ACP_PRESETS.some((p) => p.id === explicitTargetId);
     if (!knownCustom && !knownPreset) {
       throw new Error(
-        `Unknown ACP target "${explicitTargetId}". Call inspect(action="targets") to inspect available presets or add it to ~/.config/hagency/harness-plugins.json.`,
+        `Unknown ACP target "${explicitTargetId}". Call inspect(action="agents") to inspect available presets or add it to ~/.config/hagency/harness-plugins.json.`,
       );
     }
     const exact = await tryResolveById(explicitTargetId);
@@ -617,7 +561,7 @@ export async function resolveAcpTargetSpecAsync(options: {
     return exact;
   }
 
-  for (const id of Object.keys(config.acp.targets)) {
+  for (const id of Object.keys(acpConfig.targets)) {
     const found = await tryResolveById(id);
     if (found) return found;
   }

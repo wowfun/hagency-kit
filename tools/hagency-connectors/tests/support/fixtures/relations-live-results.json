@@ -1,0 +1,300 @@
+{
+  "execution": {
+    "backend": "opencode",
+    "version": "2.3.0",
+    "model": "deepseek/deepseek-flash",
+    "effort": "default"
+  },
+  "attempts": 12,
+  "failures": 0,
+  "note": "Synthetic three-case evidence-only comparison using current compact wire contract for both variants, not an end-to-end old-policy replay. Round 1 exposed a version replacement false positive; round 2 uses the corrected relation Skill. All attempts are included. Backend counters are reported verbatim; totalTokens may include cache and thought tokens.",
+  "rounds": [
+    {
+      "round": 1,
+      "rows": [
+        {
+          "caseId": "same-release",
+          "gold": "same-event",
+          "variant": "baseline-evidence",
+          "inputChars": 5323,
+          "state": "accepted",
+          "output": {
+            "pairs": [
+              {
+                "id": "p0",
+                "verdict": "same-event",
+                "reason": "Both reports center on the same Atlas Model One release with open weights and a public API; the second adds official access instructions.",
+                "evidence": [
+                  "Atlas released Model One with open weights and a public API.",
+                  "Atlas released Model One with open weights and a public API. The official announcement provides access instructions."
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "caseId": "same-release",
+          "gold": "same-event",
+          "variant": "compact",
+          "inputChars": 281,
+          "state": "accepted",
+          "output": {
+            "pairs": [
+              {
+                "id": "p0",
+                "verdict": "same-event",
+                "reason": "Both texts center on the identical Atlas Model One release with open weights and a public API; the second only adds announcement access details.",
+                "evidence": [
+                  "Atlas released Model One with open weights and a public API.",
+                  "Atlas released Model One with open weights and a public API. The official announcement provides access instructions."
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "caseId": "different-version",
+          "gold": "unrelated",
+          "variant": "baseline-evidence",
+          "inputChars": 5274,
+          "state": "accepted",
+          "output": {
+            "pairs": [
+              {
+                "id": "p0",
+                "verdict": "unrelated"
+              }
+            ]
+          }
+        },
+        {
+          "caseId": "different-version",
+          "gold": "unrelated",
+          "variant": "compact",
+          "inputChars": 232,
+          "state": "accepted",
+          "output": {
+            "pairs": [
+              {
+                "id": "p0",
+                "verdict": "direct-followup",
+                "reason": "Separate release event, but Model Two is explicitly presented as superseding the Model One release, directly tying it to that announcement.",
+                "evidence": [
+                  "Atlas released Model One with open weights.",
+                  "replacing the earlier Model One release."
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "caseId": "followup",
+          "gold": "direct-followup",
+          "variant": "baseline-evidence",
+          "inputChars": 5289,
+          "state": "accepted",
+          "output": {
+            "pairs": [
+              {
+                "id": "p0",
+                "verdict": "direct-followup",
+                "reason": "Right text is an independent evaluation targeting the specific Atlas Model One release described in the left text, not a separate announcement.",
+                "evidence": [
+                  "Atlas released Model One with open weights.",
+                  "An independent evaluation of the Atlas Model One release measured its inference speed and accuracy."
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "caseId": "followup",
+          "gold": "direct-followup",
+          "variant": "compact",
+          "inputChars": 247,
+          "state": "accepted",
+          "output": {
+            "pairs": [
+              {
+                "id": "p0",
+                "verdict": "direct-followup",
+                "reason": "a1 is a targeted independent evaluation of the specific Atlas Model One release announced in a0, not a separate occurrence.",
+                "evidence": [
+                  "Atlas released Model One with open weights.",
+                  "An independent evaluation of the Atlas Model One release measured its inference speed and accuracy."
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "variants": {
+        "baseline-evidence": {
+          "correct": 3,
+          "cases": 3,
+          "inputChars": 15886,
+          "usage": {
+            "inputTokens": 8204,
+            "outputTokens": 579,
+            "totalTokens": 19765,
+            "thoughtTokens": 230,
+            "cachedReadTokens": 10752
+          }
+        },
+        "compact": {
+          "correct": 2,
+          "cases": 3,
+          "inputChars": 760,
+          "usage": {
+            "inputTokens": 5756,
+            "outputTokens": 663,
+            "totalTokens": 16691,
+            "thoughtTokens": 1056,
+            "cachedReadTokens": 9216
+          }
+        }
+      }
+    },
+    {
+      "round": 2,
+      "rows": [
+        {
+          "caseId": "same-release",
+          "gold": "same-event",
+          "variant": "baseline-evidence",
+          "inputChars": 5323,
+          "state": "accepted",
+          "output": {
+            "pairs": [
+              {
+                "id": "p0",
+                "verdict": "same-event",
+                "reason": "Both center on the same concrete announcement: Atlas releasing Model One with open weights and a public API; a1 gives access details for it.",
+                "evidence": [
+                  "Atlas released Model One with open weights and a public API.",
+                  "Atlas released Model One with open weights and a public API. The official announcement provides access instructions."
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "caseId": "same-release",
+          "gold": "same-event",
+          "variant": "compact",
+          "inputChars": 281,
+          "state": "accepted",
+          "output": {
+            "pairs": [
+              {
+                "id": "p0",
+                "verdict": "same-event",
+                "reason": "Both texts report the same Atlas Model One release with open weights and a public API; the second adds access details to that same announcement.",
+                "evidence": [
+                  "Atlas released Model One with open weights and a public API.",
+                  "Atlas released Model One with open weights and a public API."
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "caseId": "different-version",
+          "gold": "unrelated",
+          "variant": "baseline-evidence",
+          "inputChars": 5274,
+          "state": "accepted",
+          "output": {
+            "pairs": [
+              {
+                "id": "p0",
+                "verdict": "unrelated"
+              }
+            ]
+          }
+        },
+        {
+          "caseId": "different-version",
+          "gold": "unrelated",
+          "variant": "compact",
+          "inputChars": 232,
+          "state": "accepted",
+          "output": {
+            "pairs": [
+              {
+                "id": "p0",
+                "verdict": "unrelated"
+              }
+            ]
+          }
+        },
+        {
+          "caseId": "followup",
+          "gold": "direct-followup",
+          "variant": "baseline-evidence",
+          "inputChars": 5289,
+          "state": "accepted",
+          "output": {
+            "pairs": [
+              {
+                "id": "p0",
+                "verdict": "direct-followup",
+                "reason": "a1 is an independent evaluation measuring the inference speed and accuracy of the same Atlas Model One release reported in a0.",
+                "evidence": [
+                  "Atlas released Model One with open weights.",
+                  "An independent evaluation of the Atlas Model One release measured its inference speed and accuracy."
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "caseId": "followup",
+          "gold": "direct-followup",
+          "variant": "compact",
+          "inputChars": 247,
+          "state": "accepted",
+          "output": {
+            "pairs": [
+              {
+                "id": "p0",
+                "verdict": "direct-followup",
+                "reason": "The second article is a targeted evaluation of the specific Atlas Model One release described in the first.",
+                "evidence": [
+                  "Atlas released Model One with open weights.",
+                  "An independent evaluation of the Atlas Model One release measured its inference speed and accuracy."
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "variants": {
+        "baseline-evidence": {
+          "correct": 3,
+          "cases": 3,
+          "inputChars": 15886,
+          "usage": {
+            "inputTokens": 8677,
+            "outputTokens": 733,
+            "totalTokens": 23701,
+            "thoughtTokens": 339,
+            "cachedReadTokens": 13952
+          }
+        },
+        "compact": {
+          "correct": 3,
+          "cases": 3,
+          "inputChars": 760,
+          "usage": {
+            "inputTokens": 5930,
+            "outputTokens": 544,
+            "totalTokens": 14925,
+            "thoughtTokens": 131,
+            "cachedReadTokens": 8320
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 
 [[package]]
@@ -500,7 +500,7 @@ wheels = [
 
 [[package]]
 name = "hagency-cli"
-version = "0.1.0"
+version = "0.0.1rc1"
 source = { editable = "." }
 dependencies = [
     { name = "packaging" },

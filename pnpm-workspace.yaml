@@ -1,5 +1,6 @@
 packages:
   - "packages/*"
+  - "tools/hagency-connectors"
 allowBuilds:
   esbuild: true
 overrides:

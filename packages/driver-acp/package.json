@@ -1,6 +1,6 @@
 {
   "name": "@hagency/driver-acp",
-  "version": "0.1.0",
+  "version": "0.0.1-rc.1",
   "private": false,
   "description": "Agent Client Protocol (ACP) interactive session and hermetic fixed-task driver over @hagency/harness-core.",
   "license": "MIT",

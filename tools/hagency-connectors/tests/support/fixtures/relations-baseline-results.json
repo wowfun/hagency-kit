@@ -1,0 +1,195 @@
+{
+  "baseline": "f3a64c8d4b646d091f46c0b7b9ebe1fe4148948c",
+  "usage": "Offline characters only; excludes agent/tool overhead, output and retries. Cold-cache full backlog.",
+  "windows": [
+    {
+      "asOf": "2026-11-01T16:34:41.741Z",
+      "articles": 171,
+      "baseline": {
+        "pairs": 1128,
+        "batches": 118,
+        "inputChars": 2412276,
+        "maxDegree": 99,
+        "meanDegree": 13.192982456140351
+      },
+      "candidate": {
+        "pairs": 3,
+        "batches": 1,
+        "inputChars": 1029,
+        "maxDegree": 1,
+        "meanDegree": 1
+      },
+      "ablations": {
+        "capOnly": {
+          "pairs": 1128,
+          "batches": 113,
+          "inputChars": 1466817,
+          "maxDegree": 99,
+          "meanDegree": 13.192982456140351
+        },
+        "canonicalEvidence": {
+          "pairs": 827,
+          "batches": 83,
+          "inputChars": 1044844,
+          "maxDegree": 56,
+          "meanDegree": 13.338709677419354
+        },
+        "weightedThreshold": {
+          "pairs": 3,
+          "batches": 1,
+          "inputChars": 1043,
+          "maxDegree": 1,
+          "meanDegree": 1
+        },
+        "mutualTop3": {
+          "pairs": 3,
+          "batches": 1,
+          "inputChars": 1043,
+          "maxDegree": 1,
+          "meanDegree": 1
+        },
+        "dedup": {
+          "pairs": 3,
+          "batches": 1,
+          "inputChars": 1029,
+          "maxDegree": 1,
+          "meanDegree": 1
+        }
+      },
+      "reduction": 0.9995734318958527,
+      "remainingCallsExample": {
+        "dailyAllowance": 80,
+        "summaryAndTranscriptAttempts": 20,
+        "relationAllowance": 60,
+        "baselineDeferred": 58,
+        "candidateDeferred": 0
+      }
+    },
+    {
+      "asOf": "2026-10-15T03:56:31.000Z",
+      "articles": 106,
+      "baseline": {
+        "pairs": 695,
+        "batches": 85,
+        "inputChars": 1854272,
+        "maxDegree": 86,
+        "meanDegree": 13.11320754716981
+      },
+      "candidate": {
+        "pairs": 3,
+        "batches": 1,
+        "inputChars": 1000,
+        "maxDegree": 3,
+        "meanDegree": 1.5
+      },
+      "ablations": {
+        "capOnly": {
+          "pairs": 695,
+          "batches": 70,
+          "inputChars": 1268435,
+          "maxDegree": 86,
+          "meanDegree": 13.11320754716981
+        },
+        "canonicalEvidence": {
+          "pairs": 498,
+          "batches": 50,
+          "inputChars": 751895,
+          "maxDegree": 49,
+          "meanDegree": 13.105263157894736
+        },
+        "weightedThreshold": {
+          "pairs": 3,
+          "batches": 1,
+          "inputChars": 1518,
+          "maxDegree": 3,
+          "meanDegree": 1.5
+        },
+        "mutualTop3": {
+          "pairs": 3,
+          "batches": 1,
+          "inputChars": 1518,
+          "maxDegree": 3,
+          "meanDegree": 1.5
+        },
+        "dedup": {
+          "pairs": 3,
+          "batches": 1,
+          "inputChars": 1000,
+          "maxDegree": 3,
+          "meanDegree": 1.5
+        }
+      },
+      "reduction": 0.9994607047941186,
+      "remainingCallsExample": {
+        "dailyAllowance": 80,
+        "summaryAndTranscriptAttempts": 20,
+        "relationAllowance": 60,
+        "baselineDeferred": 25,
+        "candidateDeferred": 0
+      }
+    },
+    {
+      "asOf": "2026-10-08T23:29:43.000Z",
+      "articles": 78,
+      "baseline": {
+        "pairs": 483,
+        "batches": 91,
+        "inputChars": 1963492,
+        "maxDegree": 58,
+        "meanDegree": 12.384615384615385
+      },
+      "candidate": {
+        "pairs": 0,
+        "batches": 0,
+        "inputChars": 0,
+        "maxDegree": 0,
+        "meanDegree": 0
+      },
+      "ablations": {
+        "capOnly": {
+          "pairs": 483,
+          "batches": 49,
+          "inputChars": 1061918,
+          "maxDegree": 58,
+          "meanDegree": 12.384615384615385
+        },
+        "canonicalEvidence": {
+          "pairs": 486,
+          "batches": 49,
+          "inputChars": 900695,
+          "maxDegree": 54,
+          "meanDegree": 12.96
+        },
+        "weightedThreshold": {
+          "pairs": 0,
+          "batches": 0,
+          "inputChars": 0,
+          "maxDegree": 0,
+          "meanDegree": 0
+        },
+        "mutualTop3": {
+          "pairs": 0,
+          "batches": 0,
+          "inputChars": 0,
+          "maxDegree": 0,
+          "meanDegree": 0
+        },
+        "dedup": {
+          "pairs": 0,
+          "batches": 0,
+          "inputChars": 0,
+          "maxDegree": 0,
+          "meanDegree": 0
+        }
+      },
+      "reduction": 1,
+      "remainingCallsExample": {
+        "dailyAllowance": 80,
+        "summaryAndTranscriptAttempts": 20,
+        "relationAllowance": 60,
+        "baselineDeferred": 31,
+        "candidateDeferred": 0
+      }
+    }
+  ]
+}

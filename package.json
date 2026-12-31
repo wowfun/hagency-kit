@@ -1,6 +1,6 @@
 {
   "name": "@hagency/workspace",
-  "version": "0.1.0",
+  "version": "0.0.1-rc.1",
   "private": true,
   "type": "module",
   "description": "Local harness execution SDK (@hagency/harness-core, @hagency/driver-acp, @hagency/driver-codex) and cross-harness plugins for Antigravity, Codex, and DeepSeek Harness.",
@@ -29,6 +29,9 @@
     "test:panel-browser": "pnpm run build:core-and-ui && pnpm run build:hosts && node --test packages/panel-ui/tests/panel-browser.mjs",
     "pack:packages": "node scripts/pack-packages.mjs",
     "check:packages": "pnpm run build:public && node scripts/pack-packages.mjs && node scripts/check-package.mjs",
+    "build:connectors": "pnpm run build:public && pnpm --filter @hagency/connectors run build",
+    "test:connectors": "pnpm --filter @hagency/connectors run test",
+    "pack:connectors": "pnpm run build:connectors && node scripts/pack-packages.mjs --group connectors --out-dir .local/package-connectors",
     "clean": "tsc -b tsconfig.json --clean && node -e \"const fs=require('node:fs'),path=require('node:path');for(const d of fs.readdirSync('packages'))fs.rmSync(path.join('packages',d,'dist'),{recursive:true,force:true});for(const p of ['packages/host-dsh/dist-client','packages/host-mcp/src/generated','.local/package'])fs.rmSync(p,{recursive:true,force:true});\" && node tools/harness-plugins/scripts/stage-plugins.mjs --clean"
   },
   "devDependencies": {

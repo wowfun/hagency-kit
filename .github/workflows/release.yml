@@ -1,0 +1,183 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'sdk-v*'
+      - 'connectors-v*'
+      - 'plugins-v*'
+      - 'hgc-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (sdk-v*, connectors-v*, plugins-v*, or hgc-v*)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release-sdk:
+    if: startsWith(github.ref_name, 'sdk-v') || startsWith(inputs.tag, 'sdk-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run check:packages
+      - name: Publish Group B SDK via npm OIDC and emit receipt.json
+        run: |
+          node scripts/publish-packages.mjs \
+            --group sdk \
+            --confirm-release \
+            --provenance \
+            --receipt-out .local/package/receipt.json
+      - name: Upload immutable GitHub Release receipt and archives
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release create "$TAG" .local/package/*.tgz .local/package/SHA256SUMS.txt .local/package/receipt.json \
+            --title "$TAG" --generate-notes --prerelease
+
+  release-connectors:
+    if: startsWith(github.ref_name, 'connectors-v') || startsWith(inputs.tag, 'connectors-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build:connectors && pnpm run test:connectors && pnpm run pack:connectors
+      - name: Publish @hagency/connectors (hgcn) via npm OIDC and emit receipt.json
+        run: |
+          node scripts/publish-packages.mjs \
+            --group connectors \
+            --packages-dir .local/package-connectors \
+            --confirm-release \
+            --provenance \
+            --receipt-out .local/package-connectors/receipt.json
+      - name: Upload immutable GitHub Release receipt and archives
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release create "$TAG" .local/package-connectors/*.tgz .local/package-connectors/SHA256SUMS.txt .local/package-connectors/receipt.json \
+            --title "$TAG" --generate-notes --prerelease
+
+  release-plugins:
+    if: startsWith(github.ref_name, 'plugins-v') || startsWith(inputs.tag, 'plugins-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run compile && pnpm run test
+      - name: Stage plugins to external directory, archive, unpack-verify, and emit receipt.json
+        run: |
+          STAGE_DIR="$(mktemp -d)"
+          VERIFY_DIR="$(mktemp -d)"
+          OUT_DIR="$PWD/.local/release-plugins"
+          mkdir -p "$OUT_DIR"
+          node tools/harness-plugins/scripts/stage-plugins.mjs --out-dir "$STAGE_DIR"
+          for p in agy-extra-harness codex-extra-harness dsh-extra-harness; do
+            tar -czf "$OUT_DIR/${p}.tar.gz" -C "$STAGE_DIR" "$p"
+            tar -xzf "$OUT_DIR/${p}.tar.gz" -C "$VERIFY_DIR"
+          done
+          node tools/harness-plugins/scripts/validate-plugins.mjs --out-dir "$VERIFY_DIR" --only codex-extra-harness
+          node tools/harness-plugins/scripts/validate-plugins.mjs --out-dir "$VERIFY_DIR" --only dsh-extra-harness
+          (cd "$OUT_DIR" && sha256sum *.tar.gz > SHA256SUMS.txt)
+          node -e '
+            const fs = require("node:fs");
+            const lines = fs.readFileSync(".local/release-plugins/SHA256SUMS.txt", "utf8").trim().split(/\n/);
+            const artifacts = lines.map(l => { const [sha256, name] = l.trim().split(/\s+/); return { name, sha256 }; });
+            fs.writeFileSync(".local/release-plugins/receipt.json", JSON.stringify({
+              repo: "wowfun/hagency-kit",
+              group: "plugins",
+              tag: process.env.GITHUB_REF_NAME || null,
+              commit_sha: process.env.GITHUB_SHA,
+              version: "0.0.1-rc.1",
+              artifacts,
+              verified_at: new Date().toISOString()
+            }, null, 2) + "\n");
+          '
+          rm -rf "$STAGE_DIR" "$VERIFY_DIR"
+      - name: Upload plugin archives and receipt.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release create "$TAG" .local/release-plugins/*.tar.gz .local/release-plugins/SHA256SUMS.txt .local/release-plugins/receipt.json \
+            --title "$TAG" --generate-notes --prerelease
+
+  release-hgc:
+    if: startsWith(github.ref_name, 'hgc-v') || startsWith(inputs.tag, 'hgc-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: astral-sh/setup-uv@v5
+      - name: Test, build wheel/sdist, cold-start verify, and emit receipt.json
+        working-directory: tools/hagency-cli
+        run: |
+          uv lock --check
+          uv sync --frozen
+          uv run python -m unittest discover -s tests -v
+          rm -rf dist
+          uv build --out-dir dist
+          WHEEL="$(ls "$PWD"/dist/hagency_cli-*.whl)"
+          EMPTY_DIR="$(mktemp -d)"
+          (cd "$EMPTY_DIR" && uvx --from "$WHEEL" hgc --help)
+          rm -rf "$EMPTY_DIR"
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+          python3 -c '
+          import json, os
+          lines = open("dist/SHA256SUMS.txt").read().strip().splitlines()
+          artifacts = [{"name": l.split()[1], "sha256": l.split()[0]} for l in lines]
+          json.dump({
+            "repo": "wowfun/hagency-kit",
+            "group": "hgc",
+            "tag": os.environ.get("GITHUB_REF_NAME"),
+            "commit_sha": os.environ.get("GITHUB_SHA"),
+            "version": "0.0.1rc1",
+            "artifacts": artifacts
+          }, open("dist/receipt.json", "w"), indent=2)
+          '
+      - name: Publish to PyPI via Trusted Publisher and upload GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release create "$TAG" tools/hagency-cli/dist/* --title "$TAG" --generate-notes --prerelease

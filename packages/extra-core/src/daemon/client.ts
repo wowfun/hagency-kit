@@ -74,11 +74,13 @@ import {
   type AcquiredDaemonLock,
 } from './lock.js';
 import {
+  DAEMON_BUILD_SEQUENCE,
   DAEMON_PROTOCOL_VERSION,
   ensureDaemonStateDir,
   getProcessRuntimeBuildId,
   MAX_IPC_LINE_BYTES,
   resolveDaemonPaths,
+  shouldClientReplaceDaemon,
   verifyPosixStateDirBeforeConnect,
   type DaemonHelloResult,
   type DaemonPaths,
@@ -103,6 +105,7 @@ export interface DaemonClientOptions {
   readonly rpcTimeoutMs?: number;
   readonly autoStart?: boolean;
   readonly runtimeBuildId?: string;
+  readonly buildSequence?: number;
 }
 
 export interface DaemonCallOptions {
@@ -176,6 +179,7 @@ export class DaemonClient {
   private readonly paths: DaemonPaths;
   private readonly fallbackPrincipal: CallerPrincipalPayload;
   private expectedRuntimeBuildId: string | undefined;
+  private readonly expectedBuildSequence: number;
   private nextId = 1;
   private activeSocket: Socket | undefined;
   private connectingPromise: Promise<Socket> | undefined;
@@ -186,6 +190,7 @@ export class DaemonClient {
   constructor(private readonly options: DaemonClientOptions) {
     this.paths = resolveDaemonPaths(options.customStateDir);
     this.expectedRuntimeBuildId = options.runtimeBuildId;
+    this.expectedBuildSequence = options.buildSequence ?? DAEMON_BUILD_SEQUENCE;
     this.fallbackPrincipal = options.defaultPrincipal ?? {
       kind: 'mcp_model',
       ownerConversationId: `ipc-client-${randomUUID()}`,
@@ -230,7 +235,10 @@ export class DaemonClient {
   }> {
     return (await this.call(
       'daemon.beginDrain',
-      { targetBuildId: this.getExpectedRuntimeBuildId() },
+      {
+        targetBuildId: this.getExpectedRuntimeBuildId(),
+        targetBuildSequence: this.expectedBuildSequence,
+      },
       false,
       5_000,
     )) as {
@@ -1346,7 +1354,15 @@ export class DaemonClient {
           1_500,
           signal,
         )) as Partial<DaemonHelloResult>;
-        if (h.runtimeBuildId === this.getExpectedRuntimeBuildId() && !h.draining) {
+        if (
+          !shouldClientReplaceDaemon(
+            h,
+            this.getExpectedRuntimeBuildId(),
+            this.expectedBuildSequence,
+            DAEMON_PROTOCOL_VERSION,
+          ) &&
+          !h.draining
+        ) {
           return;
         }
         if (typeof h.activeSessions === 'number' && h.activeSessions === 0) {
@@ -1357,7 +1373,10 @@ export class DaemonClient {
           await this.sendRpcOnSocket(
             probe,
             'daemon.beginDrain',
-            { targetBuildId: this.getExpectedRuntimeBuildId() },
+            {
+              targetBuildId: this.getExpectedRuntimeBuildId(),
+              targetBuildSequence: this.expectedBuildSequence,
+            },
             1_500,
           ).catch(() => {});
         }
@@ -1593,7 +1612,14 @@ export class DaemonClient {
     }
 
     const expectedBuildId = this.getExpectedRuntimeBuildId();
-    if (hello?.runtimeBuildId === expectedBuildId) {
+    if (
+      !shouldClientReplaceDaemon(
+        hello,
+        expectedBuildId,
+        this.expectedBuildSequence,
+        DAEMON_PROTOCOL_VERSION,
+      )
+    ) {
       return 'usable';
     }
 
@@ -1625,7 +1651,10 @@ export class DaemonClient {
         await this.sendRpcOnSocket(
           sock,
           'daemon.beginDrain',
-          { targetBuildId: expectedBuildId },
+          {
+            targetBuildId: expectedBuildId,
+            targetBuildSequence: this.expectedBuildSequence,
+          },
           2_500,
         );
       } catch {

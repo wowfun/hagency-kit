@@ -20,6 +20,7 @@ import type { NativeSessionBinding, SessionRole, SideChatAccess } from '../types
 
 export const DAEMON_PROTOCOL_VERSION = 2;
 export const DAEMON_STORE_SCHEMA_VERSION = 2;
+export const DAEMON_BUILD_SEQUENCE = 1;
 export const MAX_IPC_LINE_BYTES = 32 * 1024 * 1024;
 
 export interface DaemonPaths {
@@ -470,11 +471,28 @@ export interface DaemonRpcSuccess {
 
 export interface DaemonHelloResult {
   readonly protocolVersion: number;
+  readonly buildSequence?: number;
   readonly pid: number;
   readonly activeSessions: number;
   readonly draining: boolean;
   readonly runtimeBuildId: string;
   readonly daemonInstanceId: string;
+}
+
+export function shouldClientReplaceDaemon(
+  hello: Partial<DaemonHelloResult> | undefined,
+  expectedBuildId: string,
+  clientBuildSequence = DAEMON_BUILD_SEQUENCE,
+  clientProtocolVersion = DAEMON_PROTOCOL_VERSION,
+): boolean {
+  if (!hello) return true;
+  if (hello.runtimeBuildId === expectedBuildId) return false;
+  const daemonProto =
+    typeof hello.protocolVersion === 'number' ? hello.protocolVersion : DAEMON_PROTOCOL_VERSION;
+  if (daemonProto > clientProtocolVersion) return false;
+  const daemonSeq = typeof hello.buildSequence === 'number' ? hello.buildSequence : 0;
+  if (daemonSeq > clientBuildSequence) return false;
+  return true;
 }
 
 export interface DaemonRpcFailure {

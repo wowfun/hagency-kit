@@ -1,6 +1,6 @@
 {
   "name": "@hagency/harness-core",
-  "version": "0.1.0",
+  "version": "0.0.1-rc.1",
   "private": false,
   "description": "Cross-platform local CLI harness invocation, environment isolation, process-tree supervision, WSL interop, and protocol-neutral driver contracts.",
   "license": "MIT",

@@ -62,6 +62,7 @@ import {
   type AcquiredDaemonLock,
 } from './lock.js';
 import {
+  DAEMON_BUILD_SEQUENCE,
   DAEMON_PROTOCOL_VERSION,
   ensureDaemonStateDir,
   getProcessRuntimeBuildId,
@@ -92,6 +93,7 @@ export interface DaemonServerOptions {
   readonly reaperIntervalMs?: number;
   readonly startupConfigPath?: string;
   readonly runtimeBuildId?: string;
+  readonly buildSequence?: number;
   readonly storeWriterLockTimeoutMs?: number;
 }
 
@@ -99,6 +101,7 @@ export interface RunningDaemonServer {
   readonly paths: DaemonPaths;
   readonly pool: SessionPool;
   readonly runtimeBuildId: string;
+  readonly buildSequence: number;
   close(): Promise<void>;
 }
 
@@ -582,6 +585,7 @@ export async function startDaemonServer(
 ): Promise<RunningDaemonServer> {
   const paths = ensureDaemonStateDir(resolveDaemonPaths(options.customStateDir));
   const runtimeBuildId = options.runtimeBuildId ?? getProcessRuntimeBuildId();
+  const buildSequence = options.buildSequence ?? DAEMON_BUILD_SEQUENCE;
 
   if (await isLiveDaemonListening(paths.socketPath)) {
     throw new Error(`A live extra-harness daemon is already listening on ${paths.socketPath}`);
@@ -719,6 +723,7 @@ export async function startDaemonServer(
       case 'daemon.hello': {
         const hello: DaemonHelloResult = {
           protocolVersion: DAEMON_PROTOCOL_VERSION,
+          buildSequence,
           pid: process.pid,
           activeSessions: pool.activeSessionCount,
           draining,
@@ -737,12 +742,23 @@ export async function startDaemonServer(
       }
 
       case 'daemon.beginDrain': {
+        if (typeof p.targetBuildSequence === 'number' && p.targetBuildSequence < buildSequence) {
+          return {
+            draining,
+            ignoredOlderClient: true,
+            activeSessions: pool.activeSessionCount,
+            runtimeBuildId,
+            buildSequence,
+            daemonInstanceId: pool.daemonInstanceId,
+          };
+        }
         draining = true;
         await pool.enterDrainMode();
         return {
           draining: true,
           activeSessions: pool.activeSessionCount,
           runtimeBuildId,
+          buildSequence,
           daemonInstanceId: pool.daemonInstanceId,
         };
       }
@@ -1707,6 +1723,7 @@ export async function startDaemonServer(
     paths,
     pool,
     runtimeBuildId,
+    buildSequence,
     close,
   };
 }

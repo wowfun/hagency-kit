@@ -473,4 +473,74 @@ await startDaemonServer({
       await oldDaemon.close().catch(() => {});
     }
   });
+
+  it('enforces monotonic { protocolVersion, buildSequence } precedence so older host clients attach without draining or restarting a newer daemon', async () => {
+    const stateDir = makeTempDir('hagency-monotonic-seq-');
+    const wsDir = makeTempDir('hagency-monotonic-ws-');
+
+    const driver: SubagentDriver = {
+      driverId: 'acp',
+      async listTargets() {
+        return [{ id: 'dsh', displayName: 'DSH', driver: 'acp', available: true }];
+      },
+      async openSession(spec) {
+        return {
+          nativeSessionId: spec.resumeNativeSessionId || 'nat-v2',
+          resolvedRuntime: 'linux',
+          targetId: 'dsh',
+          effectiveAccessProfileId: spec.accessProfile.profileId,
+          capabilities: { steer: false, resume: true },
+          async startTurn(prompt) {
+            return { stopReason: 'completed', finalText: 'served-by-newer-v2:' + prompt };
+          },
+          async interruptTurn() {},
+          async close() {},
+        };
+      },
+    };
+
+    const newerDaemon = await startDaemonServer({
+      drivers: [driver],
+      customStateDir: stateDir,
+      runtimeBuildId: 'build-newer-seq2',
+      buildSequence: 2,
+    });
+
+    const olderClient = new DaemonClient({
+      daemonEntryScript: join(stateDir, 'non-existent-older-daemon.mjs'),
+      customStateDir: stateDir,
+      runtimeBuildId: 'build-older-seq1',
+      buildSequence: 1,
+      defaultPrincipal: {
+        kind: 'mcp_model',
+        ownerConversationId: 'conv-monotonic-test',
+        uiNegotiated: false,
+      },
+    });
+
+    try {
+      // Even with activeSessions === 0 and autoStart: true, olderClient (seq 1 < daemon seq 2)
+      // must NOT shut down or drain newerDaemon, and must execute turns cleanly against newerDaemon!
+      const snap = await olderClient.runSubagent({
+        cwd: wsDir,
+        agent: 'dsh',
+        prompt: 'PING_FROM_OLD_HOST',
+        waitMs: 5_000,
+      });
+      expect(snap.status).toBe('settled');
+      expect(snap.output).toBe('served-by-newer-v2:PING_FROM_OLD_HOST');
+
+      // Direct beginDrain from olderClient is also ignored by server defense-in-depth
+      const drainAttempt = await olderClient.beginDrain();
+      expect(drainAttempt.draining).toBe(false);
+
+      const hello = await olderClient.hello(false);
+      expect(hello.runtimeBuildId).toBe('build-newer-seq2');
+      expect(hello.buildSequence).toBe(2);
+      expect(hello.draining).toBe(false);
+    } finally {
+      olderClient.disconnect();
+      await newerDaemon.close().catch(() => {});
+    }
+  });
 });

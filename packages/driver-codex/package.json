@@ -1,6 +1,6 @@
 {
   "name": "@hagency/driver-codex",
-  "version": "0.1.0",
+  "version": "0.0.1-rc.1",
   "private": false,
   "description": "Direct OpenAI Codex app-server JSON-RPC 2.0 driver over @hagency/harness-core.",
   "license": "MIT",

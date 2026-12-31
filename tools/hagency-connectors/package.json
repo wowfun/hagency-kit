@@ -1,0 +1,86 @@
+{
+  "name": "@hagency/connectors",
+  "version": "0.0.1-rc.1",
+  "private": false,
+  "description": "Hermetic multi-source information connectors, ACP fixed-task summarization, and Git content-tree publisher (hgcn).",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wowfun/hagency-kit.git",
+    "directory": "tools/hagency-connectors"
+  },
+  "homepage": "https://github.com/wowfun/hagency-kit#readme",
+  "bugs": {
+    "url": "https://github.com/wowfun/hagency-kit/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "bin": {
+    "hgcn": "dist/src/cli.js"
+  },
+  "files": [
+    "dist/src",
+    "resources",
+    "skills",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/test.mjs",
+    "test:browser": "node --import tsx --test --test-concurrency=1 tests/browser/*.ts",
+    "schema": "tsx scripts/schema.ts",
+    "test:visual": "tsx scripts/visual-check.ts",
+    "eval:relations": "tsx scripts/eval-relations.ts",
+    "eval:relations:live": "tsx scripts/eval-relations-live.ts",
+    "verify:agent": "tsx scripts/live-agent.ts",
+    "verify:dsh": "tsx scripts/verify-dsh.ts",
+    "verify:opencode": "tsx scripts/verify-opencode.ts",
+    "verify:collect": "tsx scripts/live-collect.ts",
+    "verify:scale": "tsx scripts/scale-check.ts",
+    "verify:clippings": "tsx scripts/verify-clippings.ts",
+    "verify:footer": "tsx scripts/verify-footer.ts",
+    "verify:ui": "tsx scripts/ui-smoke.ts",
+    "hgcn": "tsx src/cli.ts",
+    "dev:site:build": "tsx scripts/site-build.ts",
+    "test:package": "node scripts/package-smoke.mjs",
+    "dev:site:serve": "tsx scripts/preview-site.ts",
+    "check:architecture": "node scripts/architecture.mjs"
+  },
+  "dependencies": {
+    "@hagency/driver-acp": "workspace:*",
+    "@hagency/harness-core": "workspace:*",
+    "@agentclientprotocol/sdk": "2.12.0",
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "@mozilla/readability": "0.6.0",
+    "fast-xml-parser": "5.5.9",
+    "jsdom": "27.4.0",
+    "jsonc-parser": "3.3.1",
+    "luxon": "3.7.2",
+    "micromark": "4.0.3",
+    "micromark-util-decode-string": "2.0.1",
+    "micromark-util-normalize-identifier": "2.0.1",
+    "proper-lockfile": "4.1.2",
+    "robots-parser": "3.0.1",
+    "undici": "7.30.0",
+    "yaml": "2.8.3",
+    "zod": "4.3.6"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.62.1",
+    "@types/jsdom": "30.0.0",
+    "@types/luxon": "3.7.1",
+    "@types/node": "26.6.6",
+    "@types/proper-lockfile": "4.1.4",
+    "tsx": "4.21.0",
+    "typescript": "6.0.2"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -165,7 +165,15 @@ function sanitizeManifestForRuntime(rawManifest) {
   if (manifest.dependencies) {
     for (const [dep, ver] of Object.entries(manifest.dependencies)) {
       if (typeof ver === 'string' && ver.startsWith('workspace:')) {
-        manifest.dependencies[dep] = '0.1.0';
+        const internalDir = workspacePackages.get(dep);
+        if (internalDir) {
+          const depPkg = JSON.parse(
+            readFileSync(join(repoRoot, 'packages', internalDir, 'package.json'), 'utf8'),
+          );
+          manifest.dependencies[dep] = depPkg.version;
+        } else {
+          manifest.dependencies[dep] = '0.0.1-rc.1';
+        }
       }
     }
   }

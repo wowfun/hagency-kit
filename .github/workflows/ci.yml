@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sdk-plugins-and-connectors:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Verify Group B SDK packages and standalone closure
+        run: pnpm run check:packages
+      - name: Typecheck and run workspace unit tests (including daemon monotonic precedence)
+        run: pnpm run typecheck && pnpm run test
+      - name: Stage and validate Extra Harness plugins outside source tree
+        shell: bash
+        run: |
+          EXT_DIR="$(mktemp -d)"
+          node tools/harness-plugins/scripts/stage-plugins.mjs --out-dir "$EXT_DIR"
+          node tools/harness-plugins/scripts/validate-plugins.mjs --out-dir "$EXT_DIR" --only codex-extra-harness
+          node tools/harness-plugins/scripts/validate-plugins.mjs --out-dir "$EXT_DIR" --only dsh-extra-harness
+          rm -rf "$EXT_DIR"
+      - name: Build and test @hagency/connectors (hgcn)
+        run: pnpm run build:connectors && pnpm run test:connectors && pnpm run pack:connectors
+
+  hagency-cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: tools/hagency-cli
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv lock --check
+      - run: uv sync --frozen
+      - run: uv run python -m unittest discover -s tests -v
+      - run: uv build --out-dir dist
+      - name: Cold-start base wheel without extras in isolated empty directory
+        shell: bash
+        run: |
+          WHEEL="$(ls "$PWD"/dist/hagency_cli-*.whl)"
+          EMPTY_DIR="$(mktemp -d)"
+          cd "$EMPTY_DIR"
+          uvx --from "$WHEEL" hgc --help
+          rm -rf "$EMPTY_DIR"

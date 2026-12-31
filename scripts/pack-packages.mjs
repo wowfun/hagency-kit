@@ -16,11 +16,29 @@ function loadPublicPackagesFromTsconfig() {
   return refs.map((ref) => {
     const dir = String(ref.path).replace(/^\.\//, '').replace(/\\/g, '/');
     const pkgJson = JSON.parse(readFileSync(join(repoRoot, dir, 'package.json'), 'utf8'));
-    return { name: String(pkgJson.name), dir };
+    return { name: String(pkgJson.name), dir, entryRel: 'dist/index.js' };
   });
 }
 
 export const PUBLIC_PACKAGES = loadPublicPackagesFromTsconfig();
+export const CONNECTORS_PACKAGES = [
+  { name: '@hagency/connectors', dir: 'tools/hagency-connectors', entryRel: 'dist/src/cli.js' },
+];
+
+export function resolvePackageGroup(group = 'sdk') {
+  if (group === 'sdk') return { group: 'sdk', lockstep: true, packages: PUBLIC_PACKAGES };
+  if (group === 'connectors') {
+    return { group: 'connectors', lockstep: false, packages: CONNECTORS_PACKAGES };
+  }
+  if (group === 'all') {
+    return {
+      group: 'all',
+      lockstep: false,
+      packages: [...PUBLIC_PACKAGES, ...CONNECTORS_PACKAGES],
+    };
+  }
+  throw new Error(`Unknown package group "${group}" (expected sdk, connectors, or all)`);
+}
 
 export function resolvePnpmInvocation(args) {
   const execPath = process.env.npm_execpath;
@@ -109,7 +127,11 @@ export function extractPackageJsonFromTarball(tgzBytes) {
   throw new Error('Tarball does not contain package/package.json');
 }
 
-export function packPublicPackages(outDir = join(repoRoot, '.local', 'package')) {
+export function packPackageGroup(
+  groupName = 'sdk',
+  outDir = join(repoRoot, '.local', 'package'),
+) {
+  const { group, lockstep, packages } = resolvePackageGroup(groupName);
   const absOut = resolve(outDir);
   rmSync(absOut, { recursive: true, force: true });
   mkdirSync(absOut, { recursive: true });
@@ -117,7 +139,7 @@ export function packPublicPackages(outDir = join(repoRoot, '.local', 'package'))
   let expectedVersion;
   const entries = [];
 
-  for (const pkg of PUBLIC_PACKAGES) {
+  for (const pkg of packages) {
     const pkgDir = join(repoRoot, pkg.dir);
     const pkgJson = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'));
     if (pkgJson.name !== pkg.name) {
@@ -125,15 +147,17 @@ export function packPublicPackages(outDir = join(repoRoot, '.local', 'package'))
     }
     if (!expectedVersion) {
       expectedVersion = pkgJson.version;
-    } else if (pkgJson.version !== expectedVersion) {
+    } else if (lockstep && pkgJson.version !== expectedVersion) {
       throw new Error(
         `Lockstep version mismatch: ${pkg.name}@${pkgJson.version} !== ${expectedVersion}`,
       );
     }
 
-    const distEntry = join(pkgDir, 'dist', 'index.js');
+    const distEntry = join(pkgDir, pkg.entryRel ?? 'dist/index.js');
     if (!existsSync(distEntry)) {
-      throw new Error(`Missing compiled dist/index.js for ${pkg.name}. Run pnpm run build:public first.`);
+      throw new Error(
+        `Missing compiled ${pkg.entryRel ?? 'dist/index.js'} for ${pkg.name}. Build the package group first.`,
+      );
     }
 
     runPnpm(['pack', '--pack-destination', absOut], pkgDir);
@@ -164,24 +188,33 @@ export function packPublicPackages(outDir = join(repoRoot, '.local', 'package'))
   writeFileSync(join(absOut, 'SHA256SUMS.txt'), shaSumsLines, 'utf8');
   writeFileSync(
     join(absOut, 'manifest.json'),
-    JSON.stringify({ version: expectedVersion, packages: entries }, null, 2) + '\n',
+    JSON.stringify({ group, version: expectedVersion, packages: entries }, null, 2) + '\n',
     'utf8',
   );
 
-  return { outDir: absOut, version: expectedVersion, packages: entries };
+  return { group, outDir: absOut, version: expectedVersion, packages: entries };
+}
+
+export function packPublicPackages(outDir = join(repoRoot, '.local', 'package')) {
+  return packPackageGroup('sdk', outDir);
 }
 
 const isDirectMain =
   typeof process.argv[1] === 'string' && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isDirectMain) {
+  const groupIdx = process.argv.indexOf('--group');
+  const group =
+    groupIdx >= 0 && process.argv[groupIdx + 1] ? process.argv[groupIdx + 1] : 'sdk';
   const outIdx = process.argv.indexOf('--out-dir');
   const outDir =
     outIdx >= 0 && process.argv[outIdx + 1]
       ? resolve(process.argv[outIdx + 1])
-      : join(repoRoot, '.local', 'package');
-  const result = packPublicPackages(outDir);
+      : join(repoRoot, '.local', group === 'sdk' ? 'package' : `package-${group}`);
+  const result = packPackageGroup(group, outDir);
   for (const p of result.packages) {
-    console.log(`[pack] ${p.name}@${p.version} -> ${p.filename} (${p.byteLength} B, sha256=${p.sha256.slice(0, 16)}...)`);
+    console.log(
+      `[pack:${result.group}] ${p.name}@${p.version} -> ${p.filename} (${p.byteLength} B, sha256=${p.sha256.slice(0, 16)}...)`,
+    );
   }
 }

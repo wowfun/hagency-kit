@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -213,7 +213,9 @@ class SourcesService(Protocol):
 
 @runtime_checkable
 class ToolsService(Protocol):
-    def effective_tools(self, config: dict[str, Any]) -> dict[str, Any]: ...
+    def effective_tools(
+        self, config: dict[str, Any], *, disabled: Collection[str] = ()
+    ) -> dict[str, Any]: ...
     def install_tool(
         self,
         tool: Any,
@@ -222,3 +224,11 @@ class ToolsService(Protocol):
         dry_run: bool,
         progress: Any = None,
     ) -> None: ...
+    def install_tools(
+        self,
+        tools: dict[str, Any],
+        *,
+        install_dir: str | None,
+        dry_run: bool,
+        progress: Any = None,
+    ) -> list[str]: ...

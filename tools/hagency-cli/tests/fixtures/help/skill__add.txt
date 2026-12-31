@@ -36,8 +36,9 @@ Options:
                                   symlink elsewhere)
   --config, -c <str>              Standalone config directory
   --profile, -P <str>             Install all skills declared by this profile
-  --global, -g                    Install under ~/.agents/skills (and register
-                                  new sources in global configuration)
+  --global, -g                    Install under ~/.agents/skills (outside
+                                  --profile/-P, also register new sources in
+                                  global configuration)
   --root, -r <str>                Workspace root (default: nearest local
                                   workspace)
   --checkout-dir <str>            Checkout base for sources without an explicit

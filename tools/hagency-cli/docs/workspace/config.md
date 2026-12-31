@@ -52,4 +52,4 @@ the requested change. First-run global initialization still applies except when 
 
 
 - **Link modes**: Defaults to `symlink` on POSIX/WSL and `junction` on native Windows. Pass `--copy, -cp` or `--link-mode copy` for independent directory copies (`--copy` cannot be combined with `--link-mode`). Independent target directories are never overwritten; existing links of the chosen mode may be retargeted, and unselected skills stay in place. `apply` does not track or prune installations.
-- **Tools (`--with-tools, -T`)**: After installing skills, Hagency attempts every enabled tool in the effective [tool catalog](tools.md) and reports failures together. `--install-dir` sets the tool installation root independently of `--dir`/`--path` and requires `--with-tools`.
+- **Tools (`--with-tools, -T`)**: After installing skills, Hagency installs every enabled tool in the effective [tool catalog](tools.md) in topological `depends_on` order; if a prerequisite fails, dependents are skipped while independent tools still run, and all failures are reported together. `--install-dir` sets the tool installation root independently of `--dir`/`--path` and requires `--with-tools`.

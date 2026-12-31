@@ -22,6 +22,14 @@ class EffectiveConfig:
     data: dict
     origins: dict[tuple[str, str], ConfigNode]
 
+    @property
+    def disabled_tools(self) -> frozenset[str]:
+        return frozenset(
+            name
+            for section, name in self.origins
+            if section == "tool" and name not in self.data["tool"]
+        )
+
     def sources(self, checkout_dir=None, *, invalid=None, only=None):
         return resolve_sources(
             self.data,

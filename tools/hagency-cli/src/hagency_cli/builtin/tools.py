@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any, cast
 
 from hagency_cli.commands.shared import subcommand_aliases_of
@@ -22,8 +23,10 @@ from hagency_cli.workspace.tool_catalog import effective_tools
 class DefaultToolsService:
     """Tools capability shared with config apply --with-tools orchestration."""
 
-    def effective_tools(self, config: dict[str, Any]) -> dict[str, Any]:
-        return effective_tools(config)
+    def effective_tools(
+        self, config: dict[str, Any], *, disabled: Collection[str] = ()
+    ) -> dict[str, Any]:
+        return effective_tools(config, disabled=disabled)
 
     def install_tool(
         self,
@@ -36,6 +39,21 @@ class DefaultToolsService:
         tools_ops.manage_tool(
             tool,
             "install",
+            install_dir=install_dir,
+            dry_run=dry_run,
+            progress=progress,
+        )
+
+    def install_tools(
+        self,
+        tools: dict[str, Any],
+        *,
+        install_dir: str | None,
+        dry_run: bool,
+        progress: Any = None,
+    ) -> list[str]:
+        return tools_ops.install_catalog_tools(
+            tools,
             install_dir=install_dir,
             dry_run=dry_run,
             progress=progress,

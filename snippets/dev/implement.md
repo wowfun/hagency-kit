@@ -1,8 +1,7 @@
-Sync the latest upstream changes and check for any issues.
+Each indented project is downstream of its parent.
+`<family>`
 
----
-
-Make changes and fixes at the source provided by upstream sources.
+Sync the latest upstream changes and check for any issues. Make changes and fixes at the source provided by upstream sources. 
 
 ---
 

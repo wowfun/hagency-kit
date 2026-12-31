@@ -8,14 +8,18 @@
 hgc tool ls
 hgc tool check --profile dev --strict
 hgc tool a playwright -i pnpm -i npm --post-install-arg install-deps --post-install-arg chromium
+hgc tool a yt-dlp -i uv --package "yt-dlp[default]" --depends-on ffmpeg
 hgc tool a ffmpeg --profile dev --version ">=7,<10"
 hgc tool rm ffmpeg --profile dev
 hgc tool i playwright --install-dir ./tools
 hgc tool i playwright --post-install
+hgc tool i yt-dlp
+hgc tool i yt-dlp --no-deps
 hgc tool i gh
 hgc tool i rg
 hgc tool i markitdown --install-dir ./tools -- --offline
 hgc tool update markitdown -- --offline
+hgc tool update yt-dlp --with-deps
 hgc tool uninstall playwright --install-dir ./tools
 hgc config i -P dev -T --dry-run
 ```
@@ -37,6 +41,11 @@ package = "ripgrep"
 [tool.markitdown]
 install = ["uv"]
 package = "markitdown[pdf,docx,pptx]"
+
+[tool.yt-dlp]
+install = ["uv"]
+package = "yt-dlp[default]"
+depends_on = ["ffmpeg"]
 ```
 
 | Field | Default | Meaning |
@@ -49,19 +58,20 @@ package = "markitdown[pdf,docx,pptx]"
 | `version_args` | `["--version"]` (`["-version"]` for `ffmpeg`) | Arguments passed when probing the executable's version. |
 | `install_args` | `[]` | Saved argv tokens passed to the selected package manager whenever `install` or `upgrade` runs the manager (does not prevent `install` from reusing a compatible installation). |
 | `post_install_args` | `[]` | Optional arguments passed to the verified installed executable when `--post-install` is passed to `tool install` or `tool upgrade`. |
+| `depends_on` | `[]` | Ordered list of declared tool names (or a single string) required by this tool. Undeclared names, self-dependencies, and cycles are errors; dependencies masked with `enabled = false` in a higher layer are omitted from the effective dependency list. |
 
 Tools inherit declarations from lower-priority nodes. Matching tables in `profiles/<name>/config.toml` override individual fields (array fields replace the inherited array).
 
-- **`tool add` (`a`)**: Creates or updates supplied fields (`--install, --method, -i`, `--version-arg`, `--install-arg`, and `--post-install-arg` are repeatable; supports `--dry-run`).
-- **`tool remove` (`rm`)**: Deletes a declaration from `config.toml` or a profile-only table, or writes `enabled = false` when masking an inherited tool in the writable node (supports `--dry-run`).
+- **`tool add` (`a`)**: Creates or updates supplied fields (`--install, --method, -i`, `--version-arg`, `--install-arg`, `--post-install-arg`, and `--depends-on` are repeatable; supports `--dry-run`).
+- **`tool remove` (`rm`)**: Deletes a declaration from `config.toml` or a profile-only table (refusing if an enabled tool in the node or its profiles would be left with an undeclared dependency), or writes `enabled = false` when masking an inherited tool in the writable node (supports `--dry-run`).
 
 ## Listing tools (`tool list` / `ls`)
 
-`tool list [NAME] [-P PROFILE]` displays the effective command, version requirement, installers, package, and recorded installation locations. It reads receipts without creating a database, starting subprocesses, or querying package registries.
+`tool list [NAME] [-P PROFILE]` displays the effective command, version requirement, installers, package, active `depends_on` entries (when present), and recorded installation locations. It reads receipts without creating a database, starting subprocesses, or querying package registries.
 
 ## Checking tools (`tool check`)
 
-`tool check [NAMES]... [-P PROFILE]` runs version probes (up to 60 seconds each) and verifies receipts for the selected declarations. Receipts are shared by all workspaces and profiles: the absence of a declaration here does not establish that a receipt is orphaned. A malformed receipt is reported for its tool without preventing checks on other installations.
+`tool check [NAMES]... [-P PROFILE]` runs version probes (up to 60 seconds each) and verifies receipts for the selected declarations. When `NAMES` are given, transitive active `depends_on` tools are expanded in topological order before their dependents unless `--no-deps` is passed. Receipts are shared by all workspaces and profiles: the absence of a declaration here does not establish that a receipt is orphaned. A malformed receipt is reported for its tool without preventing checks on other installations.
 
 `--install-dir DIR` restricts inspection to that root. System-only native installers and native executables on PATH outside the root are `outside-install-dir` when no installation is found there. Omit the option to check system availability. Missing tools for a relocatable installer are still errors in the requested root.
 
@@ -73,7 +83,7 @@ With `--remote`, `upstream-unknown` is a warning when no available installer pro
 
 ### Manager selection and package notes
 
-`tool install` (`i`) reuses a compatible active or recorded installation when no passthrough arguments are given after `--` (even when `install_args` are configured), or installs the latest compatible stable release. `tool upgrade` (`update`, `u`) selects a compatible release again within the configured range, and `tool uninstall` removes the installed software while keeping its catalog declaration (`--dry-run` previews all three). Passthrough manager arguments after `--` force `install` through the selected manager, and installer output streams live as it runs. Configured `post_install_args` are opt-in and never run implicitly during default installs, upgrades, or `config apply --with-tools`; pass `--post-install` to `tool install` or `tool upgrade` to run them (including when reusing an existing compatible installation). `--post-install` fails if the tool declares no `post_install_args`, and `--dry-run` previews the post-install command. A hook launched from a terminal can prompt there. Hook failure leaves the verified installation recorded and available for retry: `hgc tool` commands report a scoped `hgc tool install ... --post-install` command preserving the originating `--profile`, `--root`, `--config`, `--global`, and `--install-dir` selectors alongside the direct verified executable command, whereas `config apply --with-tools` prints only the direct verified executable and `post_install_args` so it never points at an ambient catalog. The kit’s Playwright hook (`playwright install-deps chromium`) runs `sudo apt-get` on Debian/Ubuntu Linux (requiring an interactive terminal or passwordless `sudo`; non-Debian Linux distributions install host browser libraries via their native package manager, while macOS and Windows need none). Run `playwright install chromium` to download the browser binary.
+`tool install` (`i`) ensures active transitive `depends_on` tools are installed first in topological order (pass `--no-deps` to install only the named tool), reusing a compatible active or recorded installation when no passthrough arguments are given after `--` (even when `install_args` are configured), or installing the latest compatible stable release. `tool upgrade` (`update`, `u`) upgrades only the named tool by default (pass `--with-deps` to upgrade active transitive dependencies first in topological order) within the configured range, and `tool uninstall` removes only the named tool's installed software while keeping its catalog declaration (`--dry-run` previews all three). Passthrough manager arguments after `--` and `--post-install` apply only to the explicitly requested target tool, and installer output streams live as it runs. Configured `post_install_args` are opt-in and never run implicitly during default installs, upgrades, or `config apply --with-tools`; pass `--post-install` to `tool install` or `tool upgrade` to run them (including when reusing an existing compatible installation). `--post-install` fails before modifying dependencies if the requested tool declares no `post_install_args`, and `--dry-run` previews the post-install command. A hook launched from a terminal can prompt there. Hook failure leaves the verified installation recorded and available for retry: `hgc tool` commands report a scoped `hgc tool install ... --post-install` command preserving the originating `--profile`, `--root`, `--config`, `--global`, and `--install-dir` selectors alongside the direct verified executable command, whereas `config apply --with-tools` prints only the direct verified executable and `post_install_args` so it never points at an ambient catalog. The kit’s Playwright hook (`playwright install-deps chromium`) runs `sudo apt-get` on Debian/Ubuntu Linux (requiring an interactive terminal or passwordless `sudo`; non-Debian Linux distributions install host browser libraries via their native package manager, while macOS and Windows need none). Run `playwright install chromium` to download the browser binary.
 
 Hagency selects the first available manager from `ToolInstallerRegistry` in declared `install` order (`apt` checks `apt-get`):
 

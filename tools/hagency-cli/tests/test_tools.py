@@ -687,3 +687,302 @@ class ToolTests(IsolatedConfig, unittest.TestCase):
             self.assertEqual(tool_packages.owned_entry(tool, "pnpm", None), shim)
             shim.write_text("#!/bin/sh\nexec unrelated\n")
             self.assertIsNone(tool_packages.owned_entry(tool, "pnpm", None))
+
+    def test_tool_dependencies_validation_inheritance_and_profile_masking(self):
+        for bad, pattern in (
+            (123, "depends_on must be an array of strings"),
+            (["ok", "bad\0"], "depends_on must be an array of strings"),
+            (["../bad"], "invalid dependency name"),
+            (["demo"], "cannot depend on itself"),
+            (["missing"], "unknown dependency 'missing'"),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(WorkspaceError, pattern):
+                    effective_tools({"tool": {"demo": {"depends_on": bad}}})
+
+        with self.assertRaisesRegex(
+            WorkspaceError, r"tool dependency cycle: a -> b -> c -> a"
+        ):
+            effective_tools(
+                {
+                    "tool": {
+                        "x": {"depends_on": ["a"]},
+                        "a": {"depends_on": ["b"]},
+                        "b": {"depends_on": "c"},
+                        "c": {"depends_on": ["a"]},
+                    }
+                }
+            )
+
+        deduped = effective_tools(
+            {
+                "tool": {
+                    "base": {},
+                    "extra": {},
+                    "app": {"depends_on": ["extra", "base", "extra"]},
+                }
+            }
+        )["app"]
+        self.assertEqual(deduped.depends_on, ("extra", "base"))
+
+        self.cli("tool", "a", "ffmpeg")
+        self.cli(
+            "tool",
+            "a",
+            "yt-dlp",
+            "-i",
+            "uv",
+            "--package",
+            "yt-dlp[default]",
+            "--depends-on",
+            "ffmpeg",
+        )
+        self.assertEqual(catalog(self.root, None)["yt-dlp"].depends_on, ("ffmpeg",))
+        ls_yt = self.cli("tool", "ls", "yt-dlp")
+        self.assertIn("    depends_on: ffmpeg\n", ls_yt)
+        self.assertNotIn("depends_on:", self.cli("tool", "ls", "ffmpeg"))
+
+        # Base-layer physical deletion of a depended-on tool is rejected.
+        self.assertIn(
+            "unknown dependency 'ffmpeg'",
+            self.cli("tool", "rm", "ffmpeg", code=1),
+        )
+
+        # Profile masking (`enabled = false`) is allowed and skips the masked dependency.
+        self.cli("tool", "rm", "ffmpeg", "-P", "dev")
+        self.assertNotIn("ffmpeg", catalog(self.root, "dev"))
+        self.assertEqual(catalog(self.root, "dev")["yt-dlp"].depends_on, ())
+        self.assertNotIn("depends_on:", self.cli("tool", "ls", "yt-dlp", "-P", "dev"))
+        self.assertEqual(catalog(self.root, None)["yt-dlp"].depends_on, ("ffmpeg",))
+
+        # Child profile dependency also prevents base-layer physical deletion.
+        media = self.root / ".agents/config/hagency/profiles/media/config.toml"
+        media.parent.mkdir(parents=True)
+        write_toml(
+            media,
+            {"name": "media", "tool": {"transcoder": {"depends_on": ["demo"]}}},
+        )
+        self.assertIn(
+            "profile media: tool transcoder: unknown dependency 'demo'",
+            self.cli("tool", "rm", "demo", code=1),
+        )
+
+        # Profile array override with empty list clears inherited dependencies.
+        write_toml(
+            self.profile,
+            {"name": "dev", "tool": {"yt-dlp": {"depends_on": []}}},
+        )
+        self.assertEqual(catalog(self.root, "dev")["yt-dlp"].depends_on, ())
+
+    def test_tool_check_expands_dependencies_and_respects_no_deps(self):
+        command = Path(sys.executable).stem
+        write_toml(
+            self.registry,
+            {
+                "tool": {
+                    "other": {"install": "uv", "command": "hgc-unrelated-missing"},
+                    "app": {
+                        "command": command,
+                        "version_args": ["-c", "print('1.0.0')"],
+                        "depends_on": ["mid1", "mid2"],
+                    },
+                    "mid1": {
+                        "command": command,
+                        "version_args": ["-c", "print('1.0.0')"],
+                        "depends_on": ["base"],
+                    },
+                    "mid2": {
+                        "command": command,
+                        "version_args": ["-c", "print('1.0.0')"],
+                        "depends_on": ["base"],
+                    },
+                    "base": {"install": "uv", "command": "hgc-base-missing"},
+                }
+            },
+        )
+        expanded = self.cli("tool", "check", "app", code=1)
+        rows = [
+            line.split()[0]
+            for line in expanded.splitlines()[1:]
+            if line and not line.startswith((" ", "Checked "))
+        ]
+        self.assertEqual(rows, ["base", "mid1", "mid2", "app"])
+        self.assertNotIn("other", rows)
+
+        only_app = self.cli("tool", "check", "app", "--no-deps")
+        only_rows = [
+            line.split()[0]
+            for line in only_app.splitlines()[1:]
+            if line and not line.startswith((" ", "Checked "))
+        ]
+        self.assertEqual(only_rows, ["app"])
+
+        # Masking `base` in profile skips it automatically during `tool check app -P dev`.
+        write_toml(
+            self.profile,
+            {"name": "dev", "tool": {"base": {"enabled": False}}},
+        )
+        masked = self.cli("tool", "check", "app", "-P", "dev")
+        masked_rows = [
+            line.split()[0]
+            for line in masked.splitlines()[1:]
+            if line and not line.startswith((" ", "Checked "))
+        ]
+        self.assertEqual(masked_rows, ["mid1", "mid2", "app"])
+
+    def test_tool_install_upgrade_uninstall_and_post_install_dependency_orchestration(
+        self,
+    ):
+        write_toml(
+            self.registry,
+            {
+                "tool": {
+                    "yt-dlp": {
+                        "install": "uv",
+                        "depends_on": ["ffmpeg"],
+                        "post_install_args": ["--version"],
+                    },
+                    "ffmpeg": {"post_install_args": ["-buildconf"]},
+                    "plain": {"install": "uv", "depends_on": ["ffmpeg"]},
+                }
+            },
+        )
+        fake_ffmpeg = self.root / "custom-ffmpeg-bin" / "ffmpeg"
+        with patch("hagency_cli.commands.tool.manage_tool") as manage:
+            # Target without post_install_args fails upfront before touching dependencies.
+            self.assertIn(
+                "plain: no post_install_args configured",
+                self.cli("tool", "i", "plain", "--post-install", code=1),
+            )
+            manage.assert_not_called()
+
+            # Default install runs dependency first without passthrough extra or post_install,
+            # and forwards dependency bin directory to target via extra_path_dirs.
+            manage.side_effect = [fake_ffmpeg, None]
+            with self.assertRaises(SystemExit) as install_exit:
+                main(
+                    [
+                        "tool",
+                        "i",
+                        "yt-dlp",
+                        "--root",
+                        str(self.root),
+                        "--post-install",
+                        "--",
+                        "--offline",
+                    ]
+                )
+            self.assertEqual(install_exit.exception.code, 0)
+            self.assertEqual(
+                [c.args[:2] for c in manage.call_args_list],
+                [
+                    (catalog(self.root, None)["ffmpeg"], "install"),
+                    (catalog(self.root, None)["yt-dlp"], "install"),
+                ],
+            )
+            dep_kwargs, target_kwargs = [c.kwargs for c in manage.call_args_list]
+            self.assertEqual(dep_kwargs["extra"], ())
+            self.assertFalse(dep_kwargs["post_install"])
+            self.assertEqual(target_kwargs["extra"], ("--offline",))
+            self.assertTrue(target_kwargs["post_install"])
+            self.assertEqual(
+                target_kwargs["extra_path_dirs"], (fake_ffmpeg.parent,)
+            )
+
+            # --no-deps installs only target.
+            manage.reset_mock()
+            manage.side_effect = None
+            self.cli("tool", "i", "yt-dlp", "--no-deps")
+            self.assertEqual(
+                [c.args[0].name for c in manage.call_args_list], ["yt-dlp"]
+            )
+
+            # Default upgrade only upgrades target; --with-deps upgrades dependencies first.
+            manage.reset_mock()
+            self.cli("tool", "u", "yt-dlp")
+            self.assertEqual(
+                [(c.args[0].name, c.args[1]) for c in manage.call_args_list],
+                [("yt-dlp", "upgrade")],
+            )
+
+            manage.reset_mock()
+            with self.assertRaises(SystemExit) as upgrade_exit:
+                main(
+                    [
+                        "tool",
+                        "u",
+                        "yt-dlp",
+                        "--root",
+                        str(self.root),
+                        "--with-deps",
+                        "--",
+                        "--refresh",
+                    ]
+                )
+            self.assertEqual(upgrade_exit.exception.code, 0)
+            self.assertEqual(
+                [(c.args[0].name, c.args[1]) for c in manage.call_args_list],
+                [("ffmpeg", "upgrade"), ("yt-dlp", "upgrade")],
+            )
+            self.assertEqual(manage.call_args_list[0].kwargs["extra"], ())
+            self.assertEqual(
+                manage.call_args_list[1].kwargs["extra"], ("--refresh",)
+            )
+
+            # Uninstall only removes the explicitly requested tool.
+            manage.reset_mock()
+            self.cli("tool", "uninstall", "yt-dlp")
+            self.assertEqual(
+                [(c.args[0].name, c.args[1]) for c in manage.call_args_list],
+                [("yt-dlp", "uninstall")],
+            )
+
+    def test_config_apply_with_tools_topological_order_and_failed_dependency_skip(
+        self,
+    ):
+        write_toml(
+            self.registry,
+            {
+                "tool": {
+                    "app": {"install": "uv", "depends_on": ["mid"]},
+                    "mid": {"install": "uv", "depends_on": ["base"]},
+                    "base": {"install": "uv"},
+                    "independent": {"install": "uv"},
+                }
+            },
+        )
+        with patch("hagency_cli.workspace.operations.tools.manage_tool") as manage:
+            self.cli("c", "i", "-T", "--dry-run", "--dir", str(self.root))
+            self.assertEqual(
+                [c.args[0].name for c in manage.call_args_list],
+                ["base", "mid", "app", "independent"],
+            )
+
+            manage.reset_mock()
+            manage.side_effect = [WorkspaceError("network down"), None]
+            out = self.cli("c", "i", "-T", "--dry-run", "--dir", str(self.root), code=1)
+            self.assertEqual(
+                [c.args[0].name for c in manage.call_args_list],
+                ["base", "independent"],
+            )
+            self.assertIn("base: network down", out)
+            self.assertIn("mid: skipped because dependency base failed", out)
+            self.assertIn("app: skipped because dependency mid failed", out)
+
+    def test_complete_tool_excludes_target_and_selected_dependencies(self):
+        from types import SimpleNamespace
+        from hagency_cli.commands.completion import complete_tool
+
+        write_toml(
+            self.registry,
+            {"tool": {"ffmpeg": {}, "yt-dlp": {}, "rg": {}}},
+        )
+        ctx = SimpleNamespace(
+            params={
+                "root": str(self.root),
+                "name": "yt-dlp",
+                "depends_on": ["ffmpeg"],
+            },
+            command=SimpleNamespace(params=()),
+        )
+        self.assertEqual(complete_tool(ctx, ""), [("rg", "tool")])

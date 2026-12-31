@@ -30,4 +30,5 @@ Options:
   --version-arg <str>             Tool: version probe argument (repeatable)
   --install-arg <str>             Tool: installer argument (repeatable)
   --post-install-arg <str>        Tool: post-install argument (repeatable)
+  --depends-on <str>              Tool: required tool catalog name (repeatable)
   --help, -h                      Show this message and exit.

@@ -18,7 +18,7 @@ from hagency_cli.workspace.discovery import (
     resolve_profile_stack,
     resolve_writable_node,
 )
-from hagency_cli.workspace.errors import WorkspaceError, fail
+from hagency_cli.workspace.errors import fail
 from hagency_cli.workspace.events import Progress, emit_event
 from hagency_cli.workspace.selections import (
     apply_skill_selections,
@@ -157,7 +157,9 @@ def apply_config_to_directory(
     tools: dict[str, object] = {}
     if with_tools:
         tools_service = _require_tools_service()
-        tools = tools_service.effective_tools(profile)
+        tools = tools_service.effective_tools(
+            profile, disabled=config.disabled_tools
+        )
     links = apply_skill_selections(
         profile,
         sources,
@@ -170,18 +172,12 @@ def apply_config_to_directory(
         progress=progress,
     )
     if tools_service is not None:
-        failures = []
-        for tool in tools.values():
-            try:
-                tools_service.install_tool(
-                    tool,
-                    install_dir=install_dir,
-                    dry_run=dry_run,
-                    progress=progress,
-                )
-            except WorkspaceError as exc:
-                tool_name = getattr(tool, "name", "<tool>")
-                failures.append(f"{tool_name}: {exc}")
+        failures = tools_service.install_tools(
+            tools,
+            install_dir=install_dir,
+            dry_run=dry_run,
+            progress=progress,
+        )
         if failures:
             fail("tool installation failed:\n" + "\n".join(failures))
     return links

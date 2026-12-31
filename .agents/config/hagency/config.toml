@@ -20,6 +20,11 @@ package = "ripgrep"
 install = ["uv"]
 package = "markitdown[pdf,docx,pptx]"
 
+[tool.yt-dlp]
+install = ["uv"]
+package = "yt-dlp[default]"
+depends_on = ["ffmpeg"]
+
 [source."JimLiu/baoyu-skills".remote]
 url = "https://github.com/JimLiu/baoyu-skills.git"
 

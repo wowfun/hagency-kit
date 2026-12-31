@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -24,13 +25,19 @@ from hagency_cli.commands.shared import (
     render_event,
 )
 from hagency_cli.workspace.context import effective_config
+from hagency_cli.workspace.errors import fail
 from hagency_cli.workspace.operations.tools import (
     check_tools,
     forget_installation,
     list_tools,
     manage_tool,
 )
-from hagency_cli.workspace.tool_catalog import catalog, edit_tool, select_tools
+from hagency_cli.workspace.tool_catalog import (
+    catalog,
+    edit_tool,
+    resolve_tool_order,
+    select_tools,
+)
 from hagency_cli.workspace.tool_state import InvalidReceipt
 
 tool_app = make_app(
@@ -93,6 +100,11 @@ def tool_list(
             ("configured_version", tool.version or "*"),
             ("install", ", ".join(tool.methods)),
             ("package", tool.package),
+            *(
+                (("depends_on", ", ".join(tool.depends_on)),)
+                if tool.depends_on
+                else ()
+            ),
         ):
             print(f"    {key}: {value}")
         for record in entry.records:
@@ -115,6 +127,10 @@ def tool_check(
     config: ConfigDir = None,
     global_scope: GlobalScope = False,
     install_dir: Directory = None,
+    no_deps: Annotated[
+        bool,
+        typer.Option("--no-deps", help="Skip declared tool dependencies"),
+    ] = False,
     remote: Annotated[
         bool,
         typer.Option("--remote", help="Query the latest compatible upstream release"),
@@ -130,6 +146,7 @@ def tool_check(
         install_dir=install_dir,
         remote=remote,
         stale_days=stale_days,
+        include_deps=not no_deps,
         config_value=config,
         global_scope=global_scope,
         progress=render_event,
@@ -188,6 +205,14 @@ def tool_add(
         list[str] | None,
         typer.Option(help="Post-install executable argument (repeatable)"),
     ] = None,
+    depends_on: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--depends-on",
+            autocompletion=complete_tool,
+            help="Required tool catalog name (repeatable)",
+         ),
+    ] = None,
 ) -> None:
     """Register a tool or edit its supplied fields. Profiles inherit other fields
     from the workspace declaration.
@@ -208,6 +233,7 @@ def tool_add(
                 "version_args": version_arg,
                 "install_args": install_arg,
                 "post_install_args": post_install_arg,
+                "depends_on": depends_on,
             },
             dry_run,
             config_value=config,
@@ -254,8 +280,9 @@ def _change(
     extra=(),
     *,
     post_install=False,
+    include_deps=False,
 ):
-    (tool,) = select_tools(
+    plan = resolve_tool_order(
         catalog(
             root,
             profile,
@@ -263,8 +290,12 @@ def _change(
             global_scope=global_scope,
             progress=render_event,
         ),
-        name,
+        (name,),
+        include_deps=include_deps,
     )
+    target = plan[-1]
+    if post_install and not target.post_install_args:
+        fail(f"{target.name}: no post_install_args configured")
     retry_options: list[str] = []
     if profile is not None:
         retry_options.extend(("--profile", profile))
@@ -274,8 +305,23 @@ def _change(
         retry_options.extend(("--config", str(config)))
     if global_scope:
         retry_options.append("--global")
+    dep_dirs: list[Path] = []
+    for dep in plan[:-1]:
+        installed = manage_tool(
+            dep,
+            action,
+            install_dir=install_dir,
+            extra=(),
+            dry_run=dry_run,
+            post_install=False,
+            retry_options=tuple(retry_options),
+            progress=render_event,
+            **({"extra_path_dirs": tuple(dep_dirs)} if dep_dirs else {}),
+        )
+        if isinstance(installed, Path):
+            dep_dirs.append(installed.parent)
     manage_tool(
-        tool,
+        target,
         action,
         install_dir=install_dir,
         extra=tuple(extra or ()),
@@ -283,6 +329,7 @@ def _change(
         post_install=post_install,
         retry_options=tuple(retry_options),
         progress=render_event,
+        **({"extra_path_dirs": tuple(dep_dirs)} if dep_dirs else {}),
     )
 
 
@@ -301,6 +348,13 @@ def tool_install(
     global_scope: GlobalScope = False,
     install_dir: Directory = None,
     dry_run: DryRun = False,
+    no_deps: Annotated[
+        bool,
+        typer.Option(
+            "--no-deps",
+            help="Skip declared tool dependencies",
+        ),
+    ] = False,
     post_install: Annotated[
         bool,
         typer.Option(
@@ -328,6 +382,7 @@ def tool_install(
         dry_run,
         extra,
         post_install=post_install,
+        include_deps=not no_deps,
     )
 
 
@@ -346,6 +401,13 @@ def tool_upgrade(
     global_scope: GlobalScope = False,
     install_dir: Directory = None,
     dry_run: DryRun = False,
+    with_deps: Annotated[
+        bool,
+        typer.Option(
+            "--with-deps",
+            help="Also upgrade declared tool dependencies",
+        ),
+    ] = False,
     post_install: Annotated[
         bool,
         typer.Option(
@@ -367,6 +429,7 @@ def tool_upgrade(
         dry_run,
         extra,
         post_install=post_install,
+        include_deps=with_deps,
     )
 
 

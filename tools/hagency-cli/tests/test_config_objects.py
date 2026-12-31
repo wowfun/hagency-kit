@@ -200,6 +200,7 @@ class ConfigObjectTests(IsolatedConfig, unittest.TestCase):
         self.assertNotIn("owner/repo", read_toml(self.config).get("skill", {}))
 
     def test_tool_edit_and_reference_guarded_source_removal(self):
+        self.cli("c", "a", "-t", "tool", "ffmpeg")
         self.cli(
             "c",
             "a",
@@ -214,10 +215,16 @@ class ConfigObjectTests(IsolatedConfig, unittest.TestCase):
             "setup",
             "--post-install-arg",
             "chromium",
+            "--depends-on",
+            "ffmpeg",
         )
         self.assertEqual(
             read_toml(self.config)["tool"]["demo"]["post_install_args"],
             ["setup", "chromium"],
+        )
+        self.assertEqual(
+            read_toml(self.config)["tool"]["demo"]["depends_on"],
+            ["ffmpeg"],
         )
         self.cli("c", "a", "-t", "tool", "demo", "-P", "dev", "--version", "2")
         self.assertEqual(read_toml(self.dev)["tool"]["demo"]["version"], "2")
@@ -339,6 +346,7 @@ class ConfigObjectTests(IsolatedConfig, unittest.TestCase):
             ("a", "repo:one", "--url", "unused"),
             ("a", "repo:one", "--version", "1"),
             ("a", "repo:one", "--post-install-arg", "x"),
+            ("a", "repo:one", "--depends-on", "ffmpeg"),
             ("rm", "repo:one", "-f"),
             ("a", "-t", "profile", "-P", "dev", "other"),
             ("rm", "-t", "source", "first", "second"),

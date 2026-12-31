@@ -10,6 +10,7 @@ from hagency_cli.commands.completion import (
     complete_config_object,
     complete_directory,
     complete_profile,
+    complete_tool,
 )
 from hagency_cli.commands.options import (
     ConfigDir,
@@ -160,6 +161,7 @@ _OBJECT_OPTION_TYPES = {
             "--version-arg",
             "--install-arg",
             "--post-install-arg",
+            "--depends-on",
         ),
         ("tool",),
     ),
@@ -253,6 +255,14 @@ def config_add(
         list[str] | None,
         _object_option("--post-install-arg", "post-install argument (repeatable)"),
     ] = None,
+    depends_on: Annotated[
+        list[str] | None,
+        _object_option(
+            "--depends-on",
+            "required tool catalog name (repeatable)",
+            autocompletion=complete_tool,
+        ),
+    ] = None,
 ) -> None:
     """Edit declarations in the nearest workspace (otherwise global), optionally in -P PROFILE.
     Skill references (SOURCE:selector, skill names or GitHub skill directory URLs) form one atomic edit.
@@ -266,6 +276,7 @@ def config_add(
         "version_args": version_arg or None,
         "install_args": install_arg or None,
         "post_install_args": post_install_arg or None,
+        "depends_on": depends_on or None,
     }
     scope = _scope(root, config, global_scope)
     if object_type == "source":

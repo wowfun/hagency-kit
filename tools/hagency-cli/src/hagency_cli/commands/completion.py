@@ -294,10 +294,15 @@ def complete_tool(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
         )
     except Exception:
         return []
+    excluded = set(ctx.params.get("names") or ())
+    excluded.update(ctx.params.get("depends_on") or ())
+    excluded.update(ctx.params.get("objects") or ())
+    if isinstance(target := ctx.params.get("name"), str) and target:
+        excluded.add(target)
     return _items(
         ((name, "tool") for name in tools),
         incomplete,
-        excluded=set(ctx.params.get("names") or ()),
+        excluded=excluded,
     )
 
 

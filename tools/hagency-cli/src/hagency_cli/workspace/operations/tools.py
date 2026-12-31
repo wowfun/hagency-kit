@@ -41,6 +41,7 @@ from hagency_cli.workspace.tool_catalog import (
     Tool,
     catalog,
     probe,
+    resolve_tool_order,
     select_tools,
     upstream_version,
 )
@@ -562,14 +563,11 @@ def check_tools(
     install_dir: str | None = None,
     remote: bool = False,
     stale_days: int | None = None,
+    include_deps: bool = True,
     **scope,
 ) -> ToolCheckReport:
     declarations = catalog(root, profile, **scope)
-    selected = (
-        [select_tools(declarations, name)[0] for name in dict.fromkeys(names)]
-        if names
-        else list(declarations.values())
-    )
+    selected = resolve_tool_order(declarations, names, include_deps=include_deps)
     records = _read_records(selected)
     explicit = expand_path(install_dir, Path.cwd()).resolve() if install_dir else None
     installers = _active_installers()
@@ -896,8 +894,9 @@ def manage_tool(
     dry_run: bool = False,
     post_install: bool = False,
     retry_options: Sequence[str] | None = None,
+    extra_path_dirs: Sequence[Path] = (),
     progress: Progress | None = None,
-) -> None:
+) -> Path | None:
     try:
         if post_install and not tool.post_install_args:
             fail(f"{tool.name}: no post_install_args configured")
@@ -915,6 +914,7 @@ def manage_tool(
             if not dry_run
             else nullcontext()
         )
+        resolved_entry: Path | None = None
         post_run: PostInstallRun | None = None
         try:
             with lock:
@@ -933,7 +933,7 @@ def manage_tool(
                 ):
                     current = probe(tool, active)
                 if current is not None and current.status == "available":
-                    post_run = _finish_reused(
+                    resolved_entry, post_run = _finish_reused(
                         tool,
                         active,
                         current,
@@ -941,12 +941,13 @@ def manage_tool(
                         post_install,
                         progress,
                         retry_options=scoped_retry,
+                        extra_path_dirs=extra_path_dirs,
                     )
                 else:
                     target = resolve_target(
                         tool, action, explicit, active, receipt, dry_run
                     )
-                    post_run = _apply(
+                    resolved_entry, post_run = _apply(
                         tool,
                         target,
                         receipt,
@@ -957,14 +958,57 @@ def manage_tool(
                         post_install,
                         progress,
                         retry_options=scoped_retry,
+                        extra_path_dirs=extra_path_dirs,
                     )
             if post_run is not None:
                 post_run.wait()
+            return resolved_entry
         finally:
             if post_run is not None:
                 post_run.close()
     except (OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as exc:
         raise WorkspaceError(f"{tool.name}: {exc}") from exc
+
+
+def install_catalog_tools(
+    tools: dict[str, Tool],
+    *,
+    install_dir: str | None = None,
+    dry_run: bool = False,
+    progress: Progress | None = None,
+) -> list[str]:
+    failures: list[str] = []
+    failed: set[str] = set()
+    resolved_dirs: dict[str, Path] = {}
+    for tool in resolve_tool_order(tools):
+        if failed_deps := [dep for dep in tool.depends_on if dep in failed]:
+            failed.add(tool.name)
+            failures.append(
+                f"{tool.name}: skipped because dependency {', '.join(failed_deps)} failed"
+            )
+            continue
+        dep_dirs = [
+            resolved_dirs[dep] for dep in tool.depends_on if dep in resolved_dirs
+        ]
+        extra_kwargs = (
+            {"extra_path_dirs": tuple(dep_dirs)} if dep_dirs else {}
+        )
+        try:
+            installed = manage_tool(
+                tool,
+                "install",
+                install_dir=install_dir,
+                dry_run=dry_run,
+                progress=progress,
+                **extra_kwargs,
+            )
+        except WorkspaceError as exc:
+            failed.add(tool.name)
+            failures.append(f"{tool.name}: {exc}")
+        else:
+            if isinstance(installed, Path):
+                resolved_dirs[tool.name] = installed.parent
+    return failures
 
 
 def _finish_reused(
@@ -976,19 +1020,21 @@ def _finish_reused(
     progress: Progress | None,
     *,
     retry_options: Sequence[str] | None = None,
-) -> PostInstallRun | None:
+    extra_path_dirs: Sequence[Path] = (),
+) -> tuple[Path, PostInstallRun | None]:
     report_active(tool, progress, status, reused=True)
     if not post_install:
-        return None
+        return entry, None
     if dry_run:
         _preview_post_install(entry, tool, progress)
-        return None
-    return _start_post_install(
+        return entry, None
+    return entry, _start_post_install(
         tool,
         entry,
         progress,
         reused=True,
         retry_options=retry_options,
+        extra_path_dirs=extra_path_dirs,
     )
 
 
@@ -1004,7 +1050,8 @@ def _apply(
     progress: Progress | None,
     *,
     retry_options: Sequence[str] | None = None,
-) -> PostInstallRun | None:
+    extra_path_dirs: Sequence[Path] = (),
+) -> tuple[Path | None, PostInstallRun | None]:
     entry = target.entry
     if action in {"uninstall", "upgrade"} and (not entry or not entry.is_file()):
         if action == "uninstall" and receipt and not Path(receipt.path).exists():
@@ -1012,7 +1059,7 @@ def _apply(
                 release_installation(receipt)
             emit_event(progress, f"{tool.name}: already removed from {receipt.path}")
             report_active(tool, progress)
-            return None
+            return None, None
         hint = (
             f"; use hgc tool uninstall {tool.name} --forget to discard the receipt"
             if receipt
@@ -1059,6 +1106,7 @@ def _apply(
             post_install,
             progress,
             retry_options=retry_options,
+            extra_path_dirs=extra_path_dirs,
         )
 
     version = None
@@ -1092,6 +1140,7 @@ def _apply(
                 post_install,
                 progress,
                 retry_options=retry_options,
+                extra_path_dirs=extra_path_dirs,
             )
     emit_event(
         progress,
@@ -1101,7 +1150,7 @@ def _apply(
     if dry_run:
         if post_install:
             _preview_post_install(target.entry or tool.command, tool, progress)
-        return None
+        return target.entry, None
 
     installed, checksum = execute_change(
         tool, target, action, args, version, status, receipt, progress
@@ -1116,6 +1165,7 @@ def _apply(
         post_install,
         progress,
         retry_options=retry_options,
+        extra_path_dirs=extra_path_dirs,
     )
 
 
@@ -1225,11 +1275,20 @@ def _start_post_install(
     *,
     reused: bool,
     retry_options: Sequence[str] | None = None,
+    extra_path_dirs: Sequence[Path] = (),
 ) -> PostInstallRun:
     executable = _verified_executable(installed)
     argv = [str(executable), *tool.post_install_args]
     emit_event(progress, "Running post-install: " + shlex.join(argv))
-    bin_dirs = list(dict.fromkeys((str(executable.parent), str(installed.parent))))
+    bin_dirs = list(
+        dict.fromkeys(
+            (
+                str(executable.parent),
+                str(installed.parent),
+                *(str(d) for d in extra_path_dirs),
+            )
+        )
+    )
     current_path = os.environ.get("PATH", "")
     path_parts = (*bin_dirs, current_path) if current_path else tuple(bin_dirs)
     env = {**os.environ, "PATH": os.pathsep.join(path_parts)}
@@ -1281,7 +1340,8 @@ def finish_change(
     progress: Progress | None,
     *,
     retry_options: Sequence[str] | None = None,
-) -> PostInstallRun | None:
+    extra_path_dirs: Sequence[Path] = (),
+) -> tuple[Path | None, PostInstallRun | None]:
     if action == "uninstall":
         if installed:
             fail(
@@ -1290,7 +1350,7 @@ def finish_change(
         if receipt:
             release_installation(receipt)
         report_active(tool, progress)
-        return None
+        return None, None
     if not installed:
         fail(
             f"{target.method} did not expose {tool.command} at the selected location: {target.location}"
@@ -1301,12 +1361,13 @@ def finish_change(
     record_install(tool, target, installed, checksum)
     report_active(tool, progress, verified)
     if post_install:
-        return _start_post_install(
+        return installed, _start_post_install(
             tool,
             installed,
             progress,
             reused=False,
             retry_options=retry_options,
+            extra_path_dirs=extra_path_dirs,
         )
     if tool.post_install_args:
         direct = shlex.join((str(installed), *tool.post_install_args))
@@ -1316,4 +1377,4 @@ def finish_change(
             else f"Note: post-install step not run by default; run: {direct}"
         )
         emit_event(progress, note)
-    return None
+    return installed, None

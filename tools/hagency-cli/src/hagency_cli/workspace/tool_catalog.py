@@ -6,7 +6,8 @@ import os
 import re
 import shutil
 import sys
-from dataclasses import dataclass
+from collections.abc import Collection, Iterable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from packaging.requirements import InvalidRequirement, Requirement
@@ -25,7 +26,11 @@ from hagency_cli.workspace.config import (
     write_toml,
 )
 from hagency_cli.workspace.context import effective_config
-from hagency_cli.workspace.discovery import resolve_config_stack, resolve_writable_node
+from hagency_cli.workspace.discovery import (
+    resolve_config_stack,
+    resolve_profile_stack,
+    resolve_writable_node,
+)
 from hagency_cli.workspace.errors import WorkspaceError, fail
 from hagency_cli.workspace.tool_process import process
 
@@ -89,6 +94,7 @@ class Tool:
     install_args: tuple[str, ...]
     extras: frozenset[str]
     post_install_args: tuple[str, ...] = ()
+    depends_on: tuple[str, ...] = ()
 
     def accepts(self, version: Version) -> bool:
         return version_range(self.version).contains(version, prereleases=True)
@@ -112,9 +118,35 @@ def _merged_entries(layers) -> dict[str, dict]:
     return merged
 
 
-def effective_tools(*layers: dict) -> dict[str, Tool]:
-    result = {}
-    for name, entry in _merged_entries(layers).items():
+def _validate_dependency_cycles(dependencies: dict[str, tuple[str, ...]]) -> None:
+    state: dict[str, int] = {}
+    trail: list[str] = []
+
+    def visit(name: str) -> None:
+        current = state.get(name, 0)
+        if current == 1:
+            cycle = (*trail[trail.index(name) :], name)
+            fail("tool dependency cycle: " + " -> ".join(cycle))
+        if current == 2:
+            return
+        state[name] = 1
+        trail.append(name)
+        for dep in dependencies[name]:
+            visit(dep)
+        trail.pop()
+        state[name] = 2
+
+    for name in dependencies:
+        visit(name)
+
+
+def effective_tools(
+    *layers: dict, disabled: Collection[str] = ()
+) -> dict[str, Tool]:
+    merged = _merged_entries(layers)
+    known_disabled = set(disabled)
+    pending: list[tuple[Tool, tuple[str, ...]]] = []
+    for name, entry in merged.items():
         fields = {
             "enabled",
             "command",
@@ -124,12 +156,14 @@ def effective_tools(*layers: dict) -> dict[str, Tool]:
             "version_args",
             "install_args",
             "post_install_args",
+            "depends_on",
         }
         if unknown := entry.keys() - fields:
             fail(f"tool {name}: unknown fields {', '.join(sorted(unknown))}")
         if type(entry.get("enabled", True)) is not bool:
             fail(f"tool {name}: enabled must be a boolean")
         if not entry.get("enabled", True):
+            known_disabled.add(name)
             continue
         for key in ("command", "package", "version"):
             if key in entry and not isinstance(entry[key], str):
@@ -143,17 +177,31 @@ def effective_tools(*layers: dict) -> dict[str, Tool]:
             package,
         ):
             fail(f"tool {name}: invalid package name or extras {package!r}")
-        for key in ("install", "version_args", "install_args", "post_install_args"):
+        normalized: dict[str, list[str]] = {}
+        for key in (
+            "install",
+            "version_args",
+            "install_args",
+            "post_install_args",
+            "depends_on",
+        ):
             if key not in entry:
                 continue
             items = entry[key]
-            if key == "install" and isinstance(items, str):
-                items = entry[key] = [items]
+            if key in {"install", "depends_on"} and isinstance(items, str):
+                items = [items]
             if not isinstance(items, list) or not all(
                 isinstance(i, str) and "\0" not in i for i in items
             ):
                 fail(f"tool {name}: {key} must be an array of strings")
-        methods = tuple(entry.get("install", system_methods()))
+            normalized[key] = items
+        raw_deps = tuple(dict.fromkeys(normalized.get("depends_on", ())))
+        for dep in raw_deps:
+            if not IDENTIFIER.fullmatch(dep):
+                fail(f"tool {name}: invalid dependency name {dep!r}")
+            if dep == name:
+                fail(f"tool {name}: cannot depend on itself")
+        methods = tuple(normalized.get("install", system_methods()))
         if not methods or set(methods) - _declarable_methods():
             fail(f"tool {name}: invalid installation methods {methods}")
         extras = frozenset()
@@ -164,28 +212,47 @@ def effective_tools(*layers: dict) -> dict[str, Tool]:
                 fail(f"tool {name}: invalid uv package or extras {package!r}")
         version = entry.get("version", "")
         version_range(version)
-        result[name] = Tool(
-            name,
-            command,
-            package,
-            version,
-            methods,
-            tuple(
-                entry.get(
-                    "version_args", ["-version" if command == "ffmpeg" else "--version"]
-                )
-            ),
-            tuple(entry.get("install_args", [])),
-            extras,
-            tuple(entry.get("post_install_args", [])),
+        pending.append(
+            (
+                Tool(
+                    name,
+                    command,
+                    package,
+                    version,
+                    methods,
+                    tuple(
+                        normalized.get(
+                            "version_args",
+                            ["-version" if command == "ffmpeg" else "--version"],
+                        )
+                    ),
+                    tuple(normalized.get("install_args", ())),
+                    extras,
+                    tuple(normalized.get("post_install_args", ())),
+                ),
+                raw_deps,
+            )
         )
-    return result
+    enabled_names = {tool.name for tool, _ in pending}
+    known_disabled -= enabled_names
+    active_deps: dict[str, tuple[str, ...]] = {}
+    for tool, raw_deps in pending:
+        for dep in raw_deps:
+            if dep not in enabled_names and dep not in known_disabled:
+                fail(f"tool {tool.name}: unknown dependency {dep!r}")
+        active_deps[tool.name] = tuple(
+            dep for dep in raw_deps if dep in enabled_names
+        )
+    _validate_dependency_cycles(active_deps)
+    return {
+        tool.name: replace(tool, depends_on=active_deps[tool.name])
+        for tool, _ in pending
+    }
 
 
 def catalog(root: Path | str | None, profile: str | None, **scope) -> dict[str, Tool]:
-    return effective_tools(
-        effective_config(root_value=root, profile_name=profile, **scope).data
-    )
+    config = effective_config(root_value=root, profile_name=profile, **scope)
+    return effective_tools(config.data, disabled=config.disabled_tools)
 
 
 def select_tools(tools: dict[str, Tool], name: str | None) -> list[Tool]:
@@ -194,6 +261,42 @@ def select_tools(tools: dict[str, Tool], name: str | None) -> list[Tool]:
     if name not in tools:
         fail(f"tool is not in the effective catalog: {name}")
     return [tools[name]]
+
+
+def resolve_tool_order(
+    tools: dict[str, Tool],
+    names: Iterable[str] | None = None,
+    *,
+    include_deps: bool = True,
+) -> list[Tool]:
+    if names is None:
+        seed_names = list(tools)
+    else:
+        seed_names = list(dict.fromkeys(names))
+        if not seed_names:
+            seed_names = list(tools)
+        else:
+            for name in seed_names:
+                if name not in tools:
+                    fail(f"tool is not in the effective catalog: {name}")
+    if not include_deps:
+        return [tools[name] for name in seed_names]
+    ordered: list[Tool] = []
+    visited: set[str] = set()
+
+    def visit(name: str) -> None:
+        if name in visited:
+            return
+        visited.add(name)
+        tool = tools[name]
+        for dep in tool.depends_on:
+            if dep in tools:
+                visit(dep)
+        ordered.append(tool)
+
+    for name in seed_names:
+        visit(name)
+    return ordered
 
 
 def edit_tool(
@@ -226,6 +329,7 @@ def edit_tool(
     original, doc = documents.document(path)
     table = doc.setdefault("tool", {})
     _table(doc)
+    inherited_enabled = False
     if updates is None:
         inherited_enabled = name in inherited and inherited[name].get("enabled", True)
         if name not in table and not inherited_enabled:
@@ -243,7 +347,18 @@ def edit_tool(
         entry.update(
             {key: value for key, value in updates.items() if value is not None}
         )
-    effective_tools({"tool": inherited}, doc)
+
+    def read_edited(layer_path: Path) -> dict:
+        return doc if layer_path == path else documents.data(layer_path)
+
+    effective_tools(*(read_edited(n.path) for n in layers))
+    if updates is None and not inherited_enabled and node.profile_name is None:
+        for child_profile in node.profiles():
+            profile_layers = resolve_profile_stack(layers, child_profile, read_edited)
+            try:
+                effective_tools(*(read_edited(n.path) for n in profile_layers))
+            except WorkspaceError as exc:
+                fail(f"profile {child_profile}: {exc}")
     if dry_run:
         return (
             preview_config_edit(path, original, doc)

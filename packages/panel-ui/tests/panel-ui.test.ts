@@ -6542,4 +6542,170 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
       container.remove();
     }
   });
+
+  it('keeps the workspace selected above Extra Files search when closing open file tabs back to the Files tab', async () => {
+    const container = makeHost();
+    Object.defineProperty(container, 'clientWidth', { configurable: true, value: 1360 });
+    const app = createMockApp();
+    const wsHagency = '/workspace/hagency-kit';
+    const wsTarget = '/workspace/ws';
+
+    app.callActionTool = vi.fn(async (name: string, args: Record<string, unknown>) => {
+      if (name === 'app_list_workspace_directory') {
+        const cwd = String(args.cwd ?? '');
+        const rel = String(args.relativePath ?? '');
+        if (cwd === wsHagency && rel === '') {
+          return {
+            content: [],
+            structuredContent: {
+              workspaceCwd: wsHagency,
+              relativePath: '',
+              absolutePath: wsHagency,
+              truncated: false,
+              entries: [
+                { name: 'new.md', relativePath: 'new.md', kind: 'file', hidden: false },
+                { name: 'other.md', relativePath: 'other.md', kind: 'file', hidden: false },
+              ],
+            },
+          };
+        }
+        if (cwd === wsTarget && rel === '') {
+          return {
+            content: [],
+            structuredContent: {
+              workspaceCwd: wsTarget,
+              relativePath: '',
+              absolutePath: wsTarget,
+              truncated: false,
+              entries: [
+                { name: 'AGENTS.md', relativePath: 'AGENTS.md', kind: 'file', hidden: false },
+              ],
+            },
+          };
+        }
+      }
+      if (name === 'app_read_workspace_file') {
+        const cwd = String(args.cwd ?? '');
+        const rel = String(args.relativePath ?? '');
+        if (cwd === wsHagency && (rel === 'new.md' || rel === 'other.md')) {
+          return {
+            content: [],
+            structuredContent: {
+              workspaceCwd: wsHagency,
+              relativePath: rel,
+              mode: 'text',
+              content: `# ${rel}\n`,
+              mimeType: 'text/markdown; charset=utf-8',
+              size: rel.length + 3,
+              mtimeMs: 1000,
+              version: `1000:${rel.length + 3}`,
+              offset: 0,
+              nextOffset: rel.length + 3,
+              eof: true,
+              contentSha256: `sha-${rel}`,
+              editable: true,
+            },
+          };
+        }
+      }
+      return { content: [], structuredContent: {} };
+    });
+
+    const snap = makeWorkbenchSnapshot({
+      defaultWorkspaceCwd: wsHagency,
+      conversationWorkspaceCwd: wsHagency,
+      workspaces: [
+        { path: wsHagency, addedAt: 100, lastUsedAt: 200 },
+        { path: wsTarget, addedAt: 110, lastUsedAt: 190 },
+      ],
+      workspaceGroups: [
+        { cwd: wsHagency, sessions: [] },
+        { cwd: wsTarget, sessions: [] },
+      ],
+      pinnedFiles: [
+        { workspaceCwd: wsHagency, relativePath: 'new.md', name: 'new.md', pinnedAt: 2000 },
+        { workspaceCwd: wsHagency, relativePath: 'other.md', name: 'other.md', pinnedAt: 1000 },
+      ],
+    });
+
+    const panel = PanelApp(container, app);
+    try {
+      app.ontoolresult?.({
+        content: [],
+        structuredContent: {
+          ...(snap as unknown as Record<string, unknown>),
+          initialView: 'files',
+        },
+      });
+
+      // Boot opens new.md (active) and other.md (lazy) from hagency-kit
+      const inlineWsTrigger = await vi.waitFor(() => {
+        const btn = container.querySelector<HTMLButtonElement>(
+          '.aui-dock__panel:not([hidden]) .aui-file-nav__workspace .aui-workspace-picker__trigger',
+        );
+        expect(btn?.textContent).toContain('hagency-kit');
+        return btn!;
+      });
+
+      // Switch workspace above Search files from hagency-kit -> ws
+      inlineWsTrigger.click();
+      const wsOption = await vi.waitFor(() => {
+        const opt = document.querySelector<HTMLButtonElement>(
+          `.aui-workspace-picker__popover:not([hidden]) button[data-workspace-path="${wsTarget}"]`,
+        );
+        expect(opt).not.toBeNull();
+        return opt!;
+      });
+      wsOption.click();
+
+      await vi.waitFor(() => {
+        expect(inlineWsTrigger.textContent).toContain('ws');
+        expect(
+          container.querySelector(
+            '.aui-dock__panel:not([hidden]) .aui-file-nav--inline .aui-file-tree__item[data-path="AGENTS.md"]',
+          ),
+        ).not.toBeNull();
+      });
+
+      // Close active tab (new.md) -> activates remaining tab (other.md); inline tree must stay on ws
+      const closeActiveTab = () => {
+        const chip = container.querySelector<HTMLElement>('.aui-dock__chip[data-active="true"]')!;
+        chip.querySelector<HTMLButtonElement>('.aui-dock__tab-close')!.click();
+      };
+      closeActiveTab();
+
+      await vi.waitFor(() => {
+        const activeTab = container.querySelector<HTMLElement>(
+          '.aui-dock__chip[data-active="true"] [role="tab"]',
+        );
+        expect(activeTab?.textContent).toContain('other.md');
+      });
+      const secondTabWsTrigger = container.querySelector<HTMLButtonElement>(
+        '.aui-dock__panel:not([hidden]) .aui-file-nav__workspace .aui-workspace-picker__trigger',
+      )!;
+      expect(secondTabWsTrigger.textContent).toContain('ws');
+
+      // Close last remaining file tab (other.md) -> opens Files tab, which MUST keep ws (not revert to hagency-kit)
+      closeActiveTab();
+
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector('[role="tab"][data-value="files"][aria-selected="true"]'),
+        ).not.toBeNull();
+      });
+      const filesTabWsTrigger = container.querySelector<HTMLButtonElement>(
+        '.aui-files-page__workspace .aui-workspace-picker__trigger',
+      )!;
+      expect(filesTabWsTrigger.textContent).toContain('ws');
+      expect(filesTabWsTrigger.textContent).not.toContain('hagency-kit');
+      await vi.waitFor(() => {
+        expect(
+          container.querySelector('.aui-files-page .aui-file-tree__item[data-path="AGENTS.md"]'),
+        ).not.toBeNull();
+      });
+    } finally {
+      panel.destroy();
+      container.remove();
+    }
+  });
 });

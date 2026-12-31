@@ -1,0 +1,30 @@
+name: Bug report
+description: Report a defect in Extra Harness plugins, @hagency/* SDK, hgcn, or hgc
+title: "[BUG] "
+labels: ["bug", "kind/triage"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Extra Harness Plugins (agy / codex / dsh)
+        - "@hagency/connectors (hgcn CLI)"
+        - "@hagency/* Public SDK (harness-core / driver-acp / driver-codex)"
+        - hagency-cli (Python hgc)
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostic Output
+      description: Paste output of `hgcn doctor`, `hgc tool check` / `hgc config ls`, or `node -v` + host version.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps & Error Output
+    validations:
+      required: true

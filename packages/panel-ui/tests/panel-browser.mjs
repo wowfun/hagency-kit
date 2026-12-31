@@ -4111,6 +4111,13 @@ test('Extra Files follows directory links, keeps external previews read-only and
   assert.equal(await row(linked + '/back').getAttribute('aria-disabled'), 'true');
   assert.ok(!rpcCalls.some((call) => call.name === 'app_read_workspace_file'));
   await row(linked + '/README.md').locator('.aui-file-tree__readonly').waitFor();
+  const [depth0Pad, depth1Pad, depth2Pad] = await Promise.all([
+    row('.references').evaluate((el) => parseFloat(getComputedStyle(el.closest('.aui-file-tree__row')).paddingInlineStart)),
+    row(linked).evaluate((el) => parseFloat(getComputedStyle(el.closest('.aui-file-tree__row')).paddingInlineStart)),
+    row(linked + '/README.md').evaluate((el) => parseFloat(getComputedStyle(el.closest('.aui-file-tree__row')).paddingInlineStart)),
+  ]);
+  assert.equal(depth1Pad - depth0Pad, 8);
+  assert.equal(depth2Pad - depth1Pad, 8);
   await row(linked + '/README.md').click();
   const rawEditor = active.locator('textarea.aui-file-viewer__editor');
   await rawEditor.waitFor();

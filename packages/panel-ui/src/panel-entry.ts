@@ -605,7 +605,6 @@ function mountPanel(
   let inlineNavWorkspacePicker: MountedWorkspacePicker | undefined;
   let inlineNavigatorOpen = false;
   let inlineNavigatorWorkspaceCwd: string | null = null;
-  let lastInlineNavigatorTabId: string | null = null;
   const fileTabsById = new Map<string, OpenFileTabRecord>();
   const openPinnedFileTabIds = new Set<string>();
   const dockStateByContextKey = new Map<string, SessionDockState>();
@@ -3791,7 +3790,7 @@ function mountPanel(
 
     if (companionDock && companionDock.getTabIds().length === 0) {
       if (bootedAsFilesEntrypoint) {
-        const targetWs = resolveActiveWorkspaceForDock();
+        const targetWs = resolvePreferredFilesWorkspaceForDock();
         if (targetWs && !isFallbackRootCwd(targetWs)) {
           void openWorkspaceFilesTab(targetWs);
         }
@@ -3944,6 +3943,10 @@ function mountPanel(
       companionDock.selectTab(rec.tabId);
     }
     inlineNavigatorOpen = true;
+    inlineNavigatorWorkspaceCwd = rec.workspaceCwd;
+    if (activePrimaryContextKey) {
+      getOrCreateDockState(activePrimaryContextKey).inlineNavigatorWorkspaceCwd = rec.workspaceCwd;
+    }
     syncInlineNavigatorForActiveTab();
     const ctrl = getOrCreateFileController(rec.workspaceCwd);
     await ctrl.revealPath(rec.relativePath);
@@ -4107,13 +4110,37 @@ function mountPanel(
     };
   }
 
+  function setSelectedFilesWorkspace(
+    workspaceCwd: string,
+    opts?: { readonly syncMountedFilesTab?: boolean },
+  ) {
+    if (!workspaceCwd || isFallbackRootCwd(workspaceCwd)) return;
+    activeFilesWorkspaceCwd = workspaceCwd;
+    inlineNavigatorWorkspaceCwd = workspaceCwd;
+    if (activePrimaryContextKey) {
+      const st = getOrCreateDockState(activePrimaryContextKey);
+      st.filesWorkspaceCwd = workspaceCwd;
+      st.inlineNavigatorWorkspaceCwd = workspaceCwd;
+      st.guideWorkspaceCwd = workspaceCwd;
+    }
+    if (opts?.syncMountedFilesTab && companionDock?.getTabIds().includes(FILES_TAB_ID)) {
+      const ctrl = ensureWorkspaceFilesDockTab(workspaceCwd, { activate: false });
+      if (ctrl) {
+        void ctrl.loadDirectory('');
+      }
+    }
+  }
+
   function chooseInlineNavigatorWorkspace(cwd: string) {
     if (closed || !cwd || isFallbackRootCwd(cwd)) return;
-    inlineNavigatorWorkspaceCwd = cwd;
-    if (activePrimaryContextKey) {
-      getOrCreateDockState(activePrimaryContextKey).inlineNavigatorWorkspaceCwd = cwd;
+    if (bootedAsFilesEntrypoint) {
+      userSelectedPrimaryWorkspace = true;
     }
+    setSelectedFilesWorkspace(cwd, { syncMountedFilesTab: true });
+    syncGuideWorkspace();
+    syncFilesPageWorkspace();
     syncInlineNavigatorForActiveTab();
+    syncWorkbenchOrganizer();
   }
 
   function syncFilesPageWorkspace() {
@@ -4141,10 +4168,6 @@ function mountPanel(
       }
     }
 
-    if (!activeRec) {
-      lastInlineNavigatorTabId = null;
-    }
-
     if (!inlineNavigatorOpen || !activeRec || !layout?.companionOpen) {
       inlineNavWorkspacePicker?.close();
       if (inlineNavigator?.root.parentElement) {
@@ -4157,10 +4180,6 @@ function mountPanel(
       return;
     }
 
-    if (activeRec.tabId !== lastInlineNavigatorTabId) {
-      lastInlineNavigatorTabId = activeRec.tabId;
-      inlineNavigatorWorkspaceCwd = activeRec.workspaceCwd;
-    }
     const targetWs =
       inlineNavigatorWorkspaceCwd && !isFallbackRootCwd(inlineNavigatorWorkspaceCwd)
         ? inlineNavigatorWorkspaceCwd
@@ -4370,6 +4389,26 @@ function mountPanel(
       listSelectableWorkspacePaths()[0] ||
       ''
     );
+  }
+
+  function resolvePreferredFilesWorkspaceForDock(): string {
+    const st = activePrimaryContextKey
+      ? dockStateByContextKey.get(activePrimaryContextKey)
+      : undefined;
+    const candidates = [
+      activeFilesWorkspaceCwd,
+      inlineNavigatorWorkspaceCwd,
+      st?.filesWorkspaceCwd,
+      st?.inlineNavigatorWorkspaceCwd,
+      st?.guideWorkspaceCwd,
+      resolveActiveWorkspaceForDock(),
+    ];
+    for (const candidate of candidates) {
+      if (candidate && !isFallbackRootCwd(candidate)) {
+        return candidate;
+      }
+    }
+    return '';
   }
 
   function guideWorkspaceState() {
@@ -4612,8 +4651,6 @@ function mountPanel(
       activeFilesWorkspaceCwd = nextState.filesWorkspaceCwd;
       inlineNavigatorOpen = nextState.inlineNavigatorOpen;
       inlineNavigatorWorkspaceCwd = nextState.inlineNavigatorWorkspaceCwd;
-      lastInlineNavigatorTabId =
-        nextActiveTabId && fileTabsById.has(nextActiveTabId) ? nextActiveTabId : null;
 
       for (const id of combinedTabIds) {
         const shouldActivate = id === nextActiveTabId;
@@ -4862,7 +4899,7 @@ function mountPanel(
   ): WorkspaceFileTreeController | undefined {
     if (!shell || !companionDock || !filesParkHost || !workspaceCwd) return undefined;
     const controller = getOrCreateFileController(workspaceCwd);
-    activeFilesWorkspaceCwd = workspaceCwd;
+    setSelectedFilesWorkspace(workspaceCwd);
     const pinnedPaths = getPinnedPathsForWorkspace(workspaceCwd);
     const activeRel = getActiveFileRelForWorkspace(workspaceCwd);
 
@@ -4874,6 +4911,9 @@ function mountPanel(
         align: 'start',
         ...buildFileTreeWorkspacePickerState(workspaceCwd),
         onSelect: (item) => {
+          if (bootedAsFilesEntrypoint) {
+            userSelectedPrimaryWorkspace = true;
+          }
           void openWorkspaceFilesTab(item.path);
         },
         onAddWorkspace: () => {
@@ -4881,6 +4921,9 @@ function mountPanel(
             activeFilesWorkspaceCwd ?? workspaceCwd,
             picker.trigger,
             (picked) => {
+              if (bootedAsFilesEntrypoint) {
+                userSelectedPrimaryWorkspace = true;
+              }
               void openWorkspaceFilesTab(picked);
             },
           );
@@ -4950,6 +4993,7 @@ function mountPanel(
     opts?: { readonly fullscreen?: boolean },
   ): Promise<void> {
     if (!shell || !companionDock || !workspaceCwd || isFallbackRootCwd(workspaceCwd)) return;
+    setSelectedFilesWorkspace(workspaceCwd);
     const wsKey = normalizeClientWorkspaceKey(workspaceCwd);
     const wsPinned = pinnedFiles.filter(
       (pf) => normalizeClientWorkspaceKey(pf.workspaceCwd) === wsKey,
@@ -5556,7 +5600,7 @@ function mountPanel(
 
     if (companionDock.getTabIds().length === 0) {
       if (bootedAsFilesEntrypoint) {
-        const targetWs = resolveActiveWorkspaceForDock();
+        const targetWs = resolvePreferredFilesWorkspaceForDock();
         if (targetWs && !isFallbackRootCwd(targetWs)) {
           await openWorkspaceFilesTab(targetWs);
           return;
@@ -5747,7 +5791,7 @@ function mountPanel(
         if (bootedAsFilesEntrypoint && shell && companionDock) {
           if (!layout.companionOpen) {
             if (companionDock.getTabIds().length === 0) {
-              const targetWs = resolveActiveWorkspaceForDock();
+              const targetWs = resolvePreferredFilesWorkspaceForDock();
               if (targetWs && !isFallbackRootCwd(targetWs)) {
                 void openFilesForWorkspace(targetWs, { fullscreen: true });
                 return;

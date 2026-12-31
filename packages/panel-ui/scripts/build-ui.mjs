@@ -1,20 +1,29 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const panelUiRoot = resolve(__dirname, '..');
-const prettyAuiLicense = readFileSync(join(panelUiRoot, 'vendor/LICENSE.pretty-aui'), 'utf8');
+const licensePath = [
+  join(panelUiRoot, 'node_modules/@pretty-aui/core/LICENSE'),
+  join(panelUiRoot, 'vendor/LICENSE.pretty-aui'),
+].find((candidate) => existsSync(candidate));
+if (!licensePath) {
+  throw new Error('Unable to locate @pretty-aui/core/LICENSE or vendor/LICENSE.pretty-aui');
+}
+const prettyAuiLicense = readFileSync(licensePath, 'utf8');
 const workspaceRoot = resolve(panelUiRoot, '..', '..');
-const generatedOutFile = join(
-  workspaceRoot,
-  'packages',
-  'host-mcp',
-  'src',
-  'generated',
-  'ui-assets.ts',
-);
+const generatedOutFile = process.env.PANEL_UI_GENERATED_OUT
+  ? resolve(process.env.PANEL_UI_GENERATED_OUT)
+  : join(
+      workspaceRoot,
+      'packages',
+      'host-mcp',
+      'src',
+      'generated',
+      'ui-assets.ts',
+    );
 
 async function bundleAssets(entryFileName, stylesheet) {
   const result = await build({

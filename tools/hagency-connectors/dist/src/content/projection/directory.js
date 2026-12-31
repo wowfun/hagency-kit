@@ -9,6 +9,7 @@ import { resource } from '../../platform/resources.js';
 import { ensureSafe, treeFiles } from '../../platform/tree.js';
 import { itemPath, iterateAcceptedItems } from '../processing/summaries.js';
 import { activeRelations, publication, recommendationManifest } from '../relations.js';
+import { isAuthoredPath } from '../authored.js';
 import { loadTopics } from '../topics.js';
 import { canonical, explicitItemIdentity, itemDocument, itemHistory, identifyItem, identityKey, numbered } from './history.js';
 import { loadOptionalAllocation, mergeAllocationMonotonic } from './allocation.js';
@@ -99,9 +100,10 @@ export async function generateDirectory(config, store, output, format, topicsFil
         const post = publication(path, text, null, doc.front);
         if (!post)
             return;
-        const sources = path.includes('/') ? [path.split('/')[0]] : [];
+        const topDir = path.includes('/') ? path.split('/')[0] : undefined;
+        const sources = topDir && !isAuthoredPath(path) ? [topDir] : [];
         for (const tag of Array.isArray(doc.fields.tags) ? doc.fields.tags : [])
-            if (typeof tag === 'string' && /^source\/[a-z0-9_-]+$/.test(tag))
+            if (typeof tag === 'string' && /^source\/[a-z0-9_-]+$/.test(tag) && tag !== 'source/clippings')
                 sources.push(tag.slice(7));
         posts.set(path, { ...post, sources });
     }

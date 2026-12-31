@@ -7,8 +7,13 @@ const retiredThemeMessages = new Set(['close_search', 'graph_linked_notes', 'gra
 export function localeManifest(defaults, previous, sources, registry, locale) {
     const labels = Object.fromEntries(sources.map(source => ['source/' + source.id,
         defaults.tag_labels?.['source/' + source.id] ?? source.name ?? previous?.tag_labels?.['source/' + source.id] ?? source.id]));
+    const rawMessages = { ...previous?.messages };
+    for (const [k, v] of Object.entries(defaults.messages ?? {})) {
+        if (!Object.hasOwn(rawMessages, k))
+            rawMessages[k] = v;
+    }
     const messages = defaults.messages || previous?.messages
-        ? Object.fromEntries(Object.entries({ ...defaults.messages, ...previous?.messages }).filter(([key]) => !retiredThemeMessages.has(key)))
+        ? Object.fromEntries(Object.entries(rawMessages).filter(([key]) => !retiredThemeMessages.has(key)))
         : undefined;
     return {
         ...defaults, ...previous,

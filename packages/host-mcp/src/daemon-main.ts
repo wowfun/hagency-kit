@@ -1,4 +1,12 @@
-import { appendFileSync, closeSync, openSync, readSync, statSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  closeSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { appendFile, open, stat, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -280,10 +288,18 @@ export async function runDaemonMain(argv: readonly string[] = process.argv.slice
   process.once('SIGINT', shutdown);
 }
 
-const isDirectMain =
-  typeof process.argv[1] === 'string' &&
-  process.argv[1].length > 0 &&
-  pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
+const isDirectMain = (() => {
+  if (typeof process.argv[1] !== 'string' || process.argv[1].length === 0) {
+    return false;
+  }
+  const directHref = pathToFileURL(resolve(process.argv[1])).href;
+  if (directHref === import.meta.url) return true;
+  try {
+    return pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
+  } catch {
+    return false;
+  }
+})();
 
 if (isDirectMain) {
   runDaemonMain().catch((err: unknown) => {

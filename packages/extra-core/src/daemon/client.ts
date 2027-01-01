@@ -1288,7 +1288,12 @@ export class DaemonClient {
     const holderPid =
       this.readLockHolderPid(this.paths.storeWriterLockFile) ??
       this.readLockHolderPid(this.paths.lockFile);
-    await this.call('daemon.shutdown', { force }, false, 10_000).catch(() => {});
+    await this.call(
+      'daemon.shutdown',
+      { force, ...this.buildLifecycleParams() },
+      false,
+      10_000,
+    ).catch(() => {});
     this.disconnect();
 
     const waitDeadline = Date.now() + 5_000;
@@ -1358,9 +1363,12 @@ export class DaemonClient {
     try {
       const h = (await this.sendRpcOnSocket(socket, 'daemon.hello', {}, 2_000)) as Partial<DaemonHelloResult>;
       if (typeof h?.activeSessions === 'number' && h.activeSessions === 0) {
-        await this.sendRpcOnSocket(socket, 'daemon.shutdown', { force: false }, 2_000).catch(
-          () => {},
-        );
+        await this.sendRpcOnSocket(
+          socket,
+          'daemon.shutdown',
+          { force: false, ...this.buildLifecycleParams() },
+          2_000,
+        ).catch(() => {});
         if (this.activeSocket === socket) {
           this.disconnect();
         }
@@ -1669,7 +1677,12 @@ export class DaemonClient {
               resolveClose();
             });
           });
-      await this.sendRpcOnSocket(sock, 'daemon.shutdown', { force: false }, 2_500).catch(() => {});
+      await this.sendRpcOnSocket(
+        sock,
+        'daemon.shutdown',
+        { force: false, ...this.buildLifecycleParams(expectedBuildId) },
+        2_500,
+      ).catch(() => {});
       await closedPromise;
       this.disconnect();
       const closeDeadline = Date.now() + 1_000;

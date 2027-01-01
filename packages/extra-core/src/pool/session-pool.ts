@@ -3327,7 +3327,9 @@ export class SessionPool {
     for (const att of prepared) {
       const destPath = join(sessionDir, `${att.sha256.slice(0, 16)}-${att.safeName}`);
       if (!existsSync(destPath)) {
-        writeFileSync(destPath, att.buffer, { mode: 0o444 });
+        writeFileSync(destPath, att.buffer, {
+          mode: process.platform === 'win32' ? 0o600 : 0o444,
+        });
         newlyWrittenPaths.push(destPath);
         if (process.platform !== 'win32') {
           try {

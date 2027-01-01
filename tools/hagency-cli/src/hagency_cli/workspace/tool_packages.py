@@ -6,6 +6,7 @@ import filecmp
 import json
 import os
 import shlex
+import shutil
 import tempfile
 import tomllib
 from pathlib import Path
@@ -254,3 +255,8 @@ def change_package(
         spec = npm_spec(tool, method, env)
         argv = [method, "install" if method == "npm" else "add", "-g", spec, *args]
     process(argv, env=env, progress=progress)
+    if method == "uv" and action == "upgrade":
+        tool_dir, _ = uv_receipt(tool, env)
+        if tool_dir.is_dir():
+            for pycache in tool_dir.rglob("__pycache__"):
+                shutil.rmtree(pycache, ignore_errors=True)

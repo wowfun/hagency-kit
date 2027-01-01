@@ -152,6 +152,19 @@ describe('@hagency/harness-core pure mechanism contracts', () => {
     expect(unwrappedJsCmd.executable).toBe(process.execPath);
     expect(unwrappedJsCmd.prefixArgs).toEqual([fakeCliJs]);
 
+    // Shape 4b: .cmd forwarder with quoted literal absolute path to node.exe (e.g. toolcache / Volta / test shims)
+    const cmdAbsNodeShim = join(binDir, 'demo-abs-node.cmd');
+    writeFileSync(
+      cmdAbsNodeShim,
+      `@echo off\r\n"C:\\hostedtoolcache\\windows\\node\\24.13.0\\x64\\node.exe" "%~dp0..\\node_modules\\demo-cli\\cli.mjs" %*\r\n`,
+    );
+    const unwrappedAbsNodeCmd = unwrapWindowsLauncherShim(cmdAbsNodeShim, {
+      hostEnv: posixHost,
+      nodeExecOverride: process.execPath,
+    });
+    expect(unwrappedAbsNodeCmd.executable).toBe(process.execPath);
+    expect(unwrappedAbsNodeCmd.prefixArgs).toEqual([fakeCliMjs]);
+
     // Shape 5: PowerShell .ps1 literal forwarder (both .exe and node + .mjs)
     const ps1ExeShim = join(binDir, 'native-tool.ps1');
     writeFileSync(

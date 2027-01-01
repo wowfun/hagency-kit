@@ -1,1 +1,3 @@
-"""Hagency CLI regression tests."""
+from tests.support import _canonicalize_process_tempdir
+
+_canonicalize_process_tempdir()

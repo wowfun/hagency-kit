@@ -28,6 +28,22 @@ function Normalize-DirPath {
   return $trimmed
 }
 
+function Get-EnvPath {
+  if ($IsWin) {
+    return [string]$env:Path
+  }
+  return [string]$env:PATH
+}
+
+function Set-EnvPath {
+  param([AllowEmptyString()][string]$Value)
+  if ($IsWin) {
+    $env:Path = $Value
+  } else {
+    $env:PATH = $Value
+  }
+}
+
 function Test-PathListContains {
   param(
     [AllowEmptyString()][string]$PathList,
@@ -182,7 +198,7 @@ if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
       }
     }
     if ($found) {
-      $env:Path = "${candidateDir}${PathSep}$($env:Path)"
+      Set-EnvPath "${candidateDir}${PathSep}$(Get-EnvPath)"
       break
     }
   }
@@ -193,7 +209,7 @@ if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
   exit 1
 }
 
-$CallerPath = [string]$env:Path
+$CallerPath = Get-EnvPath
 
 # Node.js engine compatibility is verified above; allow modern pnpm 10/11/12+ without Corepack version-switching.
 $env:PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS = 'false'
@@ -235,16 +251,16 @@ try {
   }
 
   New-Item -ItemType Directory -Force -Path $GlobalBin | Out-Null
-  if (-not (Test-PathListContains -PathList $env:Path -TargetDir $GlobalBin)) {
-    $env:Path = "${GlobalBin}${PathSep}$($env:Path)"
+  if (-not (Test-PathListContains -PathList (Get-EnvPath) -TargetDir $GlobalBin)) {
+    Set-EnvPath "${GlobalBin}${PathSep}$(Get-EnvPath)"
   }
 
   $verifiedProbe = Invoke-NativeCapture -FilePath 'pnpm' -Arguments @('bin', '-g') -WorkingDirectory $TmpDir
   if (-not [string]::IsNullOrWhiteSpace($verifiedProbe.LastLine) -and ((Normalize-DirPath $verifiedProbe.LastLine) -ne (Normalize-DirPath $GlobalBin))) {
     $GlobalBin = $verifiedProbe.LastLine
     New-Item -ItemType Directory -Force -Path $GlobalBin | Out-Null
-    if (-not (Test-PathListContains -PathList $env:Path -TargetDir $GlobalBin)) {
-      $env:Path = "${GlobalBin}${PathSep}$($env:Path)"
+    if (-not (Test-PathListContains -PathList (Get-EnvPath) -TargetDir $GlobalBin)) {
+      Set-EnvPath "${GlobalBin}${PathSep}$(Get-EnvPath)"
     }
   }
 

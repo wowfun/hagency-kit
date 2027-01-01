@@ -148,7 +148,7 @@ export function unwrapWindowsLauncherShim(
     const isJs = /\.[cm]?js$/i.test(rawTarget);
     if (beforeRaw.length > 0) {
       const nodePrefixRe =
-        /^(?:"(?:%~dp0|%dp0%|\$basedir[\\/])?[\\/]?(?:node(?:\.exe|\$exe)?)"|(?:node(?:\.exe)?)|"%_prog%")$/i;
+        /^(?:"(?:%~dp0|%dp0%|\$basedir[\\/])?[\\/]?(?:node(?:\.exe|\$exe)?)"|"(?:[a-zA-Z]:[^"%$\r\n]*|\/[^"%$\r\n]*)[\\/]node(?:\.exe)?"|(?:node(?:\.exe)?)|"%_prog%")$/i;
       if (!isJs || !nodePrefixRe.test(beforeRaw)) {
         throw new UnsupportedWindowsShimError(
           shimPath,

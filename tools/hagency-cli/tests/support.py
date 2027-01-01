@@ -12,23 +12,49 @@ from unittest import mock
 from hagency_cli.files.sync.sftp import SFTPRemote
 
 
+def _canonicalize_process_tempdir() -> None:
+    try:
+        resolved = str(Path(tempfile.gettempdir()).resolve())
+    except OSError:
+        return
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        if key in os.environ:
+            os.environ[key] = resolved
+    tempfile.tempdir = resolved
+
+
+_canonicalize_process_tempdir()
+
+
 class IsolatedConfig:
     """Give each test and its subprocesses a private config, state and working directory."""
 
     def run(self, result=None):
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
+            base = Path(directory).resolve()
+            tmp = base / "tmp"
+            tmp.mkdir(exist_ok=True)
+            old_tempdir = tempfile.tempdir
             with (
                 mock.patch.dict(
                     os.environ,
                     {
                         "XDG_CONFIG_HOME": str(base / "config"),
                         "XDG_STATE_HOME": str(base / "state"),
+                        "TMPDIR": str(tmp),
+                        "TEMP": str(tmp),
+                        "TMP": str(tmp),
                     },
                 ),
                 contextlib.chdir(base),
             ):
-                return super().run(result)
+                for inherited in ("UV_TOOL_DIR", "UV_TOOL_BIN_DIR"):
+                    os.environ.pop(inherited, None)
+                tempfile.tempdir = str(tmp)
+                try:
+                    return super().run(result)
+                finally:
+                    tempfile.tempdir = old_tempdir
 
 
 def directory_link(link: Path, target: Path) -> None:

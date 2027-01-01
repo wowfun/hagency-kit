@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -25,7 +25,14 @@ export default function setup(): () => void {
     previous.set(key, process.env[key]);
   }
 
-  const sysTmp = tmpdir();
+  const rawTmp = tmpdir();
+  const sysTmp = (() => {
+    try {
+      return realpathSync.native(rawTmp);
+    } catch {
+      return rawTmp;
+    }
+  })();
   const nativeBase = process.platform === 'linux' && sysTmp.startsWith('/mnt/') ? '/tmp' : sysTmp;
   const isolatedRoot = mkdtempSync(join(nativeBase, 'hagency-vitest-env-'));
   const isolatedHome = join(isolatedRoot, 'home');
@@ -80,6 +87,6 @@ export default function setup(): () => void {
         process.env[key] = val;
       }
     }
-    rmSync(isolatedRoot, { recursive: true, force: true });
+    rmSync(isolatedRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   };
 }

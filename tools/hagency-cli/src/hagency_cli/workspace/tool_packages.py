@@ -248,7 +248,8 @@ def change_package(
             if action == "install" and current and tool.accepts(current)
             else str(version_range(tool.version))
         )
-        argv = ["uv", "tool", "install", "--upgrade", tool.package + spec, *args]
+        flags = ["--upgrade", *(["--reinstall"] if action == "upgrade" else ())]
+        argv = ["uv", "tool", "install", *flags, tool.package + spec, *args]
     else:
         spec = npm_spec(tool, method, env)
         argv = [method, "install" if method == "npm" else "add", "-g", spec, *args]

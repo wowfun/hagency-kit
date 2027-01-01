@@ -20,12 +20,22 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
  * Matches ONLY genuine transient SQLite lock/busy errors during concurrent `codex app-server`
  * state DB initialization — never permanent errors such as wrapped `sqlite_corrupt` or malformed DBs.
  */
+export function isPermanentCodexSqliteFatalError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    msg.includes('sqlite_corrupt') ||
+    msg.includes('disk image malformed') ||
+    msg.includes('database disk image is malformed') ||
+    msg.includes('not a database')
+  );
+}
+
 export function isCodexSqliteContentionError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
   if (
+    isPermanentCodexSqliteFatalError(err) ||
     msg.includes('corrupt') ||
     msg.includes('malformed') ||
-    msg.includes('not a database') ||
     msg.includes('permission denied') ||
     msg.includes('readonly database')
   ) {

@@ -53,7 +53,10 @@ import {
   selectCodexCandidate,
   type DiscoveredCodexCandidate,
 } from './resolver.js';
-import { retryCodexStartupOnSqliteContention } from './startup-lock.js';
+import {
+  isPermanentCodexSqliteFatalError,
+  retryCodexStartupOnSqliteContention,
+} from './startup-lock.js';
 import {
   classifyCodexTurnTerminal,
   CodexJsonRpcPeer,
@@ -2761,7 +2764,9 @@ export class CodexSubagentDriver implements SubagentDriver {
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         const isPreHandshakeMxcFailure =
-          sandboxOverride === 'mxc' && !anyInitializeSucceeded;
+          sandboxOverride === 'mxc' &&
+          !anyInitializeSucceeded &&
+          !isPermanentCodexSqliteFatalError(err);
         if (
           allowUnelevatedFallback &&
           configuredSandboxMode === 'auto' &&

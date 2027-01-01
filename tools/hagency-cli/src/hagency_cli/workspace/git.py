@@ -83,6 +83,30 @@ def _remaining_lock_hint(cmd: list[str], cwd: Path | None) -> str | None:
     return None
 
 
+_HEADLESS_PROMPT_MARKERS = (
+    "terminal prompts disabled",
+    "could not read username",
+    "could not read password",
+    "ssh_askpass",
+    "read_passphrase",
+    "host key verification failed",
+    "incorrect passphrase supplied to decrypt private key",
+)
+
+
+def _headless_prompt_error(cmd: list[str], stderr: str) -> str | None:
+    lowered = stderr.lower()
+    if not any(marker in lowered for marker in _HEADLESS_PROMPT_MARKERS):
+        return None
+    detail = redact_git_text(stderr.strip())
+    msg = (
+        f"no non-interactive credential source configured for headless Windows Git transfer: "
+        f"{_display_command(cmd)}. Configure Git Credential Manager, GIT_ASKPASS / SSH_ASKPASS, "
+        "or preloaded SSH keys and known_hosts."
+    )
+    return f"{msg}\n{detail}" if detail else msg
+
+
 def git_process(
     cmd: list[str],
     *,
@@ -116,6 +140,10 @@ def git_process(
             lock = _reported_shallow_lock(cmd, cwd, exc.stderr or "")
             if lock:
                 raise GitCommandError(_lock_hint(lock)) from exc
+        if os.name == "nt" and _is_transfer(cmd):
+            prompt_err = _headless_prompt_error(cmd, exc.stderr or "")
+            if prompt_err:
+                raise GitCommandError(prompt_err) from exc
         raise
     except subprocess.TimeoutExpired as exc:
         message = f"command timed out after {timeout:g}s: {_display_command(cmd)}"

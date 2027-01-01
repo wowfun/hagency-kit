@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 import shlex
 import signal
@@ -112,6 +113,133 @@ class GitTerminalTests(unittest.TestCase):
 
     def test_timeout_at_prompt_reclaims_helpers_and_restores_terminal(self):
         self.terminal_clone("timeout")
+
+    def test_headless_transfer_env_fails_fast_on_unassisted_prompts_and_honors_askpass(self):
+        import pty
+        from hagency_cli.workspace.git import _headless_prompt_error
+        from hagency_cli.workspace.git_transfer import headless_transfer_env
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            key = base / "id_ed25519"
+            subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "secretpass", "-f", str(key)],
+                check=True,
+            )
+
+            # 1. Without ASKPASS, OpenSSH inside a real controlling PTY fails fast instead of waiting on /dev/tty
+            pid, master = pty.fork()
+            if pid == 0:
+                env = headless_transfer_env({k: v for k, v in os.environ.items() if not k.endswith("_ASKPASS")})
+                res = subprocess.run(
+                    ["ssh-keygen", "-y", "-f", str(key)],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=3,
+                )
+                print(json.dumps({"rc": res.returncode, "stderr": res.stderr}), flush=True)
+                os._exit(0)
+            raw = bytearray()
+            try:
+                while True:
+                    try:
+                        chunk = os.read(master, 4096)
+                        if not chunk:
+                            break
+                        raw.extend(chunk)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            break
+                        raise
+            finally:
+                os.close(master)
+                _, st = os.waitpid(pid, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(st), 0, raw)
+            unassisted = json.loads(raw.decode("utf-8", "replace").strip())
+            self.assertNotEqual(unassisted["rc"], 0, unassisted)
+            self.assertIsNotNone(
+                _headless_prompt_error(["git", "clone", "ssh://user:tok@example.invalid/r"], unassisted["stderr"]),
+                unassisted,
+            )
+
+            # 2. With GIT_ASKPASS configured, headless_transfer_env bridges to SSH_ASKPASS + SSH_ASKPASS_REQUIRE=force
+            askpass = base / "askpass.sh"
+            askpass.write_text("#!/bin/sh\nprintf 'secretpass\\n'\n", encoding="utf-8")
+            askpass.chmod(0o755)
+            assisted_env = headless_transfer_env({"PATH": os.environ.get("PATH", ""), "GIT_ASKPASS": str(askpass)})
+            self.assertEqual(assisted_env["GIT_TERMINAL_PROMPT"], "0")
+            self.assertEqual(assisted_env["SSH_ASKPASS"], str(askpass))
+            self.assertEqual(assisted_env["SSH_ASKPASS_REQUIRE"], "force")
+            ok_res = subprocess.run(
+                ["ssh-keygen", "-y", "-f", str(key)],
+                capture_output=True,
+                text=True,
+                env=assisted_env,
+                timeout=3,
+                check=True,
+            )
+            self.assertTrue(ok_res.stdout.startswith("ssh-ed25519 "), ok_res.stdout)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows transfer console")
+class WindowsTransferConsoleTests(unittest.TestCase):
+    def test_interactive_caller_runs_transfer_in_isolated_windowless_console(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            probe = base / "probe.py"
+            caller = base / "caller.py"
+            probe.write_text(
+                "import ctypes, json, os\n"
+                "from ctypes import wintypes\n"
+                "kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+                "user32 = ctypes.WinDLL('user32', use_last_error=True)\n"
+                "kernel32.GetConsoleWindow.restype = wintypes.HWND\n"
+                "hwnd = kernel32.GetConsoleWindow()\n"
+                "pids = (wintypes.DWORD * 32)()\n"
+                "count = kernel32.GetConsoleProcessList(pids, 32)\n"
+                "print(json.dumps({\n"
+                "    'hwnd': int(hwnd or 0),\n"
+                "    'visible': bool(user32.IsWindowVisible(hwnd)) if hwnd else False,\n"
+                "    'console_pids': [int(pids[i]) for i in range(min(count, 32))],\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            caller.write_text(
+                "import json, os, sys\n"
+                "from hagency_cli.workspace.git_transfer import run_transfer\n"
+                "with open('CONIN$', 'r', encoding='utf-8') as tty_in:\n"
+                "    os.dup2(tty_in.fileno(), 0)\n"
+                "    sys.stdin = tty_in\n"
+                "    assert sys.stdin.isatty(), 'expected interactive console stdin'\n"
+                f"    result = run_transfer([sys.executable, {str(probe)!r}], cwd=None, timeout=10)\n"
+                "data = json.loads(result.stdout)\n"
+                "data['caller_pid'] = os.getpid()\n"
+                "print(json.dumps(data))\n",
+                encoding="utf-8",
+            )
+            startup = subprocess.STARTUPINFO()
+            startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startup.wShowWindow = subprocess.SW_HIDE
+            completed = subprocess.run(
+                [sys.executable, str(caller)],
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+                startupinfo=startup,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env={
+                    **os.environ,
+                    "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+                },
+                check=True,
+            )
+
+        report = json.loads(completed.stdout)
+        self.assertEqual(report["hwnd"], 0, report)
+        self.assertFalse(report["visible"], report)
+        self.assertGreaterEqual(len(report["console_pids"]), 1, report)
+        self.assertNotIn(report["caller_pid"], report["console_pids"], report)
 
 
 @unittest.skipUnless(

@@ -1,4 +1,4 @@
-"""Private console and Job Object for one Git transfer on Windows."""
+"""Headless private console and Job Object for one Git transfer on Windows."""
 
 from __future__ import annotations
 
@@ -32,7 +32,6 @@ assign_job = _api("AssignProcessToJobObject", BOOL, HANDLE, HANDLE)
 terminate_job = _api("TerminateJobObject", BOOL, HANDLE, wintypes.UINT)
 close_handle = _api("CloseHandle", BOOL, HANDLE)
 console_ctrl_handler = _api("SetConsoleCtrlHandler", BOOL, ctypes.c_void_p, BOOL)
-SW_SHOWMINNOACTIVE = 7
 
 
 def _checked(result):
@@ -57,10 +56,6 @@ def transfer_group(cmd, options):
         read_handle = msvcrt.get_osfhandle(reader)
         handles = [job, read_handle]
         startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles})
-        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        # Leave a reachable console for interactive Git/SSH credential prompts.
-        if sys.stdin and sys.stdin.isatty():
-            startup.wShowWindow = SW_SHOWMINNOACTIVE
         host = [
             sys._base_executable, "-I", "-S", str(Path(__file__).resolve()),
             str(job), str(read_handle), os.path.abspath(executable), *cmd[1:],
@@ -70,7 +65,10 @@ def transfer_group(cmd, options):
         try:
             child = stack.enter_context(
                 subprocess.Popen(
-                    host, creationflags=subprocess.CREATE_NEW_CONSOLE, startupinfo=startup, **options
+                    host,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    startupinfo=startup,
+                    **{**options, "stdin": subprocess.DEVNULL},
                 )
             )
         finally:

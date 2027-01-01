@@ -7,10 +7,27 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
 GRACE_SECONDS = 3.0
+
+
+def headless_transfer_env(base_env: Mapping[str, str]) -> dict[str, str]:
+    """Prevent Git and OpenSSH from blocking on an invisible console while preserving GUI helpers."""
+    merged = dict(base_env)
+    merged["GIT_TERMINAL_PROMPT"] = "0"
+    merged.setdefault("GCM_GUI_PROMPT", "true")
+    ssh_askpass = merged.get("SSH_ASKPASS") or merged.get("GIT_ASKPASS") or ""
+    if ssh_askpass:
+        merged["SSH_ASKPASS"] = ssh_askpass
+        if merged.get("SSH_ASKPASS_REQUIRE") != "never":
+            merged["SSH_ASKPASS_REQUIRE"] = "force"
+    else:
+        merged["SSH_ASKPASS"] = ""
+        merged["SSH_ASKPASS_REQUIRE"] = "force"
+    return merged
 
 
 @contextmanager
@@ -69,6 +86,10 @@ def run_transfer(
     else:
         transfer_group = _posix_group
 
+    base_env = os.environ if env is None else env
+    transfer_env = (
+        headless_transfer_env(base_env) if os.name == "nt" else dict(base_env)
+    )
     options = {
         "cwd": cwd,
         "stdout": subprocess.PIPE,
@@ -76,7 +97,7 @@ def run_transfer(
         "encoding": "utf-8",
         "errors": "replace",
         # Git has no structured error code for a lock collision.
-        "env": {**(os.environ if env is None else env), "LC_ALL": "C", "LANGUAGE": "C"},
+        "env": {**transfer_env, "LC_ALL": "C", "LANGUAGE": "C"},
     }
     with transfer_group(cmd, options) as (child, interrupt, kill):
         try:

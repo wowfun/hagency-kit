@@ -96,6 +96,7 @@ export interface DaemonServerOptions {
   readonly runtimeBuildId?: string;
   readonly buildSequence?: number;
   readonly storeWriterLockTimeoutMs?: number;
+  readonly onClosed?: () => void;
 }
 
 export interface RunningDaemonServer {
@@ -664,6 +665,7 @@ export async function startDaemonServer(
       } finally {
         releaseDaemonLock(storeWriterLock, paths.storeWriterLockFile);
         storeWriterLock = undefined;
+        options.onClosed?.();
       }
     })();
     return closePromise;

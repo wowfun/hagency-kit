@@ -244,7 +244,7 @@ rl.on('line', (line) => {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+    rmSync(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
   }
 });
 
@@ -2750,7 +2750,7 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
     const guiIn = new PassThrough();
     const guiOut = new PassThrough();
     const nextMsg = createLineReader(guiOut);
-    let currentClientRoots = [`file://${wsHagency}`];
+    let currentClientRoots = [pathToFileURL(wsHagency).href];
 
     // Helper that automatically answers server->client `roots/list` requests while awaiting client RPC response
     const rpcWithRoots = async (payload: Record<string, unknown>): Promise<Record<string, unknown>> => {
@@ -2808,7 +2808,7 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
         `${JSON.stringify({
           jsonrpc: '2.0',
           id: initRootsReq.id,
-          result: { roots: [{ uri: `file://${wsHagency}` }] },
+          result: { roots: [{ uri: pathToFileURL(wsHagency).href }] },
         })}\n`,
       );
 
@@ -2911,7 +2911,7 @@ describe('Unified agy-extra-harness MCP server, staged bundle, waiter CLI, and s
       );
 
       // 3. When host switches active roots dynamically without list_changed, open_side_chat live-refreshes roots/list instead of staying stuck on wsHagency!
-      currentClientRoots = [`file://${wsPsycheval}`];
+      currentClientRoots = [pathToFileURL(wsPsycheval).href];
       const openRoots = await rpcWithRoots({
         jsonrpc: '2.0',
         id: 7,

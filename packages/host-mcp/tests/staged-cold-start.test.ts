@@ -17,7 +17,7 @@ function makeTempDir(prefix: string): string {
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    rmSync(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
   }
 });
 

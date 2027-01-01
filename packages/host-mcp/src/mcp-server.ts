@@ -542,22 +542,28 @@ function readHeadLinesFromJsonl(filePath: string, maxScanBytes: number): string[
   }
 }
 
+function unescapeJsonPathToken(raw: string): string {
+  return raw.replace(/\\\\/g, '\\').trim();
+}
+
 function extractWorkspaceFromTranscriptLines(lines: readonly string[]): string | undefined {
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]!;
-    const cwdMatch = /Command Working Directory:\s*([^\n\\"]+)/.exec(line);
+    const cwdMatch = /Command Working Directory:\s*((?:\\\\|[^"\r\n\\])+)/.exec(line);
     if (cwdMatch?.[1]) {
-      const dir = normalizeCandidateDirectory(cwdMatch[1]);
+      const dir = normalizeCandidateDirectory(unescapeJsonPathToken(cwdMatch[1]));
       if (dir) return dir;
     }
-    const activeWsMatch = /Active Workspaces:\s*(?:\\n|\n)\s*-\s*([^\n\\"]+)/.exec(line);
+    const activeWsMatch = /Active Workspaces:\s*(?:\\n|\r?\n)\s*-\s*((?:\\\\|[^"\r\n\\])+)/.exec(
+      line,
+    );
     if (activeWsMatch?.[1]) {
-      const dir = normalizeCandidateDirectory(activeWsMatch[1]);
+      const dir = normalizeCandidateDirectory(unescapeJsonPathToken(activeWsMatch[1]));
       if (dir) return dir;
     }
-    const pathMatches = line.matchAll(/"Path"\s*:\s*"([^"]+)"/g);
+    const pathMatches = line.matchAll(/"Path"\s*:\s*"((?:\\\\|[^"\\])+)"/g);
     for (const m of pathMatches) {
-      const rawP = m[1];
+      const rawP = m[1] ? unescapeJsonPathToken(m[1]) : undefined;
       if (
         !rawP ||
         !isAbsolute(rawP) ||

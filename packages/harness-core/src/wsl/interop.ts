@@ -130,8 +130,9 @@ export function detectHostEnvironment(overrides?: Partial<HostEnvironment>): Hos
 }
 
 export function isWindowsPathMountInWsl(filePath: string, mountRoot = '/mnt'): boolean {
-  const normalized = posix.normalize(filePath);
-  const prefix = mountRoot.endsWith('/') ? mountRoot : `${mountRoot}/`;
+  const normalized = posix.normalize(filePath.replace(/\\/g, '/'));
+  const cleanMount = posix.normalize(mountRoot.replace(/\\/g, '/'));
+  const prefix = cleanMount.endsWith('/') ? cleanMount : `${cleanMount}/`;
   if (!normalized.startsWith(prefix)) return false;
   const rest = normalized.slice(prefix.length);
   return /^[a-zA-Z](\/|$)/.test(rest);
@@ -212,11 +213,11 @@ function mapPosixMountToWindowsDrive(
   normalized: string,
   hostEnv: HostEnvironment,
 ): string | undefined {
-  const prefix = hostEnv.windowsMountRoot.endsWith('/')
-    ? hostEnv.windowsMountRoot
-    : `${hostEnv.windowsMountRoot}/`;
-  if (normalized.startsWith(prefix)) {
-    const rest = normalized.slice(prefix.length);
+  const cleanPath = posix.normalize(normalized.replace(/\\/g, '/'));
+  const cleanMount = posix.normalize(hostEnv.windowsMountRoot.replace(/\\/g, '/'));
+  const prefix = cleanMount.endsWith('/') ? cleanMount : `${cleanMount}/`;
+  if (cleanPath.startsWith(prefix)) {
+    const rest = cleanPath.slice(prefix.length);
     const match = /^([a-zA-Z])(?:\/(.*))?$/.exec(rest);
     if (match && match[1]) {
       const drive = match[1].toUpperCase();
@@ -237,12 +238,12 @@ export function wslToWindowsPath(
   posixPath: string,
   hostEnv: HostEnvironment = detectHostEnvironment(),
 ): string {
+  const fastMounted = mapPosixMountToWindowsDrive(posixPath, hostEnv);
+  if (fastMounted !== undefined) return fastMounted;
   if (/^[a-zA-Z]:[\\/]/.test(posixPath) || posixPath.startsWith('\\\\')) {
     return posixPath;
   }
   const normalized = posix.normalize(posixPath);
-  const fast = mapPosixMountToWindowsDrive(normalized, hostEnv);
-  if (fast !== undefined) return fast;
   if (hostEnv.isWsl) {
     return mapWslRootToUnc(normalized, hostEnv);
   }

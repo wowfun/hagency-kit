@@ -368,14 +368,14 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       // P1 #4 regression: `move` target scope MUST preserve `[source, destination]` order (never sort)!
       const moveAB = extractVerifiedTargetScope(
         'move',
-        { from: join(workspaceDir, 'a.ts'), to: join(workspaceDir, 'b.ts') },
+        { from: '/tmp/workspace/a.ts', to: '/tmp/workspace/b.ts' },
         [],
         'linux',
         linuxHost,
       );
       const moveBA = extractVerifiedTargetScope(
         'move',
-        { from: join(workspaceDir, 'b.ts'), to: join(workspaceDir, 'a.ts') },
+        { from: '/tmp/workspace/b.ts', to: '/tmp/workspace/a.ts' },
         [],
         'linux',
         linuxHost,
@@ -2414,13 +2414,22 @@ connRef = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWe
       'utf8',
     );
 
-    const wrapperPath = join(binDir, 'opencode');
-    writeFileSync(
-      wrapperPath,
-      `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(mockOpenCodeScript)} "$@"\n`,
-      'utf8',
-    );
-    chmodSync(wrapperPath, 0o755);
+    if (process.platform === 'win32') {
+      const cmdWrapperPath = join(binDir, 'opencode.cmd');
+      writeFileSync(
+        cmdWrapperPath,
+        `@echo off\r\n"${process.execPath}" "${mockOpenCodeScript}" %*\r\n`,
+        'utf8',
+      );
+    } else {
+      const wrapperPath = join(binDir, 'opencode');
+      writeFileSync(
+        wrapperPath,
+        `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(mockOpenCodeScript)} "$@"\n`,
+        'utf8',
+      );
+      chmodSync(wrapperPath, 0o755);
+    }
 
     const driver = new AcpSubagentDriver({
       customStateDir: stateDir,

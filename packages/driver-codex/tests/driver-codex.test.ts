@@ -349,6 +349,10 @@ rl.on('line', (line) => {
         dir,
         'codex-corrupt',
         `
+if (process.argv.includes('--version')) {
+  process.stdout.write('codex-cli 0.173.0\\n');
+  process.exit(0);
+}
 const fs = require('node:fs');
 const c = Number(fs.readFileSync(${JSON.stringify(corruptCounter)}, 'utf8')) + 1;
 fs.writeFileSync(${JSON.stringify(corruptCounter)}, String(c));

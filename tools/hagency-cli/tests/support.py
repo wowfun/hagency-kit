@@ -32,29 +32,19 @@ class IsolatedConfig:
     def run(self, result=None):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory).resolve()
-            tmp = base / "tmp"
-            tmp.mkdir(exist_ok=True)
-            old_tempdir = tempfile.tempdir
             with (
                 mock.patch.dict(
                     os.environ,
                     {
                         "XDG_CONFIG_HOME": str(base / "config"),
                         "XDG_STATE_HOME": str(base / "state"),
-                        "TMPDIR": str(tmp),
-                        "TEMP": str(tmp),
-                        "TMP": str(tmp),
                     },
                 ),
                 contextlib.chdir(base),
             ):
                 for inherited in ("UV_TOOL_DIR", "UV_TOOL_BIN_DIR"):
                     os.environ.pop(inherited, None)
-                tempfile.tempdir = str(tmp)
-                try:
-                    return super().run(result)
-                finally:
-                    tempfile.tempdir = old_tempdir
+                return super().run(result)
 
 
 def directory_link(link: Path, target: Path) -> None:

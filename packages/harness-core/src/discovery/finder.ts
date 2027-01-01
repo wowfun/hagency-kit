@@ -1,6 +1,6 @@
 import { realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, normalize } from 'node:path';
+import { dirname, isAbsolute, join, normalize } from 'node:path';
 import type { CandidateBinary, HarnessRuntimeCache } from '../cache.js';
 import {
   isExecutableFileAsync,
@@ -115,6 +115,28 @@ export function getExtraPosixSearchDirs(home = homedir()): string[] {
     join(home, '.cargo', 'bin'),
     '/usr/local/bin',
   ];
+}
+
+function splitEnvPathForHost(envPath: string, isWin32: boolean): string[] {
+  if (isWin32) {
+    return envPath.split(';').filter(Boolean);
+  }
+  const parts: string[] = [];
+  let cur = '';
+  for (let i = 0; i < envPath.length; i++) {
+    const ch = envPath[i]!;
+    if (
+      ch === ':' &&
+      !(cur.length === 1 && /[a-zA-Z]/.test(cur) && envPath[i + 1] === '\\')
+    ) {
+      if (cur) parts.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) parts.push(cur);
+  return parts;
 }
 
 function lexicalDirDedupKey(dirPath: string, caseInsensitive: boolean): string {
@@ -409,8 +431,7 @@ export async function findBinaryCandidatesAsync(
       };
 
       const isWin32 = hostEnv.platform === 'win32';
-      const pathSep = isWin32 ? ';' : delimiter;
-      const rawDirs = envPath.split(pathSep).filter(Boolean);
+      const rawDirs = splitEnvPathForHost(envPath, isWin32);
       const nativeDirs: string[] = [];
       const seenNativeDirs = new Set<string>();
       const winMountDirs: string[] = [];

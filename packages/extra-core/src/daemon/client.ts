@@ -5,10 +5,12 @@ import {
   existsSync,
   fstatSync,
   openSync,
+  readFileSync,
   readSync,
   rmSync,
 } from 'node:fs';
 import { connect, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
 import {
   buildMinimalSystemEnv,
   captureSanitizedCallerEnv,
@@ -1269,9 +1271,38 @@ export class DaemonClient {
     )) as TargetModelCatalog;
   }
 
+  private readLockHolderPid(lockFilePath: string): number | undefined {
+    try {
+      const raw = readFileSync(lockFilePath, 'utf8').trim();
+      if (!raw) return undefined;
+      const parsed = JSON.parse(raw) as { pid?: unknown };
+      return typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0
+        ? parsed.pid
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   async shutdownDaemon(force = true): Promise<void> {
+    const holderPid =
+      this.readLockHolderPid(this.paths.storeWriterLockFile) ??
+      this.readLockHolderPid(this.paths.lockFile);
     await this.call('daemon.shutdown', { force }, false, 10_000).catch(() => {});
     this.disconnect();
+
+    const waitDeadline = Date.now() + 5_000;
+    while (Date.now() < waitDeadline) {
+      const lockGone = !existsSync(this.paths.storeWriterLockFile);
+      const pidDead =
+        holderPid === undefined ||
+        holderPid === process.pid ||
+        !isLockHolderPidAlive(holderPid);
+      if (lockGone && pidDead) {
+        break;
+      }
+      await sleep(25);
+    }
   }
 
   disconnect(): void {
@@ -1811,6 +1842,7 @@ export class DaemonClient {
 
     try {
       const child = spawn(process.execPath, args, {
+        cwd: tmpdir(),
         detached: true,
         stdio: ['ignore', 'ignore', errFd],
         windowsHide: true,

@@ -793,23 +793,31 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
         ['acp', acpDriver],
         ['codex', codexDriver],
       ]),
+      stateDir: tempDir,
       persistDir: tempDir,
       globalConfigPath: cfgPath,
+      disableExternalDiscoveryCli: true,
     });
 
+    let lastSaveError: unknown;
     const makeWiredApp = (entrypoint: 'global' | 'aux_pane') => {
       const wired = createMockApp();
       vi.mocked(wired.callActionTool).mockImplementation(async (name, args) => {
         if (name === 'app_set_global_preferences') {
-          const snap = await pool.setGlobalPreferences(
-            principal,
-            args?.patch as GlobalPreferencesPatch,
-            {
-              entrypoint,
-              ...(typeof args?.agentId === 'string' ? { agentId: args.agentId } : {}),
-            },
-          );
-          return { structuredContent: snap as unknown as Record<string, unknown> };
+          try {
+            const snap = await pool.setGlobalPreferences(
+              principal,
+              args?.patch as GlobalPreferencesPatch,
+              {
+                entrypoint,
+                ...(typeof args?.agentId === 'string' ? { agentId: args.agentId } : {}),
+              },
+            );
+            return { structuredContent: snap as unknown as Record<string, unknown> };
+          } catch (err) {
+            lastSaveError = err;
+            throw err;
+          }
         }
         if (name === 'app_probe_catalog') {
           const cat = await pool.probeCatalog(principal, {
@@ -926,19 +934,23 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
         .find((b) => b.dataset.value === 'full-access')!
         .click();
 
-      await vi.waitFor(() => {
-        const saved = JSON.parse(readFileSync(cfgPath, 'utf8')) as {
-          defaultAgent?: string;
-          defaultPermissionTier?: string;
-          codex?: { defaultModel?: string; defaultEffort?: string };
-          subagent?: { defaultPermissionTier?: string };
-        };
-        expect(saved.defaultAgent).toBe('codex');
-        expect(saved.defaultPermissionTier).toBe('full-access');
-        expect(saved.codex?.defaultModel).toBe('o3-pro');
-        expect(saved.codex?.defaultEffort).toBe('high');
-        expect(saved.subagent).toBeUndefined();
-      });
+      await vi.waitFor(
+        () => {
+          if (lastSaveError) throw lastSaveError;
+          const saved = JSON.parse(readFileSync(cfgPath, 'utf8')) as {
+            defaultAgent?: string;
+            defaultPermissionTier?: string;
+            codex?: { defaultModel?: string; defaultEffort?: string };
+            subagent?: { defaultPermissionTier?: string };
+          };
+          expect(saved.defaultAgent).toBe('codex');
+          expect(saved.defaultPermissionTier).toBe('full-access');
+          expect(saved.codex?.defaultModel).toBe('o3-pro');
+          expect(saved.codex?.defaultEffort).toBe('high');
+          expect(saved.subagent).toBeUndefined();
+        },
+        { timeout: 10_000 },
+      );
 
       // Clicking `New session` in Extra Harness retains `OpenAI Codex` + `o3-pro` + `Full Access`
       container.querySelector<HTMLButtonElement>('button[data-action="sidebar-new-session"]')!.click();
@@ -958,14 +970,18 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
         dlg.querySelectorAll<HTMLButtonElement>('[data-scope-pane="subagent"] .aui-choice-grid__item'),
       ).find((b) => b.textContent?.includes('Read-only'))!;
       subReadOnly.click();
-      await vi.waitFor(() => {
-        const saved = JSON.parse(readFileSync(cfgPath, 'utf8')) as {
-          defaultPermissionTier?: string;
-          subagent?: { defaultPermissionTier?: string };
-        };
-        expect(saved.defaultPermissionTier).toBe('full-access');
-        expect(saved.subagent?.defaultPermissionTier).toBe('read-only');
-      });
+      await vi.waitFor(
+        () => {
+          if (lastSaveError) throw lastSaveError;
+          const saved = JSON.parse(readFileSync(cfgPath, 'utf8')) as {
+            defaultPermissionTier?: string;
+            subagent?: { defaultPermissionTier?: string };
+          };
+          expect(saved.defaultPermissionTier).toBe('full-access');
+          expect(saved.subagent?.defaultPermissionTier).toBe('read-only');
+        },
+        { timeout: 10_000 },
+      );
 
       // 3. Destroy Extra Harness and open a fresh Extra Side Chat (`aux_pane`) backed by the same config file ->
       // boots with persisted `OpenAI Codex` + `o3-pro` + `Full Access`, and switching Agent/Model in Extra Side Chat persists for subsequent new sessions!
@@ -1021,17 +1037,21 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
         )!
         .click();
 
-      await vi.waitFor(() => {
-        const saved = JSON.parse(readFileSync(cfgPath, 'utf8')) as {
-          defaultAgent?: string;
-          codex?: { defaultModel?: string };
-          acp?: { targetDefaults?: Record<string, { defaultModel?: string }> };
-        };
-        expect(saved.defaultAgent).toBe('dsh');
-        expect(saved.acp?.targetDefaults?.dsh?.defaultModel).toBe('deepseek-reasoner');
-        // Codex's per-agent model remains preserved on disk too!
-        expect(saved.codex?.defaultModel).toBe('o3-pro');
-      });
+      await vi.waitFor(
+        () => {
+          if (lastSaveError) throw lastSaveError;
+          const saved = JSON.parse(readFileSync(cfgPath, 'utf8')) as {
+            defaultAgent?: string;
+            codex?: { defaultModel?: string };
+            acp?: { targetDefaults?: Record<string, { defaultModel?: string }> };
+          };
+          expect(saved.defaultAgent).toBe('dsh');
+          expect(saved.acp?.targetDefaults?.dsh?.defaultModel).toBe('deepseek-reasoner');
+          // Codex's per-agent model remains preserved on disk too!
+          expect(saved.codex?.defaultModel).toBe('o3-pro');
+        },
+        { timeout: 10_000 },
+      );
 
       // Start a fresh session in Extra Side Chat -> retains `DeepSeek Harness` + `DeepSeek Reasoner`
       auxContainer

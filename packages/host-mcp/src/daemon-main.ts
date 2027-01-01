@@ -245,6 +245,11 @@ export async function runDaemonMain(argv: readonly string[] = process.argv.slice
   daemon = await startDaemonServer({
     customStateDir,
     ...(startupConfigPath ? { startupConfigPath } : {}),
+    onClosed: () => {
+      setImmediate(() => {
+        process.exit(0);
+      });
+    },
     drivers: [
       createLazyDriver('acp', async () => {
         const { AcpSubagentDriver } = await import('@hagency/driver-acp');

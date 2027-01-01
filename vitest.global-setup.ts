@@ -19,6 +19,11 @@ export default function setup(): () => void {
     'TMP',
     'TEMP',
     'HAGENCY_DISABLE_IMPLICIT_SEARCH_DIRS',
+    'MYSQL_ROOT_PASSWORD',
+    'PGPASSWORD',
+    'POSTGRES_PASSWORD',
+    'MSSQL_SA_PASSWORD',
+    'REDIS_PASSWORD',
   ] as const;
   const previous = new Map<string, string | undefined>();
   for (const key of savedKeys) {
@@ -74,6 +79,11 @@ export default function setup(): () => void {
   process.env.CODEX_HOME = join(isolatedHome, '.codex');
   delete process.env.PLUGIN_ROOT;
   delete process.env.CODEX_THREAD_ID;
+  delete process.env.MYSQL_ROOT_PASSWORD;
+  delete process.env.PGPASSWORD;
+  delete process.env.POSTGRES_PASSWORD;
+  delete process.env.MSSQL_SA_PASSWORD;
+  delete process.env.REDIS_PASSWORD;
   process.env.TMPDIR = isolatedTmp;
   process.env.TMP = isolatedTmp;
   process.env.TEMP = isolatedTmp;

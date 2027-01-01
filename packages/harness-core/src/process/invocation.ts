@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { constants, existsSync, statSync } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
 import { release as osRelease } from 'node:os';
-import { delimiter, extname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
+import { extname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import type { HarnessRuntimeCache, RawProbeObservation } from '../cache.js';
 import {
@@ -120,7 +120,7 @@ function extractEffectiveSearchPath(
     getEnvCaseInsensitive(policy.explicitEnv, 'PATH') ??
     getEnvCaseInsensitive(baseSource, 'PATH') ??
     '';
-  const sep = hostEnv.platform === 'win32' ? ';' : delimiter;
+  const sep = hostEnv.platform === 'win32' ? ';' : ':';
   const pathValue =
     policy.prependPathDirs && policy.prependPathDirs.length > 0
       ? [...policy.prependPathDirs, ...(rawPath ? [rawPath] : [])].join(sep)
@@ -165,7 +165,7 @@ async function resolveCommandPathFromExplicitEnv(
   }
 
   const { pathValue, pathextValue } = extractEffectiveSearchPath(policy, hostEnv);
-  const sep = hostEnv.platform === 'win32' ? ';' : delimiter;
+  const sep = hostEnv.platform === 'win32' ? ';' : ':';
   const dirs = pathValue.split(sep).map((d) => d.trim()).filter(Boolean);
   const winExts = Array.from(
     new Set([
@@ -692,10 +692,27 @@ function extractFirstSemverLine(stdout: string, stderr: string): string | undefi
 export function getCachedExecutableVersion(
   commandPath: string,
   cache?: HarnessRuntimeCache,
+  hostEnv?: HostEnvironment,
 ): string | undefined {
   if (!cache) return undefined;
-  const line = cache.getLastKnownFirstLineForPath(commandPath, getFileStampSync(commandPath));
-  return line && SEMVER_PROBE_RE.test(line) ? line : undefined;
+  const checkPath = (p: string): string | undefined => {
+    const line = cache.getLastKnownFirstLineForPath(p, getFileStampSync(p));
+    return line && SEMVER_PROBE_RE.test(line) ? line : undefined;
+  };
+  const direct = checkPath(commandPath);
+  if (direct !== undefined) return direct;
+  try {
+    const unwrapped = unwrapResolvedEntrypointPath(
+      commandPath,
+      hostEnv ? { hostEnv } : undefined,
+    );
+    if (unwrapped.entrypointPath !== commandPath) {
+      return checkPath(unwrapped.entrypointPath);
+    }
+  } catch {
+    // Ignore missing or opaque shims
+  }
+  return undefined;
 }
 
 /**

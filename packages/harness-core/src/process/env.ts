@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { delimiter, isAbsolute, parse } from 'node:path';
+import { isAbsolute, parse } from 'node:path';
 import type { ResolvedRuntime } from '../types.js';
 import {
   detectHostEnvironment,
@@ -451,7 +451,7 @@ export function buildEnvironmentFromPolicy(
 
   if (policy.prependPathDirs && policy.prependPathDirs.length > 0) {
     const currentPath = result.get(caseInsensitive ? 'PATH' : 'PATH')?.value ?? '';
-    const sep = hostEnv.platform === 'win32' ? ';' : delimiter;
+    const sep = hostEnv.platform === 'win32' ? ';' : ':';
     const joined = [...policy.prependPathDirs, ...(currentPath ? [currentPath] : [])].join(sep);
     setKey('PATH', joined);
   }

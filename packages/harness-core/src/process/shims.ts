@@ -25,13 +25,17 @@ function isRegularFileSync(filePath: string): boolean {
   }
 }
 
+function isWindowsStylePath(p: string): boolean {
+  return /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith('\\\\');
+}
+
 function resolveRelativeToShimDir(
   shimFile: string,
   relTarget: string,
   hostEnv: HostEnvironment,
 ): string {
   const shimDir = dirname(shimFile);
-  if (hostEnv.platform === 'win32') {
+  if (hostEnv.platform === 'win32' || isWindowsStylePath(shimDir)) {
     return win32.resolve(shimDir, relTarget.replace(/\//g, '\\'));
   }
   return posix.resolve(shimDir, relTarget.replace(/\\/g, '/'));
@@ -64,7 +68,10 @@ function findNodeExecutableForShim(
     return process.execPath;
   }
   if (hostEnv.isWsl) {
-    const siblingNode = posix.join(dirname(shimFile), 'node.exe');
+    const shimDir = dirname(shimFile);
+    const siblingNode = isWindowsStylePath(shimDir)
+      ? win32.join(shimDir, 'node.exe')
+      : posix.join(shimDir, 'node.exe');
     if (isRegularFileSync(siblingNode)) return siblingNode;
     const mnt = hostEnv.windowsMountRoot.replace(/\/+$/, '') || '/mnt';
     for (const candidate of [

@@ -42,10 +42,10 @@ export async function setupTwitter(config: InstanceContext, signal?: AbortSignal
   const patched =
     original.slice(0, position) +
     `def get_cookies() -> Dict[str, str]:
-    """Feedgarden: explicit environment cookies only; never inspect browsers."""
+    """Hagency Connectors: explicit environment cookies only; never inspect browsers."""
     cookies = load_from_env()
     if not cookies:
-        raise AuthenticationError("Feedgarden requires TWITTER_AUTH_TOKEN and TWITTER_CT0")
+        raise AuthenticationError("Hagency Connectors requires TWITTER_AUTH_TOKEN and TWITTER_CT0")
     verify_cookies(cookies["auth_token"], cookies["ct0"])
     return cookies
 `;

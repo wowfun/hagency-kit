@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { sourceSchema, targetSchema } from '../contracts/configuration.js';
 import { ConnectorError, issue } from '../contracts/errors.js';
+import { PACKAGE_NAME } from '../contracts/identity.mjs';
 import { exitCodes } from '../contracts/outcomes.js';
 import type { InstanceContext } from '../instance/index.js';
 import { instancePaths, loadEnvironment, loadInstance, readConfig } from '../instance/index.js';
@@ -9,7 +10,7 @@ import { packageVersion } from '../platform/resources.js';
 import { holdArtifact } from '../platform/retention.js';
 import { cancel, createRun, detach, executeRun, invocation, prepareSchedule, status } from '../runs/index.js';
 import { listItems, openInstance } from '../storage/index.js';
-import { globalOptions, help } from './commands.js';
+import { formatHelpText, globalOptions, help } from './commands.js';
 import { serializeResult } from './output.js';
 import { commandHint, parseCommand, validateCommand, type StringOption } from './request.js';
 import { Diagnostics } from './diagnostics.js';
@@ -49,24 +50,13 @@ try {
     const document = help(path);
     if (!document.commands.length) throw new ConnectorError('BAD_INPUT', 'Unknown help path');
     originalStdout(
-      options.json
-        ? JSON.stringify(document) + '\n'
-        : document.commands
-          .map(
-            (c) =>
-              c.usage.trimEnd() +
-              '\n  ' +
-              c.summary +
-              '\n  Options: ' +
-              [...globalOptions, ...c.options].map((o) => '--' + o).join(' '),
-          )
-          .join('\n\n') + '\n',
+      options.json ? JSON.stringify(document) + '\n' : formatHelpText(document, Boolean(path)),
     );
     process.exit(0);
   }
   const known = validateCommand(request);
   if (command === 'version')
-    result = { package: '@hagency/connectors', packageVersion, schemaVersion: 1, node: process.version };
+    result = { package: PACKAGE_NAME, packageVersion, schemaVersion: 1, node: process.version };
   else if (command === 'setup') {
     const { setup } = await import('./instance-lifecycle.js');
     result = await setup(select, { timezone: str('timezone'), model: str('model') });
@@ -416,14 +406,58 @@ try {
             requiresUser: false,
           },
         ];
-        if (['partial', 'deferred', 'failed', 'interrupted'].includes(state))
+        if (['partial', 'deferred', 'failed', 'interrupted'].includes(state)) {
+          const needsNewRun = issues.some((i) => ['CONFIG_CHANGED', 'RUN_SUPERSEDED'].includes(i.code));
+          let recoveryArgs: string[];
+          if (needsNewRun) {
+            const frozen = (await status(config!, runId).catch(() => undefined))?.runs[0]?.scope as
+              | {
+                  positionals?: string[];
+                  options?: Record<string, unknown>;
+                  requested?: { since: string; until: string };
+                }
+              | undefined;
+            const baseCmd =
+              frozen?.positionals?.length && frozen.positionals[0] !== 'resume'
+                ? [...frozen.positionals]
+                : ['collect', 'process', 'sync', 'relate', 'rank', 'export', 'publish'].includes(command)
+                  ? [...positionals]
+                  : ['sync'];
+            const opts = frozen?.options ?? options;
+            for (const key of [
+              'source',
+              'subscription',
+              'day',
+              'since',
+              'until',
+              'observed-days',
+              'target',
+              'output',
+              'format',
+              'model',
+              'effort',
+            ] as const) {
+              if (typeof opts[key] === 'string' && opts[key]) {
+                baseCmd.push(`--${key}`, String(opts[key]));
+              }
+            }
+            if (!opts.day && !opts.since && !opts.until && frozen?.requested) {
+              baseCmd.push('--since', frozen.requested.since, '--until', frozen.requested.until);
+            }
+            for (const flag of ['publish', 'due', 'fallback'] as const) {
+              if (opts[flag] === true) baseCmd.push(`--${flag}`);
+            }
+            if (opts['free-models'] === false && !opts.model && !opts.effort && !opts.fallback) {
+              baseCmd.push('--no-free-models');
+            }
+            if (!baseCmd.includes('--detach')) baseCmd.push('--detach');
+            recoveryArgs = baseCmd;
+          } else {
+            recoveryArgs = ['resume', runId, '--detach'];
+          }
           nextActions.push({
             executable: process.execPath,
-            argv: nextArgv(
-              issues.some((i) => ['CONFIG_CHANGED', 'RUN_SUPERSEDED'].includes(i.code))
-                ? ['sync', '--detach']
-                : ['resume', runId, '--detach'],
-            ),
+            argv: nextArgv(recoveryArgs),
             retryAt:
               (result as { retryAt?: string } | null)?.retryAt ?? issues.find((i) => i.retryAt)?.retryAt,
             requiresUser: issues.some((i) =>
@@ -440,6 +474,7 @@ try {
               ].includes(i.code),
             ),
           });
+        }
       }
       if (command === 'ui' && action === 'serve' && state === 'completed') {
         const site = (result as { site: string }).site,

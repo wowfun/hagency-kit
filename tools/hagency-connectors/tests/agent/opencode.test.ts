@@ -393,7 +393,7 @@ test('doctor reads existing state without starting an agent or accounting model 
   const file = join(root, 'config.json');
   try {
     const { runtimeDirectory: _runtimeDirectory, ...agent } = config(root);
-    const configuration = { version:3,instanceId:'00000000-0000-4000-8000-000000000001', storage: { dataDir: root }, feed: { directory: join(root, 'content'), topics: resolve('config/topics.json') },
+    const configuration = { version:3,instanceId:'00000000-0000-4000-8000-000000000001', storage: { dataDir: root }, feed: { directory: join(root, 'content'), topics: resolve('resources/topics.json') },
       agent, sources: [{ id: 'one', name: 'One', intervalHours: 1, streams: [{ id: 'main', routes: [{ id: 'feed', kind: 'feed' }] }] }] };
     await writeFile(file, JSON.stringify(configuration));
     const initialized = new Store(testContext(configuration).paths.database);

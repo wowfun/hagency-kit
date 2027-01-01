@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { ConnectorError } from '../contracts/errors.js';
+import { CLI_NAME, GIT_AUTHOR_EMAIL, GIT_AUTHOR_NAME } from '../contracts/identity.mjs';
 import type { Target } from '../contracts/publishing.js';
 import type { InstanceContext } from '../instance/index.js';
 import { pruneInstanceArtifacts } from '../platform/retention.js';
@@ -71,16 +72,18 @@ export async function publish(config: InstanceContext, target: Target, options: 
     const summary = await changeSummary(root, base, tree, target, signal);
     const snapshot = join(session.directory, 'snapshot');
     await materialize(root, tree, target, snapshot, signal);
-    await validateSnapshot(config, target, snapshot, options);
+    await validateSnapshot(config, target, snapshot, { ...options, treeOid: tree, disposableContent: true });
     if (options.dryRun) return { targetId: target.id, worktree: root, head: head ?? null, baseTree: base, tree, ...summary,
       diffStat: await run(['diff', '--shortstat', base, tree, ...scope]), dryRun: true };
 
+    const gitAuthor = ['-c', `user.name=${GIT_AUTHOR_NAME}`, '-c', `user.email=${GIT_AUTHOR_EMAIL}`];
     async function commitTree(nextTree: string, parent: string | undefined, mergeParent?: string) {
       signal?.throwIfAborted();
       const parents = [parent, mergeParent].flatMap(oid => oid ? ['-p', oid] : []);
-      const commit = await run(['-c', 'user.name=Feedgarden', '-c', 'user.email=feedgarden@localhost', 'commit-tree', nextTree, ...parents, '-m', mergeParent ? 'Merge publication changes' : 'Publish feed updates']);
-      await run(['update-ref', '-m', 'feedgarden: publish validated tree', 'HEAD', commit, parent ?? '0'.repeat(commit.length)]);
-      install = true;
+      const commit = await run([...gitAuthor, 'commit-tree', nextTree, ...parents, '-m', mergeParent ? 'Merge publication changes' : 'Publish feed updates']);
+      await session.install(preserve, true);
+      install = false;
+      await run(['update-ref', '-m', `${CLI_NAME}: publish validated tree`, 'HEAD', commit, parent ?? '0'.repeat(commit.length)]);
       if (mergeParent) await run(['merge', '--quit']);
       return commit;
     }
@@ -100,7 +103,7 @@ export async function publish(config: InstanceContext, target: Target, options: 
         const overlap = preserve.filter(overlapsIncoming);
         if (overlap.length) throw new ConnectorError('GIT_LOCAL_CHANGES', 'Remote changes overlap unrelated staged paths: ' + overlap.join(', '));
         install = true;
-        try { await run(['-c', 'user.name=Feedgarden', '-c', 'user.email=feedgarden@localhost', 'merge', '--no-overwrite-ignore', ...(head ? ['--no-ff', '--no-commit'] : ['--ff-only']), 'FETCH_HEAD']); }
+        try { await run([...gitAuthor, 'merge', '--no-overwrite-ignore', ...(head ? ['--no-ff', '--no-commit'] : ['--ff-only']), 'FETCH_HEAD']); }
         catch (error) {
           const conflicts = names(await run(['diff', '--name-only', '--diff-filter=U', '-z']));
           if (conflicts.length) throw new ConnectorError('GIT_CONFLICT', 'Resolve and git add the conflicted paths, then publish again: ' + conflicts.join(', '));
@@ -123,7 +126,7 @@ export async function publish(config: InstanceContext, target: Target, options: 
       if (changedSnapshot) {
         const merged = join(session.directory, 'merged');
         await materialize(root, mergedTree, target, merged, signal);
-        await validateSnapshot(config, target, merged, { signal });
+        await validateSnapshot(config, target, merged, { signal, treeOid: mergedTree, disposableContent: true });
       }
       if (merging) head = await commitTree(mergedTree, head, merging);
     }

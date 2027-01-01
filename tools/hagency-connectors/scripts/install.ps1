@@ -112,19 +112,20 @@ function Invoke-NativeCapture {
 }
 
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
+$WorkspaceRoot = (Resolve-Path -LiteralPath (Join-Path $RepoRoot '../..')).ProviderPath
 if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot 'package.json') -PathType Leaf)) {
   throw "Could not locate package.json in $RepoRoot."
 }
 
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-  [Console]::Error.WriteLine('Error: node was not found in PATH. Please install Node.js (>=24.12 <25 || >=26 <27) first.')
+  [Console]::Error.WriteLine('Error: node was not found in PATH. Please install Node.js (>=24.0.0) first.')
   exit 1
 }
 
-$nodeCheck = Invoke-NativeCapture -FilePath 'node' -Arguments @('-e', 'const r=process.versions.node||"";const pre=r.includes("-");const [maj,min]=r.split(".").map(n=>parseInt(n,10));if(pre||!((maj===24&&min>=12)||maj===26)){process.stdout.write("UNSUPPORTED:"+r);process.exit(1)}') -AllowFailure
+$nodeCheck = Invoke-NativeCapture -FilePath 'node' -Arguments @('-e', 'const r=process.versions.node||"";const pre=r.includes("-");const [maj]=r.split(".").map(n=>parseInt(n,10));if(pre||!(maj>=24)){process.stdout.write("UNSUPPORTED:"+r);process.exit(1)}') -AllowFailure
 if ($nodeCheck.ExitCode -ne 0) {
   $foundVer = ($nodeCheck.LastLine -replace '^UNSUPPORTED:', '')
-  [Console]::Error.WriteLine("Error: Feedgarden requires Node.js >=24.12 <25 || >=26 <27 (found v$foundVer).")
+  [Console]::Error.WriteLine("Error: Hagency Connectors requires Node.js >=24.0.0 (found v$foundVer).")
   exit 1
 }
 
@@ -205,11 +206,11 @@ $pnpmVerCheck = Invoke-NativeCapture -FilePath 'pnpm' -Arguments @('--version') 
 $pnpmMajorText = ($pnpmVerCheck.LastLine -split '\.')[0]
 $pnpmMajorNum = 0
 if ($pnpmVerCheck.ExitCode -ne 0 -or -not [int]::TryParse($pnpmMajorText, [ref]$pnpmMajorNum) -or $pnpmMajorNum -lt 10) {
-  [Console]::Error.WriteLine("Error: Feedgarden requires pnpm 10 or newer (found $($pnpmVerCheck.LastLine)).")
+  [Console]::Error.WriteLine("Error: Hagency Connectors requires pnpm 10 or newer (found $($pnpmVerCheck.LastLine)).")
   exit 1
 }
 
-$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('fdg-install-' + [Guid]::NewGuid().ToString('N'))
+$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('hgcn-install-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 
 try {
@@ -249,34 +250,29 @@ try {
 
   if ($SkipBuild) {
     $cliEntry = Join-Path $RepoRoot 'dist/src/cli.js'
-    if (-not (Test-Path -LiteralPath $cliEntry -PathType Leaf)) {
-      throw 'dist/src/cli.js is missing. Run .\scripts\install.ps1 without -SkipBuild first.'
+    $coreEntry = Join-Path $WorkspaceRoot 'packages/harness-core/dist/index.js'
+    $acpEntry = Join-Path $WorkspaceRoot 'packages/driver-acp/dist/index.js'
+    if (-not (Test-Path -LiteralPath $cliEntry -PathType Leaf) -or -not (Test-Path -LiteralPath $coreEntry -PathType Leaf) -or -not (Test-Path -LiteralPath $acpEntry -PathType Leaf)) {
+      throw 'compiled dist artifacts are missing. Run .\scripts\install.ps1 without -SkipBuild first.'
     }
   } else {
-    Write-Host 'Installing workspace dependencies and building feedgarden...'
-    Invoke-Native -FilePath 'pnpm' -Arguments @('install', '--frozen-lockfile') -WorkingDirectory $RepoRoot
-    Invoke-Native -FilePath 'pnpm' -Arguments @('run', 'build') -WorkingDirectory $RepoRoot
+    Write-Host 'Installing workspace dependencies and building @hagency/connectors...'
+    Invoke-Native -FilePath 'pnpm' -Arguments @('install', '--frozen-lockfile') -WorkingDirectory $WorkspaceRoot
+    Invoke-Native -FilePath 'pnpm' -Arguments @('--filter', '@hagency/harness-core', '--filter', '@hagency/driver-acp', '--filter', '@hagency/connectors', 'run', 'build') -WorkingDirectory $WorkspaceRoot
   }
 
   $PackDir = Join-Path $TmpDir 'pack'
   New-Item -ItemType Directory -Force -Path $PackDir | Out-Null
-  Write-Host 'Packing local feedgarden tarball...'
-  [void](Invoke-NativeCapture -FilePath 'pnpm' -Arguments @('pack', '--pack-destination', $PackDir) -WorkingDirectory $RepoRoot)
-
-  $packedFiles = @(Get-ChildItem -LiteralPath $PackDir -Filter '*.tgz' -File)
-  if ($packedFiles.Count -ne 1) {
-    throw "Expected exactly 1 packed tarball in $PackDir, found $($packedFiles.Count)."
-  }
-
   # pnpm records a file: reference to the installed tarball in its global package.json;
-  # keeping the latest archive under $PnpmHome\feedgarden ensures subsequent 'pnpm add -g' commands remain valid.
-  $PersistDir = Join-Path $PnpmHome 'feedgarden'
+  # keeping the latest archives under $PnpmHome\hagency-connectors ensures subsequent 'pnpm add -g' commands remain valid.
+  $PersistDir = Join-Path $PnpmHome 'hagency-connectors'
   New-Item -ItemType Directory -Force -Path $PersistDir | Out-Null
-  Get-ChildItem -LiteralPath $PersistDir -Filter 'feedgarden-*.tgz' -File -ErrorAction SilentlyContinue | Remove-Item -Force
-  $PersistTarball = Join-Path $PersistDir $packedFiles[0].Name
-  Copy-Item -LiteralPath $packedFiles[0].FullName -Destination $PersistTarball -Force
+  Write-Host 'Packing local @hagency/connectors tarballs...'
+  $packHelper = Join-Path $PSScriptRoot 'pack-local-tarballs.mjs'
+  $packProbe = Invoke-NativeCapture -FilePath 'node' -Arguments @($packHelper, $PackDir, $PersistDir) -WorkingDirectory $RepoRoot
+  $PersistTarball = $packProbe.LastLine
 
-  Write-Host 'Installing fdg globally via pnpm...'
+  Write-Host 'Installing hgcn globally via pnpm...'
   Invoke-Native -FilePath 'pnpm' -Arguments @('add', '--global', '--force', $PersistTarball) -WorkingDirectory $TmpDir
 
   $PersistedPathUpdated = $false
@@ -335,33 +331,33 @@ try {
     }
   }
 
-  $fdgCmd = Get-Command fdg -ErrorAction SilentlyContinue
-  if ($null -eq $fdgCmd) {
-    throw "fdg executable was not found in $GlobalBin after installation."
+  $hgcnCmd = Get-Command hgcn -ErrorAction SilentlyContinue
+  if ($null -eq $hgcnCmd) {
+    throw "hgcn executable was not found in $GlobalBin after installation."
   }
-  $resolvedCmdDir = Normalize-DirPath (Split-Path -Parent $fdgCmd.Source)
+  $resolvedCmdDir = Normalize-DirPath (Split-Path -Parent $hgcnCmd.Source)
   if ($resolvedCmdDir -ne (Normalize-DirPath $GlobalBin)) {
-    throw "PATH resolves fdg to $($fdgCmd.Source) instead of $GlobalBin (PATH shadowing conflict)."
+    throw "PATH resolves hgcn to $($hgcnCmd.Source) instead of $GlobalBin (PATH shadowing conflict)."
   }
 
   $verOut = Invoke-NativeCapture -FilePath 'hgcn' -Arguments @('version') -WorkingDirectory $TmpDir
   $jsonLines = @($verOut.Lines | Where-Object { $_.StartsWith('{') })
   if ($jsonLines.Count -eq 0) {
-    throw ("Unexpected fdg version output: " + ($verOut.Lines -join "`n"))
+    throw ("Unexpected hgcn version output: " + ($verOut.Lines -join "`n"))
   }
   $envelope = $jsonLines[$jsonLines.Count - 1] | ConvertFrom-Json
-  if ($envelope.state -ne 'completed' -or $envelope.result.package -ne 'feedgarden') {
-    throw ("Unexpected fdg version response: " + $jsonLines[$jsonLines.Count - 1])
+  if ($envelope.state -ne 'completed' -or $envelope.result.package -ne '@hagency/connectors') {
+    throw ("Unexpected hgcn version response: " + $jsonLines[$jsonLines.Count - 1])
   }
   $installedVersion = if ($envelope.result.packageVersion) { $envelope.result.packageVersion } else { $envelope.packageVersion }
 
-  Write-Host "Installed fdg $installedVersion ($($fdgCmd.Source))"
+  Write-Host "Installed hgcn $installedVersion ($($hgcnCmd.Source))"
   if ($NoModifyPath -and -not (Test-PathListContains -PathList $CallerPath -TargetDir $GlobalBin)) {
-    Write-Host "Add $GlobalBin to your user PATH to invoke fdg in future terminals (-NoModifyPath skipped environment edits)."
+    Write-Host "Add $GlobalBin to your user PATH to invoke hgcn in future terminals (-NoModifyPath skipped environment edits)."
   } elseif ($PersistedPathUpdated -or -not (Test-PathListContains -PathList $CallerPath -TargetDir $GlobalBin)) {
     Write-Host "Added $GlobalBin to PATH for this PowerShell session and future terminals."
   }
-  Write-Host "Next: run 'hgcn setup' once for a new instance, or 'fdg doctor' for an existing instance."
+  Write-Host "Next: run 'hgcn setup' once for a new instance, or 'hgcn doctor' for an existing instance."
 } finally {
   Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }

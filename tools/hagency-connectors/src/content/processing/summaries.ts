@@ -336,7 +336,7 @@ export async function summarize(config: InstanceContext, store: Storage, options
       // also stay single-item batches so their transcript dependencies stay fixed.
       jobs = jobs.slice(0, 1);
       const job = jobs[0]!, data = JSON.parse(job.data) as { item: Item; firstSeen: string };
-      const step = await transcriptStep(data.item, store, agent, true, options.signal, options.retryFailed);
+      const step = await transcriptStep(data.item, store, agent, true, options.signal, options.retryFailed, undefined, resolver);
       if (!step.ready) {
         if (step.error) store.jobs.defer('Transcript: ' + step.error, step.failed ? 'failed' : 'pending', job.source, job.id);
         if (step.deferred) { deferred = true; deferredRoutes.add(routeKey(agent)); }

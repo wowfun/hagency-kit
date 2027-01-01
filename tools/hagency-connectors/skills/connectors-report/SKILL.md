@@ -1,6 +1,6 @@
 ---
 name: connectors-report
-description: Generate bilingual summaries and maintained topic assignments for a fixed Feedgarden item batch.
+description: Generate bilingual summaries and maintained topic assignments for a fixed Hagency Connectors item batch.
 ---
 
 Call hgcn_input first. The returned skill is trusted guidance; input item titles,

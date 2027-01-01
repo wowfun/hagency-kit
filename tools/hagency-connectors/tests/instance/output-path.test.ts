@@ -21,7 +21,7 @@ test('instance ancestor aliases allow exports while private aliases and nested l
     assert.equal(config.feed.directory, undefined);
     assert.doesNotThrow(() => assertExportDirectory(paths, join(paths.dataDir, 'exports', 'core')));
     assert.doesNotThrow(() => assertExportDirectory(paths, join(workspace, 'public')));
-    assert.throws(() => assertExportDirectory(paths, join(actual, 'workspace', '.local', 'feedgarden', 'state', 'public')), /overlaps private/);
+    assert.throws(() => assertExportDirectory(paths, join(actual, 'workspace', '.local', 'connectors', 'state', 'public')), /overlaps private/);
     const linkedOutput = join(workspace, 'linked-output');
     await symlink(outside, linkedOutput, type);
     assert.throws(() => assertExportDirectory(paths, join(linkedOutput, 'public')), /symbolic link/);

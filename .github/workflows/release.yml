@@ -15,8 +15,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref_name }}
@@ -26,6 +25,10 @@ jobs:
   release-sdk:
     if: startsWith(github.ref_name, 'sdk-v') || startsWith(inputs.tag, 'sdk-v')
     runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,17 +50,30 @@ jobs:
             --confirm-release \
             --provenance \
             --receipt-out .local/package/receipt.json
-      - name: Upload immutable GitHub Release receipt and archives
+      - name: Upload SDK receipt (including INCOMPLETE_PROMOTION crash journal)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hagency-sdk-receipt
+          path: .local/package/receipt.json
+          include-hidden-files: true
+          if-no-files-found: warn
+      - name: Create GitHub Release with receipt.json and archives
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release create "$TAG" .local/package/*.tgz .local/package/SHA256SUMS.txt .local/package/receipt.json \
-            --title "$TAG" --generate-notes --prerelease
+          FLAGS=(--title "$TAG" --generate-notes)
+          if [[ "$TAG" == *"-"* ]]; then FLAGS+=(--prerelease); fi
+          gh release create "$TAG" .local/package/*.tgz .local/package/SHA256SUMS.txt .local/package/receipt.json "${FLAGS[@]}"
 
   release-connectors:
     if: startsWith(github.ref_name, 'connectors-v') || startsWith(inputs.tag, 'connectors-v')
     runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -80,17 +96,28 @@ jobs:
             --confirm-release \
             --provenance \
             --receipt-out .local/package-connectors/receipt.json
-      - name: Upload immutable GitHub Release receipt and archives
+      - name: Upload connectors receipt (including INCOMPLETE_PROMOTION crash journal)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hagency-connectors-receipt
+          path: .local/package-connectors/receipt.json
+          include-hidden-files: true
+          if-no-files-found: warn
+      - name: Create GitHub Release with receipt.json and archives
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release create "$TAG" .local/package-connectors/*.tgz .local/package-connectors/SHA256SUMS.txt .local/package-connectors/receipt.json \
-            --title "$TAG" --generate-notes --prerelease
+          FLAGS=(--title "$TAG" --generate-notes)
+          if [[ "$TAG" == *"-"* ]]; then FLAGS+=(--prerelease); fi
+          gh release create "$TAG" .local/package-connectors/*.tgz .local/package-connectors/SHA256SUMS.txt .local/package-connectors/receipt.json "${FLAGS[@]}"
 
   release-plugins:
     if: startsWith(github.ref_name, 'plugins-v') || startsWith(inputs.tag, 'plugins-v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -103,8 +130,10 @@ jobs:
           node-version: '24'
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm run compile && pnpm run test
+      - run: pnpm run compile && pnpm run ui:check && pnpm exec vitest run
       - name: Stage plugins to external directory, archive, unpack-verify, and emit receipt.json
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           STAGE_DIR="$(mktemp -d)"
           VERIFY_DIR="$(mktemp -d)"
@@ -118,38 +147,38 @@ jobs:
           node tools/harness-plugins/scripts/validate-plugins.mjs --out-dir "$VERIFY_DIR" --only codex-extra-harness
           node tools/harness-plugins/scripts/validate-plugins.mjs --out-dir "$VERIFY_DIR" --only dsh-extra-harness
           (cd "$OUT_DIR" && sha256sum *.tar.gz > SHA256SUMS.txt)
-          node -e '
-            const fs = require("node:fs");
-            const lines = fs.readFileSync(".local/release-plugins/SHA256SUMS.txt", "utf8").trim().split(/\n/);
-            const artifacts = lines.map(l => { const [sha256, name] = l.trim().split(/\s+/); return { name, sha256 }; });
-            fs.writeFileSync(".local/release-plugins/receipt.json", JSON.stringify({
-              repo: "wowfun/hagency-kit",
-              group: "plugins",
-              tag: process.env.GITHUB_REF_NAME || null,
-              commit_sha: process.env.GITHUB_SHA,
-              version: "0.0.1-rc.1",
-              artifacts,
-              verified_at: new Date().toISOString()
-            }, null, 2) + "\n");
-          '
+          node scripts/write-release-receipt.mjs \
+            --group plugins \
+            --sums "$OUT_DIR/SHA256SUMS.txt" \
+            --out "$OUT_DIR/receipt.json"
           rm -rf "$STAGE_DIR" "$VERIFY_DIR"
-      - name: Upload plugin archives and receipt.json
+      - name: Create GitHub Release with plugin archives and receipt.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release create "$TAG" .local/release-plugins/*.tar.gz .local/release-plugins/SHA256SUMS.txt .local/release-plugins/receipt.json \
-            --title "$TAG" --generate-notes --prerelease
+          FLAGS=(--title "$TAG" --generate-notes)
+          if [[ "$TAG" == *"-"* ]]; then FLAGS+=(--prerelease); fi
+          gh release create "$TAG" .local/release-plugins/*.tar.gz .local/release-plugins/SHA256SUMS.txt .local/release-plugins/receipt.json "${FLAGS[@]}"
 
   release-hgc:
     if: startsWith(github.ref_name, 'hgc-v') || startsWith(inputs.tag, 'hgc-v')
     runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
       - uses: astral-sh/setup-uv@v5
       - name: Test, build wheel/sdist, cold-start verify, and emit receipt.json
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         working-directory: tools/hagency-cli
         run: |
           uv lock --check
@@ -162,22 +191,19 @@ jobs:
           (cd "$EMPTY_DIR" && uvx --from "$WHEEL" hgc --help)
           rm -rf "$EMPTY_DIR"
           (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
-          python3 -c '
-          import json, os
-          lines = open("dist/SHA256SUMS.txt").read().strip().splitlines()
-          artifacts = [{"name": l.split()[1], "sha256": l.split()[0]} for l in lines]
-          json.dump({
-            "repo": "wowfun/hagency-kit",
-            "group": "hgc",
-            "tag": os.environ.get("GITHUB_REF_NAME"),
-            "commit_sha": os.environ.get("GITHUB_SHA"),
-            "version": "0.0.1rc1",
-            "artifacts": artifacts
-          }, open("dist/receipt.json", "w"), indent=2)
-          '
-      - name: Publish to PyPI via Trusted Publisher and upload GitHub Release
+          node ../../scripts/write-release-receipt.mjs \
+            --group hgc \
+            --sums dist/SHA256SUMS.txt \
+            --out dist/receipt.json
+      - name: Publish wheel and sdist to PyPI via OIDC Trusted Publisher (when PYPI_ENABLED=true)
+        if: vars.PYPI_ENABLED == 'true'
+        working-directory: tools/hagency-cli
+        run: uv publish --trusted-publishing always dist/*.whl dist/*.tar.gz
+      - name: Create GitHub Release with wheel, sdist, SHA256SUMS.txt, and receipt.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release create "$TAG" tools/hagency-cli/dist/* --title "$TAG" --generate-notes --prerelease
+          FLAGS=(--title "$TAG" --generate-notes)
+          if [[ "$TAG" == *"rc"* || "$TAG" == *"-"* ]]; then FLAGS+=(--prerelease); fi
+          gh release create "$TAG" tools/hagency-cli/dist/* "${FLAGS[@]}"

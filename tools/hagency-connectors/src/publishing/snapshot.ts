@@ -41,17 +41,30 @@ export async function indexSession(root: string, cache: string, dryRun: boolean,
   const originalRun = (args: string[]) => git(args, root, signal, { indexFile: original });
   return {
     directory, index, run, originalRun,
-    async install(preserve: string[]) {
-      // Reset selected entries in the new index to their original staged values,
-      // including staged deletions. This never touches working files.
+    async install(preserve: string[], keepLock = false) {
+      // Reset selected entries in a staged copy of the new index to their original staged values,
+      // including staged deletions. This never touches working files or mutates the session index.
+      const staged = join(directory, 'staged');
+      await copyFile(index, staged);
       if (preserve.length) {
-        const cleanup = (args: string[], input?: string) => git(args, root, undefined, { indexFile: index, input });
+        const cleanup = (args: string[], input?: string) => git(args, root, undefined, { indexFile: staged, input });
         await cleanup(['update-index', '--force-remove', '-z', '--stdin'], preserve.join('\0') + '\0');
         const entries = selectIndex(await git(['ls-files', '--stage', '-z'], root, undefined, { indexFile: original }), preserve);
         if (entries) await cleanup(['update-index', '-z', '--index-info'], entries);
       }
-      await copyFile(index, lockPath);
-      await rename(lockPath, realIndex); locked = false;
+      if (!locked) {
+        const lock = await open(lockPath, 'wx');
+        await lock.close();
+        locked = true;
+      }
+      await copyFile(staged, lockPath);
+      await rename(lockPath, realIndex);
+      locked = false;
+      if (keepLock) {
+        const relock = await open(lockPath, 'wx');
+        await relock.close();
+        locked = true;
+      }
     },
     async dispose() {
       if (locked) await rm(lockPath, { force: true });

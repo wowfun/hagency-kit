@@ -37,7 +37,7 @@ test('every parsing and configuration failure is a single JSON envelope', async 
     ['no-such-command'],
     ['sync', '--no-publish'],
     ['version', '--bogus'],
-    ['doctor', '--workspace', '/fdg-does-not-exist'],
+    ['doctor', '--workspace', '/hgcn-does-not-exist'],
   ]) {
     const result = await invoke(...args);
     assert.notEqual(result.code, 0);
@@ -49,7 +49,7 @@ test('every parsing and configuration failure is a single JSON envelope', async 
   }
   const result = await invoke('version');
   assert.equal(result.code, 0);
-  assert.equal(result.json.result.package, 'feedgarden');
+  assert.equal(result.json.result.package, '@hagency/connectors');
 });
 
 test('command help includes positional usage and irrelevant subscription options fail early',async()=>{
@@ -58,7 +58,7 @@ test('command help includes positional usage and irrelevant subscription options
     assert.equal(result.code,2);assert.match(result.json.issues[0].message,/Unsupported option/);
   }
   const help=await exec(process.execPath,[...cliArgs,'help','items','read'],{timeout:120000});
-  assert.match(help.stdout,/fdg items read SOURCE ID/);
+  assert.match(help.stdout,/hgcn items read SOURCE ID/);
 });
 test('read commands do not initialize a missing workspace', async () => {
   const root = await mkdtemp(join(tmpdir(), 'fdg-empty-'));

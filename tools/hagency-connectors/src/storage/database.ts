@@ -2,6 +2,7 @@ import { retentionRepository } from './retention.js';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { ArchivePost, ArchiveReference } from '../contracts/archives.js';
+import { PRODUCT_NAME } from '../contracts/identity.mjs';
 import type { Collection, Item, Metrics, RankingObservation } from '../contracts/items.js';
 import { rankingObservation } from '../contracts/scoring.js';
 import { hash } from '../platform/hash.js';
@@ -41,6 +42,7 @@ export class DatabaseSession {
   readonly maintenance: ReturnType<typeof maintenanceRepository>;
   readonly db: Database;
   private leaseOwner?: string;
+  private leaseRenewedAt = 0;
   private readonly statements = new Map<string, import('./sqlite.js').Statement>();
   statement(sql: string): import('./sqlite.js').Statement {
     let statement = this.statements.get(sql);
@@ -73,7 +75,7 @@ export class DatabaseSession {
       throw new Error(version < 4 ? 'Unsupported legacy database schema' : 'Database schema is newer than this application');
     }
     if (version === 0) this.db.pragma('auto_vacuum=INCREMENTAL');
-    this.db.pragma('journal_mode = WAL'); this.db.pragma('foreign_keys = ON'); this.db.pragma('busy_timeout = 5000');
+    this.db.pragma('journal_mode = WAL'); this.db.pragma('synchronous = NORMAL'); this.db.pragma('foreign_keys = ON'); this.db.pragma('busy_timeout = 5000');
     if (version === 0) {
       const cutoff = '1970-01-01T00:00:00.000Z';
       this.db.transaction(() => {
@@ -195,15 +197,47 @@ export class DatabaseSession {
     }
   }
   acquireLease(owner: string): void {
+    const now = Date.now();
     const acquired = this.statement(`INSERT INTO job_lease VALUES (1,?,?)
       ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,expires=excluded.expires WHERE job_lease.expires<=?`)
-      .run(owner, new Date(Date.now() + 120_000).toISOString(), nowIso());
-    if (acquired.changes !== 1) throw new Error('Another Feedgarden job holds the database lease');
+      .run(owner, new Date(now + 120_000).toISOString(), new Date(now).toISOString());
+    if (acquired.changes !== 1) throw new Error(`Another ${PRODUCT_NAME} job holds the database lease`);
     this.leaseOwner = owner;
+    this.leaseRenewedAt = now;
   }
-  renewLease(owner: string): void { if (this.statement('UPDATE job_lease SET expires=? WHERE id=1 AND owner=? AND expires>?').run(new Date(Date.now() + 120_000).toISOString(), owner, nowIso()).changes !== 1) throw new Error('Lost database job lease'); }
-  assertLease(): void { if (this.leaseOwner) this.renewLease(this.leaseOwner); }
-  releaseLease(owner: string): void { this.statement('DELETE FROM job_lease WHERE id=1 AND owner=?').run(owner); if (this.leaseOwner === owner) this.leaseOwner = undefined; }
+  renewLease(owner: string): void {
+    const now = Date.now();
+    if (this.statement('UPDATE job_lease SET expires=? WHERE id=1 AND owner=? AND expires>?').run(new Date(now + 120_000).toISOString(), owner, new Date(now).toISOString()).changes !== 1) throw new Error('Lost database job lease');
+    if (this.leaseOwner === owner) this.leaseRenewedAt = now;
+  }
+  assertLease(): void {
+    if (!this.leaseOwner) return;
+    const now = Date.now();
+    if (now - this.leaseRenewedAt >= 5000) {
+      this.renewLease(this.leaseOwner);
+      return;
+    }
+    const row = this.statement('SELECT owner,expires FROM job_lease WHERE id=1').get() as
+      | { owner: string; expires: string }
+      | undefined;
+    if (!row || row.owner !== this.leaseOwner || Date.parse(row.expires) <= now) {
+      throw new Error('Lost database job lease');
+    }
+  }
+  heartbeatRun(id: string, owner: string, at: string): boolean {
+    return this.db.transaction(() => {
+      this.renewLease(owner);
+      this.runs.heartbeat(at, id, owner);
+      return Boolean(this.runs.cancellation(id)?.cancel);
+    })();
+  }
+  releaseLease(owner: string): void {
+    this.statement('DELETE FROM job_lease WHERE id=1 AND owner=?').run(owner);
+    if (this.leaseOwner === owner) {
+      this.leaseOwner = undefined;
+      this.leaseRenewedAt = 0;
+    }
+  }
   validateArchiveReservation(post: ArchiveReference) { validateArchiveReservation(this, post); }
   validateArchivePost(path: string, post: ArchivePost | undefined) { validateArchivePost(this, path, post); }
   importArchiveSnapshot(input: ArchiveImport, signal?: AbortSignal) { importArchiveSnapshot(this, input, signal); }
@@ -243,7 +277,9 @@ export class DatabaseSession {
   // Both callers own a transaction. Admission stores evidence without changing
   // collection checkpoints, scheduling or coverage.
   private persistItems(source: string, stream: string, _channel: string, items: readonly Item[], explicitAdmission = false): number {
-    const upsertItem = this.statement('INSERT INTO items VALUES (?,?,?,?,?,?,?) ON CONFLICT(source,id) DO UPDATE SET published_at=excluded.published_at,last_seen=excluded.last_seen,data=excluded.data,content_hash=excluded.content_hash');
+    const upsertItem = this.statement(
+      "INSERT INTO items VALUES (?,?,?,?,?,?,?) ON CONFLICT(source,id) DO UPDATE SET published_at=excluded.published_at,last_seen=excluded.last_seen,data=excluded.data,content_hash=excluded.content_hash WHERE items.content_hash IS NOT excluded.content_hash OR items.published_at IS NOT excluded.published_at OR json_remove(items.data,'$.observedAt') IS NOT json_remove(excluded.data,'$.observedAt')",
+    );
     let newItems = 0;
     const known = this.statement('SELECT 1 FROM items WHERE source=? AND id=?');
     const cutoff = explicitAdmission ? undefined : this.meta('cutoff');

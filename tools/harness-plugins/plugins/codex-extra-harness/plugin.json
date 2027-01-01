@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "codex-extra-harness",
-  "version": "0.1.0",
+  "version": "0.0.1-rc.1",
   "description": "Delegate tasks to Codex and ACP agents or open a private Extra Harness workbench.",
   "author": { "name": "Hagency Kit", "url": "https://github.com/wowfun/hagency-kit" },
   "homepage": "https://github.com/wowfun/hagency-kit",

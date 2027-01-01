@@ -227,6 +227,16 @@ export class DaemonClient {
     return (await this.call('daemon.hello', {}, autoStart, 5_000)) as DaemonHelloResult;
   }
 
+  private buildLifecycleParams(targetBuildId = this.getExpectedRuntimeBuildId()): {
+    readonly targetBuildId: string;
+    readonly targetBuildSequence: number;
+  } {
+    return {
+      targetBuildId,
+      targetBuildSequence: this.expectedBuildSequence,
+    };
+  }
+
   async beginDrain(): Promise<{
     readonly draining: boolean;
     readonly activeSessions: number;
@@ -235,10 +245,7 @@ export class DaemonClient {
   }> {
     return (await this.call(
       'daemon.beginDrain',
-      {
-        targetBuildId: this.getExpectedRuntimeBuildId(),
-        targetBuildSequence: this.expectedBuildSequence,
-      },
+      this.buildLifecycleParams(),
       false,
       5_000,
     )) as {
@@ -1354,29 +1361,27 @@ export class DaemonClient {
           1_500,
           signal,
         )) as Partial<DaemonHelloResult>;
-        if (
-          !shouldClientReplaceDaemon(
-            h,
-            this.getExpectedRuntimeBuildId(),
-            this.expectedBuildSequence,
-            DAEMON_PROTOCOL_VERSION,
-          ) &&
-          !h.draining
-        ) {
+        const shouldReplace = shouldClientReplaceDaemon(
+          h,
+          this.getExpectedRuntimeBuildId(),
+          this.expectedBuildSequence,
+          DAEMON_PROTOCOL_VERSION,
+        );
+        if (!shouldReplace && !h.draining) {
           return;
         }
         if (typeof h.activeSessions === 'number' && h.activeSessions === 0) {
-          await this.sendRpcOnSocket(probe, 'daemon.shutdown', { force: false }, 1_500).catch(
-            () => {},
-          );
-        } else if (!h.draining) {
+          await this.sendRpcOnSocket(
+            probe,
+            'daemon.shutdown',
+            { force: false, ...this.buildLifecycleParams() },
+            1_500,
+          ).catch(() => {});
+        } else if (shouldReplace && !h.draining) {
           await this.sendRpcOnSocket(
             probe,
             'daemon.beginDrain',
-            {
-              targetBuildId: this.getExpectedRuntimeBuildId(),
-              targetBuildSequence: this.expectedBuildSequence,
-            },
+            this.buildLifecycleParams(),
             1_500,
           ).catch(() => {});
         }
@@ -1651,10 +1656,7 @@ export class DaemonClient {
         await this.sendRpcOnSocket(
           sock,
           'daemon.beginDrain',
-          {
-            targetBuildId: expectedBuildId,
-            targetBuildSequence: this.expectedBuildSequence,
-          },
+          this.buildLifecycleParams(expectedBuildId),
           2_500,
         );
       } catch {

@@ -1,12 +1,13 @@
 import robotsModule from 'robots-parser';
 import { EnvHttpProxyAgent } from 'undici';
 import { ConnectorError } from '../../contracts/errors.js';
+import { USER_AGENT } from '../../contracts/identity.mjs';
 import type { RawResponse } from '../../contracts/items.js';
 import { errorText } from '../errors.js';
 import { nowIso, sleep } from '../time.js';
 import type { ResponseCache } from './contracts.js';
-import { curlFetch, publicCurlFetch } from './curl.js';
-import { resolvePublicTarget, type PublicResolver } from './destination.js';
+import { publicCurlFetch } from './curl.js';
+import { resolvePublicTarget, type PublicResolver, type PublicTarget } from './destination.js';
 import { publicDispatcher } from './dispatcher.js';
 // This CommonJS package's declaration wraps its callable export in `default`.
 const robotsParser = robotsModule as unknown as typeof robotsModule.default;
@@ -15,6 +16,27 @@ const dispatcher = new EnvHttpProxyAgent();
 const networkFetch: typeof fetch = (url, init) => fetch(url, { dispatcher, ...init } as RequestInit);
 const MAX_RESPONSE_BYTES = 12_000_000;
 const MAX_COOLDOWN_SECONDS = 86400;
+const REQUEST_TOTAL_TIMEOUT_MS = 45_000;
+const ATTEMPT_TIMEOUT_MS = 25_000;
+const DISPATCHER_CACHE_TTL_MS = 60_000;
+
+function raceSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
 
 function rateLimitRetryAt(host: string, headers: Record<string, string>): string {
   const now = Date.now(), retry = headers['retry-after'];
@@ -70,7 +92,47 @@ export class Http {
   private readonly hostCooldown = new Map<string, HttpError>();
   private readonly sharedResponses = new Map<string, RawResponse>();
   private readonly robots = new Map<string, ReturnType<typeof robotsParser>>();
-  constructor(private readonly store: ResponseCache = {}, private readonly fetcher: typeof fetch = networkFetch, readonly signal?: AbortSignal, private readonly publicResolver?: PublicResolver) { }
+  private readonly defaultPublicOnly: boolean;
+  private readonly pinnedDispatchers = new Map<string, { dispatcher: EnvHttpProxyAgent; expiresAt: number }>();
+  constructor(
+    private readonly store: ResponseCache = {},
+    private readonly fetcher: typeof fetch = networkFetch,
+    readonly signal?: AbortSignal,
+    private readonly publicResolver?: PublicResolver,
+  ) {
+    this.defaultPublicOnly = fetcher === networkFetch || Boolean(publicResolver);
+  }
+  private acquirePinnedDispatcher(target: PublicTarget): EnvHttpProxyAgent {
+    const now = Date.now();
+    for (const [k, entry] of this.pinnedDispatchers) {
+      if (entry.expiresAt <= now) {
+        this.pinnedDispatchers.delete(k);
+        void entry.dispatcher.close().catch(() => {});
+      }
+    }
+    const origin = new URL(target.url).origin;
+    const proxyKey = [
+      process.env.http_proxy ?? process.env.HTTP_PROXY ?? '',
+      process.env.https_proxy ?? process.env.HTTPS_PROXY ?? '',
+      process.env.no_proxy ?? process.env.NO_PROXY ?? '',
+    ].join('|');
+    const key = `${origin}|${target.address}|${proxyKey}`;
+    const existing = this.pinnedDispatchers.get(key);
+    if (existing && existing.expiresAt > now) {
+      return existing.dispatcher;
+    }
+    const created = publicDispatcher(target);
+    this.pinnedDispatchers.set(key, { dispatcher: created, expiresAt: now + DISPATCHER_CACHE_TTL_MS });
+    return created;
+  }
+  async close(): Promise<void> {
+    const entries = [...this.pinnedDispatchers.values()];
+    this.pinnedDispatchers.clear();
+    await Promise.all(entries.map((entry) => entry.dispatcher.close().catch(() => {})));
+  }
+  private isDefaultPublicOnly(): boolean {
+    return this.defaultPublicOnly && this.get === Http.prototype.get;
+  }
   private async pageDelay(url: string, publicOnly: boolean): Promise<number> {
     const origin = new URL(url).origin, robotsUrl = origin + '/robots.txt';
     let rules = this.robots.get(origin);
@@ -80,10 +142,10 @@ export class Http {
       catch (error) { if (!(error instanceof HttpError && error.status === 404)) throw error; }
       rules = robotsParser(robotsUrl, body); this.robots.set(origin, rules);
     }
-    if (rules.isAllowed(url, 'Feedgarden') === false) throw new HttpError('robots.txt disallows ' + new URL(url).pathname, 403);
-    return (rules.getCrawlDelay('Feedgarden') ?? 0) * 1000;
+    if (rules.isAllowed(url, USER_AGENT) === false) throw new HttpError('robots.txt disallows ' + new URL(url).pathname, 403);
+    return (rules.getCrawlDelay(USER_AGENT) ?? 0) * 1000;
   }
-  async page(url: string, spacingMs = 1500, publicOnly = false): Promise<RawResponse> {
+  async page(url: string, spacingMs = 1500, publicOnly = this.isDefaultPublicOnly()): Promise<RawResponse> {
     return this.get(url, Math.max(spacingMs, await this.pageDelay(url, publicOnly)), 'fetch', publicOnly);
   }
   async shared(url: string): Promise<RawResponse> {
@@ -130,24 +192,41 @@ export class Http {
       void queued.then(() => { if (this.hostRequests.get(host) === queued) this.hostRequests.delete(host); });
     }
   }
-  private async publicFetch(url: string, init: RequestInit, spacingMs: number, transport: 'fetch' | 'curl'): Promise<{ response: Response; url: string; body: string }> {
+  private hopSignal(deadlineAt: number): AbortSignal {
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) throw new HttpError('HTTP request timed out');
+    const timeout = AbortSignal.timeout(Math.min(ATTEMPT_TIMEOUT_MS, remaining));
+    return this.signal ? AbortSignal.any([timeout, this.signal]) : timeout;
+  }
+  private async publicFetch(
+    url: string,
+    init: RequestInit,
+    spacingMs: number,
+    transport: 'fetch' | 'curl',
+    deadlineAt: number,
+  ): Promise<{ response: Response; url: string; body: string }> {
     const respectRobots = this.robots.has(new URL(url).origin) && new URL(url).pathname !== '/robots.txt';
     for (let redirects = 0; ; redirects++) {
-      init.signal?.throwIfAborted();
-      let target;
-      try { target = await resolvePublicTarget(url, this.publicResolver); url = target.url; } catch (error) { throw new HttpError(errorText(error)); }
-      init.signal?.throwIfAborted();
+      this.signal?.throwIfAborted();
+      let target: PublicTarget;
+      try {
+        target = await raceSignal(resolvePublicTarget(url, this.publicResolver), this.hopSignal(deadlineAt));
+        url = target.url;
+      } catch (error) {
+        this.signal?.throwIfAborted();
+        throw new HttpError(errorText(error));
+      }
+      this.signal?.throwIfAborted();
       const delay = redirects && respectRobots ? Math.max(spacingMs, await this.pageDelay(url, true)) : spacingMs;
       const page = await this.withHost(new URL(url).host, delay, this.signal, async () => {
         const useCurl = transport === 'curl' && this.fetcher === networkFetch;
-        const dispatcher = useCurl ? undefined : publicDispatcher(target), headers = new Headers(init.headers);
+        const dispatcher = useCurl ? undefined : this.acquirePinnedDispatcher(target),
+          headers = new Headers(init.headers);
         headers.set('Host', new URL(url).host);
-        try {
-          const request = { ...init, headers, dispatcher, redirect: 'manual' as const, signal: AbortSignal.any([AbortSignal.timeout(25000), ...(this.signal ? [this.signal] : [])]) };
-          const response = useCurl ? await publicCurlFetch(target, request) : await this.fetcher(url, request);
-          if ([301, 302, 303, 307, 308].includes(response.status)) { await response.body?.cancel(); return { response, url, body: '' }; }
-          return { response, url, body: await boundedText(response) };
-        } finally { await dispatcher?.destroy(); }
+        const request = { ...init, headers, dispatcher, redirect: 'manual' as const, signal: this.hopSignal(deadlineAt) };
+        const response = useCurl ? await publicCurlFetch(target, request) : await this.fetcher(url, request);
+        if ([301, 302, 303, 307, 308].includes(response.status)) { await response.body?.cancel(); return { response, url, body: '' }; }
+        return { response, url, body: await boundedText(response) };
       });
       const { response } = page;
       if (![301, 302, 303, 307, 308].includes(response.status)) return page;
@@ -158,8 +237,15 @@ export class Http {
       init = { ...init, headers };
     }
   }
-  async get(url: string, spacingMs = 0, transport: 'fetch' | 'curl' = 'fetch', publicOnly = false): Promise<RawResponse> {
+  async get(
+    url: string,
+    spacingMs = 0,
+    transport: 'fetch' | 'curl' = 'fetch',
+    publicOnly = this.isDefaultPublicOnly(),
+  ): Promise<RawResponse> {
     this.signal?.throwIfAborted();
+    const enforcePublic = publicOnly || this.fetcher === networkFetch;
+    const deadlineAt = Date.now() + REQUEST_TOTAL_TIMEOUT_MS;
     const host = new URL(url).host;
     const checkCooldown = () => {
       const error = this.hostCooldown.get(host);
@@ -171,20 +257,26 @@ export class Http {
       try {
         const init = {
           headers: {
-            'User-Agent': 'Feedgarden/0.1 (+https://sinputer.top/feedgarden/)',
-          }, signal: this.signal
+            'User-Agent': USER_AGENT,
+          },
+          signal: this.signal,
         };
-        const page = publicOnly ? await this.publicFetch(url, init, spacingMs, transport) : await this.withHost(host, spacingMs, this.signal, async () => {
-          const response = await (transport === 'curl' && this.fetcher === networkFetch ? curlFetch : this.fetcher)(url, { ...init, signal: AbortSignal.any([AbortSignal.timeout(25000), ...(this.signal ? [this.signal] : [])]) });
-          return { response, url, body: await boundedText(response) };
-        });
+        const page = enforcePublic
+          ? await this.publicFetch(url, init, spacingMs, transport, deadlineAt)
+          : await this.withHost(host, spacingMs, this.signal, async () => {
+              const response = await this.fetcher(url, {
+                ...init,
+                signal: this.hopSignal(deadlineAt),
+              });
+              return { response, url, body: await boundedText(response) };
+            });
         const { response, body } = page;
         const headers: Record<string, string> = {};
         for (const key of ['etag', 'last-modified', 'content-type', 'retry-after', 'x-ratelimit-remaining', 'x-ratelimit-reset']) {
           const value = response.headers.get(key); if (value) headers[key] = value;
         }
         if (Buffer.byteLength(body) > MAX_RESPONSE_BYTES) throw new HttpError('Response exceeds 12 MB limit');
-        const raw: RawResponse = { url, ...(publicOnly ? { resolvedUrl: page.url } : {}), status: response.status, body, headers, fetchedAt: nowIso() };
+        const raw: RawResponse = { url, ...(enforcePublic ? { resolvedUrl: page.url } : {}), status: response.status, body, headers, fetchedAt: nowIso() };
         if (response.status === 429 || (response.status === 403 && headers['x-ratelimit-remaining'] !== undefined && Number(headers['x-ratelimit-remaining']) === 0)) {
           const retryAt = rateLimitRetryAt(host, headers);
           const error = new HttpError(`Rate limited by ${host}`, response.status, retryAt);

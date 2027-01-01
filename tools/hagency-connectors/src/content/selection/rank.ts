@@ -120,7 +120,7 @@ export async function rankItems(config: InstanceContext, store: Storage, options
 // Preview uses an isolated database, including imported archive copies.
 // It never initializes the real database or writes the content tree.
 export async function previewRank(config: InstanceContext, options: { source?: string; history?: boolean; signal?: AbortSignal } = {}): Promise<SelectionReport[]> {
-  const root = await mkdtemp(join(tmpdir(), 'feedgarden-rank-preview-'));
+  const root = await mkdtemp(join(tmpdir(), 'hgcn-rank-preview-'));
   let store: Storage | undefined;
   try {
     const isolated = createInstanceContext({ ...configuration(config), storage: { dataDir: root } }, instancePaths({ workspace: root, dataDir: root }));

@@ -479,11 +479,19 @@ export interface DaemonHelloResult {
   readonly daemonInstanceId: string;
 }
 
+export function isOlderClientBuildSequence(
+  targetBuildSequence: unknown,
+  daemonBuildSequence: number,
+): boolean {
+  const clientSeq = typeof targetBuildSequence === 'number' ? targetBuildSequence : 0;
+  return clientSeq < daemonBuildSequence;
+}
+
 export function shouldClientReplaceDaemon(
   hello: Partial<DaemonHelloResult> | undefined,
   expectedBuildId: string,
-  clientBuildSequence = DAEMON_BUILD_SEQUENCE,
-  clientProtocolVersion = DAEMON_PROTOCOL_VERSION,
+  clientBuildSequence: number,
+  clientProtocolVersion: number,
 ): boolean {
   if (!hello) return true;
   if (hello.runtimeBuildId === expectedBuildId) return false;

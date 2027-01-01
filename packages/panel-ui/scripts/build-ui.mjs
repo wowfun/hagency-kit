@@ -5,25 +5,30 @@ import { build } from 'esbuild';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const panelUiRoot = resolve(__dirname, '..');
-const licensePath = [
-  join(panelUiRoot, 'node_modules/@pretty-aui/core/LICENSE'),
-  join(panelUiRoot, 'vendor/LICENSE.pretty-aui'),
-].find((candidate) => existsSync(candidate));
-if (!licensePath) {
-  throw new Error('Unable to locate @pretty-aui/core/LICENSE or vendor/LICENSE.pretty-aui');
-}
-const prettyAuiLicense = readFileSync(licensePath, 'utf8');
+const vendorLicensePath = join(panelUiRoot, 'vendor/LICENSE.pretty-aui');
+const pkgLicensePath = join(panelUiRoot, 'node_modules/@pretty-aui/core/LICENSE');
+const uiNoticesPath = join(panelUiRoot, 'src/ui/THIRD_PARTY_NOTICES.md');
+const prettyAuiLicense = existsSync(vendorLicensePath)
+  ? readFileSync(vendorLicensePath, 'utf8')
+  : existsSync(pkgLicensePath)
+    ? [
+        readFileSync(pkgLicensePath, 'utf8').trim(),
+        existsSync(uiNoticesPath) ? readFileSync(uiNoticesPath, 'utf8').trim() : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+    : (() => {
+        throw new Error('Unable to locate vendor/LICENSE.pretty-aui or @pretty-aui/core/LICENSE');
+      })();
 const workspaceRoot = resolve(panelUiRoot, '..', '..');
-const generatedOutFile = process.env.PANEL_UI_GENERATED_OUT
-  ? resolve(process.env.PANEL_UI_GENERATED_OUT)
-  : join(
-      workspaceRoot,
-      'packages',
-      'host-mcp',
-      'src',
-      'generated',
-      'ui-assets.ts',
-    );
+const generatedOutFile = join(
+  workspaceRoot,
+  'packages',
+  'host-mcp',
+  'src',
+  'generated',
+  'ui-assets.ts',
+);
 
 async function bundleAssets(entryFileName, stylesheet) {
   const result = await build({

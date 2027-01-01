@@ -1,5 +1,6 @@
 // @ts-check
 import { rename, writeFile } from 'node:fs/promises';
+import { PRODUCT_NAME } from '../../contracts/identity.mjs';
 import { fixedArtifactTools } from './artifacts.mjs';
 import { FIXED_TOOL_NAMES } from './tool-names.mjs';
 
@@ -50,7 +51,7 @@ export async function apply(ctx, config) {
   ctx.tools.guard((exec) =>
     allowed.has(exec.name)
       ? undefined
-      : 'Feedgarden permits only its fixed input and output tools.',
+      : `${PRODUCT_NAME} permits only its fixed input and output tools.`,
   );
   /** @type {{schema:object,render:(args:unknown,value:unknown)=>{type:string,text:string}[]}} */
   const output = {
@@ -59,7 +60,7 @@ export async function apply(ctx, config) {
   };
   ctx.tools.register({
     name: 'hgcn_input',
-    description: 'Read the trusted Feedgarden task skill and its fixed source data. Call this first.',
+    description: `Read the trusted ${PRODUCT_NAME} task skill and its fixed source data. Call this first.`,
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output,
     execute: async () => fixed.input(),
@@ -179,7 +180,7 @@ export async function apply(ctx, config) {
               } else if (!forbiddenDenied) {
                 diagnostic = 'DSH tool guard did not deny forbidden probe tools';
               } else {
-                diagnostic = 'DSH tool guard denied fixed Feedgarden tools';
+                diagnostic = `DSH tool guard denied fixed ${PRODUCT_NAME} tools`;
               }
             }
 

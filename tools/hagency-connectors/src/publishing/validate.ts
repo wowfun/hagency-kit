@@ -10,7 +10,17 @@ import { buildTarget } from '../ui/index.js';
 import { treeFiles } from '../platform/tree.js';
 
 /** Content validity is independent of source configuration, identity and storage. */
-export async function validateSnapshot(config: InstanceContext, target: Target, root: string, { signal, dryRun }: { signal?: AbortSignal; dryRun?: boolean } = {}) {
+export async function validateSnapshot(
+  config: InstanceContext,
+  target: Target,
+  root: string,
+  {
+    signal,
+    dryRun,
+    treeOid,
+    disposableContent,
+  }: { signal?: AbortSignal; dryRun?: boolean; treeOid?: string; disposableContent?: boolean } = {},
+) {
   const content = join(root, target.managedPrefix);
   for await (const path of treeFiles(content)) {
     signal?.throwIfAborted();
@@ -42,5 +52,7 @@ export async function validateSnapshot(config: InstanceContext, target: Target, 
       if (existsSync(join(root, path))) await loadAllocation(join(root, path), signal);
     } catch (error) { throw new ConnectorError('CONTENT_INVALID', path + ': ' + String(error)); }
   }
-  if (target.format === 'jekyll') await buildTarget(config, target, content, signal, dryRun);
+  if (target.format === 'jekyll') {
+    await buildTarget(config, target, content, signal, dryRun, { treeOid, disposableContent });
+  }
 }

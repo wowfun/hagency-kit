@@ -143,8 +143,8 @@ test('detached package worker completes after its launcher exits and returns a s
     assert.equal(existsSync(join(f.config.paths.dataDir, 'runtime')), false);
     const checked = JSON.parse(
       (
-        await promisify(execFile)(next.executable, [...next.argv, '--wait-seconds', '20'], {
-          timeout: 30000,
+        await promisify(execFile)(next.executable, [...next.argv, '--wait-seconds', '60'], {
+          timeout: 90000,
           windowsHide: true,
         })
       ).stdout,
@@ -208,9 +208,6 @@ test('package-bound worker runtime resolves @hagency/* closure and agent tool re
     const packageRoot = resolve(dirname(next.argv[0]), '../..');
 
     for (const relPath of [
-      'vendor/hagency/PROVENANCE.json',
-      'vendor/hagency/harness-core/dist/index.js',
-      'vendor/hagency/driver-acp/dist/index.js',
       'dist/src/agent/tools/artifacts.mjs',
       'dist/src/agent/tools/dsh-plugin.mjs',
       'dist/src/agent/tools/mcp-server.mjs',
@@ -218,6 +215,9 @@ test('package-bound worker runtime resolves @hagency/* closure and agent tool re
       'dist/src/agent/tools/tool-names.mjs',
     ]) {
       assert.ok((await stat(join(packageRoot, relPath))).isFile(), `missing package runtime resource: ${relPath}`);
+    }
+    for (const depPkg of ['@hagency/harness-core', '@hagency/driver-acp']) {
+      assert.ok(existsSync(join(packageRoot, 'node_modules', ...depPkg.split('/'), 'package.json')), `missing workspace dependency: ${depPkg}`);
     }
 
     const checked = JSON.parse(

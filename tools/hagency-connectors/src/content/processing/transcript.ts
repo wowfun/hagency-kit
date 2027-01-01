@@ -1,5 +1,5 @@
 import { fixedTask, reportTaskSkill, taskKey, type TaskGenerator } from '../../agent/index.js';
-import type { AgentRuntimeConfig } from '../../contracts/agent.js';
+import type { AgentResolver, AgentRuntimeConfig } from '../../contracts/agent.js';
 import type { Item } from '../../contracts/items.js';
 import { validateTask } from '../../contracts/tasks.mjs';
 import { ArtifactError } from '../../contracts/topics.mjs';
@@ -28,7 +28,16 @@ export function transcriptChunks(body: string, limit: number, encodedLimit = Inf
 }
 
 /** Advance at most one model node, permitting the source scheduler to stay fair. */
-export async function transcriptStep(item: Item, store: Storage, agent: AgentRuntimeConfig, execute: boolean, signal?: AbortSignal, retryFailed = false, generator?: TaskGenerator): Promise<{ item: Item; ready: boolean; performed: boolean; deferred?: boolean; failed?: boolean; error?: string }> {
+export async function transcriptStep(
+  item: Item,
+  store: Storage,
+  agent: AgentRuntimeConfig,
+  execute: boolean,
+  signal?: AbortSignal,
+  retryFailed = false,
+  generator?: TaskGenerator,
+  resolveAgent?: AgentResolver,
+): Promise<{ item: Item; ready: boolean; performed: boolean; deferred?: boolean; failed?: boolean; error?: string }> {
   if (!item.metadata?.transcriptHash) return { item, ready: true, performed: false };
   const snapshot = store.sources.transcriptSize(item.source, item.id);
   if (!snapshot || snapshot.hash !== item.metadata.transcriptHash) throw new Error('Transcript snapshot differs from queued item');
@@ -76,7 +85,7 @@ export async function transcriptStep(item: Item, store: Storage, agent: AgentRun
       }
       if (!output) {
         if (!execute) return { item, ready: false, performed: false };
-        const task = await fixedTask(store, agent, 'transcript', input, { signal, retryFailed, generator, items: [{source:item.source,id:item.id}] });
+        const task = await fixedTask(store, agent, 'transcript', input, { signal, retryFailed, generator, resolveAgent, items: [{source:item.source,id:item.id}] });
         const error = (store.tasks.error(task.key) as { error: string | null }).error;
         return { item, ready: false, performed: task.performed || !!task.output, deferred: task.state === 'deferred', failed: task.state === 'failed', ...(error ? { error } : {}) };
       }

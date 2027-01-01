@@ -166,14 +166,13 @@ function sanitizeManifestForRuntime(rawManifest) {
     for (const [dep, ver] of Object.entries(manifest.dependencies)) {
       if (typeof ver === 'string' && ver.startsWith('workspace:')) {
         const internalDir = workspacePackages.get(dep);
-        if (internalDir) {
-          const depPkg = JSON.parse(
-            readFileSync(join(repoRoot, 'packages', internalDir, 'package.json'), 'utf8'),
-          );
-          manifest.dependencies[dep] = depPkg.version;
-        } else {
-          manifest.dependencies[dep] = '0.0.1-rc.1';
+        if (!internalDir) {
+          throw new Error(`Unmapped workspace dependency "${dep}" while staging runtime manifest`);
         }
+        const depPkg = JSON.parse(
+          readFileSync(join(repoRoot, 'packages', internalDir, 'package.json'), 'utf8'),
+        );
+        manifest.dependencies[dep] = depPkg.version;
       }
     }
   }

@@ -32,7 +32,7 @@ Keep actual run IDs, private paths, repository details and detailed logs in the 
 
 **Symptom/cause:** Git fetch fails with an abrupt TLS close or `missing_close_notify` on the proxy/Fake-IP route, while a fresh public-IP connection succeeds with certificate verification enabled. Git's HTTP proxy may resolve CONNECT hostnames itself, so fixing application DNS alone is insufficient.
 
-**Remedy:** first compare the current Git route with a direct connection using a freshly resolved public address. Feedgarden's DoH-aware publishing checkout sets checkout-local `http.curloptResolve` for the original HTTP(S) host. When the comparison establishes that the proxy is the problem, an instance-scoped `GIT_CONFIG_GLOBAL` can include the user's original Git configuration and override the affected host's proxy policy. Preserve credential helpers and TLS verification. Re-resolve addresses before each network synchronization; never put fixed GitHub IPs in global configuration.
+**Remedy:** first compare the current Git route with a direct connection using a freshly resolved public address. Hagency Connectors' DoH-aware publishing checkout sets checkout-local `http.curloptResolve` for the original HTTP(S) host. When the comparison establishes that the proxy is the problem, an instance-scoped `GIT_CONFIG_GLOBAL` can include the user's original Git configuration and override the affected host's proxy policy. Preserve credential helpers and TLS verification. Re-resolve addresses before each network synchronization; never put fixed GitHub IPs in global configuration.
 
 **Verified:** fresh fetches, target inspection and a Git push succeeded using the scoped route. This does not establish that every host needs the same proxy override, or that a later push/deployment succeeded. Revert the instance-specific override when the original route works again; keep the user's original global configuration intact.
 
@@ -40,7 +40,7 @@ The pin covers only the repository origin. A redirect or pack download from anot
 
 ## Free provider quota appears as an ACP runtime failure
 
-**Symptom/cause:** a run reports consecutive ACP runtime/transport failures, but the recorded attempt contains OpenCode's `Free usage limit reached` error. OpenCode 2.2.5 was observed returning this as a JSON-RPC internal error without HTTP status. This is distinct from Feedgarden's local daily call budget.
+**Symptom/cause:** a run reports consecutive ACP runtime/transport failures, but the recorded attempt contains OpenCode's `Free usage limit reached` error. OpenCode 2.2.5 was observed returning this as a JSON-RPC internal error without HTTP status. This is distinct from Hagency Connectors' local daily call budget.
 
 **Remedy:** inspect the attempt error before retrying. The adapter recognizes the specific generation protocol error; generic stderr, artifact text and arbitrary “switch model” messages must not select another model. OpenCode's default unused-free-model policy discovers the installed catalog and tries its authorized ordered list; do not guess model IDs. Honor explicit routing overrides. Configured-candidate `--fallback` still requires the user's selection. Stop repeatedly calling a blocked model and retain successful work.
 

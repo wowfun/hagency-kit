@@ -22,13 +22,13 @@ function actionPatternMatches(pattern, candidate) {
 
 /**
  * Evaluate which tools in OpenCode's global `tool.list()` are exposed to the live
- * `feedgarden` agent under its merged runtime permission rules from `agent.list()`.
+ * `hgcn` agent under its merged runtime permission rules from `agent.list()`.
  *
  * OpenCode evaluates agent permission rules in order (last matching rule wins).
  * Fail-closed semantics:
  * - A tool starts `exposed = true` until unconditionally denied by `{ effect: 'deny', resource: '*' }`.
  * - Any subsequent matching rule with `effect !== 'deny'` (on any resource) marks it `exposed = true`.
- * - Any unexpected `feedgarden_*` tool is always reported in `exposedTools`.
+ * - Any unexpected `hgcn_*` tool is always reported in `exposedTools`.
  *
  * @param {readonly { id?: unknown, options?: { permission?: unknown, codemode?: unknown } }[]} registered
  * @param {unknown} liveAgent
@@ -189,7 +189,7 @@ function extractAgentItems(raw) {
 }
 
 // OpenCode starts configured MCP servers asynchronously. Inspect the full live
-// tool registry (`tool.list()`) filtered through the live merged `feedgarden`
+// tool registry (`tool.list()`) filtered through the live merged `hgcn`
 // agent permissions (`agent.list()`) before writing tools-ready.json.
 export default {
   id: 'hgcn-acp-readiness',
@@ -272,7 +272,7 @@ export default {
         } else if (!exactFixedExposure) {
           diagnostic = 'Live OpenCode hgcn agent exposes unexpected or missing tools';
         } else if (!fixedCodemodeOff) {
-          diagnostic = 'OpenCode fixed Feedgarden tool does not enforce codemode=false';
+          diagnostic = 'OpenCode fixed hgcn tool does not enforce codemode=false';
         } else {
           diagnostic =
             configCheck.diagnostic ?? 'OpenCode permission guard config verification failed';
@@ -285,6 +285,7 @@ export default {
         guardVerified,
         ...(diagnostic ? { diagnostic } : {}),
       });
+      return guardVerified;
     };
 
     const pending = (async () => {
@@ -309,10 +310,11 @@ export default {
             listAgentsFn.call(agent),
           ]);
           const currentAgents = extractAgentItems(currentAgentsRaw);
-          await evaluateAndPublish(
+          const verified = await evaluateAndPublish(
             currentTools,
             currentAgents.find((a) => a?.id === 'hgcn'),
           );
+          if (verified) break;
           await setTimeout(100, undefined, { signal: controller.signal });
           continue;
         }

@@ -4,8 +4,8 @@ import { atomicWrite } from './files.js';
 
 const marker = '.hgcn-retention.json';
 interface Owner { version: 1; kind: string; owner: string; group: string; createdAt: string; pid: number; complete: boolean; succeeded?: boolean }
-type ArtifactKind = 'archives' | 'ui' | 'git-validation';
-type InstanceArtifacts = { instanceId: string; paths: { archiveBackups: string; cache: string } };
+type ArtifactKind = 'archives' | 'backups' | 'ui' | 'git-validation';
+type InstanceArtifacts = { instanceId: string; paths: { archiveBackups: string; backups?: string; cache: string } };
 
 export async function pruneInstanceArtifacts(
   { paths, instanceId }: InstanceArtifacts,
@@ -14,6 +14,7 @@ export async function pruneInstanceArtifacts(
 ): Promise<string[]> {
   const policies = [
     ['archives', paths.archiveBackups, instanceId, 3, 30],
+    ...(paths.backups ? [['backups', paths.backups, instanceId, 3, 30] as const] : []),
     ['ui', join(paths.cache, 'ui'), instanceId, 2, 7],
     ['git-validation', join(paths.cache, 'git-validation'), 'git-validation', 0, 7],
   ] as const;

@@ -18,6 +18,7 @@ import type { InstanceContext } from '../instance/index.js';
 import { withExecutionPolicy } from '../instance/index.js';
 import { atomicWrite } from '../platform/files.js';
 import { hash } from '../platform/hash.js';
+import { completeArtifact, markArtifact } from '../platform/retention.js';
 import { exportTarget, publish, targetFor, targetWorktree } from '../publishing/index.js';
 import type { Executor } from '../runs/index.js';
 import { backup, indexItems } from '../storage/index.js';
@@ -161,13 +162,23 @@ export const execute: Executor = async (config, ctx) => {
     const paths = selected.paths,
       destination = join(paths.backups, 'instance-' + ctx.id);
     await mkdir(destination, { recursive: true });
-    result.database = await backup(store, paths.backups);
-    await cp(paths.configFile, join(destination, 'connectors.jsonc'));
-    for (const name of ['workspaces', 'recovery', 'repositories']) {
-      const from = join(paths.dataDir, name);
-      await cp(from, join(destination, name), { recursive: true }).catch((e) => {
+    await markArtifact(destination, 'backups', selected.instanceId);
+    try {
+      result.database = await backup(store, paths.backups);
+      await cp(paths.configFile, join(destination, 'connectors.jsonc'));
+      await cp(selected.feed.topics, join(destination, 'topics.json')).catch((e) => {
         if (e.code !== 'ENOENT') throw e;
       });
+      for (const name of ['workspaces', 'recovery', 'repositories']) {
+        const from = join(paths.dataDir, name);
+        await cp(from, join(destination, name), { recursive: true }).catch((e) => {
+          if (e.code !== 'ENOENT') throw e;
+        });
+      }
+      await completeArtifact(destination, true);
+    } catch (error) {
+      await completeArtifact(destination, false).catch(() => {});
+      throw error;
     }
     result.pendingArtifacts = destination;
     progress++;

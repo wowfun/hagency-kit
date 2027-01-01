@@ -175,9 +175,6 @@ export async function queryChannel(
   const results: Item[] = [],
     coverage: unknown[] = [],
     failures: unknown[] = [];
-  // Force public validation for every caller supplied URL, including feed redirects.
-  const original = http.get.bind(http);
-  http.get = (url, spacing, transport) => original(url, spacing, transport, true);
   const now = nowIso();
   try {
     for (const stream of streams) {

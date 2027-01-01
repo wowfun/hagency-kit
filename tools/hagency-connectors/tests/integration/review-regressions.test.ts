@@ -96,7 +96,7 @@ process.send({ ready: true });
       child.on('close', code => { if (code === 0 && outcome) done(outcome); else reject(new Error(stderr || 'Contender exited without an outcome')); });
     })));
     assert.equal(results.filter(result => result.acquired).length, 1);
-    assert.deepEqual(results.filter(result => result.error).map(result => result.error), ['Another Feedgarden job holds the database lease']);
+    assert.deepEqual(results.filter(result => result.error).map(result => result.error), ['Another Hagency Connectors job holds the database lease']);
   } finally { children.forEach(child => child.kill()); await rm(root, { recursive: true, force: true }); }
 });
 

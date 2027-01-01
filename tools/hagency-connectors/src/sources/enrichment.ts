@@ -6,6 +6,7 @@ import { nowIso } from '../platform/time.js';
 import { type Storage } from '../storage/index.js';
 import { enrichHackerNews } from './hackernews.js';
 import { htmlFragment } from './html.js';
+import { ARTICLE_ENRICHMENT_INTERVAL_MS, HN_ENRICHMENT_INTERVAL_MS } from './intervals.js';
 import { extractMedia } from './media.js';
 import { enrichPodcast } from './podcasts.js';
 import { parseProductHuntRepository, productHuntPage, repositoryUrl } from './producthunt.js';
@@ -25,10 +26,10 @@ function storedItem(raw: string | undefined): Item | undefined {
 // Only recent enriched items receive periodic refreshes; changed items and
 // explicit --refresh remain eligible regardless of age.
 export function enrichmentInterval(item: Item): number {
-  if (item.source === 'podcast') return 6 * 3600_000;
-  if (item.source === 'hackernews' && /^\d+$/.test(item.id)) return 3600_000;
-  if (item.source === 'producthunt' && productHuntPage(item.url)) return 6 * 3600_000;
-  return isOfficialArticle(item) ? 6 * 3600_000 : 0;
+  if (item.source === 'podcast') return ARTICLE_ENRICHMENT_INTERVAL_MS;
+  if (item.source === 'hackernews' && /^\d+$/.test(item.id)) return HN_ENRICHMENT_INTERVAL_MS;
+  if (item.source === 'producthunt' && productHuntPage(item.url)) return ARTICLE_ENRICHMENT_INTERVAL_MS;
+  return isOfficialArticle(item) ? ARTICLE_ENRICHMENT_INTERVAL_MS : 0;
 }
 
 export function parseArticle(html: string, url: string): { text: string; media: Media[] } | undefined {
@@ -49,7 +50,7 @@ async function enrichProductHunt(item: Item, store: Storage, http: Http, refresh
   const prior = [item, planned, accepted].find(candidate =>
     candidate?.url === item.url && candidate.metadata?.repositorySourceUrl === item.url && !candidate.metadata?.repositoryError
     && typeof candidate.metadata?.repositoryCheckedAt === 'string');
-  if (!refresh && prior && Date.parse(at) - Date.parse(String(prior.metadata!.repositoryCheckedAt)) <= 6 * 3600_000) {
+  if (!refresh && prior && Date.parse(at) - Date.parse(String(prior.metadata!.repositoryCheckedAt)) <= ARTICLE_ENRICHMENT_INTERVAL_MS) {
     const repo = repositoryUrl(prior.repoUrl), checkedAt = String(prior.metadata!.repositoryCheckedAt);
     const { repositoryError: _err, repositoryLastAttemptAt: _attempt, ...clean } = item.metadata ?? {};
     return { ...rest, ...(repo ? { repoUrl: repo } : {}), metadata: { ...clean, repositorySourceUrl: item.url, repositoryCheckedAt: checkedAt } };
@@ -88,7 +89,7 @@ export async function enrichItem(item: Item, store: Storage, http: Http, refresh
     candidate?.url === item.url && candidate.metadata?.feedTextHash === feedHash && !candidate.metadata?.articleError
     && (candidate.metadata?.enrichment === 'article' || candidate.metadata?.enrichment === 'feed')
     && typeof candidate.metadata?.articleFetchedAt === 'string');
-  if (!refresh && prior && Date.parse(at) - Date.parse(String(prior.metadata!.articleFetchedAt)) <= 6 * 3600_000) {
+  if (!refresh && prior && Date.parse(at) - Date.parse(String(prior.metadata!.articleFetchedAt)) <= ARTICLE_ENRICHMENT_INTERVAL_MS) {
     const { articleError: _err, ...clean } = item.metadata ?? {};
     const enrichment = String(prior.metadata!.enrichment), fetchedAt = String(prior.metadata!.articleFetchedAt);
     return {

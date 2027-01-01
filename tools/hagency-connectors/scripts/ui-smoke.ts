@@ -29,7 +29,7 @@ const target = targetSchema.parse({
   format: 'jekyll',
   managedPrefix: 'content',
   worktree,
-  ui: { title: 'Feedgarden UI smoke', url: 'http://127.0.0.1' },
+  ui: { title: 'Hagency Connectors UI smoke', url: 'http://127.0.0.1' },
 });
 const output = join(worktree, target.managedPrefix);
 await editConfig(loaded.paths.configFile, ['targets'], [target]);
@@ -46,7 +46,7 @@ const item: Item = {
   id: '42',
   stream: 'frontpage',
   channel: 'fixture',
-  title: 'Feedgarden UI smoke',
+  title: 'Hagency Connectors UI smoke',
   url: 'https://example.invalid/evidence',
   publishedAt: at,
   observedAt: at,
@@ -110,7 +110,7 @@ try {
     errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   for (const [prefix, title] of [
-    ['', 'Feedgarden UI smoke'],
+    ['', 'Hagency Connectors UI smoke'],
     ['zh-CN/', '界面验证'],
   ]) {
     await page.goto(base + '/' + prefix, { waitUntil: 'networkidle' });

@@ -56,3 +56,71 @@ test('shared navigation preserves custom locale fields while applying topic and 
     assert.match(indexPage(locale, { id: 'foreign', name: 'External notes' }), /title: "External notes"/);
   }
 });
+
+test('directory projection skips rewriting _locale.yml when parsed values match and never creates clippings/index.md', async () => {
+  const { existsSync } = await import('node:fs');
+  const { mkdir, mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { stringify } = await import('yaml');
+  const { generateDirectory } = await import('../../src/content/projection/directory.js');
+  const { testContext } = await import('../support/context.js');
+  const { TestDatabase } = await import('../support/database.js');
+
+  const root = await mkdtemp(join(tmpdir(), 'hgcn-projection-contract-'));
+  const store = new TestDatabase(':memory:');
+  try {
+    const output = join(root, 'content');
+    const topicsFile = join(root, 'topics.json');
+    const registry = {
+      version: 1 as const,
+      topics: [{ id: 'coding', name: { en: 'Coding', 'zh-CN': '编程' }, description: 'Tools', aliases: [], deprecated: false, hidden: false }],
+    };
+    await writeFile(topicsFile, JSON.stringify(registry, null, 2) + '\n');
+    await mkdir(join(output, 'clippings'), { recursive: true });
+    await mkdir(join(output, 'hackernews/2026-10/09'), { recursive: true });
+    await writeFile(
+      join(output, 'clippings/authored-note.md'),
+      '---\npublish: true\ncontent_type: post\ntitle: "Authored Clipping"\ndate: "2026-10-09T10:00:00.000Z"\ntags: ["source/clippings", "topics/coding"]\n---\n\nAuthored note.\n',
+    );
+    await writeFile(
+      join(output, 'hackernews/2026-10/09/item-1.md'),
+      '---\npublish: true\ncontent_type: post\ntitle: "HN Story"\ndate: "2026-10-09T10:00:00.000Z"\ntags: ["source/hackernews", "topics/coding"]\n---\n\nGenerated post.\n',
+    );
+    const config = testContext({
+      version: 3,
+      instanceId: '00000000-0000-4000-8000-000000000001',
+      storage: { dataDir: root },
+      feed: { directory: output, topics: topicsFile },
+      agent: { model: 'deepseek/deepseek-flash' },
+      sources: [{ id: 'hackernews', name: 'Hacker News', intervalHours: 1, streams: [{ id: 'main', routes: [{ id: 'api', kind: 'hn-api' }] }] }],
+    });
+    store.setMeta('cutoff', '1970-01-01T00:00:00.000Z');
+
+    await generateDirectory(config, store, output, 'jekyll', topicsFile, {});
+    assert.equal(existsSync(join(output, 'clippings/index.md')), false, 'must not generate clippings/index.md');
+    assert.equal(existsSync(join(output, '_translations/zh-CN/clippings/index.md')), false, 'must not generate translated clippings/index.md');
+    assert.equal(existsSync(join(output, 'hackernews/index.md')), true);
+
+    // Rewrite _locale.yml with reversed key order in YAML format; semantic equality must produce 0 writes.
+    const enLocalePath = join(output, '_locale.yml');
+    const parsedEn = parse(await readFile(enLocalePath, 'utf8')) as Record<string, unknown>;
+    const reversedMessages = Object.fromEntries(Object.entries((parsedEn.messages ?? {}) as Record<string, string>).reverse());
+    const reversedLabels = Object.fromEntries(Object.entries((parsedEn.tag_labels ?? {}) as Record<string, string>).reverse());
+    const reorderedYaml = stringify({
+      tag_aliases: parsedEn.tag_aliases,
+      hidden_tags: parsedEn.hidden_tags,
+      tag_labels: reversedLabels,
+      messages: reversedMessages,
+      ...Object.fromEntries(Object.entries(parsedEn).filter(([k]) => !['tag_aliases', 'hidden_tags', 'tag_labels', 'messages'].includes(k))),
+    });
+    await writeFile(enLocalePath, reorderedYaml);
+
+    const rerun = await generateDirectory(config, store, output, 'jekyll', topicsFile, {});
+    assert.equal(rerun.written, 0, 'reordered _locale.yml keys with identical values must not trigger writes');
+    assert.equal(await readFile(enLocalePath, 'utf8'), reorderedYaml);
+  } finally {
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

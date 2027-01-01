@@ -66,6 +66,7 @@ import {
   DAEMON_PROTOCOL_VERSION,
   ensureDaemonStateDir,
   getProcessRuntimeBuildId,
+  isOlderClientBuildSequence,
   MAX_IPC_LINE_BYTES,
   resolveDaemonPaths,
   sweepObsoleteDaemonVersionState,
@@ -742,7 +743,7 @@ export async function startDaemonServer(
       }
 
       case 'daemon.beginDrain': {
-        if (typeof p.targetBuildSequence === 'number' && p.targetBuildSequence < buildSequence) {
+        if (isOlderClientBuildSequence(p.targetBuildSequence, buildSequence)) {
           return {
             draining,
             ignoredOlderClient: true,
@@ -764,6 +765,13 @@ export async function startDaemonServer(
       }
 
       case 'daemon.shutdown':
+        if (isOlderClientBuildSequence(p.targetBuildSequence, buildSequence)) {
+          return {
+            shuttingDown: false,
+            ignoredOlderClient: true,
+            buildSequence,
+          };
+        }
         if (pool.activeSessionCount > 0 && p.force !== true) {
           throw new Error(
             `Refusing unforced daemon.shutdown while ${pool.activeSessionCount} session(s) remain active.`,

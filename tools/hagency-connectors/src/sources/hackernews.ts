@@ -53,6 +53,7 @@ function storedItem(raw: string | undefined): Item | undefined {
 
 export async function enrichHackerNews(item: Item, store: Storage, http: Http, refresh: boolean, extractMedia: (html: string, url: string) => Media[], at = nowIso()): Promise<Item> {
   if (!/^\d+$/.test(item.id)) return item;
+  const { ARTICLE_ENRICHMENT_INTERVAL_MS, HN_ENRICHMENT_INTERVAL_MS } = await import('./intervals.js');
   const feedHash = typeof item.metadata?.hnFeedTextHash === 'string' && (item.metadata.hnArticleFetchedAt || item.metadata.hnDiscussionFetchedAt)
     ? item.metadata.hnFeedTextHash
     : hash(item.text);
@@ -66,7 +67,7 @@ export async function enrichHackerNews(item: Item, store: Storage, http: Http, r
     (async () => {
       const url = new URL(item.url);
       if (url.hostname === 'news.ycombinator.com') return { text: item.text };
-      if (!refresh && prior && !prior.metadata?.hnArticleError && typeof prior.metadata?.hnArticleFetchedAt === 'string' && Date.parse(at) - Date.parse(prior.metadata.hnArticleFetchedAt) < 6 * 3600_000) {
+      if (!refresh && prior && !prior.metadata?.hnArticleError && typeof prior.metadata?.hnArticleFetchedAt === 'string' && Date.parse(at) - Date.parse(prior.metadata.hnArticleFetchedAt) < ARTICLE_ENRICHMENT_INTERVAL_MS) {
         metadata.hnArticleFetchedAt = prior.metadata.hnArticleFetchedAt;
         return { text: prior.text, media: prior.media };
       }
@@ -90,8 +91,9 @@ export async function enrichHackerNews(item: Item, store: Storage, http: Http, r
       }
     })(),
     (async (): Promise<{ discussion?: Discussion; text?: string }> => {
-      if (!refresh && prior && !prior.metadata?.hnDiscussionError && typeof prior.metadata?.hnDiscussionFetchedAt === 'string' && Date.parse(at) - Date.parse(prior.metadata.hnDiscussionFetchedAt) < 3600_000) {
+      if (!refresh && prior && !prior.metadata?.hnDiscussionError && typeof prior.metadata?.hnDiscussionFetchedAt === 'string' && Date.parse(at) - Date.parse(prior.metadata.hnDiscussionFetchedAt) < HN_ENRICHMENT_INTERVAL_MS) {
         metadata.hnDiscussionFetchedAt = prior.metadata.hnDiscussionFetchedAt;
+        if (typeof prior.metadata.hnStorySignature === 'string') metadata.hnStorySignature = prior.metadata.hnStorySignature;
         return { discussion: prior.discussion, ...(new URL(item.url).hostname === 'news.ycombinator.com' ? { text: prior.text } : {}) };
       }
       try {
@@ -100,6 +102,22 @@ export async function enrichHackerNews(item: Item, store: Storage, http: Http, r
         if (story?.deleted || story?.dead) return { discussion: { url: 'https://news.ycombinator.com/item?id=' + item.id, comments: [], totalComments: null, partial: false } };
         if (!story || String(story.id) !== item.id || story.type !== 'story') throw new Error('HN story unavailable');
         const topIds = childIds(story.kids), failed: string[] = [];
+        const totalComments = Number.isSafeInteger(story.descendants) && story.descendants >= 0 ? story.descendants : null;
+        const storySignature = hash({ descendants: totalComments, topKids: topIds.slice(0, 8), text: typeof story.text === 'string' ? story.text : null });
+        if (
+          !refresh &&
+          prior?.discussion &&
+          !prior.metadata?.hnDiscussionError &&
+          prior.metadata?.hnStorySignature === storySignature &&
+          Date.parse(at) - Date.parse(item.publishedAt) > ARTICLE_ENRICHMENT_INTERVAL_MS
+        ) {
+          metadata.hnDiscussionFetchedAt = raw.fetchedAt;
+          metadata.hnStorySignature = storySignature;
+          return {
+            discussion: prior.discussion,
+            ...(typeof story.text === 'string' && new URL(item.url).hostname === 'news.ycombinator.com' ? { text: flatten(story.text) } : {}),
+          };
+        }
         async function comment(id: string, parent: string): Promise<{ comment: Comment; children: string[] } | undefined> {
           try {
             http.signal?.throwIfAborted();
@@ -116,8 +134,8 @@ export async function enrichHackerNews(item: Item, store: Storage, http: Http, r
           if (reply) replies.set(row.comment.id, reply.comment);
         });
         const comments = roots.flatMap(row => [row.comment, ...(replies.has(row.comment.id) ? [replies.get(row.comment.id)!] : [])]);
-        const totalComments = Number.isSafeInteger(story.descendants) && story.descendants >= 0 ? story.descendants : null;
         metadata.hnDiscussionFetchedAt = raw.fetchedAt;
+        if (!failed.length) metadata.hnStorySignature = storySignature;
         if (failed.length) metadata.hnDiscussionError = 'Some sampled HN comments unavailable: ' + failed.join(', ');
         if (!comments.length && failed.length && retained?.discussion) return { discussion: retained.discussion };
         return { discussion: { url: 'https://news.ycombinator.com/item?id=' + item.id, comments, totalComments, partial: failed.length > 0 || topIds.length > 8 || totalComments != null && totalComments > comments.length }, ...(typeof story.text === 'string' && new URL(item.url).hostname === 'news.ycombinator.com' ? { text: flatten(story.text) } : {}) };

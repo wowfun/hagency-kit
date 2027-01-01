@@ -73,9 +73,10 @@ export function transcriptText(body: string, vtt = false): string {
 }
 
 export async function enrichPodcast(item: Item, store: Storage, http: Http, refresh = false, at = nowIso()): Promise<Item> {
+  const { ARTICLE_ENRICHMENT_INTERVAL_MS } = await import('./intervals.js');
   const existing = store.sources.transcript(item.source, item.id) as { body: string; hash: string; url: string; updated_at: string } | undefined;
   let snapshot = existing, failure: string | undefined;
-  if (refresh || !existing || Date.parse(at) - Date.parse(existing.updated_at) > 6 * 3600_000) {
+  if (refresh || !existing || Date.parse(at) - Date.parse(existing.updated_at) > ARTICLE_ENRICHMENT_INTERVAL_MS) {
     let body: string | undefined, url: string | undefined;
     try {
       if (typeof item.metadata?.transcriptUrl === 'string') {

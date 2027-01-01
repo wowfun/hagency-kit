@@ -2,6 +2,7 @@ import { DateTime } from 'luxon';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { parse } from 'yaml';
 import type { InstanceContext } from '../../instance/index.js';
 import { resource } from '../../platform/resources.js';
@@ -127,7 +128,7 @@ export async function writeSite(config: InstanceContext, store: Storage, signal?
       const manifestPath = prefix + '_locale.yml';
       const previous = preserveManifest && existsSync(join(staging, manifestPath)) ? parse(await readFile(join(staging, manifestPath), 'utf8')) : undefined;
       const manifest = localeManifest(JSON.parse(manifests[locale === 'en' ? 0 : 1]!), previous, config.sources, registry, locale);
-      if (JSON.stringify(manifest) !== JSON.stringify(previous)) await write(manifestPath, JSON.stringify(manifest, null, 2));
+      if (!isDeepStrictEqual(manifest, previous)) await write(manifestPath, JSON.stringify(manifest, null, 2));
       if (!existsSync(join(staging, prefix + 'index.md'))) await write(prefix + 'index.md', indexPage(locale));
       for (const tab of collectionTabs(config.sources)) await write(prefix + tab.source + '/index.md', indexPage(locale, { id: tab.source }));
     }

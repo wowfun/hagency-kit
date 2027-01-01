@@ -32,7 +32,7 @@ const previous = resolve(root, `dist.old-${suffix}`);
 try {
   const result = spawnSync(
     process.execPath,
-    [resolve(root, 'node_modules/typescript/bin/tsc'), '--outDir', staging],
+    [resolve(root, 'node_modules/typescript/bin/tsc'), '--outDir', resolve(staging, 'src')],
     { cwd: root, stdio: 'inherit', windowsHide: true },
   );
   if (result.error) throw result.error;

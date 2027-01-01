@@ -6,10 +6,7 @@ import { promisify } from 'node:util';
 import type { PublicTarget } from './destination.js';
 
 // Some public RSS endpoints accept the system HTTP stack but reject Node's TLS
-// stack. Keep this explicit, with the same honest identity and request limits.
-export const curlFetch: typeof fetch = (url, init) => request(String(url), init);
-
-/** DNS validation is owned by Http; this adapter pins one hop and never follows redirects. */
+// stack. DNS validation is owned by Http; this adapter pins one hop and never follows redirects.
 export function publicCurlFetch(target: PublicTarget, init: RequestInit): Promise<Response> {
   const url = new URL(target.url), port = url.port || (url.protocol === 'https:' ? '443' : '80');
   const proxy = (url.protocol === 'https:' ? process.env.https_proxy ?? process.env.HTTPS_PROXY : process.env.http_proxy ?? process.env.HTTP_PROXY) ?? process.env.all_proxy ?? process.env.ALL_PROXY ?? '';

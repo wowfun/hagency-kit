@@ -160,10 +160,6 @@ export async function paidTask<T extends TaskResult>(
       // Durable output is recoverable even if cancellation arrives before acceptance.
       // Storage errors escape this adapter and can never select another model.
       await atomicWrite(join(workspace, 'result.json'), JSON.stringify(result.output));
-      await atomicWrite(
-        join(workspace, 'audit.json'),
-        JSON.stringify({ attemptId: id, inputHash, execution: agent.execution, ...result }),
-      );
       options.signal?.throwIfAborted();
       store.assertLease();
       store.finishCall(call, 'succeeded', {

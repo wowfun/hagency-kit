@@ -18,3 +18,6 @@ packages/host-mcp/src/generated/
 tools/harness-plugins/plugins/*/scripts/
 tools/harness-plugins/plugins/*/.scripts-staging-*/
 tools/harness-plugins/plugins/*/.scripts-prev-*/
+tools/hagency-connectors/dist/
+tools/hagency-connectors/dist.tmp-*/
+tools/hagency-connectors/dist.old-*/

@@ -49,6 +49,9 @@ export type Executor = (config: InstanceContext, context: RunContext) => Promise
 export function configHash(config: InstanceContext): string {
   return hash(configuration(config));
 }
+const HEARTBEAT_INTERVAL_MS = 5000;
+const STALE_HEARTBEAT_MS = 120000;
+
 function alive(pid: number | null): boolean {
   if (!pid) return false;
   try {
@@ -58,13 +61,24 @@ function alive(pid: number | null): boolean {
     return false;
   }
 }
+
+function isWorkerDead(row: {
+  state: string;
+  pid: number | null;
+  heartbeat: string | null;
+  created_at: string;
+}): boolean {
+  if (!['queued', 'running'].includes(row.state)) return false;
+  const startupGrace = row.state === 'queued' && !row.pid ? 120000 : HEARTBEAT_INTERVAL_MS;
+  const staleGrace = row.state === 'queued' ? 120000 : STALE_HEARTBEAT_MS;
+  const age = Date.now() - Date.parse(row.heartbeat ?? row.created_at);
+  return (!alive(row.pid) && age > startupGrace) || age > staleGrace;
+}
+
 export function runStatus(store: Pick<ReadStorage, 'runs'>, id: string) {
   const row = store.runs.find(id);
   if (!row) throw new ConnectorError('RUN_NOT_FOUND', 'Unknown run ID');
-  const active = ['queued', 'running'].includes(row.state),
-    startupGrace = row.state === 'queued' && !row.pid ? 120000 : 5000;
-  const dead =
-    active && !alive(row.pid) && Date.now() - Date.parse(row.heartbeat ?? row.created_at) > startupGrace;
+  const dead = isWorkerDead(row);
   return {
     runId: row.id,
     command: row.command,
@@ -83,9 +97,9 @@ export async function status(
   options: { latest?: boolean; unfinished?: boolean; waitSeconds?: number } = {},
 ) {
   const until = Date.now() + Math.min(60, options.waitSeconds ?? 0) * 1000;
-  do {
-    const store = openInstance(config, true);
-    try {
+  const store = openInstance(config, true);
+  try {
+    do {
       const ids = id
         ? [{ id }]
         : store.runs.listIds(options);
@@ -95,11 +109,11 @@ export async function status(
       }));
       if (Date.now() >= until || runs.every((row) => !['queued', 'running'].includes(row.state)))
         return { runs };
-    } finally {
-      store.close();
-    }
-    await delay(200);
-  } while (true);
+      await delay(200);
+    } while (true);
+  } finally {
+    store.close();
+  }
 }
 function freeze(config: InstanceContext, store: Storage, options: RunOptions, positionals: string[]): RunScope {
   options = { ...options }; positionals = [...positionals];
@@ -220,7 +234,7 @@ export async function detach(config: InstanceContext, id: string, token: string,
     const reader = openInstance(config, true);
     try {
       const row = reader.runs.find(id);
-      if (row && ['queued', 'running'].includes(row.state) && alive(row.pid))
+      if (row && ['queued', 'running'].includes(row.state) && !isWorkerDead(row))
         throw new ConnectorError('BUSY', 'Run still has a live worker');
     } finally {
       reader.close();
@@ -252,17 +266,17 @@ export async function detach(config: InstanceContext, id: string, token: string,
       store.close();
     }
     const deadline = Date.now() + 10000;
-    while (Date.now() < deadline) {
-      const reader = openInstance(config, true);
-      try {
+    const reader = openInstance(config, true);
+    try {
+      while (Date.now() < deadline) {
         const row = reader.runs.find(id);
         if (row?.heartbeat && row.pid === child.pid) return { runId: id, state: row.state, logPath: log };
-      } finally {
-        reader.close();
+        if (!alive(child.pid ?? null))
+          throw new ConnectorError('WORKER_START_FAILED', 'Worker exited before its durable handshake');
+        await delay(100);
       }
-      if (!alive(child.pid ?? null))
-        throw new ConnectorError('WORKER_START_FAILED', 'Worker exited before its durable handshake');
-      await delay(100);
+    } finally {
+      reader.close();
     }
     throw new ConnectorError(
       'WORKER_START_FAILED',
@@ -310,7 +324,7 @@ export async function executeRun(
     if (!row) throw new ConnectorError('RUN_NOT_FOUND', 'Unknown run ID');
     if (token && token !== row.token) throw new ConnectorError('RUN_OWNER_MISMATCH', 'Invalid worker launch token');
     if (resume && row.state === 'completed') return JSON.parse(row.result!);
-    if (resume && alive(row.pid) && row.pid !== process.pid && ['queued', 'running'].includes(row.state))
+    if (resume && row.pid && row.pid !== process.pid && ['queued', 'running'].includes(row.state) && !isWorkerDead(row))
       throw new ConnectorError('BUSY', 'Run still has a live worker');
     if (row.config_hash !== configHash(config))
       throw new ConnectorError('CONFIG_CHANGED', 'Configuration changed; start a new sync to reuse accepted work');
@@ -322,13 +336,12 @@ export async function executeRun(
     if (row.cancel && !resume) interrupt();
     heartbeat = setInterval(() => {
       try {
-        store!.renewLease(row.token);
-        store!.runs.heartbeat(nowIso(), id, row.token);
-        if (store!.runs.cancellation(id)?.cancel) interrupt();
+        if (store!.heartbeatRun(id, row.token, nowIso())) interrupt();
       } catch (e) {
         cancellation.abort(e);
       }
-    }, 1000);
+    }, HEARTBEAT_INTERVAL_MS);
+    heartbeat.unref?.();
     const checkpoint = JSON.parse(row.checkpoint);
     const saveCheckpoint = (stage: string, result: unknown) => {
       cancellation.signal.throwIfAborted();

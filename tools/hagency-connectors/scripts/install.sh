@@ -15,7 +15,7 @@ for arg in "$@"; do
       cat <<'EOF'
 Usage: ./scripts/install.sh [--skip-build] [--no-modify-path]
 
-Builds, packs, and globally installs the local fdg CLI via pnpm.
+Builds, packs, and globally installs the local hgcn CLI via pnpm.
 Supports Linux, macOS, and Windows Git Bash.
 EOF
       exit 0
@@ -30,6 +30,7 @@ done
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
+WORKSPACE_ROOT="$(cd -- "$REPO_ROOT/../.." && pwd -P)"
 
 if [ ! -f "$REPO_ROOT/package.json" ]; then
   echo "Error: Could not locate package.json in $REPO_ROOT." >&2
@@ -105,17 +106,17 @@ last_nonempty_line() {
 CALLER_PATH="${PATH:-}"
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "Error: node was not found in PATH. Please install Node.js (>=24.12 <25 || >=26 <27) first." >&2
+  echo "Error: node was not found in PATH. Please install Node.js (>=24.0.0) first." >&2
   exit 1
 fi
 
 node -e '
   const raw = process.versions.node || "";
   const pre = raw.includes("-");
-  const [maj, min] = raw.split(".").map((n) => Number.parseInt(n, 10));
-  const ok = !pre && ((maj === 24 && min >= 12) || maj === 26);
+  const [maj] = raw.split(".").map((n) => Number.parseInt(n, 10));
+  const ok = !pre && maj >= 24;
   if (!ok) {
-    console.error("Error: Feedgarden requires Node.js >=24.12 <25 || >=26 <27 (found v" + raw + ").");
+    console.error("Error: Hagency Connectors requires Node.js >=24.0.0 (found v" + raw + ").");
     process.exit(1);
   }
 '
@@ -162,11 +163,11 @@ export npm_config_package_manager_strict=false
 PNPM_VER_CHECK="$(pnpm --version 2>/dev/null | tr -d '\r' | awk 'NF { last = $0 } END { if (last != "") print last }')"
 PNPM_VER_MAJOR="${PNPM_VER_CHECK%%.*}"
 if [[ ! "$PNPM_VER_MAJOR" =~ ^[0-9]+$ ]] || (( PNPM_VER_MAJOR < 10 )); then
-  echo "Error: Feedgarden requires pnpm 10 or newer (found ${PNPM_VER_CHECK:-unknown})." >&2
+  echo "Error: Hagency Connectors requires pnpm 10 or newer (found ${PNPM_VER_CHECK:-unknown})." >&2
   exit 1
 fi
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fdg-install.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hgcn-install.XXXXXX")"
 cleanup() {
   rm -rf "$TMP_DIR"
 }
@@ -216,39 +217,27 @@ if [ -n "$VERIFIED_RAW_BIN" ]; then
 fi
 
 if (( SKIP_BUILD == 1 )); then
-  if [ ! -f "$REPO_ROOT/dist/src/cli.js" ]; then
-    echo "Error: dist/src/cli.js is missing. Run ./scripts/install.sh without --skip-build first." >&2
+  if [ ! -f "$REPO_ROOT/dist/src/cli.js" ] || [ ! -f "$WORKSPACE_ROOT/packages/harness-core/dist/index.js" ] || [ ! -f "$WORKSPACE_ROOT/packages/driver-acp/dist/index.js" ]; then
+    echo "Error: compiled dist artifacts are missing. Run ./scripts/install.sh without --skip-build first." >&2
     exit 1
   fi
 else
-  echo "Installing workspace dependencies and building feedgarden..."
-  (cd "$REPO_ROOT" && pnpm install --frozen-lockfile </dev/null && pnpm run build </dev/null)
+  echo "Installing workspace dependencies and building @hagency/connectors..."
+  (cd "$WORKSPACE_ROOT" && pnpm install --frozen-lockfile </dev/null && pnpm --filter @hagency/harness-core --filter @hagency/driver-acp --filter @hagency/connectors run build </dev/null)
 fi
 
 PACK_DIR="$TMP_DIR/pack"
 mkdir -p "$PACK_DIR"
 PACK_DIR_NATIVE="$(to_native_path "$PACK_DIR")"
-echo "Packing local feedgarden tarball..."
-(cd "$REPO_ROOT" && pnpm pack --pack-destination "$PACK_DIR_NATIVE" </dev/null >/dev/null)
-
-shopt -s nullglob
-PACKED_FILES=("$PACK_DIR"/*.tgz)
-shopt -u nullglob
-if (( ${#PACKED_FILES[@]} != 1 )); then
-  echo "Error: Expected exactly 1 packed tarball in $PACK_DIR, found ${#PACKED_FILES[@]}." >&2
-  exit 1
-fi
-
 # pnpm records a file: reference to the installed tarball in its global package.json;
-# keeping the latest archive under $PNPM_HOME/feedgarden ensures subsequent 'pnpm add -g' commands remain valid.
-PERSIST_PKG_DIR="$PNPM_HOME_POSIX/feedgarden"
+# keeping the latest archives under $PNPM_HOME/hagency-connectors ensures subsequent 'pnpm add -g' commands remain valid.
+PERSIST_PKG_DIR="$PNPM_HOME_POSIX/hagency-connectors"
 mkdir -p "$PERSIST_PKG_DIR"
-rm -f "$PERSIST_PKG_DIR"/feedgarden-*.tgz
-PERSIST_TARBALL_POSIX="$PERSIST_PKG_DIR/$(basename "${PACKED_FILES[0]}")"
-cp -f "${PACKED_FILES[0]}" "$PERSIST_TARBALL_POSIX"
-PERSIST_TARBALL_NATIVE="$(to_native_path "$PERSIST_TARBALL_POSIX")"
+PERSIST_DIR_NATIVE="$(to_native_path "$PERSIST_PKG_DIR")"
+echo "Packing local @hagency/connectors tarballs..."
+PERSIST_TARBALL_NATIVE="$(node "$(to_native_path "$SCRIPT_DIR/pack-local-tarballs.mjs")" "$PACK_DIR_NATIVE" "$PERSIST_DIR_NATIVE")"
 
-echo "Installing fdg globally via pnpm..."
+echo "Installing hgcn globally via pnpm..."
 (cd "$TMP_DIR" && pnpm add --global --force "$PERSIST_TARBALL_NATIVE" </dev/null)
 
 UPDATED_PROFILE=""
@@ -274,8 +263,8 @@ if (( MODIFY_PATH == 1 )) && ! path_contains_dir "$CALLER_PATH" "$GLOBAL_BIN_POS
       const globalBinPosix = process.env.HGCN_GLOBAL_BIN_POSIX;
 
       const sq = (value) => "\x27" + String(value).replace(/\x27/g, "\x27\\\x27\x27") + "\x27";
-      const startMarker = "# >>> feedgarden pnpm >>>";
-      const endMarker = "# <<< feedgarden pnpm <<<";
+      const startMarker = "# >>> hagency-connectors pnpm >>>";
+      const endMarker = "# <<< hagency-connectors pnpm <<<";
 
       function upsertBlock(filePath, blockLines) {
         fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -354,7 +343,7 @@ if (( MODIFY_PATH == 1 )) && ! path_contains_dir "$CALLER_PATH" "$GLOBAL_BIN_POS
         upsertBlock(targetFile, lines);
         ensureBashProfileSourcesBashrc(path.join(home, ".bash_profile"));
       } else if (shellName === "fish") {
-        targetFile = path.join(home, ".config", "fish", "conf.d", "feedgarden-pnpm.fish");
+        targetFile = path.join(home, ".config", "fish", "conf.d", "hagency-connectors-pnpm.fish");
         upsertBlock(targetFile, [
           "set -gx PNPM_HOME " + sq(pnpmHomePosix),
           "fish_add_path -g " + sq(globalBinPosix),
@@ -390,43 +379,43 @@ if (( MODIFY_PATH == 1 )) && ! path_contains_dir "$CALLER_PATH" "$GLOBAL_BIN_POS
 fi
 
 hash -r 2>/dev/null || true
-if [ ! -e "$GLOBAL_BIN_POSIX/fdg" ] && [ ! -e "$GLOBAL_BIN_POSIX/fdg.cmd" ]; then
-  echo "Error: fdg executable was not created in $GLOBAL_BIN_POSIX after installation." >&2
+if [ ! -e "$GLOBAL_BIN_POSIX/hgcn" ] && [ ! -e "$GLOBAL_BIN_POSIX/hgcn.cmd" ]; then
+  echo "Error: hgcn executable was not created in $GLOBAL_BIN_POSIX after installation." >&2
   exit 1
 fi
 
-CALLER_EXISTING_FDG="$(PATH="$CALLER_PATH" command -v fdg 2>/dev/null || true)"
-HGCN_PATH="$(command -v fdg || true)"
+CALLER_EXISTING_HGCN="$(PATH="$CALLER_PATH" command -v hgcn 2>/dev/null || true)"
+HGCN_PATH="$(command -v hgcn || true)"
 if [ -z "$HGCN_PATH" ]; then
-  echo "Error: fdg executable was not found on PATH after installation (expected in $GLOBAL_BIN_POSIX)." >&2
+  echo "Error: hgcn executable was not found on PATH after installation (expected in $GLOBAL_BIN_POSIX)." >&2
   exit 1
 fi
 HGCN_RESOLVED_DIR="$(normalize_compare_path "$(dirname "$HGCN_PATH")")"
 if [[ "$HGCN_RESOLVED_DIR" != "$(normalize_compare_path "$GLOBAL_BIN_POSIX")" ]]; then
-  echo "Error: PATH resolves fdg to $HGCN_PATH instead of $GLOBAL_BIN_POSIX/fdg (PATH shadowing conflict)." >&2
+  echo "Error: PATH resolves hgcn to $HGCN_PATH instead of $GLOBAL_BIN_POSIX/hgcn (PATH shadowing conflict)." >&2
   exit 1
 fi
 
-VERSION_OUT="$(fdg version)"
+VERSION_OUT="$(hgcn version)"
 INSTALLED_VERSION="$(
   HGCN_VERSION_OUT="$VERSION_OUT" node -e '
     const lines = (process.env.HGCN_VERSION_OUT || "").split(/\r?\n/).filter((l) => l.startsWith("{"));
     const envelope = JSON.parse(lines[lines.length - 1] || "{}");
-    if (envelope.state !== "completed" || envelope.result?.package !== "feedgarden") {
-      console.error("Unexpected fdg version output:", process.env.HGCN_VERSION_OUT);
+    if (envelope.state !== "completed" || envelope.result?.package !== "@hagency/connectors") {
+      console.error("Unexpected hgcn version output:", process.env.HGCN_VERSION_OUT);
       process.exit(1);
     }
     process.stdout.write(String(envelope.result.packageVersion || envelope.packageVersion || ""));
   '
 )"
 
-echo "Installed fdg ${INSTALLED_VERSION} (${HGCN_PATH})"
-if [ -n "$CALLER_EXISTING_FDG" ] && [[ "$(normalize_compare_path "$(dirname "$CALLER_EXISTING_FDG")")" != "$(normalize_compare_path "$GLOBAL_BIN_POSIX")" ]]; then
-  echo "Warning: Another fdg binary exists at ${CALLER_EXISTING_FDG}. Ensure ${GLOBAL_BIN_POSIX} precedes $(dirname "$CALLER_EXISTING_FDG") in PATH." >&2
+echo "Installed hgcn ${INSTALLED_VERSION} (${HGCN_PATH})"
+if [ -n "$CALLER_EXISTING_HGCN" ] && [[ "$(normalize_compare_path "$(dirname "$CALLER_EXISTING_HGCN")")" != "$(normalize_compare_path "$GLOBAL_BIN_POSIX")" ]]; then
+  echo "Warning: Another hgcn binary exists at ${CALLER_EXISTING_HGCN}. Ensure ${GLOBAL_BIN_POSIX} precedes $(dirname "$CALLER_EXISTING_HGCN") in PATH." >&2
 fi
 if [ -n "$UPDATED_PROFILE" ]; then
-  echo "Configured PATH in ${UPDATED_PROFILE}. Reload your shell profile (or reopen your terminal) to use fdg in the current shell."
+  echo "Configured PATH in ${UPDATED_PROFILE}. Reload your shell profile (or reopen your terminal) to use hgcn in the current shell."
 elif (( MODIFY_PATH == 0 )) && ! path_contains_dir "$CALLER_PATH" "$GLOBAL_BIN_POSIX"; then
-  echo "Add ${GLOBAL_BIN_POSIX} to your PATH to invoke fdg directly (--no-modify-path skipped profile edits)."
+  echo "Add ${GLOBAL_BIN_POSIX} to your PATH to invoke hgcn directly (--no-modify-path skipped profile edits)."
 fi
-echo "Next: run 'hgcn setup' once for a new instance, or 'fdg doctor' for an existing instance."
+echo "Next: run 'hgcn setup' once for a new instance, or 'hgcn doctor' for an existing instance."

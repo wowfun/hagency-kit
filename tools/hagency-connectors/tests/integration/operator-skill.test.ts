@@ -19,6 +19,10 @@ test('operator Skill installs its references and verifies the complete owned bun
       assert.ok(installed.receipt.files[name]);
       assert.deepEqual(await readFile(join(destination, name)), await readFile(join('skills/connectors', name)));
     }
+    const skillMarkdown = await readFile(join(destination, 'SKILL.md'), 'utf8');
+    assert.match(skillMarkdown, /name:\s*"@hagency\/connectors"/);
+    assert.match(skillMarkdown, /bin\.hgcn:\s*"dist\/src\/cli\.js"/);
+    assert.doesNotMatch(skillMarkdown, /\bFeedgarden\b/);
     assert.equal((await skillStatus(destination)).verified, true);
     const unmanaged = join(destination, '__proto__');
     await writeFile(unmanaged, 'Unmanaged local file');

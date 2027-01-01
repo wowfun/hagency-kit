@@ -2,6 +2,7 @@ import { DateTime } from 'luxon';
 import { existsSync } from 'node:fs';
 import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { parse } from 'yaml';
 import type { Target } from '../../contracts/publishing.js';
 import type { Registry } from '../../contracts/registry.js';
@@ -13,7 +14,7 @@ import { ensureSafe, treeFiles } from '../../platform/tree.js';
 import type { Storage } from '../../storage/index.js';
 import { itemPath, iterateAcceptedItems } from '../processing/summaries.js';
 import { activeRelations, publication, recommendationManifest, type Publication } from '../relations.js';
-import { isAuthoredPath } from '../authored.js';
+import { authoredDirectory, isAuthoredPath } from '../authored.js';
 import { loadTopics } from '../topics.js';
 import { canonical, explicitItemIdentity, itemDocument, itemHistory, identifyItem, identityKey, numbered } from './history.js';
 import { loadOptionalAllocation, mergeAllocationMonotonic } from './allocation.js';
@@ -89,7 +90,7 @@ export async function generateDirectory(config: InstanceContext, store: Storage,
     const topDir = path.includes('/') ? path.split('/')[0]! : undefined;
     const sources = topDir && !isAuthoredPath(path) ? [topDir] : [];
     for (const tag of Array.isArray(doc.fields.tags) ? doc.fields.tags : [])
-      if (typeof tag === 'string' && /^source\/[a-z0-9_-]+$/.test(tag) && tag !== 'source/clippings') sources.push(tag.slice(7));
+      if (typeof tag === 'string' && /^source\/[a-z0-9_-]+$/.test(tag) && tag !== 'source/' + authoredDirectory) sources.push(tag.slice(7));
     posts.set(path, { ...post, sources });
   }
   for await (const path of treeFiles(output)) {
@@ -172,7 +173,7 @@ export async function generateDirectory(config: InstanceContext, store: Storage,
     if (intent) store.retention.exportDone(output, path);
   }
   signal?.throwIfAborted(); store.assertLease();
-  if (JSON.stringify(previous) !== JSON.stringify(registry) || !existsSync(topicsFile)) await atomicWrite(topicsFile, JSON.stringify(registry, null, 2) + '\n', signal);
+  if (!isDeepStrictEqual(previous, registry) || !existsSync(topicsFile)) await atomicWrite(topicsFile, JSON.stringify(registry, null, 2) + '\n', signal);
   if (options.allocationFile) {
     const nextAllocation = mergeAllocationMonotonic(previousAllocation, numbers, files, liveIds);
     const nextAllocationRaw = JSON.stringify(nextAllocation, null, 2) + '\n';
@@ -187,9 +188,12 @@ export async function generateDirectory(config: InstanceContext, store: Storage,
       const prefix = locale === 'en' ? '' : '_translations/zh-CN/';
       const defaults = JSON.parse(await readFile(join(config.feed.locales ?? resource('locales'), locale + '.json'), 'utf8'));
       const localePath = prefix + '_locale.yml';
-      const old = files.has(localePath) ? parse(await readFile(await ensureSafe(output, localePath), 'utf8')) : {};
-      const manifest = localeManifest(defaults, old, [...sources].map(id => ({ id, name: config.sources.find(source => source.id === id)?.name })), registry, locale);
-      await write(prefix + '_locale.yml', JSON.stringify(manifest, null, 2) + '\n');
+      const hasLocaleFile = files.has(localePath);
+      const old = hasLocaleFile ? parse(await readFile(await ensureSafe(output, localePath), 'utf8')) : undefined;
+      const manifest = localeManifest(defaults, old ?? {}, [...sources].map(id => ({ id, name: config.sources.find(source => source.id === id)?.name })), registry, locale);
+      if (!hasLocaleFile || !isDeepStrictEqual(old, manifest)) {
+        await write(localePath, JSON.stringify(manifest, null, 2) + '\n');
+      }
       if (!files.has(prefix + 'index.md')) await write(prefix + 'index.md', indexPage(locale));
       for (const source of sources) {
         if (!files.has(prefix + source + '/index.md')) await write(prefix + source + '/index.md', indexPage(locale, { id: source, name: manifest.tag_labels['source/' + source] }));

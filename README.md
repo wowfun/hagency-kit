@@ -11,10 +11,11 @@ Reusable Agent skills, workflow profiles, prompt snippets, cross-harness subagen
 | [`skills/`](skills/) | Agent-agnostic `SKILL.md` packages (`analyze-diff`, `diagnose-ai-workflow`, `log-analyzer`; retired skills live under `skills/deprecated/`). |
 | [`.agents/config/hagency/profiles/`](.agents/config/hagency/profiles/) | Scene-specific skill and tool bundle definitions (`dev`, `content`). |
 | [`snippets/`](snippets/) & [`agents/`](agents/) | Reusable prompt fragments (`dev`, `content`, `skill`) and specialized agent specs. |
-| [`.agents/config/hagency/config.toml`](.agents/config/hagency/config.toml) | Workspace checkout defaults, shared tool declarations (`playwright`, `ffmpeg`, `gh`, `rg`, `markitdown`), and external Git skill sources. |
+| [`.agents/config/hagency/config.toml`](.agents/config/hagency/config.toml) | Workspace checkout defaults, shared tool declarations (`playwright`, `ffmpeg`, `gh`, `rg`, `markitdown`, `yt-dlp`), and external Git skill sources. |
 | [`.agents/config/hagency/cleanup.toml`](.agents/config/hagency/cleanup.toml) | Repository cleanup policy (`clean.project_default`) for `hgc file clean`. |
 | [`packages/`](packages/) | Shared `@hagency/*` TypeScript workspace (`@hagency/harness-core`, `@hagency/driver-acp`, `@hagency/driver-codex`, and internal `@hagency/extra-*` packages). |
 | [`tools/hagency-cli/`](tools/hagency-cli/README.md) | Python CLI (`hgc`) for workspace management, file sync, artifact cleanup, and local model proxying. |
+| [`tools/hagency-connectors/`](tools/hagency-connectors/README.md) | Public npm CLI (`@hagency/connectors`, bin: `hgcn`) for local-first feed/podcast ingestion, SQLite FTS search, bilingual ACP summarization, and static site export. |
 | [`tools/harness-plugins/`](tools/harness-plugins/README.md) | Antigravity, Codex and DeepSeek Harness plugins consuming `./packages/*`, with a `pretty-aui` workbench and independent terminal. |
 
 ## Quick start (`hgc`)
@@ -55,7 +56,7 @@ Skills archived under `skills/deprecated/` are skipped during normal discovery, 
 
 ## Profiles and tools (`.agents/config/hagency/profiles/` & `.agents/config/hagency/config.toml`)
 
-Each profile under `.agents/config/hagency/profiles/<name>/config.toml` curates skill selectors from `hagency-kit` and external sources declared in [`.agents/config/hagency/config.toml`](.agents/config/hagency/config.toml), and inherits the workspace tool catalog (`playwright`, `ffmpeg`, `gh`, `rg`, `markitdown`):
+Each profile under `.agents/config/hagency/profiles/<name>/config.toml` curates skill selectors from `hagency-kit` and external sources declared in [`.agents/config/hagency/config.toml`](.agents/config/hagency/config.toml), and inherits the workspace tool catalog (`playwright`, `ffmpeg`, `gh`, `rg`, `markitdown`, `yt-dlp`):
 
 | Profile | Config | Focus |
 | --- | --- | --- |

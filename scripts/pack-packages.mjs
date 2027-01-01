@@ -127,6 +127,19 @@ export function extractPackageJsonFromTarball(tgzBytes) {
   throw new Error('Tarball does not contain package/package.json');
 }
 
+export function parseSha256Sums(sumsText) {
+  return new Map(
+    String(sumsText)
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => {
+        const [hash, file] = line.trim().split(/\s+/, 2);
+        return [file, hash];
+      }),
+  );
+}
+
 export function packPackageGroup(
   groupName = 'sdk',
   outDir = join(repoRoot, '.local', 'package'),
@@ -136,7 +149,9 @@ export function packPackageGroup(
   rmSync(absOut, { recursive: true, force: true });
   mkdirSync(absOut, { recursive: true });
 
+  const sdkNames = new Set(PUBLIC_PACKAGES.map((p) => p.name));
   let expectedVersion;
+  let expectedSdkVersion;
   const entries = [];
 
   for (const pkg of packages) {
@@ -151,6 +166,15 @@ export function packPackageGroup(
       throw new Error(
         `Lockstep version mismatch: ${pkg.name}@${pkgJson.version} !== ${expectedVersion}`,
       );
+    }
+    if (sdkNames.has(pkg.name)) {
+      if (!expectedSdkVersion) {
+        expectedSdkVersion = pkgJson.version;
+      } else if (pkgJson.version !== expectedSdkVersion) {
+        throw new Error(
+          `SDK lockstep version mismatch: ${pkg.name}@${pkgJson.version} !== ${expectedSdkVersion}`,
+        );
+      }
     }
 
     const distEntry = join(pkgDir, pkg.entryRel ?? 'dist/index.js');
@@ -169,7 +193,6 @@ export function packPackageGroup(
     }
     const bytes = readFileSync(tarballPath);
     const sha256 = createHash('sha256').update(bytes).digest('hex');
-    const sha1 = createHash('sha1').update(bytes).digest('hex');
     const integrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
 
     entries.push({
@@ -178,7 +201,6 @@ export function packPackageGroup(
       dir: pkg.dir,
       filename,
       sha256,
-      sha1,
       integrity,
       byteLength: bytes.length,
     });

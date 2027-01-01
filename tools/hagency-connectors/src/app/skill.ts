@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { InstanceContext } from '../instance/index.js';
 
 import { ConnectorError } from '../contracts/errors.js';
+import { PACKAGE_NAME, PRODUCT_NAME } from '../contracts/identity.mjs';
 import { atomicWrite } from '../platform/files.js';
 import { fileDigest, hash } from '../platform/hash.js';
 import { packageRoot, packageVersion } from '../platform/resources.js';
@@ -37,14 +38,14 @@ export async function installSkill(config: InstanceContext, directory: string) {
     throw new ConnectorError('PATH_CONFLICT', 'Destination contains unmanaged Skill resources');
   if (existsSync(join(destination, 'invocation.json'))) {
     const previous = JSON.parse(await readFile(join(destination, 'invocation.json'), 'utf8'));
-    if (previous.package === '@hagency/connectors' && !previous.files)
+    if (previous.package === PACKAGE_NAME && !previous.files)
       throw new ConnectorError('PATH_CONFLICT', 'Installed Skill receipt has no resource manifest; reinstall into an empty directory');
     if (
-      previous.package !== '@hagency/connectors' ||
+      previous.package !== PACKAGE_NAME ||
       !previous.files || typeof previous.files !== 'object' || Array.isArray(previous.files) ||
       hash(previous.files) !== hash(existing)
     )
-      throw new ConnectorError('PATH_CONFLICT', 'Installed Skill was edited or is not owned by Feedgarden');
+      throw new ConnectorError('PATH_CONFLICT', `Installed Skill was edited or is not owned by ${PRODUCT_NAME}`);
   }
   const runtime = packageRuntime();
   await mkdir(destination, { recursive: true });
@@ -54,7 +55,7 @@ export async function installSkill(config: InstanceContext, directory: string) {
   }
   for (const name of Object.keys(existing)) if (!(name in files)) await rm(join(destination, name));
   const receipt = {
-    package: '@hagency/connectors',
+    package: PACKAGE_NAME,
     packageVersion,
     files,
     entryHash: hash(await readFile(runtime.entry, 'utf8')),
@@ -76,7 +77,7 @@ export async function skillStatus(directory: string) {
       manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')),
       expected = await skillFiles(join(root, 'skills/connectors'));
     verified =
-      receipt.package === '@hagency/connectors' &&
+      receipt.package === PACKAGE_NAME &&
       manifest.name === receipt.package &&
       manifest.version === receipt.packageVersion &&
       hash(receipt.files) === hash(expected) &&

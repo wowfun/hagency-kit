@@ -27,24 +27,30 @@ export function retentionRepository(db: Database, assertLease: () => void) {
 
   async function sweep(cutoff: string, at: string, dryRun = false) {
     const rules: Record<string, Rule> = {
-      enrichment_extractions: { where: 'julianday(last_used_at)<julianday(?)', args: [cutoff] },
-      gaps: { where: 'julianday(at)<julianday(?)', args: [cutoff] },
-      feed_discovery_skips: { where: "reason!='before-cutoff' AND julianday(checked_at)<julianday(?)", args: [cutoff] },
-      feed_relation_pairs: { where: 'julianday(expires_at)<=julianday(?)', args: [at] },
+      enrichment_extractions: { where: "last_used_at != '' AND last_used_at < ?", args: [cutoff] },
+      gaps: { where: "at != '' AND at < ?", args: [cutoff] },
+      feed_discovery_skips: { where: "reason!='before-cutoff' AND checked_at != '' AND checked_at < ?", args: [cutoff] },
+      feed_relation_pairs: { where: "expires_at != '' AND expires_at <= ?", args: [at] },
       hgcn_inbox: {
-        where: `julianday(saved_at)<julianday(?)
+        where: `saved_at != '' AND saved_at < ?
           AND NOT EXISTS(SELECT 1 FROM feed_publications p WHERE p.source=hgcn_inbox.source AND p.id=hgcn_inbox.id)
           AND NOT EXISTS(SELECT 1 FROM hgcn_export_intents e WHERE e.source=hgcn_inbox.source AND e.id=hgcn_inbox.id)`,
         args: [cutoff],
       },
       feed_tasks: {
-        where: `(julianday(COALESCE((SELECT last_used_at FROM hgcn_task_usage u WHERE u.task=feed_tasks.key),created_at))<julianday(?) OR
+        where: `(COALESCE((SELECT last_used_at FROM hgcn_task_usage u WHERE u.task=feed_tasks.key),created_at) < ? OR
           EXISTS(SELECT 1 FROM hgcn_task_items r JOIN hgcn_expired e USING(source,id) WHERE r.task=feed_tasks.key))`,
         args: [cutoff],
       },
-      feed_batches: { where: "state NOT IN ('prepared','running') AND julianday(created_at)<julianday(?)", args: [cutoff] },
-      hgcn_runs: { where: "state NOT IN ('queued','running') AND julianday(created_at)<julianday(?)", args: [cutoff] },
-      agent_calls: { where: 'julianday(at)<julianday(?)', args: [cutoff] },
+      feed_batches: { where: "state NOT IN ('prepared','running') AND created_at != '' AND created_at < ?", args: [cutoff] },
+      hgcn_attempts: {
+        where: `created_at != '' AND created_at < ?
+          AND NOT EXISTS(SELECT 1 FROM feed_tasks t WHERE t.key=hgcn_attempts.task)
+          AND NOT EXISTS(SELECT 1 FROM feed_batches b WHERE b.id=hgcn_attempts.task)`,
+        args: [cutoff],
+      },
+      hgcn_runs: { where: "state NOT IN ('queued','running') AND created_at != '' AND created_at < ?", args: [cutoff] },
+      agent_calls: { where: "at != '' AND at < ?", args: [cutoff] },
       feed_cache: { where: 'NOT EXISTS(SELECT 1 FROM temp.hgcn_retention_cache_keys r WHERE r.key=feed_cache.key)', args: [] },
       feed_cache_topics: { where: 'NOT EXISTS(SELECT 1 FROM feed_cache c WHERE c.key=feed_cache_topics.key)', args: [] },
     };
@@ -84,6 +90,12 @@ export function retentionRepository(db: Database, assertLease: () => void) {
               statement(`INSERT OR IGNORE INTO hgcn_cleanup_files SELECT workspace,?,${key} FROM ${table} WHERE ${chosen} AND workspace!=''`).run(kind, json);
               statement(`INSERT OR IGNORE INTO hgcn_cleanup_files SELECT workspace,?,task FROM hgcn_attempts WHERE task IN (SELECT ${key} FROM ${table} WHERE ${chosen}) AND workspace!=''`).run(kind, json);
             }
+            if (table === 'hgcn_attempts') {
+              statement(`INSERT OR IGNORE INTO hgcn_cleanup_files SELECT workspace,'task',task FROM hgcn_attempts WHERE ${chosen} AND workspace!=''`).run(json);
+            }
+            if (table === 'hgcn_runs') {
+              statement(`INSERT OR IGNORE INTO hgcn_cleanup_files SELECT 'run-log:'||id,'run-log',id FROM hgcn_runs WHERE ${chosen}`).run(json);
+            }
             if (table === 'hgcn_inbox') {
               statement(`INSERT OR IGNORE INTO hgcn_expired SELECT source,id,saved_at,? FROM hgcn_inbox WHERE ${chosen}
                 AND NOT EXISTS(SELECT 1 FROM items i WHERE i.source=hgcn_inbox.source AND i.id=hgcn_inbox.id)`).run(at, json);
@@ -98,7 +110,6 @@ export function retentionRepository(db: Database, assertLease: () => void) {
       if (!dryRun) db.transaction(() => {
         assertLease();
         db.exec('DELETE FROM hgcn_task_items WHERE task NOT IN (SELECT key FROM feed_tasks); DELETE FROM hgcn_task_usage WHERE task NOT IN (SELECT key FROM feed_tasks); DELETE FROM hgcn_run_tasks WHERE run_id NOT IN (SELECT id FROM hgcn_runs)');
-        statement("UPDATE hgcn_attempts SET workspace='' WHERE julianday(created_at)<julianday(?) AND NOT EXISTS(SELECT 1 FROM feed_tasks t WHERE t.key=hgcn_attempts.task) AND NOT EXISTS(SELECT 1 FROM feed_batches b WHERE b.id=hgcn_attempts.task)").run(cutoff);
       })();
       return result;
     } finally {

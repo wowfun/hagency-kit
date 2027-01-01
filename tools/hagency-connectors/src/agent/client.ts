@@ -281,6 +281,13 @@ async function runSession(
   try {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await chmod(directory, 0o700);
+    if (!workspace) {
+      await writeFile(
+        join(directory, '.hgcn-workspace.json'),
+        JSON.stringify({ version: 1, pid: process.pid, probe: true }),
+        { mode: 0o600 },
+      );
+    }
     // DSH initializes its fixed plugin during the handshake. OpenCode probes
     // configure no MCP server, so only those probes can omit the artifact files.
     if (!probe || config.backend === 'dsh') {

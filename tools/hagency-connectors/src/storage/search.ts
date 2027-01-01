@@ -51,35 +51,61 @@ export function listItems(
       throw new ConnectorError('BAD_INPUT', 'Invalid cursor or changed filters');
     }
   }
-  const parameters: (string | number)[] = [last, ceiling];
-  let clause = '';
-  if (options.source) {
-    clause += ' AND i.source=?';
-    parameters.push(options.source);
-  }
+  let rows: { seq: number; source: string; id: string; data: string; state: string | null }[];
   if (options.query) {
     const normalized = options.query.normalize('NFKC').trim(),
       terms = tokens(normalized);
-    const short = /^[\p{Script=Han}]{1,2}$/u.test(normalized);
     if (!terms.length) return { items: [], nextCursor: null };
-    clause +=
-      ' AND (EXISTS(SELECT 1 FROM hgcn_search f WHERE f.source=i.source AND f.id=i.id AND hgcn_search MATCH ?)';
-    parameters.push(terms.map((term) => '"' + term.replaceAll('"', '""') + '"').join(' AND '));
+    const ftsQuery = terms.map((term) => '"' + term.replaceAll('"', '""') + '"').join(' AND ');
+    const short = /^[\p{Script=Han}]{1,2}$/u.test(normalized);
+    const sourceFilter = options.source ? ' AND i.source=?' : '';
+    const sourceArgs = options.source ? [options.source] : [];
     if (short) {
-      clause +=
-        " OR json_extract(i.data,'$.title') LIKE ? ESCAPE '\\' OR json_extract(i.data,'$.text') LIKE ? ESCAPE '\\'";
       const q = '%' + normalized.replace(/[\\%_]/g, '\\$&') + '%';
-      parameters.push(q, q);
+      rows = store
+        .statement(
+          `WITH matched(source,id) AS MATERIALIZED (
+            SELECT source,id FROM hgcn_search WHERE hgcn_search MATCH ?
+            UNION
+            SELECT source,id FROM items WHERE json_extract(data,'$.title') LIKE ? ESCAPE '\\' OR json_extract(data,'$.text') LIKE ? ESCAPE '\\'
+          )
+          SELECT g.seq,i.source,i.id,i.data,j.state
+          FROM matched m
+          JOIN hgcn_ingest g ON g.source=m.source AND g.id=m.id
+          JOIN items i ON i.source=g.source AND i.id=g.id
+          LEFT JOIN feed_jobs j ON j.source=i.source AND j.id=i.id
+          WHERE g.seq>? AND g.seq<=?${sourceFilter}
+          ORDER BY g.seq,i.source,i.id LIMIT ?`,
+        )
+        .all(ftsQuery, q, q, last, ceiling, ...sourceArgs, limit + 1);
+    } else {
+      rows = store
+        .statement(
+          `SELECT g.seq,i.source,i.id,i.data,j.state
+          FROM hgcn_search f
+          JOIN hgcn_ingest g ON g.source=f.source AND g.id=f.id
+          JOIN items i ON i.source=g.source AND i.id=g.id
+          LEFT JOIN feed_jobs j ON j.source=i.source AND j.id=i.id
+          WHERE hgcn_search MATCH ? AND g.seq>? AND g.seq<=?${sourceFilter}
+          ORDER BY g.seq,i.source,i.id LIMIT ?`,
+        )
+        .all(ftsQuery, last, ceiling, ...sourceArgs, limit + 1);
     }
-    clause += ')';
+  } else {
+    const parameters: (string | number)[] = [last, ceiling];
+    let clause = '';
+    if (options.source) {
+      clause += ' AND i.source=?';
+      parameters.push(options.source);
+    }
+    rows = store
+      .statement(
+        'SELECT g.seq,i.source,i.id,i.data,j.state FROM hgcn_ingest g JOIN items i ON i.source=g.source AND i.id=g.id LEFT JOIN feed_jobs j ON j.source=i.source AND j.id=i.id WHERE g.seq>? AND g.seq<=?' +
+        clause +
+        ' ORDER BY g.seq,i.source,i.id LIMIT ?',
+      )
+      .all(...parameters, limit + 1);
   }
-  const rows = store
-    .statement(
-      'SELECT g.seq,i.source,i.id,i.data,j.state FROM hgcn_ingest g JOIN items i ON i.source=g.source AND i.id=g.id LEFT JOIN feed_jobs j ON j.source=i.source AND j.id=i.id WHERE g.seq>? AND g.seq<=?' +
-      clause +
-      ' ORDER BY g.seq,i.source,i.id LIMIT ?',
-    )
-    .all(...parameters, limit + 1);
   const page = rows.slice(0, limit);
   return {
     items: page.map((row) => {

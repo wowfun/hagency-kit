@@ -1,16 +1,17 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { CLI_NAME, PRODUCT_NAME } from '../../contracts/identity.mjs';
 import { taskSchemas } from '../../contracts/tasks.mjs';
 import { fixedArtifactTools } from './artifacts.mjs';
 
 const [directory, task] = process.argv.slice(2);
-if (!directory || (task && !Object.hasOwn(taskSchemas, task))) throw new Error('Invalid trusted Feedgarden task configuration');
+if (!directory || (task && !Object.hasOwn(taskSchemas, task))) throw new Error(`Invalid trusted ${PRODUCT_NAME} task configuration`);
 const tools = await fixedArtifactTools({ directory, task });
-const server = new Server({ name: 'hgcn', version: '0.1.0' }, { capabilities: { tools: {} } });
+const server = new Server({ name: CLI_NAME, version: '0.0.1-rc.1' }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
-    { name: 'input', description: 'Read the trusted Feedgarden skill and fixed source data. Call this first.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+    { name: 'input', description: `Read the trusted ${PRODUCT_NAME} skill and fixed source data. Call this first.`, inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
     { name: 'result', description: 'Validate and save the complete structured artifact to the fixed result.json path. Supply the structured fields directly.', inputSchema: tools.schema },
   ]
 }));

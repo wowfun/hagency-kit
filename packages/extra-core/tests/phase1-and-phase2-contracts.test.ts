@@ -530,9 +530,20 @@ await startDaemonServer({
       expect(snap.status).toBe('settled');
       expect(snap.output).toBe('served-by-newer-v2:PING_FROM_OLD_HOST');
 
-      // Direct beginDrain from olderClient is also ignored by server defense-in-depth
+      // Direct beginDrain or unsequenced/older shutdown is also ignored by server defense-in-depth
       const drainAttempt = await olderClient.beginDrain();
       expect(drainAttempt.draining).toBe(false);
+
+      const shutdownAttempt = (await (
+        olderClient as unknown as {
+          call: (m: string, p: Record<string, unknown>, a: boolean) => Promise<Record<string, unknown>>;
+        }
+      ).call('daemon.shutdown', { force: false }, false)) as {
+        shuttingDown: boolean;
+        ignoredOlderClient?: boolean;
+      };
+      expect(shutdownAttempt.shuttingDown).toBe(false);
+      expect(shutdownAttempt.ignoredOlderClient).toBe(true);
 
       const hello = await olderClient.hello(false);
       expect(hello.runtimeBuildId).toBe('build-newer-seq2');

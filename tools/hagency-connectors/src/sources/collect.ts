@@ -39,8 +39,6 @@ export async function collectSources(
   for (const source of config.sources.filter((source) => !source.enabled && !selected))
     results.push({ source: source.id, status: 'disabled', reason: 'Disabled in source configuration' });
   const http = new Http(store, undefined, signal);
-  const publicGet = http.get.bind(http);
-  http.get = (url, spacing, transport) => publicGet(url, spacing, transport, true);
   for (const source of sources) {
     for (const stream of source.streams.filter((stream) => stream.enabled)) {
       signal?.throwIfAborted();

@@ -1,6 +1,6 @@
 # Third-party notices
 
-The Chinese UI message catalog in `config/locales/zh-CN.json` is adapted from [Jekyll Obsidian at commit 6415041](https://github.com/wowfun/jekyll-obsidian/tree/6415041ef9c5413984b4677ca6220ad58d69f75e). Its license follows. The site runtime is pinned separately in `Gemfile.lock`; other installed dependencies retain their own licenses.
+The Chinese UI message catalog in `resources/locales/zh-CN.json` is adapted from [Jekyll Obsidian at commit 6415041](https://github.com/wowfun/jekyll-obsidian/tree/6415041ef9c5413984b4677ca6220ad58d69f75e). Its license follows. The site runtime is pinned separately in `resources/ui/Gemfile.lock`; other installed dependencies retain their own licenses.
 
 MIT License
 

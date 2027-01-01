@@ -148,7 +148,6 @@ test('trusted report skills do not depend on the caller working directory', asyn
     assert.equal(await reportSkill(['one']), trusted);
     assert.equal(await reportTaskSkill('transcript'),transcript);assert.equal(await reportTaskSkill('relations'),relations);
     await assert.rejects(reportTaskSkill('../../other' as any),/Unknown fixed report task/);
-    assert.match(execFileSync(process.execPath, ['--import', pathToFileURL(join(previous, 'node_modules/tsx/dist/loader.mjs')).href, join(previous, 'scripts/live-collect.ts'), '--help'], { encoding: 'utf8' }), /Usage:/);
   } finally { process.chdir(previous);await rm(root, { recursive: true, force: true }); }
 });
 test('podcast channels require complete metadata and the built-in source identity', () => {
@@ -158,14 +157,4 @@ test('podcast channels require complete metadata and the built-in source identit
  assert.throws(()=>testContext({...valid,sources:[{...source,id:'other'}]}),/built-in podcast source ID/);
  for(const field of ['url','podcastName']){const invalid=structuredClone(valid);delete (invalid.sources[0]!.streams[0]!.routes[0]! as any)[field];assert.equal(configSchema.safeParse(invalid).success,false);}
  assert.equal(configSchema.safeParse({...valid,sources:[{...source,streams:[{id:'main',routes:[{id:'feed',kind:'feed',podcastName:'Show'}]}]}]}).success,false);
-});
-test('live collection rejects mistyped source IDs before creating an evidence directory', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'feedgarden-collect-args-'));
-  try {
-    await writeFile(join(root, 'connectors.jsonc'), JSON.stringify({ version:3,instanceId:'00000000-0000-4000-8000-000000000001', agent: { model: 'deepseek/deepseek-flash' }, sources: [{ id: 'one', name: 'One', intervalHours: 1, streams: [{ id: 'main', routes: [{ id: 'rss', kind: 'feed' }] }] }] }));
-    assert.throws(() => execFileSync(process.execPath, ['--import', pathToFileURL(join(process.cwd(), 'node_modules/tsx/dist/loader.mjs')).href, join(process.cwd(), 'scripts/live-collect.ts'), 'typo', '--config', join(root,'connectors.jsonc')], { cwd: root, encoding: 'utf8', env: { ...process.env, FEEDGARDEN_VALIDATION_DIR: join(root, 'evidence') }, stdio: 'pipe' }), error => {
-      assert.match(String((error as { stderr: string }).stderr), /Unknown or disabled source: typo/);return true;
-    });
-    await assert.rejects(stat(join(root, 'evidence')), { code: 'ENOENT' });
-  } finally { await rm(root, { recursive: true, force: true }); }
 });

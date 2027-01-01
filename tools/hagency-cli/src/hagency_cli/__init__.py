@@ -7,7 +7,7 @@ from hagency_cli.kernel.services import (
 
 __all__ = ["__version__"]
 
-__version__ = "0.1.0"
+__version__ = "0.0.1rc1"
 
 
 def _build_default_services() -> Services:

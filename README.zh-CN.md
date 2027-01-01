@@ -11,10 +11,11 @@
 | [`skills/`](skills/) | 与具体宿主无关的 `SKILL.md` 技能包（`analyze-diff`、`diagnose-ai-workflow`、`log-analyzer`；归档技能位于 `skills/deprecated/`）。 |
 | [`.agents/config/hagency/profiles/`](.agents/config/hagency/profiles/) | 按工作流场景组织的技能与工具组合配置（`dev`、`content`）。 |
 | [`snippets/`](snippets/) 与 [`agents/`](agents/) | 可复用的提示词片段（`dev`、`content`、`skill`）与专用 Agent 定义。 |
-| [`.agents/config/hagency/config.toml`](.agents/config/hagency/config.toml) | 工作区默认检出参数、共享工具声明（`playwright`、`ffmpeg`、`gh`、`rg`、`markitdown`）及外部 Git 技能源注册表。 |
+| [`.agents/config/hagency/config.toml`](.agents/config/hagency/config.toml) | 工作区默认检出参数、共享工具声明（`playwright`、`ffmpeg`、`gh`、`rg`、`markitdown`、`yt-dlp`）及外部 Git 技能源注册表。 |
 | [`.agents/config/hagency/cleanup.toml`](.agents/config/hagency/cleanup.toml) | 仓库级清理规则策略（`clean.project_default`），供 `hgc file clean` 调用。 |
 | [`packages/`](packages/) | `@hagency/*` TypeScript 工作区（公开的 `@hagency/harness-core`、`@hagency/driver-acp`、`@hagency/driver-codex` 以及内部 `@hagency/extra-*` 包）。 |
 | [`tools/hagency-cli/`](tools/hagency-cli/README.zh-CN.md) | `hgc` 命令行工具，覆盖工作区管理、在线/离线文件同步、产物与 Agent 清理及本地模型代理。 |
+| [`tools/hagency-connectors/`](tools/hagency-connectors/README.md) | 公开 npm 信息流连接器 CLI（`@hagency/connectors`，命令 `hgcn`），提供本地 SQLite 采集检索、双语 ACP 摘要与静态双语站点导出。 |
 | [`tools/harness-plugins/`](tools/harness-plugins/README.zh-CN.md) | 基于 `./packages/*` 的 Antigravity、Codex 与 DeepSeek Harness 插件、`pretty-aui` 工作台与独立终端。 |
 
 ## 快速开始（`hgc`）
@@ -55,7 +56,7 @@ hgc config apply -P dev --dir /path/to/project --with-tools
 
 ## 场景 Profile 与工具目录（`.agents/config/hagency/profiles/` & `.agents/config/hagency/config.toml`）
 
-`.agents/config/hagency/profiles/<name>/config.toml` 从 `hagency-kit` 及 [`.agents/config/hagency/config.toml`](.agents/config/hagency/config.toml) 注册的外部 Git 源中挑选技能选择器，并自动继承工作区工具目录（`playwright`、`ffmpeg`、`gh`、`rg`、`markitdown`）：
+`.agents/config/hagency/profiles/<name>/config.toml` 从 `hagency-kit` 及 [`.agents/config/hagency/config.toml`](.agents/config/hagency/config.toml) 注册的外部 Git 源中挑选技能选择器，并自动继承工作区工具目录（`playwright`、`ffmpeg`、`gh`、`rg`、`markitdown`、`yt-dlp`）：
 
 | Profile | 配置文件 | 场景定位 |
 | --- | --- | --- |

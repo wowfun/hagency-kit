@@ -68,7 +68,7 @@ test('Clippings labels follow each locale catalog and refresh after configuratio
   try {
     await mkdir(join(f.root, 'config/locales'), { recursive: true });
     for (const locale of ['en', 'zh-CN']) {
-      const catalog = JSON.parse(await readFile(join(cwd, 'config/locales', locale + '.json'), 'utf8'));
+      const catalog = JSON.parse(await readFile(join(cwd, 'resources/locales', locale + '.json'), 'utf8'));
       catalog.tag_labels['source/clippings'] = locale === 'en' ? 'Saved articles' : '摘录';
       await writeFile(join(f.root, 'config/locales', locale + '.json'), JSON.stringify(catalog));
     }

@@ -15,7 +15,7 @@
   },
   "type": "module",
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=24.0.0"
   },
   "bin": {
     "hgcn": "dist/src/cli.js"
@@ -31,31 +31,18 @@
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
     "test": "node scripts/test.mjs",
     "test:browser": "node --import tsx --test --test-concurrency=1 tests/browser/*.ts",
     "schema": "tsx scripts/schema.ts",
-    "test:visual": "tsx scripts/visual-check.ts",
-    "eval:relations": "tsx scripts/eval-relations.ts",
-    "eval:relations:live": "tsx scripts/eval-relations-live.ts",
-    "verify:agent": "tsx scripts/live-agent.ts",
-    "verify:dsh": "tsx scripts/verify-dsh.ts",
-    "verify:opencode": "tsx scripts/verify-opencode.ts",
-    "verify:collect": "tsx scripts/live-collect.ts",
-    "verify:scale": "tsx scripts/scale-check.ts",
-    "verify:clippings": "tsx scripts/verify-clippings.ts",
-    "verify:footer": "tsx scripts/verify-footer.ts",
     "verify:ui": "tsx scripts/ui-smoke.ts",
     "hgcn": "tsx src/cli.ts",
-    "dev:site:build": "tsx scripts/site-build.ts",
     "test:package": "node scripts/package-smoke.mjs",
-    "dev:site:serve": "tsx scripts/preview-site.ts",
     "check:architecture": "node scripts/architecture.mjs"
   },
   "dependencies": {
     "@hagency/driver-acp": "workspace:*",
     "@hagency/harness-core": "workspace:*",
-    "@agentclientprotocol/sdk": "2.12.0",
     "@modelcontextprotocol/sdk": "1.32.1",
     "@mozilla/readability": "0.6.0",
     "fast-xml-parser": "5.5.9",

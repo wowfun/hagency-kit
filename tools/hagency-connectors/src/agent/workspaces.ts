@@ -9,7 +9,7 @@ type WorkspaceReader = {
   tasks: Pick<Storage['tasks'], 'find'>;
 };
 
-const workspaceName = /^task-[0-9a-f-]{36}$/;
+const workspaceName = /^(?:task-[0-9a-f-]{36}|(?:probe|task)-[A-Za-z0-9_-]{6,})$/;
 const optionalStat = (path: string) => lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
 
 function directWorkspace(root: string, value: string): string | undefined {
@@ -17,7 +17,7 @@ function directWorkspace(root: string, value: string): string | undefined {
   if (dirname(path) === root && workspaceName.test(basename(path))) return path;
 }
 
-async function workspaceOwner(path: string): Promise<{ kind: 'task' | 'batch'; id: string; pid: number } | undefined> {
+async function workspaceOwner(path: string): Promise<{ kind: 'task' | 'batch' | 'probe'; id: string; pid: number } | undefined> {
   const marker = join(path, '.hgcn-workspace.json');
   const metadata = await optionalStat(marker);
   if (!metadata?.isFile() || metadata.size > 4096) return;
@@ -26,6 +26,7 @@ async function workspaceOwner(path: string): Promise<{ kind: 'task' | 'batch'; i
   catch (error) { if (error instanceof SyntaxError) return; throw error; }
   if (owner?.version !== 1) return;
   const pid = owner.pid ?? 0;
+  if (owner.probe === true && owner.batch === undefined && owner.task === undefined) return { kind: 'probe', id: 'probe', pid };
   if (typeof owner.batch === 'string' && owner.task === undefined) return { kind: 'batch', id: owner.batch, pid };
   if (typeof owner.task === 'string' && owner.batch === undefined) return { kind: 'task', id: owner.task, pid };
 }
@@ -39,14 +40,16 @@ async function* orphanWorkspaces(agent: AgentRuntimeConfig, store: WorkspaceRead
     if (!(await optionalStat(path))?.isDirectory()) continue;
     const owner = await workspaceOwner(path);
     if (!owner || processAlive(owner.pid)) continue;
-    if (owner.kind === 'batch') {
+    if (owner.kind === 'probe') {
+      yield { id: owner.id, kind: 'probe' as const, path };
+    } else if (owner.kind === 'batch') {
       const current = store.batches.owner(owner.id);
       if (current && ['prepared', 'running'].includes(current.state) && current.workspace && resolve(current.workspace) === path) continue;
-      yield { id: owner.id, auxiliary: false, path };
+      yield { id: owner.id, kind: 'batch' as const, path };
     } else {
       const current = store.tasks.find(owner.id);
       if (current && current.state === 'running' && current.workspace && resolve(current.workspace) === path) continue;
-      yield { id: owner.id, auxiliary: true, path };
+      yield { id: owner.id, kind: 'task' as const, path };
     }
   }
 }
@@ -63,8 +66,8 @@ export async function pruneWorkspaces(agent: AgentRuntimeConfig, store: Storage)
     store.assertLease();
     await rm(row.path, { recursive: true, force: true });
     store.assertLease();
-    if (row.auxiliary) store.tasks.clearWorkspace(row.id, row.path);
-    store.models.clearTaskWorkspaces(row.id);
+    if (row.kind === 'task') store.tasks.clearWorkspace(row.id, row.path);
+    if (row.kind !== 'probe') store.models.clearTaskWorkspaces(row.id);
     removed.push(row.path);
   }
   return removed;
@@ -73,6 +76,7 @@ export async function pruneWorkspaces(agent: AgentRuntimeConfig, store: Storage)
 export async function pruneWorkspaceReceipts(agent: AgentRuntimeConfig, store: Storage, signal: AbortSignal) {
   const root = resolve(agent.runtimeDirectory), files: string[] = [], skipped: string[] = [];
   for (const receipt of store.retention.files()) {
+    if (receipt.kind !== 'task' && receipt.kind !== 'batch') continue;
     signal.throwIfAborted();
     const path = directWorkspace(root, receipt.path);
     try {

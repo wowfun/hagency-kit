@@ -111,34 +111,26 @@ function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
-test('repository lockfile and vendored @hagency packages contain no localhost URLs or private flags', async () => {
-  const lockfile = await readFile(resolve('pnpm-lock.yaml'), 'utf8');
+test('workspace lockfile and @hagency/connectors manifest contain no localhost URLs or private flags', async () => {
+  const lockfile = await readFile(resolve('../../pnpm-lock.yaml'), 'utf8');
   assert.doesNotMatch(
     lockfile,
     /127\.0\.0\.1|localhost/i,
     'pnpm-lock.yaml must never reference ephemeral localhost registries',
   );
   const pkg = JSON.parse(await readFile(resolve('package.json'), 'utf8')) as {
+    name: string;
+    private?: boolean;
+    bin?: Record<string, string>;
     dependencies: Record<string, string>;
-    imports?: Record<string, { types?: string; default?: string }>;
     files?: string[];
   };
-  assert.ok(pkg.files?.includes('vendor'), 'package.json files must include vendor/ for packed consumers');
-  assert.equal(pkg.dependencies['@hagency/harness-core'], undefined, 'unpublished @hagency packages must not be external registry dependencies');
-  assert.equal(pkg.dependencies['@hagency/driver-acp'], undefined, 'unpublished @hagency packages must not be external registry dependencies');
-  for (const key of ['@hagency/harness-core', '@hagency/driver-acp']) {
-    const target = pkg.imports?.[key];
-    assert.ok(target?.default && target?.types, `missing package.json#imports entry for ${key}`);
-    assert.equal(existsSync(resolve(target.default)), true, `missing vendored runtime: ${target.default}`);
-    assert.equal(existsSync(resolve(target.types)), true, `missing vendored types: ${target.types}`);
-  }
-  const provenance = JSON.parse(await readFile(resolve('vendor/hagency/PROVENANCE.json'), 'utf8')) as {
-    packages: { name: string; version: string; sha256: string }[];
-  };
-  assert.deepEqual(
-    provenance.packages.map((p) => p.name),
-    ['@hagency/harness-core', '@hagency/driver-acp'],
-  );
+  assert.equal(pkg.name, '@hagency/connectors');
+  assert.equal(pkg.private, false);
+  assert.equal(pkg.bin?.hgcn, 'dist/src/cli.js');
+  assert.ok(pkg.files?.includes('dist/src'), 'package.json files must include dist/src for packed consumers');
+  assert.equal(pkg.dependencies['@hagency/harness-core'], 'workspace:*');
+  assert.equal(pkg.dependencies['@hagency/driver-acp'], 'workspace:*');
 });
 
 test('install scripts fail cleanly without auto-installing when node, pnpm, or engine range is unsatisfied', async (t) => {
@@ -229,7 +221,7 @@ test('install scripts fail cleanly without auto-installing when node, pnpm, or e
       }),
     );
     assert.equal(badNode.status, 1);
-    assert.match(badNode.stderr, /Feedgarden requires Node\.js >=24\.12 <25 \|\| >=26 <27/);
+    assert.match(badNode.stderr, /Hagency Connectors requires Node\.js >=24\.0\.0/);
   }
 
   const ps = findPowerShell();
@@ -291,7 +283,7 @@ function getSharedInstallContext(): Promise<SharedInstallContext> {
   return sharedContextPromise;
 }
 
-test('install.sh installs fdg globally via real pnpm resolution, persists login-shell PATH idempotently, honors --no-modify-path, and leaves the repo clean', async (t) => {
+test('install.sh installs hgcn globally via real pnpm resolution, persists login-shell PATH idempotently, honors --no-modify-path, and leaves the repo clean', async (t) => {
   const bash = findBash();
   if (!bash) {
     t.skip('bash is unavailable on this host');
@@ -332,22 +324,22 @@ test('install.sh installs fdg globally via real pnpm resolution, persists login-
     pnpm_config_cache_dir: join(sharedCache, 'pnpm'),
   });
 
-  const repoEntriesBefore = (await readdir(repoRoot)).filter((name) => /^feedgarden-.*\.tgz$/.test(name));
+  const repoEntriesBefore = (await readdir(repoRoot)).filter((name) => /^hagency-.*\.tgz$/.test(name));
 
   const first = await runProcess(bash, [installSh, '--skip-build'], consumerCwd, env);
   assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
-  assert.match(first.stdout, /Installed fdg /);
+  assert.match(first.stdout, /Installed hgcn /);
 
-  const repoEntriesAfter = (await readdir(repoRoot)).filter((name) => /^feedgarden-.*\.tgz$/.test(name));
+  const repoEntriesAfter = (await readdir(repoRoot)).filter((name) => /^hagency-.*\.tgz$/.test(name));
   assert.deepEqual(repoEntriesAfter, repoEntriesBefore, 'install.sh must not leave tarballs in repo root');
 
-  const archived = (await readdir(join(pnpmHome, 'feedgarden'))).filter((name) => /^feedgarden-.*\.tgz$/.test(name));
-  assert.equal(archived.length, 1);
+  const archived = (await readdir(join(pnpmHome, 'hagency-connectors'))).filter((name) => /^hagency-.*\.tgz$/.test(name));
+  assert.equal(archived.length, 3);
 
   const bashrcPath = join(home, '.bashrc');
   const bashrcFirst = await readFile(bashrcPath, 'utf8');
-  assert.equal(countOccurrences(bashrcFirst, '# >>> feedgarden pnpm >>>'), 1);
-  assert.equal(countOccurrences(bashrcFirst, '# <<< feedgarden pnpm <<<'), 1);
+  assert.equal(countOccurrences(bashrcFirst, '# >>> hagency-connectors pnpm >>>'), 1);
+  assert.equal(countOccurrences(bashrcFirst, '# <<< hagency-connectors pnpm <<<'), 1);
 
   const second = await runProcess(bash, [installSh, '--skip-build'], consumerCwd, env);
   assert.equal(second.status, 0, `${second.stdout}\n${second.stderr}`);
@@ -356,11 +348,11 @@ test('install.sh installs fdg globally via real pnpm resolution, persists login-
 
   const envWithoutPnpmHome = { ...env };
   delete envWithoutPnpmHome.PNPM_HOME;
-  const check = await runProcess(bash, ['--login', '-c', 'fdg version'], consumerCwd, envWithoutPnpmHome);
+  const check = await runProcess(bash, ['--login', '-c', 'hgcn version'], consumerCwd, envWithoutPnpmHome);
   assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`);
   const envelope = parseEnvelope(check.stdout);
   assert.equal(envelope.state, 'completed');
-  assert.equal(envelope.result.package, 'feedgarden');
+  assert.equal(envelope.result.package, '@hagency/connectors');
 
   const noModifyHome = join(sandbox, 'home-no-modify');
   await mkdir(noModifyHome, { recursive: true });
@@ -445,12 +437,12 @@ test('install.sh handles Windows Git Bash cygpath normalization and .bash_profil
   assert.equal(await readFile(join(home, '.bashrc'), 'utf8'), bashrc);
   assert.equal(await readFile(join(home, '.bash_profile'), 'utf8'), bashProfile);
 
-  const loginCheck = await runProcess(bash, ['-c', 'source "$HOME/.bash_profile" && fdg version'], consumerCwd, env);
+  const loginCheck = await runProcess(bash, ['-c', 'source "$HOME/.bash_profile" && hgcn version'], consumerCwd, env);
   assert.equal(loginCheck.status, 0, `${loginCheck.stdout}\n${loginCheck.stderr}`);
-  assert.equal(parseEnvelope(loginCheck.stdout).result.package, 'feedgarden');
+  assert.equal(parseEnvelope(loginCheck.stdout).result.package, '@hagency/connectors');
 });
 
-test('install.ps1 installs fdg globally and updates user environment idempotently', async (t) => {
+test('install.ps1 installs hgcn globally and updates user environment idempotently', async (t) => {
   const ps = findPowerShell();
   if (!ps) {
     t.skip('PowerShell (pwsh/powershell) is unavailable on this host');
@@ -494,7 +486,7 @@ test('install.ps1 installs fdg globally and updates user environment idempotentl
     env,
   );
   assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
-  assert.match(first.stdout, /Installed fdg /);
+  assert.match(first.stdout, /Installed hgcn /);
 
   const persistedFirst = JSON.parse(await readFile(userEnvFile, 'utf8')) as { PNPM_HOME: string; Path: string };
   assert.equal(persistedFirst.PNPM_HOME, pnpmHome);

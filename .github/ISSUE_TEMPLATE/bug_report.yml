@@ -18,10 +18,10 @@ body:
     id: diagnostics
     attributes:
       label: Diagnostic Output
-      description: Paste output of `hgcn doctor`, `hgc tool check` / `hgc config ls`, or `node -v` + host version.
+      description: Paste output of `hgcn doctor`, `hgc tool check` / `hgc config ls`, or `node -v` + host version (optional for UI/docs issues).
       render: shell
     validations:
-      required: true
+      required: false
   - type: textarea
     id: repro
     attributes:

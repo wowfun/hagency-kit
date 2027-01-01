@@ -78,7 +78,23 @@ async function validAsset(root: string, asset: Asset, max: number): Promise<bool
     await checkedPath(root, path);
     const info = await lstat(path);
     if (!info.isFile() || info.size > max) return false;
-    const bytes = await readFile(path), type = imageType(bytes);
+    const handle = await open(path, 'r');
+    let headBuf: Buffer;
+    let tailBuf: Buffer | undefined;
+    try {
+      const headLen = Math.min(info.size, 65536);
+      headBuf = Buffer.allocUnsafe(headLen);
+      const { bytesRead } = await handle.read(headBuf, 0, headLen, 0);
+      headBuf = headBuf.subarray(0, bytesRead);
+      if (info.size > bytesRead) {
+        tailBuf = Buffer.allocUnsafe(2);
+        const tailRead = await handle.read(tailBuf, 0, 2, info.size - 2);
+        tailBuf = tailBuf.subarray(0, tailRead.bytesRead);
+      }
+    } finally {
+      await handle.close();
+    }
+    const type = imageType(headBuf, info.size, tailBuf);
     return type.mediaType === asset.mediaType && asset.path.endsWith('.' + type.extension);
   } catch (error) { if (missing(error)) return false; throw error; }
 }

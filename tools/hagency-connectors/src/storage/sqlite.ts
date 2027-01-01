@@ -72,12 +72,12 @@ export class Statement {
     return { changes: Number(result.changes), lastInsertRowid: result.lastInsertRowid };
   }
   private row(row: Record<string, unknown>): any {
-    return Object.fromEntries(
-      Object.entries(row).map(([key, value]) => [
-        key,
-        value instanceof Uint8Array ? Buffer.from(value) : value,
-      ]),
-    );
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(row)) {
+      const value = row[key];
+      out[key] = value instanceof Uint8Array ? Buffer.from(value) : value;
+    }
+    return out;
   }
   get(...args: any[]): any {
     const row = this.native.get(...(args as SQLInputValue[]));

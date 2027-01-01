@@ -30,10 +30,16 @@ jobs:
           node-version: '24'
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Compile workspace once and check panel-ui managed recipe parity
+        run: pnpm run compile && pnpm run ui:check
       - name: Verify Group B SDK packages and standalone closure
-        run: pnpm run check:packages
-      - name: Typecheck and run workspace unit tests (including daemon monotonic precedence)
-        run: pnpm run typecheck && pnpm run test
+        run: node scripts/pack-packages.mjs && node scripts/check-package.mjs
+      - name: Typecheck and run workspace unit tests (including daemon & publish scripts)
+        run: |
+          tsc -p packages/panel-ui/tsconfig.json --pretty
+          tsc -p packages/host-dsh/tsconfig.client.json --pretty
+          tsc -b tsconfig.json --pretty
+          pnpm exec vitest run
       - name: Stage and validate Extra Harness plugins outside source tree
         shell: bash
         run: |
@@ -42,8 +48,11 @@ jobs:
           node tools/harness-plugins/scripts/validate-plugins.mjs --out-dir "$EXT_DIR" --only codex-extra-harness
           node tools/harness-plugins/scripts/validate-plugins.mjs --out-dir "$EXT_DIR" --only dsh-extra-harness
           rm -rf "$EXT_DIR"
-      - name: Build and test @hagency/connectors (hgcn)
-        run: pnpm run build:connectors && pnpm run test:connectors && pnpm run pack:connectors
+      - name: Build, test, and pack @hagency/connectors (hgcn)
+        run: |
+          pnpm --filter @hagency/connectors run build
+          pnpm --filter @hagency/connectors run test
+          node scripts/pack-packages.mjs --group connectors --out-dir .local/package-connectors
 
   hagency-cli:
     strategy:

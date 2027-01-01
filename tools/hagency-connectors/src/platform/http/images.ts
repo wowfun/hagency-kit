@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { CLIPPINGS_USER_AGENT } from '../../contracts/identity.mjs';
 import { resolvePublicTarget, type PublicResolver } from './destination.js';
 import { publicDispatcher } from './dispatcher.js';
 
@@ -9,7 +10,8 @@ export interface DownloadOptions {
   maxBytes?: number; timeoutMs?: number; signal?: AbortSignal;
   fetch?: typeof fetch; resolve?: PublicResolver; retryDelayMs?: number;
 }
-export function imageType(bytes: Buffer): ImageType {
+export function imageType(bytes: Buffer, totalLength = bytes.length, tailBytes?: Buffer): ImageType {
+  const eoiBytes = tailBytes && tailBytes.length >= 2 ? tailBytes.subarray(tailBytes.length - 2) : bytes.length >= 2 ? bytes.subarray(bytes.length - 2) : Buffer.alloc(0);
   let extension: string;
   if (bytes.length >= 24 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) && bytes.toString('ascii', 12, 16) === 'IHDR') {
     extension = 'png';
@@ -21,16 +23,16 @@ export function imageType(bytes: Buffer): ImageType {
       offset += 12 + length;
     }
   } else if (bytes.length >= 13 && /^(GIF87a|GIF89a)$/.test(bytes.toString('ascii', 0, 6))) extension = 'gif';
-  else if (bytes.length >= 10 && bytes.readUInt16BE(0) === 0xffd8 && bytes[2] === 0xff
+  else if (bytes.length >= 10 && totalLength >= 10 && bytes.readUInt16BE(0) === 0xffd8 && bytes[2] === 0xff
     && (bytes[3]! >= 0xe0 && bytes[3]! <= 0xef || [0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf, 0xdb, 0xfe].includes(bytes[3]!))
-    && bytes.readUInt16BE(4) >= 2 && 4 + bytes.readUInt16BE(4) <= bytes.length - 2
-    && bytes.readUInt16BE(bytes.length - 2) === 0xffd9) extension = 'jpg';
+    && bytes.readUInt16BE(4) >= 2 && 4 + bytes.readUInt16BE(4) <= totalLength - 2
+    && eoiBytes.length === 2 && eoiBytes.readUInt16BE(0) === 0xffd9) extension = 'jpg';
   else if (bytes.length >= 16 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' && ['VP8 ', 'VP8L', 'VP8X'].includes(bytes.toString('ascii', 12, 16))) extension = 'webp';
   else if (bytes.length >= 26 && bytes.toString('ascii', 0, 2) === 'BM' && [12, 40, 52, 56, 64, 108, 124].includes(bytes.readUInt32LE(14))) extension = 'bmp';
   else if (bytes.length >= 16 && bytes.toString('ascii', 4, 8) === 'ftyp') {
     const size = bytes.readUInt32BE(0), brands = [bytes.toString('ascii', 8, 12)];
     for (let offset = 16; offset + 4 <= Math.min(size, bytes.length); offset += 4) brands.push(bytes.toString('ascii', offset, offset + 4));
-    if (size < 16 || size > bytes.length || !brands.some(brand => ['avif', 'avis'].includes(brand))) throw new Error('Unsupported image signature (invalid or unsupported ISO media file; only AVIF is supported)');
+    if (size < 16 || size > totalLength || !brands.some(brand => ['avif', 'avis'].includes(brand))) throw new Error('Unsupported image signature (invalid or unsupported ISO media file; only AVIF is supported)');
     extension = 'avif';
   } else throw new Error('Unsupported image signature (SVG and non-image responses are not supported)');
   return { extension, mediaType: 'image/' + (extension === 'jpg' ? 'jpeg' : extension) };
@@ -68,7 +70,7 @@ export async function downloadImage(originalUrl: string, options: DownloadOption
         try {
           const response = await abortable((options.fetch ?? fetch)(target.url, {
             redirect: 'manual', signal, dispatcher,
-            headers: { Accept: 'image/avif,image/webp,image/apng,image/*;q=0.9', 'User-Agent': 'Feedgarden-Clippings' },
+            headers: { Accept: 'image/avif,image/webp,image/apng,image/*;q=0.9', 'User-Agent': CLIPPINGS_USER_AGENT },
           } as RequestInit), signal);
           if ([301, 302, 303, 307, 308].includes(response.status)) {
             await response.body?.cancel();

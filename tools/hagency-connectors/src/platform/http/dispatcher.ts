@@ -24,7 +24,11 @@ export function publicDispatcher(target: PublicTarget, options: EnvHttpProxyAgen
     requestTls: { ...options.requestTls, servername },
     factory(origin, poolOptions) {
       if (new URL(origin).origin !== original.origin) throw new Error('Public dispatcher origin mismatch');
-      return new Pool(pinned.origin, poolOptions).compose(dispatch => (request, handler) => {
+      return new Pool(pinned.origin, {
+        keepAliveTimeout: 2000,
+        keepAliveMaxTimeout: 5000,
+        ...poolOptions,
+      }).compose(dispatch => (request, handler) => {
         // Fetch implementations may discard a caller-supplied Host header.
         // Restore it at the dispatcher boundary, after Fetch normalization.
         const headers: string[] = [];

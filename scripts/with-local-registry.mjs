@@ -207,7 +207,7 @@ export async function startLocalRegistryServer(options) {
           : encodeURIComponent(decodedPath);
         const upstreamRes = await fetch(`${upstreamOrigin.replace(/\/+$/, '')}/${encodedPkg}`, {
           headers: {
-            accept: 'application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*',
+            accept: 'application/json',
           },
         });
         if (!upstreamRes.ok) {

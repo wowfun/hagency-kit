@@ -322,7 +322,7 @@ async function verifyStandaloneConsumerCompileAndClosure(manifest) {
     );
     writeFileSync(
       join(consumerDir, 'pnpm-workspace.yaml'),
-      'strictDepBuilds: true\nallowBuilds: {}\n',
+      'strictDepBuilds: true\nallowBuilds: {}\nminimumReleaseAge: 0\n',
       'utf8',
     );
 
@@ -333,6 +333,10 @@ async function verifyStandaloneConsumerCompileAndClosure(manifest) {
       pnpm_config_store_dir: join(tempRoot, 'pnpm-store'),
       pnpm_config_cache_dir: join(tempRoot, 'pnpm-cache'),
     };
+    delete env.npm_config_minimum_release_age;
+    delete env.NPM_CONFIG_MINIMUM_RELEASE_AGE;
+    delete env.pnpm_config_minimum_release_age;
+    delete env.PNPM_CONFIG_MINIMUM_RELEASE_AGE;
     await runPnpmAsync(['install', '--no-lockfile'], consumerDir, env);
 
     // Verify dependency closure inside pnpm virtual store (.pnpm):

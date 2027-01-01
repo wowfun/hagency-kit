@@ -1050,7 +1050,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
         return;
       }
       const checked = validateRenameInput(rawVal, labels);
-      if (!checked.ok) {
+      if (checked.ok === false) {
         setInlineEditError(edit, checked.reason);
         return;
       }
@@ -1114,7 +1114,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     }
 
     const checked = validateCreatePathInput(rawVal, labels);
-    if (!checked.ok) {
+    if (checked.ok === false) {
       setInlineEditError(edit, checked.reason);
       return;
     }
@@ -2849,7 +2849,7 @@ export function mountFileNavigator(
   bag.listen(addRuleForm, "submit", (event: Event) => {
     event.preventDefault();
     const res = validateExclusionRulePattern(addRuleInput.value);
-    if (!res.ok) {
+    if (res.ok === false) {
       addRuleError.textContent =
         res.code === "empty"
           ? (labels?.exclusionEmpty ?? res.reason)
@@ -3404,7 +3404,7 @@ export function mountFileNavigator(
       finding &&
       (state.searchStatus === "ready" ||
         (state.searchStatus === "searching" && state.searchMatches.length > 0))
-        ? state.searchMatches
+        ? (state.searchMatches as readonly FileTreeTextSearchMatch[])
         : undefined;
     if (matches !== renderedMatches) {
       if (finding && results.contains(active))

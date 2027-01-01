@@ -813,6 +813,23 @@ describe('Unified choice resolution, handle-based JSONL transcript persistence, 
     expect(reloaded.get('acp', 'dsh', 'nat-0')).toBeUndefined();
     expect(reloaded.get('acp', 'dsh', 'nat-139')?.kind).toBe('evicted_retained');
     expect(reloaded.get('acp', 'dsh', 'nat-protected')?.kind).toBe('deleted_by_user');
+
+    // Failed outer or nested batches discard uncommitted mutations and reload committed state from disk
+    expect(() =>
+      store.withBatch(() => {
+        store.recordSessionTombstones({
+          sessionId: '22222222-2222-4222-8222-222222222222',
+          role: 'subagent',
+          driver: 'acp',
+          targetId: 'dsh',
+          nativeSessionId: 'nat-rolled-back',
+          kind: 'evicted_retained',
+        });
+        throw new Error('simulated batch abort');
+      }),
+    ).toThrow('simulated batch abort');
+    expect(store.get('acp', 'dsh', 'nat-rolled-back')).toBeUndefined();
+    expect(store.get('acp', 'dsh', 'nat-protected')?.kind).toBe('deleted_by_user');
   });
 
   it('distinguishes pre-dispatch RPC rejection from post-dispatch disconnect in SessionPool and scrubs host env prefixes while preserving DSH_HOME', async () => {

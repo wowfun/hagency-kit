@@ -12,6 +12,34 @@ import { cancel,createRun,executeRun,status,type Executor } from '../../src/runs
 import { openTestInstance as openInstance } from '../support/database.js';
 import { acknowledgeWorker } from '../../src/storage/worker.js';
 const done: Executor = async () => ({ state: 'completed', result: { ok: true }, issues: [] });
+const execFileAsync = promisify(execFile);
+
+/**
+ * The public CLI caps `--wait-seconds` at 0–60 (`src/app/cli.ts`, `src/runs/lifecycle.ts`),
+ * whereas cold-starting the detached worker + `@hagency/driver-acp` + `acp-peer.mjs` + live MCP
+ * tool server over slow cross-OS / Windows CI filesystems can take ~55–65 s even with `sources = []`.
+ * Poll via 20 s bounded CLI waits under the test's own 120 s deadline without widening the CLI cap.
+ */
+async function waitForTerminalStatus(
+  next: { readonly executable: string; readonly argv: readonly string[] },
+  deadlineMs = 120_000,
+) {
+  const deadline = Date.now() + deadlineMs;
+  let last: any;
+  do {
+    const { stdout } = await execFileAsync(
+      next.executable,
+      [...next.argv, '--wait-seconds', '20'],
+      { timeout: 45_000, windowsHide: true },
+    );
+    last = JSON.parse(stdout);
+    const state = last?.result?.runs?.[0]?.state;
+    if (state !== 'queued' && state !== 'running') {
+      return last;
+    }
+  } while (Date.now() < deadline);
+  return last;
+}
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'fdg-runs-'));
   await setup({ workspace: root });
@@ -141,14 +169,7 @@ test('detached package worker completes after its launcher exits and returns a s
     const next = envelope.nextActions[0];
     assert.equal(resolve(next.argv[0]), resolve('dist/src/cli.js'));
     assert.equal(existsSync(join(f.config.paths.dataDir, 'runtime')), false);
-    const checked = JSON.parse(
-      (
-        await promisify(execFile)(next.executable, [...next.argv, '--wait-seconds', '60'], {
-          timeout: 90000,
-          windowsHide: true,
-        })
-      ).stdout,
-    );
+    const checked = await waitForTerminalStatus(next);
     assert.equal(checked.result.runs[0].state, 'completed');
     assert.equal(checked.result.runs[0].runExitCode, 0);
     const workerLog = await readFile(checked.result.runs[0].logPath, 'utf8');
@@ -220,14 +241,7 @@ test('package-bound worker runtime resolves @hagency/* closure and agent tool re
       assert.ok(existsSync(join(packageRoot, 'node_modules', ...depPkg.split('/'), 'package.json')), `missing workspace dependency: ${depPkg}`);
     }
 
-    const checked = JSON.parse(
-      (
-        await promisify(execFile)(next.executable, [...next.argv, '--wait-seconds', '60'], {
-          timeout: 90000,
-          windowsHide: true,
-        })
-      ).stdout,
-    );
+    const checked = await waitForTerminalStatus(next);
     assert.equal(checked.result.runs[0].state, 'completed', JSON.stringify(checked.result.runs[0]));
     assert.equal(checked.result.runs[0].runExitCode, 0);
     const reader = openInstance(reloaded.config, true);

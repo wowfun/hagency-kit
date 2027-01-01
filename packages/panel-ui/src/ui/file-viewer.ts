@@ -562,8 +562,7 @@ export function mountFileViewer(
   let wrap = options.initialWrap ?? false;
   let editWrap = options.initialWrap ?? true;
   let mode: FileViewerMode = "view";
-  let activeInitialMode: FileViewerMode | undefined;
-  let rawToggleAllowed = false;
+  let documentInitialMode: FileViewerMode | undefined;
   let docGeneration = 0;
   let dehydrated = false;
   let savedScrollTop = 0;
@@ -959,7 +958,7 @@ export function mountFileViewer(
   options.container.appendChild(root);
 
   const syncBannersVisibility = () => {
-    bannerHost.hidden = conflictBanner.hidden && noticeBanner.hidden;
+    bannerHost.hidden = Boolean(conflictBanner.hidden && noticeBanner.hidden);
   };
 
   const clearBanners = () => {
@@ -991,22 +990,27 @@ export function mountFileViewer(
     options.onDirtyChange?.(dirty);
   };
 
+  const hasEditControls = !readOnly && Boolean(options.onSave);
+  const isDocumentEditable = (): boolean => hasEditControls && sourceEditable;
+  const initialModeOptions = ():
+    { readonly initialMode: FileViewerMode } | undefined =>
+    documentInitialMode ? { initialMode: documentInitialMode } : undefined;
+
   const canUseRawToggle = (): boolean =>
     currentDoc !== null &&
     (currentDoc.kind === "markdown" || currentDoc.kind === "text") &&
-    (rawToggleAllowed ||
-      (currentDoc.kind === "markdown" &&
-        (readOnly || !options.onSave || !sourceEditable)));
+    (mode === "raw" ||
+      (!isDocumentEditable() &&
+        (currentDoc.kind === "markdown" ||
+          (documentInitialMode ?? defaultMode) === "raw")));
 
   const syncHeaderControls = () => {
     const isTextLike =
       currentDoc !== null &&
       (currentDoc.kind === "text" || currentDoc.kind === "markdown");
     const isMarkdown = currentDoc?.kind === "markdown";
-    const editableControls = !readOnly && Boolean(options.onSave);
     const canToggleRaw = canUseRawToggle() && !loading;
-    const canToggleEdit =
-      isTextLike && editableControls && !rawToggleAllowed && !loading;
+    const canToggleEdit = isTextLike && hasEditControls && !loading;
 
     if (canToggleEdit || canToggleRaw) {
       modeToggleBtn.hidden = false;
@@ -1797,9 +1801,7 @@ export function mountFileViewer(
     const focusEditor = enterOptions?.focusEditor !== false;
     const silentFailure = Boolean(enterOptions?.silentFailure);
     if (
-      readOnly ||
-      rawToggleAllowed ||
-      !options.onSave ||
+      !hasEditControls ||
       !currentDoc ||
       (currentDoc.kind !== "text" && currentDoc.kind !== "markdown")
     ) {
@@ -1893,8 +1895,10 @@ export function mountFileViewer(
   const enterRawMode = async (enterOptions?: {
     readonly focusEditor?: boolean;
     readonly reloadFull?: boolean;
+    readonly silentFailure?: boolean;
   }): Promise<boolean> => {
     const focusEditor = enterOptions?.focusEditor !== false;
+    const silentFailure = Boolean(enterOptions?.silentFailure);
     if (
       !currentDoc ||
       (currentDoc.kind !== "text" && currentDoc.kind !== "markdown")
@@ -1928,8 +1932,15 @@ export function mountFileViewer(
         if (bag.isDestroyed || genAtStart !== docGeneration) return false;
         currentDoc = fullDoc;
         replaceSource(fullDoc);
-      } catch {
+      } catch (err) {
         if (bag.isDestroyed || genAtStart !== docGeneration) return false;
+        if (!silentFailure) {
+          const msg =
+            err instanceof Error && err.message ? err.message : String(err);
+          showNotice(msg);
+        }
+        syncHeaderControls();
+        return false;
       } finally {
         if (!bag.isDestroyed && genAtStart === docGeneration) {
           loadingEdit = false;
@@ -2019,10 +2030,12 @@ export function mountFileViewer(
         clearBanners();
         return true;
       }
-      if (res.conflict) {
-        showConflict(res.message);
-      } else {
-        showNotice(res.message);
+      if (res.ok === false) {
+        if (res.conflict) {
+          showConflict(res.message);
+        } else {
+          showNotice(res.message);
+        }
       }
       return false;
     } catch (err) {
@@ -2052,7 +2065,7 @@ export function mountFileViewer(
       savedScrollTop = bodyHost.scrollTop;
     }
     const genAtStart = ++docGeneration;
-    const reloadInitialMode = activeInitialMode;
+    const reloadOptions = initialModeOptions();
     clearBanners();
     mode = "view";
     loading = true;
@@ -2064,10 +2077,7 @@ export function mountFileViewer(
       const loaded = await options.onReload();
       if (bag.isDestroyed || genAtStart !== docGeneration) return;
       if (loaded) {
-        setDocument(
-          loaded,
-          reloadInitialMode ? { initialMode: reloadInitialMode } : undefined,
-        );
+        setDocument(loaded, reloadOptions);
       }
     } catch (err) {
       if (bag.isDestroyed || genAtStart !== docGeneration) return;
@@ -2079,7 +2089,7 @@ export function mountFileViewer(
           relativePath,
           message: msg,
         },
-        reloadInitialMode ? { initialMode: reloadInitialMode } : undefined,
+        reloadOptions,
       );
     }
   };
@@ -2416,7 +2426,7 @@ export function mountFileViewer(
     }
 
     const hasSelection = selectedText.length > 0;
-    const canEdit = !readOnly && Boolean(options.onSave) && !rawToggleAllowed;
+    const canEdit = hasEditControls;
     const items: MenuEntryDescriptor[] = [];
 
     if (isEditMode) {
@@ -2803,9 +2813,8 @@ export function mountFileViewer(
     saving = false;
     dehydrated = false;
     mode = "view";
-    activeInitialMode = setOptions?.initialMode;
-    const requestedMode = activeInitialMode ?? defaultMode;
-    rawToggleAllowed = false;
+    documentInitialMode = setOptions?.initialMode;
+    const requestedMode = documentInitialMode ?? defaultMode;
     setDirtyState(false);
     currentDoc = nextDoc;
     relativePath = nextDoc.relativePath;
@@ -2816,19 +2825,13 @@ export function mountFileViewer(
     let shouldAutoUpgradeToRaw = false;
     if (nextDoc.kind === "text" || nextDoc.kind === "markdown") {
       replaceSource(nextDoc);
-      const editableControls = !readOnly && Boolean(options.onSave);
       if (requestedMode === "raw") {
-        rawToggleAllowed = true;
         baselineNormalized = normalizeDisplayText(sourceText);
         mode = "raw";
         if (!sourceEof && options.loadFullForEdit) {
           shouldAutoUpgradeToRaw = true;
         }
-      } else if (
-        requestedMode === "edit" &&
-        editableControls &&
-        sourceEditable
-      ) {
+      } else if (requestedMode === "edit" && isDocumentEditable()) {
         if (sourceEof) {
           const decoded = decodeEditableText(sourceText);
           baselineNormalized = decoded.normalized;
@@ -2855,7 +2858,11 @@ export function mountFileViewer(
     if (shouldAutoUpgradeToEdit) {
       void enterEditMode({ focusEditor: false, silentFailure: true });
     } else if (shouldAutoUpgradeToRaw) {
-      void enterRawMode({ focusEditor: false, reloadFull: true });
+      void enterRawMode({
+        focusEditor: false,
+        reloadFull: true,
+        silentFailure: true,
+      });
     }
     return true;
   };
@@ -2944,7 +2951,7 @@ export function mountFileViewer(
       if (nextDoc) {
         setDocument(nextDoc, {
           force: true,
-          ...(activeInitialMode ? { initialMode: activeInitialMode } : {}),
+          ...initialModeOptions(),
         });
         return;
       }

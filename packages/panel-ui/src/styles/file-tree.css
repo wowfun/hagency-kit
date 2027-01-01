@@ -366,14 +366,18 @@
     overflow-wrap: anywhere;
   }
 
+  :is(.aui-file-tree, .aui-file-breadcrumb-picker) {
+    --aui-tree-indent: var(--aui-space-2);
+    --aui-tree-guide-color: var(--aui-border-l2);
+  }
+
   .aui-file-breadcrumb-picker .aui-file-tree__list {
     gap: 0;
   }
 
   .aui-file-breadcrumb-picker .aui-file-tree__row {
     padding-inline-start: calc(
-      var(--aui-space-1) + var(--aui-tree-depth, 0) *
-        var(--aui-tree-indent, var(--aui-space-2))
+      var(--aui-space-1) + var(--aui-tree-depth, 0) * var(--aui-tree-indent)
     );
   }
 
@@ -383,8 +387,6 @@
   }
 
   .aui-file-tree {
-    --aui-tree-indent: var(--aui-space-2);
-    --aui-tree-guide-color: var(--aui-border-l2);
     flex: 1 0 auto;
     display: flex;
     flex-direction: column;
@@ -422,8 +424,7 @@
     min-inline-size: 0;
     min-block-size: var(--aui-space-control-md);
     padding-inline-start: calc(
-      var(--aui-space-1) + var(--aui-tree-depth, 0) *
-        var(--aui-tree-indent, var(--aui-space-2))
+      var(--aui-space-1) + var(--aui-tree-depth, 0) * var(--aui-tree-indent)
     );
     padding-inline-end: var(--aui-space-1);
     border-radius: var(--aui-radius-xs);
@@ -435,22 +436,20 @@
     position: absolute;
     inset-block: 0;
     inset-inline-start: 10px;
-    inline-size: calc(
-      var(--aui-tree-depth, 0) * var(--aui-tree-indent, var(--aui-space-2))
-    );
+    inline-size: calc(var(--aui-tree-depth, 0) * var(--aui-tree-indent));
     pointer-events: none;
     background-image: repeating-linear-gradient(
       to right,
-      var(--aui-tree-guide-color, var(--aui-border-l2)) 0 1px,
-      transparent 1px var(--aui-tree-indent, var(--aui-space-2))
+      var(--aui-tree-guide-color) 0 1px,
+      transparent 1px var(--aui-tree-indent)
     );
   }
 
   .aui-file-tree__row:dir(rtl)::before {
     background-image: repeating-linear-gradient(
       to left,
-      var(--aui-tree-guide-color, var(--aui-border-l2)) 0 1px,
-      transparent 1px var(--aui-tree-indent, var(--aui-space-2))
+      var(--aui-tree-guide-color) 0 1px,
+      transparent 1px var(--aui-tree-indent)
     );
   }
 
@@ -611,8 +610,8 @@
   .aui-file-tree__edit-error {
     margin: 0;
     padding-inline-start: calc(
-      var(--aui-space-1) + var(--aui-tree-depth, 0) *
-        var(--aui-tree-indent, var(--aui-space-2)) + 36px
+      var(--aui-space-1) + var(--aui-tree-depth, 0) * var(--aui-tree-indent) +
+        36px
     );
     padding-inline-end: var(--aui-space-1-5);
     color: var(--aui-state-danger-fg);

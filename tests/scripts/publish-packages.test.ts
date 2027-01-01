@@ -8,8 +8,12 @@ import {
   compareSemver,
   evaluatePromotionPolicy,
   executeGroupPublish,
-  fetchPackumentState,
 } from '../../scripts/publish-packages.mjs';
+import { upsertGitHubRelease } from '../../scripts/upsert-github-release.mjs';
+import {
+  validateAuditSignaturesReport,
+  verifyPublishedGroup,
+} from '../../scripts/verify-published.mjs';
 import { writeReleaseReceipt } from '../../scripts/write-release-receipt.mjs';
 
 const tempDirs: string[] = [];
@@ -174,5 +178,132 @@ describe('hagency-kit publish-packages & unified release receipts', () => {
       tag: 'hgc-v0.0.1rc1',
     });
     expect(hgcReceipt.version).toBe('0.0.1rc1');
+  });
+
+  it('scopes audit signature checks to target packages, polls abbreviated packuments, and blocks INCOMPLETE_PROMOTION releases', async () => {
+    const dir = await makeTempDir();
+    const version = JSON.parse(
+      await readFile(join(repoRoot, PUBLIC_PACKAGES[0]!.dir, 'package.json'), 'utf8'),
+    ).version as string;
+
+    const sumLines: string[] = [];
+    const integrities = new Map<string, string>();
+    for (const pkg of PUBLIC_PACKAGES) {
+      const slug = pkg.name.replace(/^@/, '').replace('/', '-');
+      const filename = `${slug}-${version}.tgz`;
+      const bytes = Buffer.from(`verify:${pkg.name}@${version}`);
+      await writeFile(join(dir, filename), bytes);
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      const integrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
+      sumLines.push(`${sha256}  ${filename}`);
+      integrities.set(pkg.name, integrity);
+    }
+    await writeFile(join(dir, 'SHA256SUMS.txt'), `${sumLines.join('\n')}\n`);
+
+    // 1. Third-party unsigned transitive dependency in `missing` (which makes npm exit 1) does NOT block our signed packages
+    let pollCalls = 0;
+    await verifyPublishedGroup({
+      group: 'sdk',
+      packagesDir: dir,
+      propagationDelayMs: 0,
+      maxPropagationAttempts: 3,
+      fetchImpl: (async (input) => {
+        pollCalls += 1;
+        const pkgName = decodeURIComponent(String(input).split('/').pop()!);
+        // Simulate 1 round of packument propagation lag on the first probe
+        if (pollCalls === 1) {
+          return new Response(JSON.stringify({ 'dist-tags': {}, versions: {} }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            'dist-tags': { next: version },
+            versions: { [version]: { dist: { integrity: integrities.get(pkgName) } } },
+          }),
+          { status: 200 },
+        );
+      }) as typeof fetch,
+      runNpm: (args) => {
+        if (args[0] === 'install') return { status: 0, stdout: 'installed', stderr: '' };
+        // Simulate npm audit signatures exiting 1 because an unrelated transitive dep is in `missing`
+        return {
+          status: 1,
+          stdout: JSON.stringify({
+            invalid: [],
+            missing: [{ name: 'legacy-third-party-dep', version: '1.0.0' }],
+            verified: PUBLIC_PACKAGES.map((p) => ({
+              name: p.name,
+              version,
+              attestations: { provenance: { predicateType: 'https://slsa.dev/provenance/v1' } },
+            })),
+          }),
+          stderr: '',
+        };
+      },
+      runNode: () => ({ status: 0, stdout: '', stderr: '' }),
+    });
+    expect(pollCalls).toBeGreaterThan(PUBLIC_PACKAGES.length);
+
+    // 2. Missing signature or missing provenance on our own package, or ANY invalid signature, fails loudly
+    expect(() =>
+      validateAuditSignaturesReport(
+        {
+          invalid: [],
+          missing: [{ name: '@hagency/harness-core', version }],
+          verified: [],
+        },
+        [{ name: '@hagency/harness-core', version }],
+      ),
+    ).toThrow(/Missing registry signature/);
+
+    expect(() =>
+      validateAuditSignaturesReport(
+        {
+          invalid: [{ name: 'tampered-dep', version: '1.0.0' }],
+          missing: [],
+          verified: [
+            {
+              name: '@hagency/harness-core',
+              version,
+              attestations: { provenance: { predicateType: 'https://slsa.dev/provenance/v1' } },
+            },
+          ],
+        },
+        [{ name: '@hagency/harness-core', version }],
+      ),
+    ).toThrow(/Invalid registry signatures/);
+
+    // 3. upsertGitHubRelease refuses INCOMPLETE_PROMOTION crash journals and updates prerelease flag on reruns
+    const crashReceipt = join(dir, 'crash-receipt.json');
+    await writeFile(
+      crashReceipt,
+      JSON.stringify({ promotion_status: 'INCOMPLETE_PROMOTION', artifacts: [] }),
+    );
+    expect(() =>
+      upsertGitHubRelease({
+        tag: 'sdk-v0.0.1-rc.1',
+        receiptPath: crashReceipt,
+        assets: [join(dir, 'SHA256SUMS.txt')],
+        runGh: () => ({ status: 0, stdout: '', stderr: '' }),
+      }),
+    ).toThrow(/INCOMPLETE_PROMOTION/);
+
+    const okReceipt = join(dir, 'ok-receipt.json');
+    await writeFile(
+      okReceipt,
+      JSON.stringify({ promotion_status: 'promoted_and_verified', artifacts: [] }),
+    );
+    const ghCalls: string[][] = [];
+    const upserted = upsertGitHubRelease({
+      tag: 'sdk-v0.0.1-rc.1',
+      receiptPath: okReceipt,
+      assets: [join(dir, 'SHA256SUMS.txt')],
+      runGh: (args) => {
+        ghCalls.push(args);
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    expect(upserted).toEqual({ action: 'updated', tag: 'sdk-v0.0.1-rc.1', prerelease: true });
+    expect(ghCalls[1]).toContain('--prerelease=true');
+    expect(ghCalls[2]).toContain('--clobber');
   });
 });

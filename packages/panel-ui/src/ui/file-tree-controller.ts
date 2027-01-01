@@ -1,6 +1,8 @@
 export type FileTreeEntryKind = "directory" | "file" | "other";
 
-const EMPTY_MATCHES: readonly never[] = /* @__PURE__ */ Object.freeze([]);
+const EMPTY_MATCHES: readonly never[] = /* @__PURE__ */ Object.freeze(
+  [] as never[],
+);
 
 export interface FileTreeEntryAccess {
   readonly linkState?: "resolved" | "broken" | "cycle" | "unavailable";

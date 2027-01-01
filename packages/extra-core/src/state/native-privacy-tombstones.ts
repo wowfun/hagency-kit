@@ -51,6 +51,7 @@ export class NativePrivacyTombstoneStore {
   private unreadable = false;
   private journalLines = 0;
   private batchDepth = 0;
+  private batchAborted = false;
   private pendingLines: string[] = [];
 
   constructor(persistDir: string) {
@@ -204,34 +205,41 @@ export class NativePrivacyTombstoneStore {
     this.maybeCompact();
   }
 
+  private invalidateInMemoryState(): void {
+    this.pendingLines.length = 0;
+    this.entries.clear();
+    this.saturatedTargets.clear();
+    this.journalLines = 0;
+    this.loaded = false;
+    this.batchAborted = false;
+  }
+
   withBatch<T>(fn: () => T): T {
+    if (this.batchAborted) {
+      throw new Error('Cannot execute nested tombstone mutation inside an aborted batch');
+    }
     this.ensureLoaded();
-    const snapshotEntries = new Map(this.entries);
-    const snapshotSaturated = new Set(this.saturatedTargets);
-    const snapshotPendingLen = this.pendingLines.length;
     this.batchDepth += 1;
     let bodySucceeded = false;
     try {
       const result = fn();
+      if (this.batchAborted) {
+        throw new Error('Nested tombstone batch aborted');
+      }
       bodySucceeded = true;
       return result;
     } finally {
       this.batchDepth -= 1;
       if (!bodySucceeded) {
-        this.entries.clear();
-        for (const [k, v] of snapshotEntries) this.entries.set(k, v);
-        this.saturatedTargets.clear();
-        for (const t of snapshotSaturated) this.saturatedTargets.add(t);
-        this.pendingLines.length = snapshotPendingLen;
+        this.batchAborted = true;
+        if (this.batchDepth === 0) {
+          this.invalidateInMemoryState();
+        }
       } else if (this.batchDepth === 0) {
         try {
           this.flushPending();
         } catch (flushErr) {
-          this.entries.clear();
-          for (const [k, v] of snapshotEntries) this.entries.set(k, v);
-          this.saturatedTargets.clear();
-          for (const t of snapshotSaturated) this.saturatedTargets.add(t);
-          this.pendingLines.length = snapshotPendingLen;
+          this.invalidateInMemoryState();
           throw flushErr;
         }
       }

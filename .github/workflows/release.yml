@@ -39,33 +39,48 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
           cache: pnpm
+      # Node 24 bundles npm <11.21.0 whose `dist-tag` command lacks OIDC token exchange
+      # (added in npm/cli v11.21.x); pin exact 11.21.3 to keep OIDC dist-tag & audit JSON stable.
+      - name: Pin npm 11.21.3 for OIDC publish and dist-tag exchange
+        run: npm install -g npm@11.21.3 && npm --version
       - run: pnpm install --frozen-lockfile
       - run: pnpm run check:packages
-      - name: Publish Group B SDK via npm OIDC and emit receipt.json
+      - name: Stage 1 — Upload Group B SDK packages to staging dist-tag via npm OIDC
         run: |
           node scripts/publish-packages.mjs \
             --group sdk \
             --confirm-release \
-            --provenance \
+            --upload-only \
+            --provenance
+      - name: Verify packument propagation, cleanroom install, & SLSA provenance attestations
+        run: node scripts/verify-published.mjs --group sdk
+      - name: Stage 2 — Monotonic dist-tag promotion & read-back receipt
+        run: |
+          node scripts/publish-packages.mjs \
+            --group sdk \
+            --confirm-release \
+            --promote-only \
             --receipt-out .local/package/receipt.json
-      - name: Upload SDK receipt (including INCOMPLETE_PROMOTION crash journal)
+      - name: Archive SDK receipt (including INCOMPLETE_PROMOTION crash journal on failure)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: hagency-sdk-receipt
           path: .local/package/receipt.json
           include-hidden-files: true
+          overwrite: true
           if-no-files-found: warn
-      - name: Create GitHub Release with receipt.json and archives
+      - name: Upsert GitHub Release with receipt.json and archives
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          FLAGS=(--title "$TAG" --generate-notes)
-          if [[ "$TAG" == *"-"* ]]; then FLAGS+=(--prerelease); fi
-          gh release create "$TAG" .local/package/*.tgz .local/package/SHA256SUMS.txt .local/package/receipt.json "${FLAGS[@]}"
+          node scripts/upsert-github-release.mjs \
+            --tag "$TAG" \
+            --receipt .local/package/receipt.json \
+            .local/package/*.tgz \
+            .local/package/SHA256SUMS.txt
 
   release-connectors:
     if: startsWith(github.ref_name, 'connectors-v') || startsWith(inputs.tag, 'connectors-v')
@@ -84,34 +99,52 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
           cache: pnpm
+      # See release-sdk comment above: pin exact npm 11.21.3 for OIDC dist-tag & audit JSON stability.
+      - name: Pin npm 11.21.3 for OIDC publish and dist-tag exchange
+        run: npm install -g npm@11.21.3 && npm --version
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build:connectors && pnpm run test:connectors && pnpm run pack:connectors
-      - name: Publish @hagency/connectors (hgcn) via npm OIDC and emit receipt.json
+      - name: Stage 1 — Upload @hagency/connectors (hgcn) to staging dist-tag via npm OIDC
         run: |
           node scripts/publish-packages.mjs \
             --group connectors \
             --packages-dir .local/package-connectors \
             --confirm-release \
-            --provenance \
+            --upload-only \
+            --provenance
+      - name: Verify packument propagation, cleanroom hgcn install, & SLSA provenance attestation
+        run: |
+          node scripts/verify-published.mjs \
+            --group connectors \
+            --packages-dir .local/package-connectors
+      - name: Stage 2 — Monotonic dist-tag promotion & read-back receipt
+        run: |
+          node scripts/publish-packages.mjs \
+            --group connectors \
+            --packages-dir .local/package-connectors \
+            --confirm-release \
+            --promote-only \
             --receipt-out .local/package-connectors/receipt.json
-      - name: Upload connectors receipt (including INCOMPLETE_PROMOTION crash journal)
+      - name: Archive connectors receipt (including INCOMPLETE_PROMOTION crash journal on failure)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: hagency-connectors-receipt
           path: .local/package-connectors/receipt.json
           include-hidden-files: true
+          overwrite: true
           if-no-files-found: warn
-      - name: Create GitHub Release with receipt.json and archives
+      - name: Upsert GitHub Release with receipt.json and archives
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          FLAGS=(--title "$TAG" --generate-notes)
-          if [[ "$TAG" == *"-"* ]]; then FLAGS+=(--prerelease); fi
-          gh release create "$TAG" .local/package-connectors/*.tgz .local/package-connectors/SHA256SUMS.txt .local/package-connectors/receipt.json "${FLAGS[@]}"
+          node scripts/upsert-github-release.mjs \
+            --tag "$TAG" \
+            --receipt .local/package-connectors/receipt.json \
+            .local/package-connectors/*.tgz \
+            .local/package-connectors/SHA256SUMS.txt
 
   release-plugins:
     if: startsWith(github.ref_name, 'plugins-v') || startsWith(inputs.tag, 'plugins-v')
@@ -137,6 +170,7 @@ jobs:
         run: |
           STAGE_DIR="$(mktemp -d)"
           VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_DIR" "$VERIFY_DIR"' EXIT
           OUT_DIR="$PWD/.local/release-plugins"
           mkdir -p "$OUT_DIR"
           node tools/harness-plugins/scripts/stage-plugins.mjs --out-dir "$STAGE_DIR"
@@ -151,15 +185,16 @@ jobs:
             --group plugins \
             --sums "$OUT_DIR/SHA256SUMS.txt" \
             --out "$OUT_DIR/receipt.json"
-          rm -rf "$STAGE_DIR" "$VERIFY_DIR"
-      - name: Create GitHub Release with plugin archives and receipt.json
+      - name: Upsert GitHub Release with plugin archives and receipt.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          FLAGS=(--title "$TAG" --generate-notes)
-          if [[ "$TAG" == *"-"* ]]; then FLAGS+=(--prerelease); fi
-          gh release create "$TAG" .local/release-plugins/*.tar.gz .local/release-plugins/SHA256SUMS.txt .local/release-plugins/receipt.json "${FLAGS[@]}"
+          node scripts/upsert-github-release.mjs \
+            --tag "$TAG" \
+            --receipt .local/release-plugins/receipt.json \
+            .local/release-plugins/*.tar.gz \
+            .local/release-plugins/SHA256SUMS.txt
 
   release-hgc:
     if: startsWith(github.ref_name, 'hgc-v') || startsWith(inputs.tag, 'hgc-v')
@@ -186,10 +221,7 @@ jobs:
           uv run python -m unittest discover -s tests -v
           rm -rf dist
           uv build --out-dir dist
-          WHEEL="$(ls "$PWD"/dist/hagency_cli-*.whl)"
-          EMPTY_DIR="$(mktemp -d)"
-          (cd "$EMPTY_DIR" && uvx --from "$WHEEL" hgc --help)
-          rm -rf "$EMPTY_DIR"
+          uv run --no-project python scripts/verify_cold_start.py dist
           (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
           node ../../scripts/write-release-receipt.mjs \
             --group hgc \
@@ -199,11 +231,14 @@ jobs:
         if: vars.PYPI_ENABLED == 'true'
         working-directory: tools/hagency-cli
         run: uv publish --trusted-publishing always dist/*.whl dist/*.tar.gz
-      - name: Create GitHub Release with wheel, sdist, SHA256SUMS.txt, and receipt.json
+      - name: Upsert GitHub Release with wheel, sdist, SHA256SUMS.txt, and receipt.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          FLAGS=(--title "$TAG" --generate-notes)
-          if [[ "$TAG" == *"rc"* || "$TAG" == *"-"* ]]; then FLAGS+=(--prerelease); fi
-          gh release create "$TAG" tools/hagency-cli/dist/* "${FLAGS[@]}"
+          node scripts/upsert-github-release.mjs \
+            --tag "$TAG" \
+            --receipt tools/hagency-cli/dist/receipt.json \
+            tools/hagency-cli/dist/*.whl \
+            tools/hagency-cli/dist/*.tar.gz \
+            tools/hagency-cli/dist/SHA256SUMS.txt

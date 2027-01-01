@@ -260,21 +260,13 @@ afterEach(() => {
 
 describe('panel-ui unified pretty-aui workbench, view leases & MCP App integration', () => {
   it('enforces zero drift and exact managed-file set equality against upstream pretty-aui registry', () => {
-    const cliBin = resolve(panelUiRoot, 'node_modules/pretty-aui/bin/pretty-aui.mjs');
-    const prettyCfg = JSON.parse(readFileSync(resolve(panelUiRoot, 'pretty-aui.json'), 'utf8')) as {
-      readonly components: readonly string[];
-    };
-    const explicitRoots = [...prettyCfg.components];
-    const diffOut = execFileSync(
-      process.execPath,
-      [cliBin, 'diff', ...explicitRoots, '--check'],
-      {
-        cwd: panelUiRoot,
-        encoding: 'utf8',
-      },
-    );
+    const cliBin = resolve(panelUiRoot, 'node_modules/@pretty-aui/cli/bin/pretty-aui.mjs');
+    const checkOut = execFileSync(process.execPath, [cliBin, 'check'], {
+      cwd: panelUiRoot,
+      encoding: 'utf8',
+    });
     const managedPaths = new Set(
-      diffOut
+      checkOut
         .trim()
         .split('\n')
         .filter(Boolean)
@@ -5656,18 +5648,33 @@ describe('panel-ui unified pretty-aui workbench, view leases & MCP App integrati
   });
 
   it('embeds every third-party donor copyright line from THIRD_PARTY_NOTICES.md into shipped UI bundles', async () => {
-    const notices = readFileSync(join(panelUiRoot, 'src/ui/THIRD_PARTY_NOTICES.md'), 'utf8');
-    const license = readFileSync(join(panelUiRoot, 'vendor/LICENSE.pretty-aui'), 'utf8');
+    const noticesModPath = '../scripts/read-license-notices.mjs';
+    const { readUiLicenseNotices } = (await import(noticesModPath)) as {
+      readUiLicenseNotices: (root: string) => {
+        coreLicense: string;
+        donorNotices: string;
+        combined: string;
+      };
+    };
+    const { coreLicense, donorNotices, combined } = readUiLicenseNotices(panelUiRoot);
     const uiAssetsPath = resolve(panelUiRoot, '../host-mcp/src/generated/ui-assets.ts');
+    const dshClientPath = resolve(panelUiRoot, '../host-dsh/dist-client/client.js');
     const uiAssetsSource = readFileSync(uiAssetsPath, 'utf8');
+    const dshClientSource = readFileSync(dshClientPath, 'utf8');
 
-    const copyrightPrefixes = [...notices.matchAll(/^Copyright \(c\) \d{4} [^\n(]+/gm)].map((m) =>
+    const donorCopyrights = [...donorNotices.matchAll(/^Copyright \(c\) \d{4} [^\n(]+/gm)].map(
+      (m) => m[0].trim(),
+    );
+    const coreCopyrights = [...coreLicense.matchAll(/^Copyright \(c\) \d{4} [^\n(]+/gm)].map((m) =>
       m[0].trim(),
     );
-    expect(copyrightPrefixes.length).toBeGreaterThanOrEqual(3);
-    for (const prefix of copyrightPrefixes) {
-      expect(license).toContain(prefix);
+    expect(donorCopyrights.length).toBeGreaterThanOrEqual(3);
+    expect(coreCopyrights.length).toBeGreaterThanOrEqual(1);
+
+    for (const prefix of [...coreCopyrights, ...donorCopyrights]) {
+      expect(combined).toContain(prefix);
       expect(uiAssetsSource).toContain(prefix);
+      expect(dshClientSource).toContain(prefix);
     }
   });
 

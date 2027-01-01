@@ -1,7 +1,8 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { readUiLicenseNotices } from '../../panel-ui/scripts/read-license-notices.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const packageRoot = resolve(__dirname, '..');
@@ -9,10 +10,7 @@ const workspaceRoot = resolve(packageRoot, '..', '..');
 const clientSource = join(packageRoot, 'client-src', 'index.ts');
 const clientCss = join(packageRoot, 'client-src', 'client.css');
 const outputDir = join(packageRoot, 'dist-client');
-const license = readFileSync(
-  join(workspaceRoot, 'packages', 'panel-ui', 'vendor', 'LICENSE.pretty-aui'),
-  'utf8',
-).trim();
+const { combined: license } = readUiLicenseNotices(join(workspaceRoot, 'packages', 'panel-ui'));
 
 async function buildCss() {
   const result = await build({

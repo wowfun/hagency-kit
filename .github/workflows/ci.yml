@@ -14,7 +14,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  sdk-plugins-and-connectors:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      sdk: ${{ (github.event_name == 'workflow_dispatch' || github.event.forced == true || github.event.before == '0000000000000000000000000000000000000000' || steps.filter.outputs.sdk == 'true') && 'true' || 'false' }}
+      plugins: ${{ (github.event_name == 'workflow_dispatch' || github.event.forced == true || github.event.before == '0000000000000000000000000000000000000000' || steps.filter.outputs.sdk == 'true' || steps.filter.outputs.plugins == 'true') && 'true' || 'false' }}
+      connectors: ${{ (github.event_name == 'workflow_dispatch' || github.event.forced == true || github.event.before == '0000000000000000000000000000000000000000' || steps.filter.outputs.sdk == 'true' || steps.filter.outputs.connectors == 'true') && 'true' || 'false' }}
+      hgc: ${{ (github.event_name == 'workflow_dispatch' || github.event.forced == true || github.event.before == '0000000000000000000000000000000000000000' || steps.filter.outputs.hgc == 'true') && 'true' || 'false' }}
+    steps:
+      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
+        if: github.event_name != 'workflow_dispatch' && github.event.forced != true && github.event.before != '0000000000000000000000000000000000000000'
+        id: filter
+        with:
+          filters: |
+            sdk:
+              - 'packages/harness-core/**'
+              - 'packages/driver-acp/**'
+              - 'packages/driver-codex/**'
+              - 'scripts/**'
+              - 'tests/**'
+              - 'package.json'
+              - 'pnpm-lock.yaml'
+              - 'pnpm-workspace.yaml'
+              - 'tsconfig*.json'
+              - '.github/workflows/**'
+            plugins:
+              - 'packages/extra-core/**'
+              - 'packages/panel-ui/**'
+              - 'packages/host-*/**'
+              - 'tools/harness-plugins/**'
+            connectors:
+              - 'tools/hagency-connectors/**'
+            hgc:
+              - 'tools/hagency-cli/**'
+              - '.github/workflows/**'
+
+  sdk-and-plugins:
+    needs: changes
+    if: needs.changes.outputs.sdk == 'true' || needs.changes.outputs.plugins == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -33,28 +70,50 @@ jobs:
       - name: Compile workspace once and check panel-ui managed recipe parity
         run: pnpm run compile && pnpm run ui:check
       - name: Verify Group B SDK packages and standalone closure
+        if: needs.changes.outputs.sdk == 'true'
         run: node scripts/pack-packages.mjs && node scripts/check-package.mjs
       - name: Typecheck and run workspace unit tests (including daemon & publish scripts)
         run: |
-          tsc -p packages/panel-ui/tsconfig.json --pretty
-          tsc -p packages/host-dsh/tsconfig.client.json --pretty
-          tsc -b tsconfig.json --pretty
+          pnpm exec tsc -p packages/panel-ui/tsconfig.json --pretty
+          pnpm exec tsc -p packages/host-dsh/tsconfig.client.json --pretty
+          pnpm exec tsc -b tsconfig.json --pretty
           pnpm exec vitest run
       - name: Stage and validate Extra Harness plugins outside source tree
         shell: bash
         run: |
           EXT_DIR="$(mktemp -d)"
+          trap 'rm -rf "$EXT_DIR"' EXIT
           node tools/harness-plugins/scripts/stage-plugins.mjs --out-dir "$EXT_DIR"
           node tools/harness-plugins/scripts/validate-plugins.mjs --out-dir "$EXT_DIR" --only codex-extra-harness
           node tools/harness-plugins/scripts/validate-plugins.mjs --out-dir "$EXT_DIR" --only dsh-extra-harness
-          rm -rf "$EXT_DIR"
+
+  connectors:
+    needs: changes
+    if: needs.changes.outputs.connectors == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       - name: Build, test, and pack @hagency/connectors (hgcn)
         run: |
-          pnpm --filter @hagency/connectors run build
+          pnpm run build:connectors
           pnpm --filter @hagency/connectors run test
           node scripts/pack-packages.mjs --group connectors --out-dir .local/package-connectors
 
   hagency-cli:
+    needs: changes
+    if: needs.changes.outputs.hgc == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -71,10 +130,18 @@ jobs:
       - run: uv run python -m unittest discover -s tests -v
       - run: uv build --out-dir dist
       - name: Cold-start base wheel without extras in isolated empty directory
-        shell: bash
+        run: uv run --no-project python scripts/verify_cold_start.py dist
+
+  ci-gate:
+    needs: [changes, sdk-and-plugins, connectors, hagency-cli]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all triggered CI subgraphs succeeded
         run: |
-          WHEEL="$(ls "$PWD"/dist/hagency_cli-*.whl)"
-          EMPTY_DIR="$(mktemp -d)"
-          cd "$EMPTY_DIR"
-          uvx --from "$WHEEL" hgc --help
-          rm -rf "$EMPTY_DIR"
+          for res in "${{ needs.changes.result }}" "${{ needs.sdk-and-plugins.result }}" "${{ needs.connectors.result }}" "${{ needs.hagency-cli.result }}"; do
+            if [[ "$res" != "success" && "$res" != "skipped" ]]; then
+              echo "Upstream CI job ended with status: $res" >&2
+              exit 1
+            fi
+          done

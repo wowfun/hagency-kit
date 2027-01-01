@@ -3,7 +3,10 @@ packages:
   - "tools/hagency-connectors"
 allowBuilds:
   esbuild: true
-overrides:
-  "@pretty-aui/core": "file:packages/panel-ui/vendor/pretty-aui-core-0.3.0-rc.1-r5.tgz"
-  "@pretty-aui/session": "file:packages/panel-ui/vendor/pretty-aui-session-0.3.0-rc.1-r5.tgz"
-  "pretty-aui": "file:packages/panel-ui/vendor/pretty-aui-0.3.0-rc.1-r5.tgz"
+# Explicit 24h (1440m) release-age gate across pnpm 10/11; exact-version exemptions below
+# apply only to 0.0.1-rc.1 (published 2027-01-01T03:24Z) and can be removed after 2027-01-02T03:25Z.
+minimumReleaseAge: 1440
+minimumReleaseAgeExclude:
+  - "@pretty-aui/cli@0.0.1-rc.1"
+  - "@pretty-aui/core@0.0.1-rc.1"
+  - "@pretty-aui/session@0.0.1-rc.1"

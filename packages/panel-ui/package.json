@@ -10,8 +10,8 @@
   },
   "devDependencies": {
     "@hagency/extra-core": "workspace:*",
-    "@pretty-aui/core": "0.3.0-rc.1",
-    "@pretty-aui/session": "0.3.0-rc.1",
-    "pretty-aui": "0.3.0-rc.1"
+    "@pretty-aui/cli": "0.0.1-rc.1",
+    "@pretty-aui/core": "0.0.1-rc.1",
+    "@pretty-aui/session": "0.0.1-rc.1"
   }
 }

@@ -1,25 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { readUiLicenseNotices } from './read-license-notices.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const panelUiRoot = resolve(__dirname, '..');
-const vendorLicensePath = join(panelUiRoot, 'vendor/LICENSE.pretty-aui');
-const pkgLicensePath = join(panelUiRoot, 'node_modules/@pretty-aui/core/LICENSE');
-const uiNoticesPath = join(panelUiRoot, 'src/ui/THIRD_PARTY_NOTICES.md');
-const prettyAuiLicense = existsSync(vendorLicensePath)
-  ? readFileSync(vendorLicensePath, 'utf8')
-  : existsSync(pkgLicensePath)
-    ? [
-        readFileSync(pkgLicensePath, 'utf8').trim(),
-        existsSync(uiNoticesPath) ? readFileSync(uiNoticesPath, 'utf8').trim() : '',
-      ]
-        .filter(Boolean)
-        .join('\n\n')
-    : (() => {
-        throw new Error('Unable to locate vendor/LICENSE.pretty-aui or @pretty-aui/core/LICENSE');
-      })();
+const { combined: prettyAuiLicense } = readUiLicenseNotices(panelUiRoot);
 const workspaceRoot = resolve(panelUiRoot, '..', '..');
 const generatedOutFile = join(
   workspaceRoot,
